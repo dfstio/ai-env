@@ -98,8 +98,9 @@ impl World {
         }
         let key = w.root().join("keys").join("keys").join("ai-env-bridge");
         fs::create_dir_all(&key).unwrap();
-        fs::write(key.join("identity.txt"), format!("# public key: {}\nAGE-PLUGIN-SE-1FAKEFAKE\n", green_world::SE_REC)).unwrap();
-        fs::write(key.join("recipients.txt"), format!("{}\n{}\n", green_world::SE_REC, green_world::X_REC)).unwrap();
+        let (se_rec, x_rec) = green_world::age_material::keystore_recipients();
+        fs::write(key.join("identity.txt"), green_world::age_material::keystore_identity(se_rec)).unwrap();
+        fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
         fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
         if with_claude {
             let dir = w.claude_dir();

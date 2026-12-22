@@ -138,8 +138,15 @@ check-bins: ## T0.1/T0.1b: shim-only and no-feature builds yield ai-env only; ex
 # each test line raises its shell's soft limit to 10240 when it is lower (never lowers it, never fails the line).
 TEST_NOFILE = n=$$(ulimit -n); { [ "$$n" = unlimited ] || [ "$$n" -ge 10240 ]; } || ulimit -n 10240 2>/dev/null || true;
 
+# C1: ai-env-age's real-output checks (crates/ai-env-age/tests/vectors.rs). Its archived real age files stay in the
+# gitignored data/testdata/ai-env-age, never in git. Where that archive exists, the workspace run needs the real age
+# and age-keygen (1.4.0 or newer: AI_ENV_AGE_REQUIRED=1, layer 2) and reads the archive (AI_ENV_AGE_FIXTURES, layer 3);
+# elsewhere both layers print a skip line. AGE_FIXTURES=DIR names another archive, AGE_FIXTURES= neither.
+AGE_FIXTURES ?= $(patsubst %/manifest.txt,%,$(wildcard $(CURDIR)/data/testdata/ai-env-age/manifest.txt))
+AGE_REAL      = $(if $(AGE_FIXTURES),AI_ENV_AGE_REQUIRED=1 AI_ENV_AGE_FIXTURES='$(AGE_FIXTURES)')
+
 test: test-templates ## Unit + integration tests in all four feature sets; S11: the audit is strict (AI_ENV_AUDIT_STRICT=1: an unregistered event or key fails its write); S13: the worker's shared half alone too; and test-templates first
-	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test --workspace
+	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(AGE_REAL) $(CARGO) test --workspace
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p ai-env-worker --no-default-features --lib
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features shim

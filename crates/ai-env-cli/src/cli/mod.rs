@@ -1783,6 +1783,7 @@ pub enum KeysCmd {
         rekey: Option<PathBuf>,
         /// Generate a FRESH recovery identity (full ceremony) instead of
         /// keeping the pasted one — for suspected-compromise restores
+        /// (refused with age 1.4.0 or newer for now)
         #[arg(long)]
         new_recovery: bool,
     },

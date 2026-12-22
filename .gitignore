@@ -5,6 +5,12 @@
 .DS_Store
 # python3's bytecode, from a run without -B (templates/worker/secrets' unittests; make test-templates passes -B)
 __pycache__/
+# test material is made when the tests run and never committed: no age files,
+# no crate testdata folder, no proptest seed files (they hold a run's random input)
+*.age
+/crates/ai-env-age/testdata/
+proptest-regressions/
+*.proptest-regressions
 # cross-built VM binaries (image/Dockerfile is committed, the binaries are not)
 /image/ai-env
 /image/ai-env-relay-client

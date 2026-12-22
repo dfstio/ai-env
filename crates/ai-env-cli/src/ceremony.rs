@@ -1,16 +1,20 @@
 //! The keygen ceremony — the one moment that decides whether recovery works.
 //!
-//! 1. create the key dir 0700 FIRST (age-plugin-se keygen into a missing dir
-//!    prints "Public key: …", exits 0, and writes NOTHING — the SE key would
-//!    be permanently unrecoverable);
-//! 2. run `age-plugin-se keygen`, then POST-VERIFY the identity file;
-//! 3. generate the recovery identity with `age-keygen` into a Zeroizing
-//!    buffer — never written to disk, displayed once;
-//! 4. paste-back via /dev/tty (echo off, 3 attempts) proves it was saved;
+//! 1. generate the recovery identity with `age-keygen` into a Zeroizing
+//!    buffer — never written to disk, displayed once (step 4). It comes
+//!    first, so a refusal leaves nothing behind: from age 1.4.0 on, whose
+//!    age-keygen makes post-quantum identities, no new key is made at all,
+//!    `--no-recovery` or not (`age_cmd::pq_new_key_refusal`);
+//! 2. create the key dir 0700 BEFORE the plugin runs (age-plugin-se keygen
+//!    into a missing dir prints "Public key: …", exits 0, and writes NOTHING
+//!    — the SE key would be permanently unrecoverable);
+//! 3. run `age-plugin-se keygen`, then POST-VERIFY the identity file;
+//! 4. show the recovery identity; paste-back via /dev/tty (echo off, 3
+//!    attempts) proves it was saved;
 //! 5. self-test USES THE PASTED STRING (via `age-keygen -y` and a probe
 //!    decrypt through a FIFO) — proving the saved bytes actually decrypt;
 //! 6. atomically commit identity.txt / recipients.txt / meta.toml.
-use crate::age_cmd::{effective_path, AgeTool};
+use crate::age_cmd::{effective_path, pq_new_key_refusal, pq_new_recovery_refusal, AgeTool};
 use crate::bail;
 use crate::errors::{CliError, Result};
 use crate::store::{validate_identity_file, validate_key_name, write_atomic, KeyMeta, Keystore};
@@ -36,14 +40,9 @@ pub struct KeygenOpts {
     pub no_recovery: bool,
 }
 
-/// Shared preflight for keygen and restore: name/policy/entry validation,
-/// existing-key refusal, plugin discovery.
-fn preflight_new_key(
-    store: &Keystore,
-    name: &str,
-    access_control: &str,
-    strongbox_entry: Option<&str>,
-) -> Result<std::path::PathBuf> {
+/// Shared validation for keygen and restore, before anything is looked up:
+/// the name, the policy and the Strongbox entry.
+fn validate_new_key(name: &str, access_control: &str, strongbox_entry: Option<&str>) -> Result<()> {
     validate_key_name(name)?;
     if !ACCESS_CONTROLS.contains(&access_control) {
         bail!(
@@ -59,6 +58,12 @@ fn preflight_new_key(
             "--strongbox-entry must be a single line without control characters".into(),
         ));
     }
+    Ok(())
+}
+
+/// Shared preflight for keygen and restore, after [`validate_new_key`] and
+/// the post-quantum refusal: existing-key refusal, plugin discovery.
+fn preflight_new_key(store: &Keystore, name: &str) -> Result<std::path::PathBuf> {
     if store.key_exists(name) {
         bail!(
             "key {name:?} already exists — keys are never replaced in place; pick a new name \
@@ -150,12 +155,17 @@ fn create_se_identity(
 }
 
 pub fn keygen(store: &Keystore, age: &AgeTool, opts: &KeygenOpts) -> Result<()> {
-    let plugin = preflight_new_key(
-        store,
-        &opts.name,
-        &opts.access_control,
-        opts.strongbox_entry.as_deref(),
-    )?;
+    validate_new_key(&opts.name, &opts.access_control, opts.strongbox_entry.as_deref())?;
+    // 1. From age 1.4.0 on no new key, with or without a recovery identity:
+    // refused before the existing-name and plugin checks, whose advice could
+    // not lead to one. Otherwise the recovery identity comes before the
+    // enclave key, so a failure here leaves nothing behind.
+    if age.keygen_makes_pq() {
+        return Err(pq_new_key_refusal());
+    }
+    let plugin = preflight_new_key(store, &opts.name)?;
+    let recovery =
+        if opts.no_recovery { None } else { Some(age.keygen_x25519(pq_new_key_refusal)?) };
     let key_dir = store.key_dir(&opts.name);
     let file_pub = create_se_identity(store, &plugin, &opts.name, &opts.access_control)?;
 
@@ -172,11 +182,18 @@ pub fn keygen(store: &Keystore, age: &AgeTool, opts: &KeygenOpts) -> Result<()> 
         recovery_verified: None,
     };
 
-    // 3–5. Recovery identity ceremony. Any failure from here on must remove
+    // 4–5. Recovery identity ceremony. Any failure from here on must remove
     // the half-created key dir — otherwise an identity.txt without
     // recipients/meta lingers, referencing an orphaned enclave key.
-    let ceremony_result =
-        run_recovery_ceremony(store, age, opts, &file_pub, &mut recipients, &mut meta);
+    let ceremony_result = run_recovery_ceremony(
+        store,
+        age,
+        opts,
+        recovery,
+        &file_pub,
+        &mut recipients,
+        &mut meta,
+    );
     if let Err(e) = ceremony_result {
         let _ = fs::remove_dir_all(&key_dir);
         return Err(e);
@@ -232,12 +249,16 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
         return sweep_only(store, age, opts);
     }
 
-    let plugin = preflight_new_key(
-        store,
-        &opts.name,
-        &opts.access_control,
-        opts.strongbox_entry.as_deref(),
-    )?;
+    validate_new_key(&opts.name, &opts.access_control, opts.strongbox_entry.as_deref())?;
+    // --new-recovery makes a recovery identity, as keygen does: refused from
+    // age 1.4.0 on before the existing-name and plugin checks, and otherwise
+    // made before the old identity is asked for and before any enclave key.
+    if opts.new_recovery && age.keygen_makes_pq() {
+        return Err(pq_new_recovery_refusal());
+    }
+    let plugin = preflight_new_key(store, &opts.name)?;
+    let fresh =
+        if opts.new_recovery { Some(age.keygen_x25519(pq_new_recovery_refusal)?) } else { None };
 
     // Obtain + verify the recovery identity BEFORE creating anything — a bad
     // paste must leave the keystore untouched. The paste proves possession,
@@ -263,6 +284,16 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
                 continue;
             }
             match age.identity_to_recipient(&line) {
+                // A recovery identity of this ai-env is X25519. A post-quantum
+                // one (age 1.4.0's age-keygen) could share no file with the
+                // classic enclave key: refused before that key exists.
+                Ok(recipient) if !is_x25519_recipient(&recipient) => {
+                    bail!(
+                        "the pasted identity is not a classic X25519 one (AGE-SECRET-KEY-1…): \
+                         post-quantum identities (AGE-SECRET-KEY-PQ-1…) cannot be recovery \
+                         identities of this ai-env yet — nothing was created"
+                    );
+                }
                 Ok(recipient) => {
                     recovery_recipient = recipient;
                     pasted = line;
@@ -303,7 +334,15 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
                 strongbox_entry: opts.strongbox_entry.clone(),
                 no_recovery: false,
             };
-            run_recovery_ceremony(store, age, &kopts, &file_pub, &mut recipients, &mut meta)?;
+            run_recovery_ceremony(
+                store,
+                age,
+                &kopts,
+                fresh,
+                &file_pub,
+                &mut recipients,
+                &mut meta,
+            )?;
         } else {
             let entry_name = opts
                 .strongbox_entry
@@ -457,29 +496,25 @@ fn run_sweep(
     Ok(())
 }
 
+/// Steps 4–5 with `recovery`, the identity step 1 generated (`None`: the key
+/// has no recovery identity, `--no-recovery`).
 fn run_recovery_ceremony(
     _store: &Keystore,
     age: &AgeTool,
     opts: &KeygenOpts,
+    recovery: Option<(Zeroizing<String>, String)>,
     _file_pub: &str,
     recipients: &mut String,
     meta: &mut KeyMeta,
 ) -> Result<()> {
-    if opts.no_recovery {
-        outprint(&format!(
-            "WARNING: key {:?} has NO recovery identity. If this Mac's Secure Enclave dies \
-             (theft, logic-board repair, erase-and-install), every file encrypted to this key \
-             is permanently unrecoverable. Encrypting with it requires --force.\n",
-            opts.name
-        ))?;
-    } else {
-        let (secret, recipient) = age.keygen_x25519()?;
+    if let Some((secret, recipient)) = recovery {
         let entry_name = opts
             .strongbox_entry
             .clone()
             .unwrap_or_else(|| format!("ai-env: {} recovery", opts.name));
 
-        outprint(&format!(
+        // The shown text holds the secret too: wiped like it.
+        outprint(&Zeroizing::new(format!(
             "\n════════════════ RECOVERY IDENTITY for key {:?} ════════════════\n\
              \n\
                  {}\n\
@@ -494,7 +529,7 @@ fn run_recovery_ceremony(
             opts.name,
             &**secret,
             entry_name,
-        ))?;
+        )))?;
 
         // Paste-back: proves the secret survived the trip to Strongbox.
         let mut verified = false;
@@ -534,8 +569,22 @@ fn run_recovery_ceremony(
         meta.recovery_recipient = Some(recipient);
         meta.strongbox_entry = Some(entry_name);
         meta.recovery_verified = Some(today_string());
+    } else {
+        outprint(&format!(
+            "WARNING: key {:?} has NO recovery identity. If this Mac's Secure Enclave dies \
+             (theft, logic-board repair, erase-and-install), every file encrypted to this key \
+             is permanently unrecoverable. Encrypting with it requires --force.\n",
+            opts.name
+        ))?;
     }
     Ok(())
+}
+
+/// Is `recipient` (what `age-keygen -y` derived from a pasted identity) a
+/// native X25519 `age1…` one, as every recovery identity of this ai-env is?
+/// age 1.4.0 derives `age1pq1…` from a post-quantum identity.
+fn is_x25519_recipient(recipient: &str) -> bool {
+    matches!(ai_env_age::decode_recipient(recipient), Ok(ai_env_age::Recipient::X25519(_)))
 }
 
 fn find_plugin() -> Option<std::path::PathBuf> {
@@ -784,5 +833,24 @@ mod tests {
         }
         let refused = CliError::AuthUnavailable(NO_TTY.into());
         assert_eq!((refused.exit_code(), refused.to_string().as_str()), (5, "no terminal (/dev/tty) to read it from: it is never read from a pipe, a file or the environment"));
+    }
+
+    /// C1: `keys restore` takes a pasted identity only when `age-keygen -y`
+    /// derives an X25519 `age1…` recipient from it: not the `age1pq1…` one
+    /// age 1.4.0 derives from a post-quantum identity, nor an enclave
+    /// recipient or anything undecodable. The recipients are stand-ins made
+    /// when the test runs (`crate::age_material`): this only decodes them.
+    #[test]
+    fn only_an_x25519_recipient_comes_from_a_recovery_identity() {
+        use crate::age_material::{pq_recipient, stand_in_point, tag_recipient, x25519_recipient};
+        let x25519 = x25519_recipient();
+        assert!(is_x25519_recipient(&x25519), "{x25519}");
+        let pq = pq_recipient();
+        assert!(pq.starts_with("age1pq1") && pq.len() > 1900, "{pq}");
+        let tag = tag_recipient(&stand_in_point());
+        let truncated = &x25519[..x25519.len() - 1];
+        for other in [pq.as_str(), tag.as_str(), truncated, "age1pq1", ""] {
+            assert!(!is_x25519_recipient(other), "{other}");
+        }
     }
 }

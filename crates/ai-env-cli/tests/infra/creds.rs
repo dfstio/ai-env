@@ -2,11 +2,13 @@
 //! dir holding the shared fake age (tests/fakes/age.sh, which hex-encodes, so
 //! "no plaintext on disk" is testable) and the fake aws (tests/fakes/aws.sh),
 //! then /usr/bin:/bin for the tools those scripts use. The keystore key is a
-//! fake key dir built the way tests/cli.rs builds one, with its public test
-//! recipients. HOME, AI_ENV_DIR, AI_ENV_BRIDGE_DIR and TMPDIR all live in one
-//! temp tree, so walking that tree covers every file the run could write.
+//! fake key dir built the way tests/cli.rs builds one, with stand-in
+//! recipients made per run (tests/common/age_material.rs). HOME, AI_ENV_DIR,
+//! AI_ENV_BRIDGE_DIR and TMPDIR all live in one temp tree, so walking that
+//! tree covers every file the run could write.
 //! Every access key id and secret is built at run time.
 use super::common::*;
+use super::common::age_material::{keystore_identity, keystore_recipients};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -16,9 +18,6 @@ use std::time::Duration;
 
 pub(crate) const USER: &str = "ai-env-runtime";
 pub(crate) const KEY: &str = "ai-env-bridge";
-/// The public SE tag recipient and X25519 recovery recipient of tests/cli.rs.
-const SE_REC: &str = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
 
 fn fake(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fakes").join(name)
@@ -63,8 +62,9 @@ impl Env {
     pub(crate) fn keystore(&self, name: &str, recovery: bool) {
         let dir = self.root().join("keys").join("keys").join(name);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("identity.txt"), format!("# public key: {SE_REC}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
-        let recipients = if recovery { format!("{SE_REC}\n{X_REC}\n") } else { format!("{SE_REC}\n") };
+        let (se_rec, x_rec) = keystore_recipients();
+        fs::write(dir.join("identity.txt"), keystore_identity(se_rec)).unwrap();
+        let recipients = if recovery { format!("{se_rec}\n{x_rec}\n") } else { format!("{se_rec}\n") };
         fs::write(dir.join("recipients.txt"), recipients).unwrap();
         fs::write(dir.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
     }
@@ -394,7 +394,8 @@ fn creds_aws_set_seals_without_plaintext_anywhere() {
     // Encrypted to the key's recipients file: both recipients, via -R, no secret in argv.
     let data = ai_env_cli::container::read(&text).unwrap().data;
     let header = String::from_utf8_lossy(&data);
-    assert!(header.contains(&format!("-> fake-age {SE_REC}")) && header.contains(&format!("-> fake-age {X_REC}")), "{header}");
+    let (se_rec, x_rec) = keystore_recipients();
+    assert!(header.contains(&format!("-> fake-age {se_rec}")) && header.contains(&format!("-> fake-age {x_rec}")), "{header}");
     let age_log = fs::read_to_string(env.age_log()).unwrap();
     let recipients = env.root().join("keys").join("keys").join(KEY).join("recipients.txt");
     assert!(age_log.lines().any(|l| l == format!("age -e -R {}", recipients.display())), "{age_log}");

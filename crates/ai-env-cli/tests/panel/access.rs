@@ -6,12 +6,16 @@ use super::{aws_keys, dead_pid, Panel, World, SID, SID_LOCAL, T};
 use ai_env_worker::policy;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+// The keystore key's stand-in recipients and identity, made per run: `common` has them (in its green world) with
+// the shim feature; the bridge-only build includes them here.
+#[cfg(feature = "shim")]
+use super::common::green_world::age_material;
+#[cfg(not(feature = "shim"))]
+#[path = "../common/age_material.rs"]
+mod age_material;
 
 const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
 const KEY: &str = "ai-env-bridge";
-/// The public test recipients of tests/cli.rs.
-const SE_REC: &str = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
 const ACCESS: &str = "/ai-env/relay/access";
 const GRANTS: &str = "/ai-env/relay/grants";
 const CHAT: &str = "0199a1b2-0000-7000-8000-0000000012a1";
@@ -53,8 +57,9 @@ fn world() -> World {
     install("aws.sh", "aws");
     let key = w.root().join("keys").join("keys").join(KEY);
     std::fs::create_dir_all(&key).unwrap();
-    std::fs::write(key.join("identity.txt"), format!("# public key: {SE_REC}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
-    std::fs::write(key.join("recipients.txt"), format!("{SE_REC}\n{X_REC}\n")).unwrap();
+    let (se_rec, x_rec) = age_material::keystore_recipients();
+    std::fs::write(key.join("identity.txt"), age_material::keystore_identity(se_rec)).unwrap();
+    std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
     std::fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
     // The ops key, by the real command, run as `ai-env as ops` would leave it.
     let mut seal = w.cmd(&["creds", "aws-set", "--user", "ai-env-ops"]);

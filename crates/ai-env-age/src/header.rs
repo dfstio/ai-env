@@ -18,7 +18,11 @@ use base64::Engine as _;
 
 pub const MAGIC_LINE: &str = "age-encryption.org/v1";
 
-/// Hard caps (matching the spirit of age 1.3.2's own header limits).
+/// Hard caps (matching the spirit of age 1.3.2's own header limits). A
+/// post-quantum stanza takes about 1.6 KB (`mlkem768x25519` 1557 bytes,
+/// `mlkem768p256tagv2` 1611), so the byte cap admits only about 40 of them,
+/// fewer than `MAX_STANZAS`: a larger header is refused as too large. Files
+/// ai-env writes carry far fewer recipients.
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_STANZAS: usize = 64;
 pub const MAX_ARGS_PER_STANZA: usize = 16;
@@ -39,20 +43,67 @@ pub enum ParseError {
 }
 
 /// The recipient stanza types ai-env understands.
+///
+/// `enc` is the encapsulated key ([`Stanza::enc`]); `tag` the 4-byte recipient
+/// tag ([`Stanza::tag4`]). The post-quantum kinds are classified but never
+/// matched: this ai-env has no post-quantum keys yet. The args listed are
+/// exact: a stanza with another number of them (C2SP: an identity MUST
+/// reject it) yields no tag and no `enc`, so it never matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StanzaKind {
-    /// `p256tag` — tagged P-256 (age-plugin-se `age1tag1…` recipients).
-    /// args: `[tag(4B b64), enc(65B b64)]`.
+    /// `p256tag` — tagged P-256 (`age1tag1…` recipients, as age 1.3 writes
+    /// them). args: `[tag(4B b64), enc(65B b64)]`; tag [`crate::p256tag_tag`].
     P256Tag,
+    /// `p256tagv2` — tagged P-256 (`age1tag1…` recipients, as age 1.4.0 and
+    /// later write them). args: `[tag(4B b64), enc(65B b64)]`; tag
+    /// [`crate::tag_v2`] with [`crate::P256TAGV2_SALT`].
+    P256TagV2,
     /// `piv-p256` — tagged P-256 (YubiKey PIV / age-plugin-se `age1se1…`).
-    /// args: `[tag(4B b64), enc(33B b64)]`.
+    /// args: `[tag(4B b64), enc(33B b64)]`; tag [`crate::piv_p256_tag`].
     PivP256,
+    /// `mlkem768p256tag` — legacy tagged hybrid ML-KEM-768 + P-256
+    /// (`age1tagpq1…` recipients). args: `[tag(4B b64), enc(1153B b64)]`.
+    /// Post-quantum: never matched.
+    MlKem768P256Tag,
+    /// `mlkem768p256tagv2` — tagged hybrid ML-KEM-768 + P-256 (`age1tagpq1…`
+    /// recipients, as age 1.4.0 and later write them). args: `[tag(4B b64),
+    /// enc(1153B b64)]`; tag [`crate::tag_v2`] with
+    /// [`crate::MLKEM768P256TAGV2_SALT`]. Post-quantum: never matched.
+    MlKem768P256TagV2,
     /// `X25519` — native age recipients; deliberately unlabeled.
+    /// args: `[share(32B b64)]`.
     X25519,
+    /// `mlkem768x25519` — native post-quantum age recipients (`age1pq1…`,
+    /// ML-KEM-768 + X25519); unlabeled like `X25519`. args: `[enc(1120B b64)]`.
+    MlKem768X25519,
     /// `scrypt` — passphrase recipient.
     Scrypt,
-    /// Anything else (future or third-party plugin stanzas).
+    /// `ssh-ed25519` — age's native SSH Ed25519 recipients (`ssh-ed25519
+    /// AAAA…` public keys). args: `[tag(4B b64), share(32B b64)]`; the tag is
+    /// the SSH key's, so no enclave key matches it.
+    SshEd25519,
+    /// `ssh-rsa` — age's native SSH RSA recipients (`ssh-rsa AAAA…`).
+    /// args: `[tag(4B b64)]`, the SSH key's: never matched either.
+    SshRsa,
+    /// Any type not above: one a newer age or age-plugin-se may write, or
+    /// another plugin's. Never matched.
     Other,
+}
+
+impl StanzaKind {
+    /// Does this kind carry a 4-byte recipient tag (arg 0) of an enclave or
+    /// hybrid recipient? Not the SSH kinds: theirs is an SSH key's, never read.
+    #[must_use]
+    pub fn is_tagged(self) -> bool {
+        matches!(
+            self,
+            StanzaKind::P256Tag
+                | StanzaKind::P256TagV2
+                | StanzaKind::PivP256
+                | StanzaKind::MlKem768P256Tag
+                | StanzaKind::MlKem768P256TagV2
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -65,9 +116,14 @@ pub struct Stanza {
 }
 
 impl Stanza {
-    /// For tagged stanzas: the decoded 4-byte recipient tag (arg 0).
+    /// For tagged kinds ([`StanzaKind::is_tagged`]) with exactly their two
+    /// args: the decoded 4-byte recipient tag (arg 0). `None` for every other
+    /// kind, whatever its arg 0 decodes to, and for another arg count.
     #[must_use]
     pub fn tag4(&self) -> Option<[u8; 4]> {
+        if !self.kind.is_tagged() || self.args.len() != 2 {
+            return None;
+        }
         let arg = self.args.first()?;
         let bytes = decode_b64_exact(arg, 4)?;
         let mut out = [0u8; 4];
@@ -75,10 +131,31 @@ impl Stanza {
         Some(out)
     }
 
-    /// For `p256tag`: the decoded 65-byte ephemeral share (arg 1).
+    /// The decoded encapsulated key `enc`, exactly its kind's size, of a
+    /// stanza with exactly its kind's args: arg 1 of 2 for `p256tag` and
+    /// `p256tagv2` (65 bytes, an uncompressed P-256 point) and for the two
+    /// hybrids (1153 bytes: a 1088-byte ML-KEM-768 ciphertext, then such a
+    /// point); the one arg of `mlkem768x25519` (1120 bytes). `None` for every
+    /// other kind (`piv-p256`'s tag does not use its share), for another arg
+    /// count and for a non-canonical or wrongly sized arg.
     #[must_use]
-    pub fn enc65(&self) -> Option<Vec<u8>> {
-        decode_b64_exact(self.args.get(1)?, 65)
+    pub fn enc(&self) -> Option<Vec<u8>> {
+        // (the arg, its decoded size, the kind's arg count)
+        let (index, len, count) = match self.kind {
+            StanzaKind::P256Tag | StanzaKind::P256TagV2 => (1, 65, 2),
+            StanzaKind::MlKem768P256Tag | StanzaKind::MlKem768P256TagV2 => (1, 1088 + 65, 2),
+            StanzaKind::MlKem768X25519 => (0, 1088 + 32, 1),
+            StanzaKind::PivP256
+            | StanzaKind::X25519
+            | StanzaKind::Scrypt
+            | StanzaKind::SshEd25519
+            | StanzaKind::SshRsa
+            | StanzaKind::Other => return None,
+        };
+        if self.args.len() != count {
+            return None;
+        }
+        decode_b64_exact(self.args.get(index)?, len)
     }
 }
 
@@ -103,9 +180,15 @@ fn decode_b64_exact(s: &str, want: usize) -> Option<Vec<u8>> {
 fn classify(type_name: &str) -> StanzaKind {
     match type_name {
         "p256tag" => StanzaKind::P256Tag,
+        "p256tagv2" => StanzaKind::P256TagV2,
         "piv-p256" => StanzaKind::PivP256,
+        "mlkem768p256tag" => StanzaKind::MlKem768P256Tag,
+        "mlkem768p256tagv2" => StanzaKind::MlKem768P256TagV2,
         "X25519" => StanzaKind::X25519,
+        "mlkem768x25519" => StanzaKind::MlKem768X25519,
         "scrypt" => StanzaKind::Scrypt,
+        "ssh-ed25519" => StanzaKind::SshEd25519,
+        "ssh-rsa" => StanzaKind::SshRsa,
         _ => StanzaKind::Other,
     }
 }

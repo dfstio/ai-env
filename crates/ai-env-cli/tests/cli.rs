@@ -4,6 +4,16 @@
 //!    first — two identities could silently bypass Touch ID)
 //!  * no secret material in argv
 //!  * exit 4 / exit 6 are decided WITHOUT spawning age
+//!
+//! Every recipient, identity and age file they use is made when they run
+//! (tests/common/age_material.rs): none is committed.
+#[path = "common/age_material.rs"]
+mod age_material;
+
+use age_material::{
+    age_file, mlkem768p256tagv2_stanza, mlkem768x25519_stanza, p256tag_stanza, p256tagv2_stanza, pq_recipient,
+    stand_in_identity, stand_in_point, tag_recipient, x25519_recipient,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,6 +28,15 @@ fn bin() -> PathBuf {
 
 struct Shim {
     dir: tempfile::TempDir,
+    /// The enclave key the fake `age-plugin-se keygen` makes (a stand-in, per
+    /// shim): its point and its `age1tag1…` recipient.
+    se_point: [u8; 33],
+    se_rec: String,
+    /// The recovery identity the fake `age-keygen` makes (a stand-in, per
+    /// shim), what a ceremony's paste-back must be; and the `age1…`
+    /// recipient the fake `age-keygen -y` derives from any classic identity.
+    x_identity: String,
+    x_rec: String,
 }
 
 impl Shim {
@@ -29,39 +48,52 @@ impl Shim {
     ///   mode outright, and a decrypt whose stdin contains AI_ENV_SHIM_FAIL
     ///   fails per-file (encrypt=cat, so a container's "ciphertext" IS its
     ///   plaintext and can carry the marker);
-    /// * `age-keygen` -> a canned identity file; `age-keygen -y` derives the
-    ///   fixed X25519 recipient, REJECTING input that is not an
-    ///   AGE-SECRET-KEY-1 line (like the real tool);
+    /// * `age-keygen` -> a canned identity file (`x_identity`); `age-keygen
+    ///   -y` derives the shim's X25519 recipient (`x_rec`), REJECTING input
+    ///   that is not an AGE-SECRET-KEY-1 line (like the real tool);
     /// * `age-plugin-se keygen ... -o PATH` -> writes a plausible identity
     ///   file whose `# public key:` comment matches the printed recipient
-    ///   (the real testdata tag recipient, so decode succeeds).
+    ///   (`se_rec`, a decodable `age1tag1…` one).
+    ///
+    /// Its keys are stand-ins made per shim (tests/common/age_material.rs):
+    /// `x_identity` and `x_rec`, `se_rec`, and the post-quantum pair below.
+    ///
+    /// C1 knobs: AI_ENV_SHIM_AGE_VERSION replaces v1.3.2 in `age --version`
+    /// and `age-keygen --version`; AI_ENV_SHIM_KEYGEN_PQ=1 makes `age-keygen`
+    /// print a post-quantum identity (a stand-in), as age-keygen 1.4.0 does
+    /// by default, and `age-keygen -y` derive an `age1pq1…` recipient from
+    /// such an identity, as it does too.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("argv.log");
-        const SE_REC: &str =
-            "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-        const X_REC: &str =
-            "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
+        let se_point = stand_in_point();
+        let (se_rec, se_identity) = (tag_recipient(&se_point), stand_in_identity("AGE-PLUGIN-SE-1"));
+        let (x_rec, x_identity) = (x25519_recipient(), stand_in_identity("AGE-SECRET-KEY-1"));
+        let (pq_rec, pq_identity) = (pq_recipient(), stand_in_identity("AGE-SECRET-KEY-PQ-1"));
         for name in ["age", "age-keygen", "age-plugin-se"] {
             let path = dir.path().join(name);
             let body = match name {
                 "age-keygen" => format!(
                     "#!/bin/sh\necho \"{name} $*\" >> {log}\n\
-                     case \"$1\" in --version) echo v1.3.2; exit 0;; esac\n\
+                     case \"$1\" in --version) echo \"${{AI_ENV_SHIM_AGE_VERSION:-v1.3.2}}\"; exit 0;; esac\n\
                      if [ \"$1\" = -y ]; then\n\
                        read -r line\n\
                        case \"$line\" in\n\
-                         AGE-SECRET-KEY-1*) echo {X_REC}; exit 0;;\n\
-                         *) echo 'age-keygen: error: malformed secret key' >&2; exit 1;;\n\
+                         AGE-SECRET-KEY-1*) echo {x_rec}; exit 0;;\n\
+                         AGE-SECRET-KEY-PQ-1*) if [ \"$AI_ENV_SHIM_KEYGEN_PQ\" = 1 ]; then echo {pq_rec}; exit 0; fi;;\n\
                        esac\n\
+                       echo 'age-keygen: error: malformed secret key' >&2; exit 1\n\
                      fi\n\
                      cat > /dev/null\n\
-                     printf '# created: shim\\n# public key: {X_REC}\\nAGE-SECRET-KEY-1FAKENEWRECOVERY\\n'\n",
+                     if [ \"$AI_ENV_SHIM_KEYGEN_PQ\" = 1 ]; then\n\
+                       printf '# created: shim\\n# public key: {pq_rec}\\n{pq_identity}\\n'; exit 0\n\
+                     fi\n\
+                     printf '# created: shim\\n# public key: {x_rec}\\n{x_identity}\\n'\n",
                     log = log.display()
                 ),
                 "age" => format!(
                     "#!/bin/sh\necho \"{name} $*\" >> {log}\n\
-                     case \"$1\" in --version) echo v1.3.2; exit 0;; esac\n\
+                     case \"$1\" in --version) echo \"${{AI_ENV_SHIM_AGE_VERSION:-v1.3.2}}\"; exit 0;; esac\n\
                      mode=e\n\
                      for a in \"$@\"; do [ \"$a\" = -d ] && mode=d; done\n\
                      if [ \"$mode\" = d ]; then\n\
@@ -86,9 +118,9 @@ impl Shim {
                          out=\"\"; prev=\"\"\n\
                          for a in \"$@\"; do [ \"$prev\" = \"-o\" ] && out=\"$a\"; prev=\"$a\"; done\n\
                          if [ -n \"$out\" ]; then\n\
-                           printf '# public key: {SE_REC}\\nAGE-PLUGIN-SE-1FAKEFAKE\\n' > \"$out\"\n\
+                           printf '# public key: {se_rec}\\n{se_identity}\\n' > \"$out\"\n\
                          fi\n\
-                         echo \"Public key: {SE_REC}\"\n\
+                         echo \"Public key: {se_rec}\"\n\
                          exit 0;;\n\
                      esac\ncat\n",
                     log = log.display()
@@ -107,7 +139,7 @@ impl Shim {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
-        Self { dir }
+        Self { dir, se_point, se_rec, x_identity, x_rec }
     }
 
     fn path_env(&self) -> String {
@@ -119,41 +151,41 @@ impl Shim {
     }
 }
 
-/// A minimal fake keystore with one key whose recipient matches the fixture.
-fn fake_keystore(dir: &Path) {
+/// A minimal fake keystore with one key, `testkey` (the default), whose
+/// recipient is a fresh stand-in: its point, to seal containers to.
+fn fake_keystore(dir: &Path) -> [u8; 33] {
+    let point = stand_in_point();
+    let recipient = tag_recipient(&point);
     let key_dir = dir.join("keys/testkey");
     fs::create_dir_all(&key_dir).unwrap();
     fs::write(
         key_dir.join("identity.txt"),
-        "# public key: age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r\n\
-         AGE-PLUGIN-SE-1FAKEFAKE\n",
+        format!("# public key: {recipient}\n{}\n", stand_in_identity("AGE-PLUGIN-SE-1")),
     )
     .unwrap();
-    fs::write(
-        key_dir.join("recipients.txt"),
-        "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r\n",
-    )
-    .unwrap();
+    fs::write(key_dir.join("recipients.txt"), format!("{recipient}\n")).unwrap();
     fs::write(
         key_dir.join("meta.toml"),
         "created = \"2026-08-30\"\naccess_control = \"none\"\n",
     )
     .unwrap();
     fs::write(dir.join("default"), "testkey").unwrap();
+    point
 }
 
-/// Container around the real test-tag.age fixture (matches testkey above).
-fn fixture_container() -> String {
+/// A container around `age_file` (an age file's bytes).
+fn container(age_file: &[u8]) -> String {
     use base64::Engine as _;
-    let ct = fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../ai-env-age/testdata/test-tag.age"
-    ))
-    .unwrap();
     format!(
         "AI_ENV=1\nAI_ENV_DATA={}\n",
-        base64::engine::general_purpose::STANDARD.encode(ct)
+        base64::engine::general_purpose::STANDARD.encode(age_file)
     )
+}
+
+/// A container sealed to `point` as age 1.3 and age-plugin-se write it: one
+/// `p256tag` stanza for that recipient (testkey's, `fake_keystore`).
+fn sealed_to(point: &[u8; 33]) -> String {
+    container(&age_file(&[p256tag_stanza(point)]))
 }
 
 fn run_ai_env(shim: &Shim, keystore: &Path, work: &Path, args: &[&str]) -> std::process::Output {
@@ -185,8 +217,8 @@ fn decrypt_passes_exactly_one_identity_and_no_secrets() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
-    fs::write(work.path().join(".env"), fixture_container()).unwrap();
+    let mine = fake_keystore(&keystore);
+    fs::write(work.path().join(".env"), sealed_to(&mine)).unwrap();
 
     let out = run_ai_env(&shim, &keystore, work.path(), &["show"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -210,18 +242,8 @@ fn foreign_file_exits_4_without_spawning_age() {
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fake_keystore(&keystore);
-    // foreign.age is encrypted to a key NOT in the keystore.
-    use base64::Engine as _;
-    let ct = fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../ai-env-age/testdata/foreign.age"
-    ))
-    .unwrap();
-    fs::write(
-        work.path().join(".env"),
-        format!("AI_ENV=1\nAI_ENV_DATA={}\n", base64::engine::general_purpose::STANDARD.encode(ct)),
-    )
-    .unwrap();
+    // Sealed to a key NOT in the keystore.
+    fs::write(work.path().join(".env"), sealed_to(&stand_in_point())).unwrap();
 
     let out = run_ai_env(&shim, &keystore, work.path(), &["show"]);
     assert_eq!(out.status.code(), Some(4));
@@ -263,8 +285,8 @@ fn which_never_spawns_age() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
-    fs::write(work.path().join(".env"), fixture_container()).unwrap();
+    let mine = fake_keystore(&keystore);
+    fs::write(work.path().join(".env"), sealed_to(&mine)).unwrap();
 
     let out = run_ai_env(&shim, &keystore, work.path(), &["which"]);
     assert!(out.status.success());
@@ -275,17 +297,83 @@ fn which_never_spawns_age() {
     );
 }
 
+/// C1: age 1.4.0 writes `p256tagv2` stanzas for `age1tag1…` recipients. Such
+/// a file (made here as age 1.4.0 writes it: ai-env-age's tests check the
+/// real age's) resolves to the key it is addressed to, beside a key it is not
+/// (`testkey`, the default): `which`, and `info` in both forms, without
+/// spawning age.
+#[test]
+fn which_and_info_resolve_a_p256tagv2_file() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fake_keystore(&keystore);
+    let v2_point = stand_in_point();
+    let v2_rec = tag_recipient(&v2_point);
+    let key_dir = keystore.join("keys/v2key");
+    fs::create_dir_all(&key_dir).unwrap();
+    fs::write(key_dir.join("identity.txt"), format!("# public key: {v2_rec}\n{}\n", stand_in_identity("AGE-PLUGIN-SE-1"))).unwrap();
+    fs::write(key_dir.join("recipients.txt"), format!("{v2_rec}\n")).unwrap();
+    fs::write(key_dir.join("meta.toml"), "created = \"2026-12-22\"\naccess_control = \"none\"\n").unwrap();
+    let (stanza, tag) = p256tagv2_stanza(&v2_point);
+    fs::write(work.path().join(".env"), container(&age_file(&[stanza]))).unwrap();
+
+    let out = run_ai_env(&shim, &keystore, work.path(), &["which"]);
+    assert!(out.status.success(), "which: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v2key");
+
+    let out = run_ai_env(&shim, &keystore, work.path(), &["info"]);
+    assert!(out.status.success(), "info: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("    [0] p256tagv2   <- your key \"v2key\" (Secure Enclave, Touch ID)\n"), "{text}");
+
+    let out = run_ai_env(&shim, &keystore, work.path(), &["info", "--json"]);
+    assert!(out.status.success(), "info --json: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["key"], "v2key", "{v}");
+    let stanzas = serde_json::json!([{"type": "p256tagv2", "tag": hex::encode(tag), "matches_key": true}]);
+    assert_eq!(v["stanzas"], stanzas, "{v}");
+    assert!(!shim.argv_log().lines().any(|l| l.starts_with("age ")), "no age spawned: {}", shim.argv_log());
+}
+
+/// C1: post-quantum stanzas (as age 1.4.0 writes them) are named for what
+/// this ai-env can say about them, and no classic key matches them: `which`
+/// is exit 4 before any age runs, naming the stanza type instead of the
+/// restore advice (a classic recovery identity cannot open such a file).
+#[test]
+fn info_names_post_quantum_stanzas_and_which_finds_no_key() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fake_keystore(&keystore);
+    for (kind, stanza, line) in [
+        ("mlkem768p256tagv2", mlkem768p256tagv2_stanza(), "    [0] mlkem768p256tagv2  (post-quantum Secure Enclave — not supported by this ai-env yet)\n"),
+        ("mlkem768x25519", mlkem768x25519_stanza(), "    [0] mlkem768x25519  (post-quantum — unlabeled by design; not supported by this ai-env yet)\n"),
+    ] {
+        fs::write(work.path().join(".env"), container(&age_file(&[stanza]))).unwrap();
+        let out = run_ai_env(&shim, &keystore, work.path(), &["which"]);
+        assert_eq!(out.status.code(), Some(4), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("sealed to post-quantum recipients ({kind})")), "{kind}: {err}");
+        assert!(err.contains("ai-env decrypt -i IDENTITY_FILE") && !err.contains("keys restore"), "{kind}: {err}");
+        let out = run_ai_env(&shim, &keystore, work.path(), &["info"]);
+        assert!(out.status.success(), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(line), "{kind}: {text}");
+    }
+    assert!(!shim.argv_log().lines().any(|l| l.starts_with("age ")), "no age spawned: {}", shim.argv_log());
+}
+
 #[test]
 fn encrypt_uses_recipients_file_and_double_dash_safety() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
+    let mine = fake_keystore(&keystore);
     // Give testkey a recovery recipient so encrypt doesn't fail closed.
     fs::write(
         keystore.join("keys/testkey/recipients.txt"),
-        "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r\n\
-         age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0\n",
+        format!("{}\n{}\n", tag_recipient(&mine), x25519_recipient()),
     )
     .unwrap();
     fs::write(work.path().join(".env"), "SECRET=x\n").unwrap();
@@ -358,7 +446,7 @@ fn keys_restore_creates_key_from_pasted_identity() {
         &keystore,
         work.path(),
         &["keys", "restore", "rkey"],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert!(
         out.status.success(),
@@ -368,9 +456,9 @@ fn keys_restore_creates_key_from_pasted_identity() {
     );
 
     let recipients = fs::read_to_string(keystore.join("keys/rkey/recipients.txt")).unwrap();
-    assert!(recipients.contains("age1tag1qwww38sn"), "SE recipient present: {recipients}");
+    assert!(recipients.contains(&shim.se_rec), "SE recipient present: {recipients}");
     assert!(
-        recipients.contains("age15csf02ez9ze9"),
+        recipients.contains(&shim.x_rec),
         "recovery recipient (derived from the paste) present: {recipients}"
     );
     let meta = fs::read_to_string(keystore.join("keys/rkey/meta.toml")).unwrap();
@@ -399,7 +487,7 @@ fn restore_refuses_existing_key_name() {
         &keystore,
         work.path(),
         &["keys", "restore", "testkey"],
-        "AGE-SECRET-KEY-1WHATEVER\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
@@ -435,7 +523,7 @@ fn restore_rekey_sweep_rewrites_containers() {
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fs::create_dir_all(&keystore).unwrap();
-    let before = fixture_container();
+    let before = sealed_to(&shim.se_point);
     fs::write(work.path().join(".env"), &before).unwrap();
 
     let out = run_ai_env_stdin(
@@ -443,7 +531,7 @@ fn restore_rekey_sweep_rewrites_containers() {
         &keystore,
         work.path(),
         &["keys", "restore", "rkey", "--rekey", "."],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert!(
         out.status.success(),
@@ -472,26 +560,26 @@ fn keys_add_recipient_flow() {
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fake_keystore(&keystore);
-    const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
+    let x_rec = x25519_recipient();
 
     // Add with a label.
     let out = run_ai_env(
         &shim,
         &keystore,
         work.path(),
-        &["keys", "add-recipient", "testkey", X_REC, "--label", "server-devnet (SSM)"],
+        &["keys", "add-recipient", "testkey", &x_rec, "--label", "server-devnet (SSM)"],
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let recipients = fs::read_to_string(keystore.join("keys/testkey/recipients.txt")).unwrap();
-    assert!(recipients.lines().any(|l| l.trim() == X_REC));
+    assert!(recipients.lines().any(|l| l.trim() == x_rec));
     assert!(recipients.contains("server-devnet (SSM)"), "label comment: {recipients}");
 
     // Idempotent: exit 0, still exactly one occurrence.
-    let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", X_REC]);
+    let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", &x_rec]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("already a recipient"));
     let recipients = fs::read_to_string(keystore.join("keys/testkey/recipients.txt")).unwrap();
-    assert_eq!(recipients.lines().filter(|l| l.trim() == X_REC).count(), 1);
+    assert_eq!(recipients.lines().filter(|l| l.trim() == x_rec).count(), 1);
 }
 
 #[test]
@@ -506,7 +594,7 @@ fn keys_add_recipient_rejects_private_identity_paste() {
         &shim,
         &keystore,
         work.path(),
-        &["keys", "add-recipient", "testkey", "AGE-SECRET-KEY-1OOPSPASTED"],
+        &["keys", "add-recipient", "testkey", &stand_in_identity("AGE-SECRET-KEY-1")],
     );
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
@@ -522,7 +610,7 @@ fn keys_add_recipient_rejects_junk_and_unknown_key() {
     let keystore = work.path().join("ks");
     fake_keystore(&keystore);
 
-    let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", "age1notvalidbech32!!"]);
+    let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", &format!("{}!!", x25519_recipient())]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a valid age recipient"));
 
@@ -530,7 +618,7 @@ fn keys_add_recipient_rejects_junk_and_unknown_key() {
         &shim,
         &keystore,
         work.path(),
-        &["keys", "add-recipient", "nosuchkey", "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0"],
+        &["keys", "add-recipient", "nosuchkey", &x25519_recipient()],
     );
     assert_eq!(out.status.code(), Some(4));
 }
@@ -551,7 +639,7 @@ fn restore_self_test_failure_cleans_up_and_leaves_no_default() {
         &keystore,
         work.path(),
         &["keys", "restore", "rkey"],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
         &[("AI_ENV_SHIM_FAIL_DECRYPT", "1")],
     );
     assert_eq!(out.status.code(), Some(1), "stdout: {}", String::from_utf8_lossy(&out.stdout));
@@ -596,21 +684,21 @@ fn add_recipient_normalizes_uppercase() {
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fake_keystore(&keystore);
-    const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
-    let upper = X_REC.to_ascii_uppercase();
+    let x_rec = x25519_recipient();
+    let upper = x_rec.to_ascii_uppercase();
 
     let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", &upper]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let recipients = fs::read_to_string(keystore.join("keys/testkey/recipients.txt")).unwrap();
-    assert!(recipients.lines().any(|l| l.trim() == X_REC), "stored lowercase: {recipients}");
+    assert!(recipients.lines().any(|l| l.trim() == x_rec), "stored lowercase: {recipients}");
     assert!(!recipients.contains(&upper), "no uppercase line: {recipients}");
 
     // The lowercase twin is a duplicate of what was just added.
-    let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", X_REC]);
+    let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", &x_rec]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("already a recipient"));
     let recipients = fs::read_to_string(keystore.join("keys/testkey/recipients.txt")).unwrap();
-    assert_eq!(recipients.lines().filter(|l| l.trim() == X_REC).count(), 1);
+    assert_eq!(recipients.lines().filter(|l| l.trim() == x_rec).count(), 1);
 }
 
 /// F4: a label with an embedded newline would inject live recipient lines.
@@ -630,9 +718,9 @@ fn add_recipient_rejects_multiline_label() {
             "keys",
             "add-recipient",
             "testkey",
-            "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0",
+            &x25519_recipient(),
             "--label",
-            "ok\nage1evilinjectedrecipient",
+            &format!("ok\n{}", x25519_recipient()),
         ],
     );
     assert_eq!(out.status.code(), Some(2), "usage error");
@@ -652,10 +740,163 @@ fn keygen_rejects_multiline_strongbox_entry() {
         &shim,
         &keystore,
         work.path(),
-        &["keygen", "k1", "--strongbox-entry", "vault\nage1evil"],
+        &["keygen", "k1", "--strongbox-entry", &format!("vault\n{}", x25519_recipient())],
     );
     assert_eq!(out.status.code(), Some(2));
     assert!(!keystore.join("keys/k1").exists());
+}
+
+/// What every C1 refusal of a new key says: why (age-keygen's post-quantum
+/// identities), and that nothing was created.
+fn assert_pq_keygen_refusal(out: &std::process::Output, what: &str) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+    assert!(err.contains("post-quantum identities (AGE-SECRET-KEY-PQ-1"), "{what}: {err}");
+    assert!(err.contains("with or without a recovery identity"), "{what}: {err}");
+    assert!(err.contains("nothing was created"), "{what}: {err}");
+}
+
+/// `keys restore --new-recovery`'s own C1 refusal: no fresh recovery identity
+/// until this ai-env supports post-quantum keys, and what restoring with the
+/// suspect identity instead costs. Never keygen's pointer to restoring with
+/// an existing identity, and no stopgap.
+fn assert_pq_new_recovery_refusal(out: &std::process::Output, what: &str) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+    assert!(err.contains("post-quantum identities (AGE-SECRET-KEY-PQ-1…): `--new-recovery` cannot make a fresh recovery identity until this ai-env supports post-quantum keys — nothing was created."), "{what}: {err}");
+    assert!(err.contains("Restoring instead with an identity you suspect seals every file to it again, so whoever holds it can keep reading them until it is replaced."), "{what}: {err}");
+    assert!(!err.contains("with an existing recovery identity") && !err.contains("-pq=false"), "{what}: {err}");
+}
+
+/// One of the C1 refusal checks above, for a test that runs both commands.
+type RefusalCheck = fn(&std::process::Output, &str);
+
+/// C1: from age 1.4.0 on, age-keygen makes post-quantum identities, which
+/// this ai-env cannot use as recovery identities yet, and it makes no new key
+/// until it has post-quantum ones. `keygen` refuses before anything exists:
+/// no keystore directory, no enclave key (the plugin's keygen never runs),
+/// with `--no-recovery` too. On the version alone age-keygen does not run
+/// either; an age-keygen that prints a post-quantum identity beside an age
+/// that reports an older version is refused by that output (the backstop).
+#[test]
+fn keygen_refuses_a_post_quantum_age_keygen_before_anything_exists() {
+    let v14 = &[("AI_ENV_SHIM_AGE_VERSION", "v1.4.0")][..];
+    for (args, envs, keygen_ran) in [
+        (&["keygen", "k1"][..], v14, false),
+        (&["keygen", "k1", "--no-recovery"][..], v14, false),
+        (&["keygen", "k1"][..], &[("AI_ENV_SHIM_KEYGEN_PQ", "1")][..], true),
+    ] {
+        let what = format!("{args:?} {envs:?}");
+        let shim = Shim::new();
+        let work = tempfile::tempdir().unwrap();
+        let keystore = work.path().join("ks");
+        let out = run_ai_env_stdin_env(&shim, &keystore, work.path(), args, "", envs);
+        assert_pq_keygen_refusal(&out, &what);
+        assert!(!keystore.exists(), "{what}: nothing created, not even the keystore");
+        let log = shim.argv_log();
+        assert!(!log.contains("age-plugin-se keygen"), "{what}: no enclave key: {log}");
+        assert_eq!(log.lines().any(|l| l.trim_end() == "age-keygen"), keygen_ran, "{what}: {log}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("AGE-SECRET-KEY") && !stdout.contains("NO recovery identity"), "{what}: nothing shown: {stdout}");
+    }
+}
+
+/// C1: `keys restore --new-recovery` makes a recovery identity too, so it is
+/// refused, with its own message, before the old identity is asked for and
+/// before anything is created, not even the keystore: on the version alone,
+/// or (the backstop) on an age-keygen that prints a post-quantum identity
+/// beside an age that reports an older version. A plain `keys restore` still
+/// takes an existing (classic) recovery identity with age 1.4.0, but refuses
+/// a pasted post-quantum one before any enclave key exists (it could share no
+/// file with one).
+#[test]
+fn restore_new_recovery_is_refused_and_classic_restore_still_works_with_age_1_4() {
+    let v14 = [("AI_ENV_SHIM_AGE_VERSION", "v1.4.0")];
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    let container = sealed_to(&stand_in_point());
+    fs::write(work.path().join(".env"), &container).unwrap();
+    for (envs, keygen_ran) in [(&v14[..], false), (&[("AI_ENV_SHIM_KEYGEN_PQ", "1")][..], true)] {
+        let what = format!("restore --new-recovery {envs:?}");
+        let shim = Shim::new();
+        let out = run_ai_env_stdin_env(
+            &shim,
+            &keystore,
+            work.path(),
+            &["keys", "restore", "rkey", "--new-recovery", "--rekey", "."],
+            &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
+            envs,
+        );
+        assert_pq_new_recovery_refusal(&out, &what);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("Paste the"), "{what}: no identity asked for");
+        assert!(!keystore.exists(), "{what}: nothing created, not even the keystore");
+        let log = shim.argv_log();
+        assert!(!log.contains("age-plugin-se keygen") && !log.contains("age-keygen -y"), "{what}: nothing asked, nothing created: {log}");
+        assert_eq!(log.lines().any(|l| l.trim_end() == "age-keygen"), keygen_ran, "{what}: {log}");
+        assert_eq!(fs::read_to_string(work.path().join(".env")).unwrap(), container, "{what}: no file touched");
+    }
+
+    let shim = Shim::new();
+    let out = run_ai_env_stdin_env(&shim, &keystore, work.path(), &["keys", "restore", "rkey"], &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")), &v14);
+    assert!(out.status.success(), "plain restore: {}", String::from_utf8_lossy(&out.stderr));
+    let recipients = fs::read_to_string(keystore.join("keys/rkey/recipients.txt")).unwrap();
+    assert!(recipients.contains(&shim.x_rec), "the pasted identity's recipient: {recipients}");
+
+    // A pasted post-quantum identity, which age-keygen 1.4.0 turns into an
+    // `age1pq1…` recipient: refused after `-y`, before the plugin's keygen.
+    let pq_shim = Shim::new();
+    let pq = [("AI_ENV_SHIM_AGE_VERSION", "v1.4.0"), ("AI_ENV_SHIM_KEYGEN_PQ", "1")];
+    let out = run_ai_env_stdin_env(&pq_shim, &keystore, work.path(), &["keys", "restore", "pqkey"], &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-PQ-1")), &pq);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "post-quantum paste: {err}");
+    assert!(err.contains("not a classic X25519 one") && err.contains("nothing was created"), "{err}");
+    assert!(!keystore.join("keys/pqkey").exists());
+    let log = pq_shim.argv_log();
+    assert!(log.contains("age-keygen -y") && !log.contains("age-plugin-se keygen"), "derived, then nothing created: {log}");
+}
+
+/// C1: with age 1.4.0 or later, `keygen` and `keys restore --new-recovery`
+/// refuse right after checking their arguments: before the existing-name
+/// check, whose `keys forget` advice cannot lead to a new key (and a forget
+/// cannot be undone), and before the plugin check (exit 5). Only the probe
+/// runs. The plugin rows drop the shim's plugin: where no other
+/// age-plugin-se is installed they show the refusal comes first; Homebrew's
+/// bin is always searched, so on a Mac that has one they find it, and it
+/// never runs.
+#[test]
+fn a_post_quantum_age_keygen_is_refused_before_the_name_and_plugin_checks() {
+    let v14 = [("AI_ENV_SHIM_AGE_VERSION", "v1.4.0")];
+    let commands: [(&[&str], RefusalCheck); 2] = [
+        (&["keygen"], assert_pq_keygen_refusal),
+        (&["keys", "restore", "--new-recovery"], assert_pq_new_recovery_refusal),
+    ];
+    for (command, assert_refusal) in commands {
+        let shim = Shim::new();
+        let work = tempfile::tempdir().unwrap();
+        let keystore = work.path().join("ks");
+        fake_keystore(&keystore);
+        let identity = fs::read_to_string(keystore.join("keys/testkey/identity.txt")).unwrap();
+        let args = [command, &["testkey"]].concat();
+        let what = format!("{args:?}, an existing key");
+        let out = run_ai_env_stdin_env(&shim, &keystore, work.path(), &args, "", &v14);
+        assert_refusal(&out, &what);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("already exists") && !err.contains("keys forget"), "{what}: {err}");
+        assert_eq!(fs::read_to_string(keystore.join("keys/testkey/identity.txt")).unwrap(), identity, "{what}: the key as it was");
+        assert!(shim.argv_log().lines().all(|l| l == "age --version"), "{what}: only the probe: {}", shim.argv_log());
+
+        let shim = Shim::new();
+        fs::remove_file(shim.dir.path().join("age-plugin-se")).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let keystore = work.path().join("ks");
+        let args = [command, &["k1"]].concat();
+        let what = format!("{args:?}, no plugin in the shim");
+        let out = run_ai_env_stdin_env(&shim, &keystore, work.path(), &args, "", &v14);
+        assert_refusal(&out, &what);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("brew install age-plugin-se"), "{what}");
+        assert!(!keystore.exists(), "{what}: nothing created");
+        assert!(shim.argv_log().lines().all(|l| l == "age --version"), "{what}: only the probe: {}", shim.argv_log());
+    }
 }
 
 /// F2 belt-and-braces: if age rejects the updated recipients file, the append
@@ -676,7 +917,7 @@ fn add_recipient_probe_failure_rolls_back() {
             "keys",
             "add-recipient",
             "testkey",
-            "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0",
+            &x25519_recipient(),
         ],
         &[("AI_ENV_SHIM_FAIL_ENCRYPT", "1")],
     );
@@ -693,32 +934,23 @@ fn add_recipient_rekey_gate_ignores_foreign_files_and_reruns_sweep() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
-    const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
+    let mine = fake_keystore(&keystore);
+    let x_rec = x25519_recipient();
 
     // 12 foreign containers (would trip the >10 gate if counted) + 2 ours.
-    use base64::Engine as _;
-    let foreign_ct = fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../ai-env-age/testdata/foreign.age"
-    ))
-    .unwrap();
-    let foreign = format!(
-        "AI_ENV=1\nAI_ENV_DATA={}\n",
-        base64::engine::general_purpose::STANDARD.encode(foreign_ct)
-    );
+    let foreign = sealed_to(&stand_in_point());
     for i in 0..12 {
         fs::write(work.path().join(format!("foreign{i}.env")), &foreign).unwrap();
     }
-    fs::write(work.path().join("mine1.env"), fixture_container()).unwrap();
-    fs::write(work.path().join("mine2.env"), fixture_container()).unwrap();
+    fs::write(work.path().join("mine1.env"), sealed_to(&mine)).unwrap();
+    fs::write(work.path().join("mine2.env"), sealed_to(&mine)).unwrap();
 
     // No --yes: succeeds because only the 2 matching files count.
     let out = run_ai_env(
         &shim,
         &keystore,
         work.path(),
-        &["keys", "add-recipient", "testkey", X_REC, "--rekey", "."],
+        &["keys", "add-recipient", "testkey", &x_rec, "--rekey", "."],
     );
     assert!(
         out.status.success(),
@@ -734,7 +966,7 @@ fn add_recipient_rekey_gate_ignores_foreign_files_and_reruns_sweep() {
         &shim,
         &keystore,
         work.path(),
-        &["keys", "add-recipient", "testkey", X_REC, "--rekey", "."],
+        &["keys", "add-recipient", "testkey", &x_rec, "--rekey", "."],
     );
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("already a recipient"));
@@ -752,22 +984,25 @@ fn restore_sweep_only_on_existing_key() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
+    let mine = fake_keystore(&keystore);
     fs::write(
         keystore.join("keys/testkey/meta.toml"),
-        "created = \"2026-08-30\"\naccess_control = \"none\"\n\
-         recovery_recipient = \"age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0\"\n",
+        format!(
+            "created = \"2026-08-30\"\naccess_control = \"none\"\n\
+             recovery_recipient = \"{}\"\n",
+            shim.x_rec
+        ),
     )
     .unwrap();
     let identity_before = fs::read_to_string(keystore.join("keys/testkey/identity.txt")).unwrap();
-    fs::write(work.path().join(".env"), fixture_container()).unwrap();
+    fs::write(work.path().join(".env"), sealed_to(&mine)).unwrap();
 
     let out = run_ai_env_stdin(
         &shim,
         &keystore,
         work.path(),
         &["keys", "restore", "testkey", "--rekey", "."],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert!(
         out.status.success(),
@@ -795,15 +1030,18 @@ fn restore_sweep_only_wrong_identity_bails() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
+    let mine = fake_keystore(&keystore);
     // Expect a recipient the shim's age-keygen -y will NOT derive.
     fs::write(
         keystore.join("keys/testkey/meta.toml"),
-        "created = \"2026-08-30\"\naccess_control = \"none\"\n\
-         recovery_recipient = \"age1expectedsomethingelse\"\n",
+        format!(
+            "created = \"2026-08-30\"\naccess_control = \"none\"\n\
+             recovery_recipient = \"{}\"\n",
+            x25519_recipient()
+        ),
     )
     .unwrap();
-    let container = fixture_container();
+    let container = sealed_to(&mine);
     fs::write(work.path().join(".env"), &container).unwrap();
 
     let out = run_ai_env_stdin(
@@ -811,7 +1049,7 @@ fn restore_sweep_only_wrong_identity_bails() {
         &keystore,
         work.path(),
         &["keys", "restore", "testkey", "--rekey", "."],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("WRONG RECOVERY KEY"));
@@ -826,7 +1064,7 @@ fn restore_new_recovery_with_rekey_sweeps() {
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fs::create_dir_all(&keystore).unwrap();
-    fs::write(work.path().join(".env"), fixture_container()).unwrap();
+    fs::write(work.path().join(".env"), sealed_to(&shim.se_point)).unwrap();
 
     // Line 1: the OLD identity (sweep). Line 2: the ceremony paste-back of
     // the NEW identity the shim's age-keygen "generated".
@@ -835,7 +1073,7 @@ fn restore_new_recovery_with_rekey_sweeps() {
         &keystore,
         work.path(),
         &["keys", "restore", "rkey", "--new-recovery", "--rekey", "."],
-        "AGE-SECRET-KEY-1FAKEOLDIDENTITY\nAGE-SECRET-KEY-1FAKENEWRECOVERY\n",
+        &format!("{}\n{}\n", stand_in_identity("AGE-SECRET-KEY-1"), shim.x_identity),
     );
     assert!(
         out.status.success(),
@@ -844,7 +1082,7 @@ fn restore_new_recovery_with_rekey_sweeps() {
         String::from_utf8_lossy(&out.stdout)
     );
     let recipients = fs::read_to_string(keystore.join("keys/rkey/recipients.txt")).unwrap();
-    assert!(recipients.contains("age15csf02ez9ze9"), "fresh recovery recipient: {recipients}");
+    assert!(recipients.contains(&shim.x_rec), "fresh recovery recipient: {recipients}");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("re-encrypted"),
         "the OLD identity drove the sweep"
@@ -861,27 +1099,18 @@ fn restore_rekey_warns_when_identity_opens_nothing() {
     let keystore = work.path().join("ks");
     fs::create_dir_all(&keystore).unwrap();
     // A container the "identity" cannot open: the shim age -d fails on the
-    // AI_ENV_SHIM_FAIL marker riding after a real age header (the payload
+    // AI_ENV_SHIM_FAIL marker riding after a valid age header (the payload
     // must still satisfy container::detect's is_age check).
-    use base64::Engine as _;
-    let mut ct = fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../ai-env-age/testdata/test-tag.age"
-    ))
-    .unwrap();
+    let mut ct = age_file(&[p256tag_stanza(&shim.se_point)]);
     ct.extend_from_slice(b"AI_ENV_SHIM_FAIL");
-    fs::write(
-        work.path().join(".env"),
-        format!("AI_ENV=1\nAI_ENV_DATA={}\n", base64::engine::general_purpose::STANDARD.encode(ct)),
-    )
-    .unwrap();
+    fs::write(work.path().join(".env"), container(&ct)).unwrap();
 
     let out = run_ai_env_stdin(
         &shim,
         &keystore,
         work.path(),
         &["keys", "restore", "rkey", "--rekey", "."],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -894,7 +1123,7 @@ fn restore_rekey_warns_when_identity_opens_nothing() {
         &keystore,
         work.path(),
         &["keys", "restore", "other", "--rekey", "./no-such-dir"],
-        "AGE-SECRET-KEY-1FAKERESTOREIDENTITY\n",
+        &format!("{}\n", stand_in_identity("AGE-SECRET-KEY-1")),
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a readable directory"));
@@ -912,8 +1141,8 @@ fn doctor_json_shape_matches_process_exit() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
-    fake_keystore(&keystore);
-    fs::write(work.path().join(".env"), fixture_container()).unwrap();
+    let mine = fake_keystore(&keystore);
+    fs::write(work.path().join(".env"), sealed_to(&mine)).unwrap();
 
     let out = run_ai_env(&shim, &keystore, work.path(), &["doctor", "--json"]);
     let code = out.status.code().expect("exit code");
@@ -953,6 +1182,118 @@ fn doctor_json_shape_matches_process_exit() {
     assert!(!shim.argv_log().contains("-d "), "doctor must never decrypt: {}", shim.argv_log());
 }
 
+/// C1: `doctor --json` carries the stanza-types row: ok with the shim's age
+/// v1.3.2, a warning naming `-k NAME` with a newer age (v1.5.0), never a
+/// failure (the exit is the same both times, and follows the exit field).
+/// The shim's plugin is no Homebrew keg, so its version is not compared.
+/// Excluded from `bridge` builds, as the test above.
+#[cfg(not(feature = "bridge"))]
+#[test]
+fn doctor_stanza_types_row_warns_for_a_newer_age_and_never_fails() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fake_keystore(&keystore);
+    let checked = "stanza types checked against age 1.4.0 and age-plugin-se 0.3.0 \
+                   (installed age-plugin-se: version unknown, not compared)";
+    let mut exits = Vec::new();
+    for (version, row) in [
+        ("v1.3.2", serde_json::json!({"tag": "ok", "text": checked})),
+        (
+            "v1.5.0",
+            serde_json::json!({"tag": "warn", "text": format!("{checked}; installed age 1.5.0 is newer  <- if ai-env finds no key for a file, pass -k NAME")}),
+        ),
+    ] {
+        let out = run_ai_env_env(&shim, &keystore, work.path(), &["doctor", "--json"], &[("AI_ENV_SHIM_AGE_VERSION", version)]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{version}: not JSON ({e})"));
+        let rows: Vec<&serde_json::Value> = v["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .filter(|r| r["text"].as_str().is_some_and(|t| t.starts_with("stanza types")))
+            .collect();
+        assert_eq!(rows, [&row], "{version}: {v}");
+        let code = out.status.code().expect("exit code");
+        assert_eq!(Some(i64::from(code)), v["exit"].as_i64(), "{version}: {v}");
+        exits.push(code);
+    }
+    assert_eq!(exits[0], exits[1], "the warning changes no exit");
+}
+
+/// The `doctor --json` rows whose text starts with `prefix`.
+#[cfg(not(feature = "bridge"))]
+fn doctor_rows(out: &std::process::Output, prefix: &str) -> Vec<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("not JSON ({e})"));
+    let rows = v["rows"].as_array().expect("rows");
+    rows.iter().filter(|r| r["text"].as_str().is_some_and(|t| t.starts_with(prefix))).cloned().collect()
+}
+
+/// C1: the doctor reads age-plugin-se's version from its Homebrew keg,
+/// through the link in Homebrew's bin (`bin/age-plugin-se` to
+/// `Cellar/age-plugin-se/VERSION/bin/age-plugin-se`), and never starts it. A
+/// keg of the checked release is ok, with a `_N` revision suffix too; a newer
+/// one warns; a plugin outside an age-plugin-se keg (another formula's keg,
+/// or the shim's own file) is "version unknown". Excluded from `bridge`
+/// builds, as the tests above.
+#[cfg(not(feature = "bridge"))]
+#[test]
+fn doctor_reads_the_plugin_version_from_its_homebrew_keg() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fake_keystore(&keystore);
+    let checked = "stanza types checked against age 1.4.0 and age-plugin-se 0.3.0";
+    let unknown = format!("{checked} (installed age-plugin-se: version unknown, not compared)");
+    let newer = format!("{checked}; installed age-plugin-se 0.4.0 is newer  <- if ai-env finds no key for a file, pass -k NAME");
+    for (keg, tag, text) in [
+        (Some("age-plugin-se/0.3.0"), "ok", checked),
+        (Some("age-plugin-se/0.3.0_1"), "ok", checked),
+        (Some("age-plugin-se/0.4.0"), "warn", newer.as_str()),
+        (Some("age/1.4.0"), "ok", unknown.as_str()),
+        (None, "ok", unknown.as_str()),
+    ] {
+        // TMP/Cellar/KEG/bin/age-plugin-se (the shim's plugin), and
+        // TMP/bin/age-plugin-se linking to it, first on PATH.
+        let brew = tempfile::tempdir().unwrap();
+        let mut path = shim.path_env();
+        if let Some(keg) = keg {
+            let keg_bin = brew.path().join("Cellar").join(keg).join("bin");
+            fs::create_dir_all(&keg_bin).unwrap();
+            fs::copy(shim.dir.path().join("age-plugin-se"), keg_bin.join("age-plugin-se")).unwrap();
+            fs::create_dir(brew.path().join("bin")).unwrap();
+            let link = Path::new("../Cellar").join(keg).join("bin/age-plugin-se");
+            std::os::unix::fs::symlink(link, brew.path().join("bin/age-plugin-se")).unwrap();
+            path = format!("{}:{path}", brew.path().join("bin").display());
+        }
+        let out = run_ai_env_env(&shim, &keystore, work.path(), &["doctor", "--json"], &[("PATH", &path)]);
+        assert_eq!(doctor_rows(&out, "stanza types"), [serde_json::json!({"tag": tag, "text": text})], "{keg:?}");
+    }
+    assert!(!shim.argv_log().lines().any(|l| l.starts_with("age-plugin-se")), "never started: {}", shim.argv_log());
+}
+
+/// C1: with no key, the doctor's fix for age 1.4.0 or later is not `ai-env
+/// keygen NAME`, which it refuses: keygen waits for post-quantum keys, and
+/// what still works. An older age keeps the keygen hint. Excluded from
+/// `bridge` builds, as the tests above.
+#[cfg(not(feature = "bridge"))]
+#[test]
+fn doctor_without_keys_says_keygen_waits_with_age_1_4() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fs::create_dir_all(&keystore).unwrap();
+    for (version, text) in [
+        ("v1.3.2", "no keys — run: ai-env keygen NAME"),
+        (
+            "v1.4.0",
+            "no keys — ai-env keygen waits for post-quantum keys with age 1.4.0 or newer; an existing key or ai-env keys restore NAME still works",
+        ),
+    ] {
+        let out = run_ai_env_env(&shim, &keystore, work.path(), &["doctor", "--json"], &[("AI_ENV_SHIM_AGE_VERSION", version)]);
+        assert_eq!(doctor_rows(&out, "no keys"), [serde_json::json!({"tag": "no", "text": text})], "{version}");
+    }
+}
+
 /// No credential in ai-env's environment reaches `age`, `age-keygen` or
 /// `age-plugin-se` as the keygen ceremony starts them: `keys restore
 /// --new-recovery --rekey` starts all three (age-keygen -y on the old
@@ -979,7 +1320,7 @@ fn ceremony_tools_never_inherit_a_credential() {
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fs::create_dir_all(&keystore).unwrap();
-    fs::write(work.path().join(".env"), fixture_container()).unwrap();
+    fs::write(work.path().join(".env"), sealed_to(&shim.se_point)).unwrap();
     // Stand-ins, no credential's shape: only whether each name is set is read.
     let values: Vec<String> = names.iter().map(|n| format!("{}-ceremony-stand-in", n.to_ascii_lowercase())).collect();
     let envs: Vec<(&str, &str)> = names.iter().zip(&values).map(|(n, v)| (*n, v.as_str())).collect();
@@ -988,7 +1329,7 @@ fn ceremony_tools_never_inherit_a_credential() {
         &keystore,
         work.path(),
         &["keys", "restore", "rkey", "--new-recovery", "--rekey", "."],
-        "AGE-SECRET-KEY-1FAKEOLDIDENTITY\nAGE-SECRET-KEY-1FAKENEWRECOVERY\n",
+        &format!("{}\n{}\n", stand_in_identity("AGE-SECRET-KEY-1"), shim.x_identity),
         &envs,
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));

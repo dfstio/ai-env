@@ -4,6 +4,11 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+/// Stand-in age material made per run (tests/common/age_material.rs): the
+/// keystore key's recipients and identity of creds.rs, relay_mac.rs and workers.rs.
+#[path = "../common/age_material.rs"]
+pub mod age_material;
+
 /// How long [`run`] lets one `ai-env` run.
 pub const RUN_LIMIT: Duration = Duration::from_secs(120);
 

@@ -14,5 +14,12 @@ base64 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The tests' material, made at run time (tests/common/mod.rs): no key, recipient or age file is committed.
+# Throwaway P-256, X25519 and ML-KEM-768 keys (real ones: the installed age checks the recipients made from
+# them), random bytes, and the reference tags' HMAC-SHA-256 and SHA-256, independent of the crate's hkdf and
+# sha2. A dev-dependency only: the crate itself does no cryptography beyond SHA-256 and HKDF-Extract.
+aws-lc-rs = { workspace = true }
 hex = { workspace = true }
 proptest = { workspace = true }
+# The real age's temporary directory (tests/vectors.rs, layer 2): its files and age-keygen's throwaway identity.
+tempfile = { workspace = true }

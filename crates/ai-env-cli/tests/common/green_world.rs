@@ -9,7 +9,8 @@
 //! needs vpc egress, so S8's remote rig (`tests/common/remote.rs`) builds on
 //! it; `tests/shim_bridge_local.rs` (S7, where it came from) includes it with
 //! `#[path]`. No token, key or account literal: the token and the runtime key
-//! are built at run time from parts.
+//! are built at run time from parts, the keystore key's recipients and identity
+//! made per run (`age_material`).
 #![allow(dead_code)]
 
 use ai_env_cli::bridge::api::FAKE_IMAGE_ARN;
@@ -21,9 +22,9 @@ use std::time::{Duration, Instant};
 
 /// The documentation account's made-up egress connector (the fixture's ARN).
 pub const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
-/// The public test recipients of tests/cli.rs: an SE tag one and an X25519 recovery one.
-pub const SE_REC: &str = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-pub const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
+/// The keystore key's stand-in recipients and identity, made per run.
+#[path = "age_material.rs"]
+pub mod age_material;
 /// The fake image version's build (`FakeState::new`).
 pub const BUILD: i64 = 1_789_804_800;
 /// The fake age (tests/fakes/age.sh), copied into a world's `bin/` under each name the code looks up.
@@ -105,8 +106,9 @@ impl Green<'_> {
         }
         let key = self.root.join("keys").join("keys").join("ai-env-bridge");
         std::fs::create_dir_all(&key).unwrap();
-        std::fs::write(key.join("identity.txt"), format!("# public key: {SE_REC}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
-        std::fs::write(key.join("recipients.txt"), format!("{SE_REC}\n{X_REC}\n")).unwrap();
+        let (se_rec, x_rec) = age_material::keystore_recipients();
+        std::fs::write(key.join("identity.txt"), age_material::keystore_identity(se_rec)).unwrap();
+        std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
         std::fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
         let roots: Vec<String> = self.roots.iter().map(|r| format!("{:?}", r.display().to_string())).collect();
         let toml = format!("[aws]\nimage_arn = \"{FAKE_IMAGE_ARN}\"\negress_connector_arn = \"{CONNECTOR}\"\n\n[workspaces]\nroots = [{}]\n", roots.join(", "));

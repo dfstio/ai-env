@@ -286,14 +286,7 @@ pub fn info(store: &Keystore, file: &Path, json: bool) -> Result<()> {
     let resolved_point =
         resolved.as_deref().and_then(|k| store.tag_point_of(k).ok().flatten());
     let stanza_is_resolved = |s: &ai_env_age::Stanza| -> bool {
-        let (Some(point), Some(tag)) = (&resolved_point, s.tag4()) else { return false };
-        match s.kind {
-            StanzaKind::P256Tag => {
-                s.enc65().is_some_and(|enc| ai_env_age::p256tag_tag(&enc, point) == tag)
-            }
-            StanzaKind::PivP256 => ai_env_age::piv_p256_tag(point) == tag,
-            _ => false,
-        }
+        resolved_point.as_ref().is_some_and(|point| s.matches_point(point))
     };
 
     if json {
@@ -323,25 +316,46 @@ pub fn info(store: &Keystore, file: &Path, json: bool) -> Result<()> {
     outln!("{}", file.display());
     outln!("  format    : ai-env v{} (age container, {} bytes ciphertext)", cont.version, cont.data.len());
     outln!("  recipients: {}", header.stanzas.len());
+    // The resolved key's recovery entry: what an X25519 stanza presumably is.
+    let recovery_entry = meta
+        .as_ref()
+        .filter(|m| m.recovery_recipient.is_some())
+        .map(|m| m.strongbox_entry.as_deref().unwrap_or("?"));
     for (i, s) in header.stanzas.iter().enumerate() {
-        let annotation = match s.kind {
-            StanzaKind::P256Tag | StanzaKind::PivP256 => match (&resolved, stanza_is_resolved(s)) {
-                (Some(k), true) => format!("  <- your key {k:?} (Secure Enclave, Touch ID)"),
-                _ => "  (Secure Enclave — no matching key in this keystore)".into(),
-            },
-            StanzaKind::X25519 => match &meta {
-                Some(m) if m.recovery_recipient.is_some() => format!(
-                    "  <- presumed recovery key (Strongbox: {})",
-                    m.strongbox_entry.as_deref().unwrap_or("?")
-                ),
-                _ => "  (X25519 — unlabeled by design)".into(),
-            },
-            StanzaKind::Scrypt => "  (passphrase)".into(),
-            StanzaKind::Other => String::new(),
-        };
+        let your_key = resolved.as_deref().filter(|_| stanza_is_resolved(s));
+        let annotation = stanza_annotation(s.kind, your_key, recovery_entry);
         outln!("    [{i}] {:<10}{annotation}", s.type_name);
     }
     Ok(())
+}
+
+/// What `info` prints after a stanza's type: `your_key` is the key this
+/// stanza matched (tagged kinds only), `recovery_entry` the Strongbox entry
+/// of the resolved key's recovery identity, if it has one.
+fn stanza_annotation(
+    kind: StanzaKind,
+    your_key: Option<&str>,
+    recovery_entry: Option<&str>,
+) -> String {
+    match kind {
+        StanzaKind::P256Tag | StanzaKind::P256TagV2 | StanzaKind::PivP256 => match your_key {
+            Some(k) => format!("  <- your key {k:?} (Secure Enclave, Touch ID)"),
+            None => "  (Secure Enclave — no matching key in this keystore)".into(),
+        },
+        StanzaKind::MlKem768P256Tag | StanzaKind::MlKem768P256TagV2 => {
+            "  (post-quantum Secure Enclave — not supported by this ai-env yet)".into()
+        }
+        StanzaKind::X25519 => match recovery_entry {
+            Some(entry) => format!("  <- presumed recovery key (Strongbox: {entry})"),
+            None => "  (X25519 — unlabeled by design)".into(),
+        },
+        StanzaKind::MlKem768X25519 => {
+            "  (post-quantum — unlabeled by design; not supported by this ai-env yet)".into()
+        }
+        StanzaKind::Scrypt => "  (passphrase)".into(),
+        StanzaKind::SshEd25519 | StanzaKind::SshRsa => "  (SSH key)".into(),
+        StanzaKind::Other => String::new(),
+    }
 }
 
 // ---- keys -------------------------------------------------------------------
@@ -801,12 +815,18 @@ impl DoctorLine {
     }
 }
 
-/// The classic checks (age, the plugin, the GUI session, the keystore and the
-/// current directory's `.env`) as rows. Row text is byte-identical to the
-/// historical `ai-env doctor` output; the bridge feature appends its own rows.
+/// The classic checks (age, the plugin, the stanza types they write, the GUI
+/// session, the keystore and the current directory's `.env`) as rows. Row
+/// text is byte-identical to the historical `ai-env doctor` output, plus the
+/// stanza-types row ([`stanza_types_row`]), except that with age 1.4.0 or
+/// newer the no-keys row says keygen waits for post-quantum keys; the bridge
+/// feature appends its own rows.
 pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
     let mut lines = Vec::new();
-    match AgeTool::probe() {
+    let probe = AgeTool::probe();
+    // age 1.4.0 or later: keygen makes no new key yet (C1).
+    let keygen_waits = probe.as_ref().is_ok_and(AgeTool::keygen_makes_pq);
+    match probe {
         Ok(age) => {
             let (a, b, c) = age.version;
             let hint = if (a, b, c) < (1, 3, 2) { "  (1.3.2+ recommended)" } else { "" };
@@ -819,6 +839,7 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
                     if plugin { "" } else { "  <- brew install age-plugin-se (needed for keygen/decrypt)" }
                 ),
             ));
+            lines.push(stanza_types_row(age.version, plugin, age.plugin_se_version()));
         }
         Err(e) => lines.push(DoctorLine::row(Tag::No, format!("age: {e}"))),
     }
@@ -838,7 +859,15 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
     lines.push(DoctorLine::plain(format!("keystore: {}", store.root().display())));
     let keys = store.keys();
     if keys.is_empty() {
-        lines.push(DoctorLine::row(Tag::No, "no keys — run: ai-env keygen NAME"));
+        lines.push(DoctorLine::row(
+            Tag::No,
+            if keygen_waits {
+                "no keys — ai-env keygen waits for post-quantum keys with age 1.4.0 or newer; \
+                 an existing key or ai-env keys restore NAME still works"
+            } else {
+                "no keys — run: ai-env keygen NAME"
+            },
+        ));
     }
     for (name, meta) in &keys {
         let recovery = if meta.recovery_recipient.is_none() {
@@ -930,6 +959,49 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
         ));
     }
     Ok(lines)
+}
+
+/// The installed age and age-plugin-se against the releases ai-env-age's
+/// stanza table was last checked with ([`ai_env_age::CHECKED_RELEASES`]). A
+/// newer one may write a stanza type this ai-env does not know, for which key
+/// selection finds no key: a warning naming the `-k NAME` way round it, never
+/// a failure. An installed plugin whose version is unknown (`plugin_version`
+/// `None`: not a Homebrew keg) is said not to be compared; a missing one has
+/// its own `[NO ]` row.
+#[must_use]
+pub fn stanza_types_row(
+    age: (u32, u32, u32),
+    plugin_installed: bool,
+    plugin_version: Option<(u32, u32, u32)>,
+) -> DoctorLine {
+    let dotted = |(a, b, c): (u32, u32, u32)| format!("{a}.{b}.{c}");
+    let (checked_age, checked_plugin) = ai_env_age::CHECKED_RELEASES;
+    let mut text = format!(
+        "stanza types checked against age {} and age-plugin-se {}",
+        dotted(checked_age),
+        dotted(checked_plugin)
+    );
+    let plugin = plugin_version.filter(|_| plugin_installed);
+    if plugin_installed && plugin.is_none() {
+        text.push_str(" (installed age-plugin-se: version unknown, not compared)");
+    }
+    let newer: Vec<String> = [("age", Some(age), checked_age), ("age-plugin-se", plugin, checked_plugin)]
+        .into_iter()
+        .filter_map(|(tool, installed, checked)| {
+            installed.filter(|v| *v > checked).map(|v| format!("{tool} {}", dotted(v)))
+        })
+        .collect();
+    if newer.is_empty() {
+        return DoctorLine::row(Tag::Ok, text);
+    }
+    DoctorLine::row(
+        Tag::Warn,
+        format!(
+            "{text}; installed {} {} newer  <- if ai-env finds no key for a file, pass -k NAME",
+            newer.join(" and "),
+            if newer.len() == 1 { "is" } else { "are" }
+        ),
+    )
 }
 
 /// Print rows in the historical text format under `heading`
@@ -1102,7 +1174,8 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{doctor_exit_code, doctor_json, doctor_report, json_string, run_child, DoctorLine, Tag, RUNNER_MARKER};
+    use super::{doctor_exit_code, doctor_json, doctor_report, json_string, run_child, stanza_annotation, stanza_types_row, DoctorLine, Tag, RUNNER_MARKER};
+    use ai_env_age::StanzaKind;
     use crate::errors::CliError;
 
     fn ok(text: &str) -> DoctorLine {
@@ -1328,5 +1401,72 @@ mod tests {
         // Precedence: 5 even when [NO ] rows are present too.
         let e = doctor_report(&[no("a"), no("b")], false, true).expect_err("must fail");
         assert!(matches!(e, CliError::AuthUnavailable(_)), "{e:?}");
+    }
+
+    // ---- C1: stanza types ---------------------------------------------------
+
+    /// `info`'s annotations: age 1.4.0's `p256tagv2` reads as `p256tag` does,
+    /// the post-quantum kinds say what this ai-env can tell about them
+    /// (never a key: none is post-quantum yet), and age's SSH kinds are SSH
+    /// keys, never one of the keystore's.
+    #[test]
+    fn stanza_annotations_per_kind() {
+        for kind in [StanzaKind::P256Tag, StanzaKind::P256TagV2, StanzaKind::PivP256] {
+            assert_eq!(stanza_annotation(kind, Some("k1"), None), "  <- your key \"k1\" (Secure Enclave, Touch ID)");
+            assert_eq!(stanza_annotation(kind, None, Some("e")), "  (Secure Enclave — no matching key in this keystore)");
+        }
+        for kind in [StanzaKind::MlKem768P256Tag, StanzaKind::MlKem768P256TagV2] {
+            for key in [None, Some("k1")] {
+                assert_eq!(stanza_annotation(kind, key, Some("e")), "  (post-quantum Secure Enclave — not supported by this ai-env yet)");
+            }
+        }
+        assert_eq!(stanza_annotation(StanzaKind::X25519, None, Some("ai-env: k1 recovery")), "  <- presumed recovery key (Strongbox: ai-env: k1 recovery)");
+        assert_eq!(stanza_annotation(StanzaKind::X25519, Some("k1"), None), "  (X25519 — unlabeled by design)");
+        for entry in [None, Some("e")] {
+            assert_eq!(stanza_annotation(StanzaKind::MlKem768X25519, None, entry), "  (post-quantum — unlabeled by design; not supported by this ai-env yet)");
+        }
+        assert_eq!(stanza_annotation(StanzaKind::Scrypt, None, None), "  (passphrase)");
+        for kind in [StanzaKind::SshEd25519, StanzaKind::SshRsa] {
+            assert_eq!(stanza_annotation(kind, Some("k1"), Some("e")), "  (SSH key)");
+        }
+        assert_eq!(stanza_annotation(StanzaKind::Other, Some("k1"), Some("e")), "");
+    }
+
+    /// The doctor's stanza-types row: ok up to the checked releases (older
+    /// ones too: their stanza types are in the table), a warning naming each
+    /// newer tool and `-k NAME`, never a failure. An installed plugin of
+    /// unknown version is said not to be compared; a missing plugin (its own
+    /// `[NO ]` row) is not mentioned, and a version for it is ignored.
+    #[test]
+    fn stanza_types_row_warns_only_for_a_newer_age_or_plugin() {
+        let (age, plugin) = ai_env_age::CHECKED_RELEASES;
+        assert_eq!((age, plugin), ((1, 4, 0), (0, 3, 0)), "the releases the stanza table was checked against");
+        let checked = "stanza types checked against age 1.4.0 and age-plugin-se 0.3.0";
+        // README.md's "Honest limitations" names the same releases: a bump changes both.
+        let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap();
+        let named = checked.replacen("stanza types checked", "last checked", 1);
+        assert!(readme.split_whitespace().collect::<Vec<_>>().join(" ").contains(&named), "README.md must say: {named}");
+        let unknown = " (installed age-plugin-se: version unknown, not compared)";
+        assert_eq!(stanza_types_row(age, true, Some(plugin)), ok(checked));
+        assert_eq!(stanza_types_row((1, 3, 2), true, Some((0, 2, 1))), ok(checked));
+        assert_eq!(stanza_types_row(age, true, None), ok(&format!("{checked}{unknown}")));
+        assert_eq!(stanza_types_row(age, false, None), ok(checked));
+        assert_eq!(stanza_types_row(age, false, Some((0, 9, 0))), ok(checked));
+        let warn = |text: String| DoctorLine::row(Tag::Warn, text);
+        let hint = "  <- if ai-env finds no key for a file, pass -k NAME";
+        assert_eq!(stanza_types_row((1, 4, 1), true, Some(plugin)), warn(format!("{checked}; installed age 1.4.1 is newer{hint}")));
+        assert_eq!(stanza_types_row((1, 3, 2), true, Some((0, 4, 0))), warn(format!("{checked}; installed age-plugin-se 0.4.0 is newer{hint}")));
+        assert_eq!(
+            stanza_types_row((2, 0, 0), true, Some((0, 3, 1))),
+            warn(format!("{checked}; installed age 2.0.0 and age-plugin-se 0.3.1 are newer{hint}"))
+        );
+        assert_eq!(
+            stanza_types_row((1, 5, 0), true, None),
+            warn(format!("{checked}{unknown}; installed age 1.5.0 is newer{hint}"))
+        );
+        assert_eq!(stanza_types_row((1, 5, 0), false, None), warn(format!("{checked}; installed age 1.5.0 is newer{hint}")));
+        for row in [stanza_types_row((9, 9, 9), true, Some((9, 9, 9))), stanza_types_row((0, 0, 1), true, None), stanza_types_row((9, 9, 9), false, None)] {
+            assert!(!row.is_no(), "never a failure: {row:?}");
+        }
     }
 }

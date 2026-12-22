@@ -3,12 +3,13 @@
 //! to WM-T60, §RS.13's WM-T66 and WM-T67, and the restricted grants' WM-T68 to WM-T71). Each test gets a
 //! [`World`]: one temp tree under `/tmp` (the agent's socket path stays well under 104 bytes) holding `bin/`
 //! (tests/fakes/age.sh as `age`, `age-keygen` and `age-plugin-se`, tests/fakes/aws.sh as `aws`), `keys/` (a
-//! keystore key with its public test recipients, as tests/infra/creds.rs makes one), `bridge/` (`bridge.toml`
+//! keystore key with recipients made per run, as tests/infra/creds.rs makes one), `bridge/` (`bridge.toml`
 //! naming the egress connector, `state/infra.toml` naming the relay instance), the fake aws's Parameter Store
 //! (`ssm/`) and scripted answers (`answers/`), and the two fakes' logs. No key, token or signature is committed:
 //! keys come from the runs themselves or from low-entropy seeds at run time.
 use super::aws_keys::{identity_env, DEPLOYER_TAIL, OPS_TAIL};
 use super::common::*;
+use super::common::age_material::{keystore_identity, keystore_recipients};
 use ai_env_worker::keys::{PublicKey, SigningKey};
 use ai_env_worker::policy;
 use std::collections::BTreeMap;
@@ -20,9 +21,6 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const KEY: &str = "ai-env-bridge";
-/// The public SE tag recipient and X25519 recovery recipient of tests/cli.rs (public test recipients).
-const SE_REC: &str = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
 const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
 const INSTANCE: &str = "i-0123456789abcdef0";
 const VM: &str = "microvm-0199a1b2-0000-7000-8000-000000000001";
@@ -71,8 +69,9 @@ impl World {
         install("aws.sh", "aws");
         let key = w.root().join("keys").join("keys").join(KEY);
         fs::create_dir_all(&key).unwrap();
-        fs::write(key.join("identity.txt"), format!("# public key: {SE_REC}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
-        fs::write(key.join("recipients.txt"), format!("{SE_REC}\n{X_REC}\n")).unwrap();
+        let (se_rec, x_rec) = keystore_recipients();
+        fs::write(key.join("identity.txt"), keystore_identity(se_rec)).unwrap();
+        fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
         fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
         w.config("");
         w.infra(true);
@@ -2992,7 +2991,7 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
     assert!(stderr(&o).contains("credentials/relay-worker.env was sealed for worker mac, but [relay].worker_id is mac-b: ai-env relay keygen --force --sole makes all three keys for mac-b"), "{}", stderr(&o));
     assert_eq!(other.age_calls("-d"), 0, "no Touch ID");
     other.config("");
-    fs::write(other.root().join("keys").join("keys").join(KEY).join("recipients.txt"), format!("{SE_REC}\n")).unwrap();
+    fs::write(other.root().join("keys").join("keys").join(KEY).join("recipients.txt"), format!("{}\n", keystore_recipients().0)).unwrap();
     let o = other.run(&["keygen", "--sole"], Who::Nobody);
     assert_eq!(code(&o), 9, "{}", stderr(&o));
     assert!(stderr(&o).contains("has no recovery recipient"), "{}", stderr(&o));

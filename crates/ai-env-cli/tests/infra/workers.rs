@@ -1,13 +1,14 @@
 //! microvm61b (plans/go-live-plan.md W2): `ai-env worker import|edit|push|status|server-config` through the real
 //! `ai-env` with the fake age and the fake aws. Each test gets a [`World`]: one temp tree holding `bin/`
 //! (tests/fakes/age.sh as `age`, `age-keygen` and `age-plugin-se`, tests/fakes/aws.sh as `aws`), `keys/` (the bridge
-//! key with its public test recipients), `bridge/` (`bridge.toml` naming the egress connector, `state/infra.toml`
+//! key with recipients made per run), `bridge/` (`bridge.toml` naming the egress connector, `state/infra.toml`
 //! naming the relay and worker-a's Roles Anywhere outputs), `src/` (the map and its sources; a map's `-` is the
 //! command's stdin, [`World::run_piped`]), the fake aws's Parameter Store (`ssm/`, where a put's value is what the aws
 //! child read on its stdin) and the two fakes' logs.
 //! Every value is made at run time and low in entropy: no token, key or password is committed.
 use super::aws_keys::{identity_env, key_id, secret, OPS_TAIL};
 use super::common::*;
+use super::common::age_material::{keystore_identity, keystore_recipients};
 use base64::Engine as _;
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,9 +20,6 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const KEY: &str = "ai-env-bridge";
-/// The public SE tag recipient and X25519 recovery recipient of tests/cli.rs (public test recipients).
-const SE_REC: &str = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
 const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
 const ANCHOR: &str = "arn:aws:rolesanywhere:eu-central-1:123456789012:trust-anchor/0199a1b2-0000-7000-8000-0000000012a3";
 const PROFILE: &str = "arn:aws:rolesanywhere:eu-central-1:123456789012:profile/0199a1b2-0000-7000-8000-0000000012b4";
@@ -80,8 +78,9 @@ impl World {
         install("aws.sh", "aws");
         let key = w.keydir();
         fs::create_dir_all(&key).unwrap();
-        fs::write(key.join("identity.txt"), format!("# public key: {SE_REC}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
-        fs::write(key.join("recipients.txt"), format!("{SE_REC}\n{X_REC}\n")).unwrap();
+        let (se_rec, x_rec) = keystore_recipients();
+        fs::write(key.join("identity.txt"), keystore_identity(se_rec)).unwrap();
+        fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
         fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
         fs::write(w.bridge().join("bridge.toml"), format!("[aws]\negress_connector_arn = \"{CONNECTOR}\"\n")).unwrap();
         w.infra(&format!(

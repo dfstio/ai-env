@@ -44,14 +44,64 @@ pub fn effective_path() -> String {
     path
 }
 
+/// `MAJOR.MINOR.PATCH` from the leading digits of each component, so a
+/// pre-release or Go pseudo-version suffix (`1.4.1-rc.1`,
+/// `v1.4.1-0.20261201000000-abcdef123456`) compares by its numbers: `None`
+/// when the major or minor has none (`(devel)`), 0 for a patch without any.
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     let v = s.trim().trim_start_matches('v');
-    let mut it = v.split('.').map(|p| p.trim_end_matches(|c: char| !c.is_ascii_digit()));
+    let mut it = v.split('.').map(|p| p.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""));
     Some((
         it.next()?.parse().ok()?,
         it.next()?.parse().ok()?,
         it.next().and_then(|p| p.parse().ok()).unwrap_or(0),
     ))
+}
+
+/// The `VERSION` of a `…/NAME/VERSION/bin/NAME` path: a Homebrew keg, where
+/// `bin/NAME` links to ([`AgeTool::plugin_se_version`]). A keg's `_N`
+/// suffix (a Homebrew revision of the same release) is not part of it.
+fn version_from_keg_path(path: &Path, name: &str) -> Option<(u32, u32, u32)> {
+    let mut up = path.iter().rev().map(std::ffi::OsStr::to_str);
+    let (file, bin, version, formula) = (up.next()??, up.next()??, up.next()??, up.next()??);
+    if (file, bin, formula) != (name, "bin", name) {
+        return None;
+    }
+    parse_version(version.split_once('_').map_or(version, |(release, _)| release))
+}
+
+/// Why `keygen` (with or without `--no-recovery`) stops (C1): from age 1.4.0
+/// on, age-keygen makes post-quantum identities, which this ai-env cannot
+/// hold as recovery identities yet, and new keys wait for its post-quantum
+/// ones: a classic identity (`-pq=false`) would be a new X25519 key, and a
+/// key made with `--no-recovery` a new classic P-256 one. Keys that exist,
+/// and restoring one from its existing recovery identity, are not affected.
+#[must_use]
+pub fn pq_new_key_refusal() -> CliError {
+    CliError::Msg(
+        "age-keygen (age 1.4.0 and later) makes post-quantum identities \
+         (AGE-SECRET-KEY-PQ-1…), which this ai-env cannot use as recovery identities yet, \
+         so it makes no new key, with or without a recovery identity, until it has \
+         post-quantum keys — nothing was created. Existing keys keep working, and so does \
+         `ai-env keys restore NAME` with an existing recovery identity."
+            .into(),
+    )
+}
+
+/// Why `keys restore --new-recovery` stops (C1): for the reason of
+/// [`pq_new_key_refusal`], no fresh recovery identity can replace one the
+/// user suspects. Unlike that message it does not point to restoring with
+/// the existing identity, and it says what that costs; it offers no stopgap.
+#[must_use]
+pub fn pq_new_recovery_refusal() -> CliError {
+    CliError::Msg(
+        "age-keygen (age 1.4.0 and later) makes post-quantum identities \
+         (AGE-SECRET-KEY-PQ-1…): `--new-recovery` cannot make a fresh recovery identity \
+         until this ai-env supports post-quantum keys — nothing was created. Restoring \
+         instead with an identity you suspect seals every file to it again, so whoever \
+         holds it can keep reading them until it is replaced."
+            .into(),
+    )
 }
 
 /// What `age` and `age-keygen` never inherit (S7): the credentials ai-env
@@ -134,6 +184,24 @@ impl AgeTool {
     #[must_use]
     pub fn plugin_se_available(&self) -> bool {
         find_in_path("age-plugin-se", &effective_path()).is_some()
+    }
+
+    /// The installed age-plugin-se's version, read from where Homebrew keeps
+    /// it (`bin/age-plugin-se` links to `…/age-plugin-se/VERSION/bin/…`), so
+    /// the doctor compares it without starting the plugin. `None` when the
+    /// plugin is missing or was installed some other way.
+    #[must_use]
+    pub fn plugin_se_version(&self) -> Option<(u32, u32, u32)> {
+        let found = find_in_path("age-plugin-se", &effective_path())?;
+        version_from_keg_path(&std::fs::canonicalize(found).ok()?, "age-plugin-se")
+    }
+
+    /// Does this age's age-keygen make post-quantum identities by default
+    /// (`AGE-SECRET-KEY-PQ-1…` for an `age1pq1…` recipient: age 1.4.0 and
+    /// later)? Then no new key is made ([`pq_new_key_refusal`]).
+    #[must_use]
+    pub fn keygen_makes_pq(&self) -> bool {
+        self.version >= (1, 4, 0)
     }
 
     /// The `age` binary this tool runs (S7: the touchid-gui probe runs it
@@ -375,18 +443,32 @@ impl AgeTool {
     }
 
     /// `age-keygen`: a fresh X25519 identity. Returns (secret identity line,
-    /// public recipient). The secret only ever lives in a `Zeroizing` buffer.
-    pub fn keygen_x25519(&self) -> Result<(Zeroizing<String>, String)> {
+    /// public recipient). The secret only ever lives in `Zeroizing` buffers.
+    ///
+    /// Refused with the caller's `refusal` ([`pq_new_key_refusal`],
+    /// [`pq_new_recovery_refusal`]) from age 1.4.0 on, before age-keygen
+    /// runs: its identities are post-quantum. An age-keygen that prints one
+    /// anyway (newer than the age the probe asked) is refused by that line.
+    /// Both ceremonies call this before anything exists.
+    pub fn keygen_x25519(&self, refusal: fn() -> CliError) -> Result<(Zeroizing<String>, String)> {
+        if self.keygen_makes_pq() {
+            return Err(refusal());
+        }
         let out = tool_cmd(&self.age_keygen)
             .output()
             .map_err(|e| CliError::Msg(format!("cannot run age-keygen: {e}")))?;
+        // The identity: wiped on every way out of here.
+        let stdout = Zeroizing::new(out.stdout);
         if !out.status.success() {
             return Err(CliError::Msg(format!(
                 "age-keygen failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
+        let text = Zeroizing::new(String::from_utf8_lossy(&stdout).into_owned());
+        if text.lines().any(|l| l.starts_with("AGE-SECRET-KEY-PQ-1")) {
+            return Err(refusal());
+        }
         // "Public key: age1…" on stderr; "# public key: age1…" in the file text.
         let recipient = String::from_utf8_lossy(&out.stderr)
             .lines()
@@ -783,7 +865,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (bin, log) = (d.path().join("bin"), d.path().join("env.log"));
         std::fs::create_dir_all(&bin).unwrap();
-        let (recipient, identity) = (format!("age1{}", "f28q".repeat(14)), format!("{}-{}-{}-1{}", "AGE", "SECRET", "KEY", "F28QCALLSITES".repeat(4)));
+        // Stand-ins made per run (tests/common/age_material.rs): the fakes check no key, only these shapes.
+        let (recipient, identity) = (crate::age_material::x25519_recipient(), crate::age_material::stand_in_identity("AGE-SECRET-KEY-1"));
         std::fs::write(d.path().join("recipients.txt"), format!("{recipient}\n")).unwrap();
         std::fs::write(d.path().join("identity.txt"), format!("# public key: {recipient}\n{identity}\n")).unwrap();
         // Which of the variables the tool sees set, by name: `NAME=set` or `NAME=`.
@@ -871,7 +954,7 @@ mod tests {
         tool.decrypt_to_stdout(&identity, &sealed).unwrap_or_else(|e| panic!("decrypt_to_stdout: {e}"));
         let line = std::fs::read_to_string(&identity).unwrap().lines().next_back().unwrap_or_default().to_string();
         assert!(tool.decrypt_with_identity_string(&line, &sealed).unwrap_or_else(|e| panic!("decrypt_with_identity_string: {e}")).as_slice() == plain);
-        let (secret, recipient) = tool.keygen_x25519().unwrap_or_else(|e| panic!("keygen_x25519: {e}"));
+        let (secret, recipient) = tool.keygen_x25519(pq_new_key_refusal).unwrap_or_else(|e| panic!("keygen_x25519: {e}"));
         assert_eq!(tool.identity_to_recipient(&secret).unwrap_or_else(|e| panic!("identity_to_recipient: {e}")), recipient);
     }
 
@@ -916,5 +999,76 @@ mod tests {
         let status = rx.recv_timeout(Duration::from_secs(3)).expect("reaped once the KILL came").expect("the waiter");
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
         assert!(!kill.running());
+    }
+
+    /// C1: age 1.4.0's `--version` parses, and the plugin's version is read
+    /// from its Homebrew keg's path (the doctor never starts the plugin).
+    #[test]
+    fn versions_parse_from_age_and_from_a_keg_path() {
+        assert_eq!(parse_version("v1.4.0"), Some((1, 4, 0)));
+        assert_eq!(parse_version("v1.3.2\n"), Some((1, 3, 2)));
+        let keg = |p: &str| version_from_keg_path(Path::new(p), "age-plugin-se");
+        assert_eq!(keg("/opt/homebrew/Cellar/age-plugin-se/0.3.0/bin/age-plugin-se"), Some((0, 3, 0)));
+        assert_eq!(keg("/opt/homebrew/Cellar/age-plugin-se/0.3.0_1/bin/age-plugin-se"), Some((0, 3, 0)));
+        assert_eq!(keg("/usr/local/Cellar/age-plugin-se/0.4.1_1/bin/age-plugin-se"), Some((0, 4, 1)));
+        for not_a_keg in [
+            "/opt/homebrew/bin/age-plugin-se",
+            "/nonexistent/c1/age-plugin-se",
+            "/opt/homebrew/Cellar/age/1.4.0/bin/age",
+            "/opt/homebrew/Cellar/age/1.4.0/bin/age-plugin-se",
+            "/opt/homebrew/Cellar/age-plugin-se/HEAD-c1/bin/age-plugin-se",
+            "age-plugin-se",
+        ] {
+            assert_eq!(keg(not_a_keg), None, "{not_a_keg}");
+        }
+    }
+
+    /// C1: a pre-release or Go pseudo-version compares by the numbers it
+    /// starts with (a build after v1.4.0 is newer than it, so the doctor
+    /// warns), plain versions read as they did, and a version without
+    /// numbers stays unknown.
+    #[test]
+    fn versions_with_a_suffix_compare_by_their_numbers() {
+        for (text, version) in [
+            ("1.4.1-rc.1", (1, 4, 1)),
+            ("v1.4.1-rc1", (1, 4, 1)),
+            ("v1.4.1-0.20261201000000-abcdef123456", (1, 4, 1)),
+            ("v1.4.1-0.20261201000000-abcdef123456+dirty", (1, 4, 1)),
+            ("v1.5.0-0.20261201000000-abcdef123456", (1, 5, 0)),
+            ("v1.4.0-rc.2", (1, 4, 0)),
+            ("v1.4.0", (1, 4, 0)),
+            ("1.3.2", (1, 3, 2)),
+            ("v1.4", (1, 4, 0)),
+        ] {
+            assert_eq!(parse_version(text), Some(version), "{text}");
+        }
+        assert!(parse_version("v1.4.1-0.20261201000000-abcdef123456").is_some_and(|v| v > ai_env_age::CHECKED_RELEASES.0));
+        for unknown in ["(devel)", "vHEAD-abcdef123456", "", "v.4.0"] {
+            assert_eq!(parse_version(unknown), None, "{unknown}");
+        }
+    }
+
+    /// C1: from age 1.4.0 on, `keygen_x25519` refuses before it starts
+    /// age-keygen (these paths do not exist: starting it would fail another
+    /// way), with the refusal its caller gives (keygen's or `--new-recovery`'s).
+    #[test]
+    fn keygen_x25519_refuses_before_running_a_post_quantum_age_keygen() {
+        let missing = PathBuf::from("/nonexistent/c1/age-keygen");
+        for version in [(1, 4, 0), (1, 4, 1), (2, 0, 0)] {
+            let tool = AgeTool { age: missing.clone(), age_keygen: missing.clone(), version };
+            assert!(tool.keygen_makes_pq(), "{version:?}");
+            for refusal in [pq_new_key_refusal, pq_new_recovery_refusal] {
+                let Err(e) = tool.keygen_x25519(refusal) else { panic!("age {version:?}: not refused") };
+                assert_eq!(e.exit_code(), 1, "{e}");
+                let text = e.to_string();
+                assert!(text.contains("post-quantum identities (AGE-SECRET-KEY-PQ-1") && text.contains("nothing was created"), "{text}");
+                assert_eq!(text, refusal().to_string());
+            }
+        }
+        assert_ne!(pq_new_key_refusal().to_string(), pq_new_recovery_refusal().to_string());
+        let older = AgeTool { age: missing.clone(), age_keygen: missing, version: (1, 3, 2) };
+        assert!(!older.keygen_makes_pq());
+        let Err(e) = older.keygen_x25519(pq_new_key_refusal) else { panic!("there is no age-keygen to run") };
+        assert!(e.to_string().starts_with("cannot run age-keygen"), "age 1.3 gets as far as starting it: {e}");
     }
 }

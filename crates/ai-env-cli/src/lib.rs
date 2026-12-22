@@ -35,6 +35,12 @@ pub mod bridge;
 #[cfg(feature = "shim")]
 pub mod shim;
 
+/// Test-only age material made at run time (stand-in recipients and
+/// identities), shared with tests/cli.rs: no key or recipient is committed.
+#[cfg(test)]
+#[path = "../tests/common/age_material.rs"]
+mod age_material;
+
 /// Test-only serialisation of two operations the macOS kernel races: a
 /// fork in one thread (the shim's spawns use `pre_exec`, which forces fork
 /// over posix_spawn) can undo another thread's concurrent `mprotect`, and

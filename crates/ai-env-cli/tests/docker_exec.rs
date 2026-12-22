@@ -554,9 +554,6 @@ fn l2_vm_exec_never_parks() {
 
 /// The documentation account's made-up egress connector (the fixture's ARN).
 const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
-/// The public test recipients of tests/cli.rs: an SE tag one and an X25519 recovery one.
-const SE_REC: &str = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-const X_REC: &str = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
 /// The fake image version's build (`FakeState::new`).
 const BUILD: i64 = 1_789_804_800;
 
@@ -838,8 +835,9 @@ impl World {
         }
         let key = self.root.join("keys").join("keys").join("ai-env-bridge");
         std::fs::create_dir_all(&key).unwrap();
-        std::fs::write(key.join("identity.txt"), format!("# public key: {SE_REC}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
-        std::fs::write(key.join("recipients.txt"), format!("{SE_REC}\n{X_REC}\n")).unwrap();
+        let (se_rec, x_rec) = green_world::age_material::keystore_recipients();
+        std::fs::write(key.join("identity.txt"), green_world::age_material::keystore_identity(se_rec)).unwrap();
+        std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
         std::fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
         let toml = format!("[aws]\nimage_arn = \"{FAKE_IMAGE_ARN}\"\negress_connector_arn = \"{CONNECTOR}\"\n\n[workspaces]\nroots = [{:?}]\n", self.root.join("ws").display().to_string());
         std::fs::write(self.root.join("bridge").join("bridge.toml"), toml).unwrap();

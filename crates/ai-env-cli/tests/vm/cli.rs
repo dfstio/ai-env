@@ -16,6 +16,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// The keystore key's stand-in recipients and identity, made per run.
+#[path = "../common/age_material.rs"]
+mod age_material;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ai-env")
 }
@@ -551,8 +555,8 @@ fn fake_script(name: &str) -> PathBuf {
 }
 
 /// `bin/` with the shared fake age (as age, age-keygen, age-plugin-se) and
-/// the fake aws; the `ai-env-bridge` keystore key with the public test
-/// recipients of tests/cli.rs (an SE tag and an X25519 recovery recipient).
+/// the fake aws; the `ai-env-bridge` keystore key with stand-in recipients
+/// made per run (an SE tag and an X25519 recovery recipient).
 fn install_age_and_keystore(w: &World) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = w.root().join("bin");
@@ -563,9 +567,8 @@ fn install_age_and_keystore(w: &World) -> PathBuf {
     }
     let key = w.root().join("keys").join("keys").join("ai-env-bridge");
     fs::create_dir_all(&key).unwrap();
-    let se = "age1tag1qwww38sn08g0m3x3ue8wh33wa4vs2wcx0427jya9fjrhxa94fxjk7yz4e4r";
-    let x = "age15csf02ez9ze9xnk3djhm497jwjysdg96tcqwpsn4m5clex767vrs5da5j0";
-    fs::write(key.join("identity.txt"), format!("# public key: {se}\nAGE-PLUGIN-SE-1FAKEFAKE\n")).unwrap();
+    let (se, x) = age_material::keystore_recipients();
+    fs::write(key.join("identity.txt"), age_material::keystore_identity(se)).unwrap();
     fs::write(key.join("recipients.txt"), format!("{se}\n{x}\n")).unwrap();
     fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
     bin

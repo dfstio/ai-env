@@ -25,11 +25,13 @@ dependencies = [
 name = "ai-env-age"
 version = "0.12.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "hex",
  "hkdf",
  "proptest",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
 ]
 

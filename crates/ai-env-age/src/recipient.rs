@@ -2,7 +2,9 @@
 //!
 //! Hand-rolled (~80 lines) instead of pulling the `bech32` crate: we only
 //! ever *decode*, and only three HRPs. Checksum-verified, mixed-case
-//! rejected, tested against real plugin/keygen output.
+//! rejected. tests/vectors.rs checks it against BIP 173 known answers,
+//! age-keygen's real X25519 recipient (layer 2) and the archived recipients
+//! of age-plugin-se's enclave keys (layer 3).
 use crate::ParseError;
 
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";

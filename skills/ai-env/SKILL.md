@@ -54,7 +54,13 @@ On exit `4`: if the user has the recovery identity in their password manager, su
 their terminal; do not handle the secret yourself) and restores normal Touch ID access.
 It works whether or not the key still exists: a missing key is recreated; an existing key
 enters sweep-only mode (paste verified against the stored recovery recipient, files
-re-encrypted, no new key).
+re-encrypted, no new key). If the exit-4 message names stanza types instead, a restore does
+not help: for types this ai-env does not know (a newer age or age-plugin-se may write them;
+`ai-env doctor` warns), the user passes `-k NAME`; for a file sealed to post-quantum
+recipients, or to an SSH key, the user opens it with an identity that can open it (for an SSH
+key, its private key) through `ai-env show -i IDENTITY_FILE` or
+`ai-env run -i IDENTITY_FILE -- …`, with no plaintext on disk. `ai-env decrypt` writes
+plaintext, and re-encrypting with this ai-env seals the file to a classic key.
 
 To grant a server or teammate decrypt access, use
 `ai-env keys add-recipient NAME age1… [--label TEXT] [--rekey DIR]` with their PUBLIC
