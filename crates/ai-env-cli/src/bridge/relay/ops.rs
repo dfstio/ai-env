@@ -1,7 +1,9 @@
 //! The relay instance as ai-env-ops (S13, WM-R47 to WM-R49): `ai-env relay status|start|stop`.
 //!
 //! `status` shows this Mac's side first, with no AWS call and no Touch ID (the sealed keys' notes, the agent's
-//! `status` answer within a second); `--local` stops there. Then, as the operator (the `ai-env as` key, else
+//! `status` answer within a second, with its time left and, for one `--detach` started, its log; go-live W1: and the
+//! egress check recorded for the image version a new VM runs, from this Mac's files); `--local` stops there. Then,
+//! as the operator (the `ai-env as` key, else
 //! `credentials/ops.env` and its one Touch ID): the instance (state, addresses), SSM's ping and a plain TCP
 //! connect to `<public ip>:443` when it runs (informational, LD-WM15: no TLS dial, and no byte sent, so no fault,
 //! R-102), the newest `ev:"status"` line of the relay's request log in CloudWatch (B-12), what the relay refused in
@@ -18,6 +20,7 @@
 //! is `[?? ]` and exit 7 when nothing was found first. `start` and `stop` wait as `proxy start|stop` do, their polls
 //! scaled by the lab knob; a relay that stops answers VM relay tools `unavailable`, and workers keep dialing until it
 //! starts again.
+use super::agent::{runs_detached, time_left, RENEW_BELOW_S};
 use super::cli::{audit, note, runtime, say, shell_word, RelayCtx};
 use super::keys::{read_notes, MacKeyNotes};
 use super::params::{access_day, fp16, restricted_in, restricted_mark, restricted_reached, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX, WIDE_BELOW};
@@ -25,7 +28,8 @@ use crate::bridge::audit::event::{RELAY_START, RELAY_STOP};
 use crate::bridge::awscli::aws_json;
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
 use crate::bridge::egress::ops::{self, arr, text, Wait};
-use crate::bridge::egress::RELAY_LOG_GROUP;
+use crate::bridge::egress::{local_pass, EgressVerified, LocalPass, RELAY_LOG_GROUP};
+use crate::bridge::infra::read_infra_state;
 use crate::errors::{CliError, Result};
 use crate::wire::time::{rfc3339_utc, unix_now, unix_now_ms};
 use ai_env_worker::agent::{request, AgentStatus, Request, Response};
@@ -64,6 +68,9 @@ const TLS_FAILED_REASON: &str = "tls_failed";
 const TLS_FAILED_WARN: u64 = 10;
 /// What the agent has to answer `status` in (WM-R47).
 const AGENT_WAIT: Duration = Duration::from_secs(1);
+/// go-live W1: with this much left or less, the egress record's row warns; `make start`'s `egress check --if-due 24`
+/// then runs the check.
+const EGRESS_DUE_S: u64 = 24 * 3600;
 
 /// What a row says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,10 +186,22 @@ fn mac_rows(paths: &Paths, report: &mut Report) -> Option<MacKeyNotes> {
         }
     };
     let agent = agent_status(paths);
+    // go-live W1: an agent in a session of its own is `--detach`'s, whose output is in its log.
+    let log = agent.as_ref().filter(|s| runs_detached(s.pid)).map(|_| paths.relay_agent_log());
     match &agent {
-        Some(s) => report.row(Mark::Ok, format!("agent: running (pid {}, worker {}, until {}, {} signed, {} minted)", s.pid, s.worker_id, rfc3339_utc(s.until), s.signed, s.minted)),
-        None => report.row(Mark::Note, "agent: not running (ai-env relay agent: one Touch ID, then it signs and mints until --hours)".to_string()),
+        Some(s) => {
+            let left = s.until.saturating_sub(unix_now());
+            let detached = log.as_ref().map_or_else(String::new, |l| format!("; detached, its log {}", l.display()));
+            let line = format!("agent: running (pid {}, worker {}, until {}, {} left, {} signed, {} minted){detached}", s.pid, s.worker_id, rfc3339_utc(s.until), time_left(left), s.signed, s.minted);
+            if left < RENEW_BELOW_S {
+                report.row(Mark::Warn, format!("{line}: under {} h left, make start renews it (one Touch ID)", RENEW_BELOW_S / 3600));
+            } else {
+                report.row(Mark::Ok, line);
+            }
+        }
+        None => report.row(Mark::Note, "agent: not running (make start: one Touch ID, then it signs and mints for 24 h, detached; or ai-env relay agent in a terminal of its own)".to_string()),
     }
+    let egress = egress_row(paths, report);
     report.doc.insert(
         "mac".into(),
         json!({
@@ -191,10 +210,43 @@ fn mac_rows(paths: &Paths, report: &mut Report) -> Option<MacKeyNotes> {
             "session_fp": notes.as_ref().map(|n| n.session_key.fingerprint()),
             "sole_fp": notes.as_ref().and_then(|n| n.sole_key.as_ref()).map(PublicKey::fingerprint),
             "sealed": notes.as_ref().and_then(MacKeyNotes::sealed_day),
-            "agent": agent.as_ref().map(|s| json!({"pid": s.pid, "until": s.until, "signed": s.signed, "minted": s.minted})),
+            "agent": agent.as_ref().map(|s| json!({"pid": s.pid, "until": s.until, "signed": s.signed, "minted": s.minted, "log": log.as_ref().map(|l| l.display().to_string())})),
+            "egress_record": egress.map(|p| json!({"image_version": p.version, "at": p.record.at, "until": p.until})),
         }),
     );
     notes
+}
+
+/// go-live W1: what is left of the egress check recorded for the image version a new VM runs, from this Mac's files
+/// alone (`egress::local_pass`: `[aws]` and `state/infra.toml`), as `egress check --if-due` reads it: `[aws].image_arn`
+/// alone names the image, as for RunMicrovm (never state/infra.toml's in its place). `[ok ]` with more than 24 h left;
+/// `[warn]` with 24 h or less (`make start` then renews it: two more Touch IDs), lapsed, or with no pass; never the
+/// exit code.
+fn egress_row(paths: &Paths, report: &mut Report) -> Option<LocalPass> {
+    let cfg = BridgeConfig::load(paths).ok().flatten().unwrap_or_default();
+    let state = read_infra_state(paths).ok().flatten();
+    let image = cfg.aws.image_arn.clone().unwrap_or_default();
+    let connector = cfg.aws.egress_connector_arn.clone().unwrap_or_default();
+    let renew = "make start renews it (two more Touch IDs: ops, then the check's VM)";
+    let pass = EgressVerified::load(paths).map_err(|e| e.to_string()).and_then(|v| local_pass(&image, &cfg.aws.image_version, &connector, state.as_ref(), &v));
+    match pass {
+        Ok(p) => {
+            let now = unix_now();
+            let head = format!("egress record: image version {} passed at {}, good until {}", p.version, p.record.at, rfc3339_utc(p.until));
+            if p.until <= now {
+                report.row(Mark::Warn, format!("{head}: lapsed, the credential gate refuses it; {renew}"));
+            } else if p.until - now <= EGRESS_DUE_S {
+                report.row(Mark::Warn, format!("{head} ({} left): {renew}", time_left(p.until - now)));
+            } else {
+                report.row(Mark::Ok, format!("{head} ({} left)", time_left(p.until - now)));
+            }
+            Some(p)
+        }
+        Err(why) => {
+            report.row(Mark::Warn, format!("egress record: none for the image version a new VM runs ({why}): {renew}"));
+            None
+        }
+    }
 }
 
 /// The agent's `status` answer within [`AGENT_WAIT`], if one answers on this Mac's socket (no Touch ID: the panel's

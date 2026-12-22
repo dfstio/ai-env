@@ -2,7 +2,7 @@
 # Style: DFST/monitoring/Makefile (`make help` lists targets from `## comments`).
 .PHONY: help build check-bins test test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
-        relay-proto relay-proto-check check-advisories
+        relay-proto relay-proto-check check-advisories start stop status
 
 SHELL        := /bin/bash
 # The switches that delete, rotate, write, pick a version, skip a gate, widen a live run or pick an identity (YES, KEEP,
@@ -324,6 +324,36 @@ install: ## cargo install both bins (ai-env + ai-env-claude) into $(INSTALL_ROOT
 	@a=$$("$(INSTALL_ROOT)/bin/ai-env" --version); b=$$("$(INSTALL_ROOT)/bin/ai-env-claude" --version); echo "$$a / $$b"; \
 	  test "$${a##* }" = "$${b##* }" || { echo "install: version skew between the two bins"; exit 1; }
 	@case ":$$PATH:" in *":$(INSTALL_ROOT)/bin:"*) ;; *) echo "note: $(INSTALL_ROOT)/bin is not on PATH";; esac
+
+# Daily (go-live W1): `make start` once a day, `make stop`, `make status`, all through the INSTALLED ai-env (what `make
+# install` put there), never $(AI_ENV), which is `cargo run` of this tree and honours the lab knobs of a debug build.
+# Their children see no operator key, marker or passphrase ($(NO_KEY)), no lab knob ($(LAB_UNSET)) and no other AWS_*
+# name of this shell (DAILY_AWS_UNSET: AWS_PROFILE, AWS_CONFIG_FILE, ...): the agent's Touch ID and the egress check's ops
+# Touch ID are their own. Double-colon rules, so data/local.mk (below) can append its own lines to each. start runs the
+# relay agent detached for 24 h (an agent with 4 h or more left is kept; Touch ID needs this Mac's GUI session, so never
+# over ssh), then the egress check when its record is due within 24 h (ops, then the check's own VM). AI_ENV_BIN, another
+# binary, counts only from the make command line, as AI_ENV does: one exported in the shell (a test's, a debug build's)
+# never replaces the installed one.
+ifneq ($(origin AI_ENV_BIN),command line)
+override AI_ENV_BIN := $(INSTALL_ROOT)/bin/ai-env
+endif
+unexport AI_ENV_BIN
+DAILY_AWS_UNSET  = $(addprefix -u ,$(sort $(filter AWS_%,$(.VARIABLES))))
+DAILY_ENV        = $(NO_KEY) $(LAB_UNSET) env $(DAILY_AWS_UNSET)
+DAILY_BIN        = test -x '$(AI_ENV_BIN)' || { echo "$(1): no ai-env at $(AI_ENV_BIN): make install puts it there (or AI_ENV_BIN=<path> on the command line)" >&2; exit 1; }
+
+start:: ## Daily: the relay agent, detached for 24 h (1 Touch ID; one with 4 h or more left is kept), then the egress check when its record is due within 24 h (2 more Touch IDs that day); the installed ai-env, from this Mac's GUI session
+	@$(call DAILY_BIN,start)
+	@$(DAILY_ENV) '$(AI_ENV_BIN)' relay agent --detach --hours 24
+	@$(DAILY_ENV) '$(AI_ENV_BIN)' egress check --if-due 24
+
+stop:: ## Stop the detached relay agent (no Touch ID); the installed ai-env
+	@$(call DAILY_BIN,stop)
+	@$(DAILY_ENV) '$(AI_ENV_BIN)' relay agent --stop
+
+status:: ## This Mac's relay keys, agent (time left, log) and egress record (no Touch ID, no AWS call); the installed ai-env
+	@$(call DAILY_BIN,status)
+	@$(DAILY_ENV) '$(AI_ENV_BIN)' relay status --local
 
 # --lambda-dir: cargo-lambda otherwise writes under the cargo target directory (CARGO_TARGET_DIR when set), and the cp
 # below would take a stale bootstrap; the old one is removed first, so a build that writes nothing fails at the cp.
@@ -821,3 +851,8 @@ clean: ## Remove build artifacts (keeps image/ sources)
 
 # ---- S3 infra (Pulumi program, deploy, image lifecycle): infra/infra.mk ----
 include infra/infra.mk
+
+# An optional private file (data/ is gitignored): it may append recipe lines to start::, stop:: and status:: (each
+# such line prefixed with -, so it can warn but never fail the target), and add targets of its own. Last, so it sees
+# every variable above.
+-include data/local.mk

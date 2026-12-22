@@ -2196,6 +2196,124 @@ fn egress_check_if_needed_never_skips_for_a_padded_image_version() {
     assert_eq!(verified(&w), seeded, "nothing revoked");
 }
 
+/// go-live W1: `--if-due`'s world: [`green_network`] with state/infra.toml recording 1.0 as the fake image's active
+/// version (what `make infra-status WRITE=1` writes), the live answers of that build (1.0, created
+/// 2026-09-19T08:00:00Z), a pass of it bound to that build and to the golden connector's facts, recorded `age_s` ago,
+/// and squid's log for a full check. The pass's `at`.
+fn if_due_world(age_s: u64) -> (World, String) {
+    let w = green_network();
+    let infra = w.bridge().join("state").join("infra.toml");
+    let mut state: InfraState = toml::from_str(&fs::read_to_string(&infra).unwrap()).unwrap();
+    state.latest_active_image_version = Some("1.0".into());
+    fs::write(&infra, toml::to_string(&state).unwrap()).unwrap();
+    let answers = w.root().join("answers");
+    fs::write(answers.join("lambda-microvms.get-microvm-image.json"), serde_json::json!({"imageArn": ai_env_cli::bridge::api::FAKE_IMAGE_ARN, "state": "UPDATED", "latestActiveImageVersion": "1.0"}).to_string()).unwrap();
+    fs::write(answers.join("lambda-microvms.list-microvm-image-versions.json"), serde_json::json!({"items": [{"imageVersion": "1.0", "state": "SUCCESSFUL", "status": "ACTIVE", "createdAt": "2026-09-19T08:00:00Z"}]}).to_string()).unwrap();
+    let golden: serde_json::Value = serde_json::from_str(&fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/egress/lambda-core.get-network-connector.json")).unwrap()).unwrap();
+    let at = ai_env_cli::wire::time::rfc3339_utc(unix_now() - age_s);
+    let rec = VerifiedRecord {
+        image_arn: ai_env_cli::bridge::api::FAKE_IMAGE_ARN.into(),
+        image_version: "1.0".into(),
+        connector: CONNECTOR.into(),
+        vm_id: "microvm-earlier".into(),
+        at: at.clone(),
+        dns: "no-dns".into(),
+        dns_rule: DNS_RULE,
+        egress_rule: EGRESS_RULE,
+        connector_facts: ai_env_cli::bridge::egress::ConnectorFacts::from_get(&golden).unwrap(),
+        image_created_at: Some(1_789_804_800),
+        ..VerifiedRecord::default()
+    };
+    fs::write(w.bridge().join("state/egress-verified.toml"), toml::to_string(&EgressVerified { records: vec![rec], ..EgressVerified::default() }).unwrap()).unwrap();
+    squid_log(&w, "10.42.1.158", None, &[]);
+    (w, at)
+}
+
+/// [`s5_run`] with no operator: no `ai-env as` key and no `credentials/ops.env`, so a command that asks for the operator
+/// is refused (exit 5) before any aws call.
+fn s5_run_as_nobody(w: &World, args: &[&str]) -> std::process::Output {
+    let (bin, answers) = fake_aws(w);
+    for e in fs::read_dir(&answers).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with(".count.") {
+            fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let _ = fs::remove_file(w.root().join("aws.log"));
+    let mut c = w.cmd(args);
+    c.env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("FAKE_AWS_LOG", w.root().join("aws.log")).env("FAKE_AWS_PIN_ALL", "1").env("FAKE_AWS_ANSWERS", &answers).env("FAKE_AWS_SSM_DIR", w.root().join("ssm"));
+    bounded(c)
+}
+
+/// go-live W1: `egress check --if-due 24` (`make start`'s): while the pass recorded for the version state/infra.toml says
+/// is active stays good for more than 24 h, one line from this Mac's files alone, naming its end: no operator asked (here
+/// there is none, and nothing is refused), so no Touch ID, and no aws call. HOURS past what is left, a pass of an earlier
+/// rule or bound to no build, or no active version recorded, is due: the operator comes first (refused here, exit 5),
+/// still with no aws call. HOURS outside 1 to 167 is exit 2.
+#[test]
+fn egress_check_if_due_asks_no_touch_id_while_the_record_is_fresh() {
+    let (w, at) = if_due_world(2 * 24 * 60 * 60);
+    let until = ai_env_cli::wire::time::rfc3339_utc(ai_env_cli::wire::time::parse_rfc3339_utc(&at).unwrap() + 7 * 24 * 60 * 60);
+    let o = s5_run_as_nobody(&w, &["egress", "check", "--if-due", "24"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let line = stdout(&o);
+    assert!(line.starts_with(&format!("egress check: image version 1.0's passing check with {CONNECTOR} (VM microvm-earlier, {at}) is good until {until} (")), "{line}");
+    assert!(line.ends_with(" h left, more than --if-due 24): nothing started, no Touch ID asked (from this Mac's files: --if-needed reads it live)\n"), "{line}");
+    assert_eq!(aws_calls(&w), "", "no aws call");
+    assert!(w.state().vms.is_empty() && check_audit(&w).is_empty(), "no VM, no check");
+    let o = s5_run_as_nobody(&w, &["egress", "check", "--if-due", "24", "--json"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!((doc["skipped"].as_bool(), doc["image_version"].as_str(), doc["recorded_at"].as_str(), doc["until"].as_str(), doc["dns_accepted"].as_bool()), (Some(true), Some("1.0"), Some(at.as_str()), Some(until.as_str()), Some(true)), "{doc}");
+    // Due: the operator first, which this world refuses before any aws call.
+    let due = |w: &World, args: &[&str], what: &str| {
+        let o = s5_run_as_nobody(w, args);
+        assert_eq!(code(&o), 5, "{what}: {}\n{}", stdout(&o), stderr(&o));
+        assert!(!stdout(&o).contains("nothing started"), "{what}: {}", stdout(&o));
+        assert_eq!(aws_calls(w), "", "{what}: no aws call");
+    };
+    due(&w, &["egress", "check", "--if-due", "130"], "130 h, more than the pass's 5 days left");
+    let seeded = fs::read_to_string(w.bridge().join("state/egress-verified.toml")).unwrap();
+    for (from, to, what) in [("dns_rule = 1", "dns_rule = 0", "an earlier DNS rule"), ("egress_rule = 2", "egress_rule = 1", "an earlier egress rule"), ("image_created_at = 1789804800\n", "", "no build")] {
+        assert!(seeded.contains(from), "{what}: {seeded}");
+        fs::write(w.bridge().join("state/egress-verified.toml"), seeded.replacen(from, to, 1)).unwrap();
+        due(&w, &["egress", "check", "--if-due", "24"], what);
+    }
+    fs::write(w.bridge().join("state/egress-verified.toml"), &seeded).unwrap();
+    let infra = w.bridge().join("state").join("infra.toml");
+    let recorded = fs::read_to_string(&infra).unwrap();
+    fs::write(&infra, recorded.replacen("latest_active_image_version = \"1.0\"\n", "", 1)).unwrap();
+    due(&w, &["egress", "check", "--if-due", "24"], "no active version recorded");
+    fs::write(&infra, &recorded).unwrap();
+    for hours in ["0", "168"] {
+        let o = s5_run_as_nobody(&w, &["egress", "check", "--if-due", hours]);
+        assert_eq!(code(&o), 2, "{hours}: {}", stderr(&o));
+        assert!(stderr(&o).contains(&format!("egress check: --if-due {hours} is outside 1..=167 (a pass stands 7 days)")), "{}", stderr(&o));
+    }
+    assert!(w.state().vms.is_empty() && check_audit(&w).is_empty());
+}
+
+/// go-live W1: on the day the pass is due (12 h left, under `--if-due 24`), `--if-due` goes `--if-needed`'s way: the
+/// operator first (refused in a world without one, before any aws call), then, as ops, the live reads find this very
+/// build's pass with 12 h left and check again, saying why; its new pass, fresh, spares the next run every Touch ID.
+#[test]
+fn egress_check_if_due_runs_the_check_when_due() {
+    let (w, at) = if_due_world(6 * 24 * 60 * 60 + 12 * 60 * 60);
+    let o = s5_run_as_nobody(&w, &["egress", "check", "--if-due", "24"]);
+    assert_eq!(code(&o), 5, "the operator first: {}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(aws_calls(&w), "");
+    let o = check_with(&w, &["egress", "check", "--if-due", "24"], &transcript_file(&w, None));
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains(&format!("egress check: the recorded pass of image version 1.0 ({at}) has 24 h or less left of its 7 days (--if-due): checking again")), "{}", stderr(&o));
+    assert!(stdout(&o).contains("egress check of microvm-") && !stdout(&o).contains("nothing started"), "{}", stdout(&o));
+    let renewed = verified(&w).find(ai_env_cli::bridge::api::FAKE_IMAGE_ARN, "1.0", CONNECTOR).cloned().expect("a new pass");
+    assert_ne!(renewed.at, at, "recorded anew");
+    no_vm_left(&w);
+    let o = s5_run_as_nobody(&w, &["egress", "check", "--if-due", "24"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("nothing started, no Touch ID asked"), "{}", stdout(&o));
+    assert_eq!(aws_calls(&w), "");
+}
+
 /// A proxy id in state/infra.toml that EC2 no longer has (terminated, shutting down, unknown): refused before any VM
 /// with the state file's hint, revoking nothing.
 #[test]

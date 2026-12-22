@@ -23,7 +23,8 @@
 //! S12: chat names (`title`) and the live tests' cost rows (`testruns`).
 //! S13: the relay's Mac side (`relay`): this Mac's relay keys and signing
 //! agent, the relay's lists and TLS, the relay instance, and the VM session
-//! token minted at each remote spawn.
+//! token minted at each remote spawn. The go-live's `make start`: a process started detached (`detach`), the relay
+//! agent's first.
 //! Nothing here is compiled into the VM image.
 pub mod accounts;
 pub mod agent;
@@ -39,6 +40,7 @@ pub mod config;
 pub mod cost;
 pub mod creds;
 pub mod dataplane;
+pub mod detach;
 pub mod doctor;
 pub mod drift;
 pub mod egress;

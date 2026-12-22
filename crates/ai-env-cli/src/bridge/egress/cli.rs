@@ -84,7 +84,7 @@ pub fn main(store: &Keystore, cmd: EgressCmd) -> Result<()> {
         EgressCmd::Suspend { host, restore } => suspend(&host, restore),
         EgressCmd::Reload { if_changed } => reload(if_changed),
         EgressCmd::Env { shell } => env(shell),
-        EgressCmd::Check { vm, keep, json, if_needed } => super::check::cmd_check(store, vm.as_deref(), keep, json, if_needed),
+        EgressCmd::Check { vm, keep, json, if_needed, if_due } => super::check::cmd_check(store, vm.as_deref(), keep, json, if_needed, if_due),
     }
 }
 

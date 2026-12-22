@@ -16,15 +16,24 @@
 //! 5 s each. Its life is measured on the wall clock (Darwin's `Instant` stops while the Mac sleeps): 1 to 24 h,
 //! checked every 30 s and at each request; at its end, or at SIGINT, SIGTERM or SIGHUP, it stops accepting,
 //! removes the socket only if it is still the one it bound (device and inode), drops its keys and exits 0.
-//! One stderr line per signature, mint and refusal; never a nonce, a signature or a token.
+//! One stderr line per signature, mint and refusal; never a nonce, a signature or a token. Its unseal runs under its stop
+//! listeners, kept for its serving: a stop during the Touch ID dialog closes it and ends the start (130 or 143).
+//!
+//! go-live W1 (`make start`, `make stop`): `--detach` starts the agent detached (`bridge::detach`: a session of its own,
+//! its stdout and stderr in `logs/relay-agent.log`) and waits until it answers, keeping an agent that answers with 4 h
+//! or more left and renewing one with less; `--stop` stops the agent that answers, by the pid its own `status` names
+//! (never a pid file). No launchd, no login item: nothing starts by itself.
 //!
 //! This file is the only place a Unix listener is bound (`make lint`).
-use super::cli::{audit, runtime};
-use super::keys::{read_notes, relay_cfg, unseal, MacKeys};
+use super::cli::{audit, note, runtime, say};
+use super::keys::{checked_cfg, read_notes, relay_cfg, unseal_until, MacKeys};
+use super::ops::agent_status;
 use crate::bridge::audit::event::RELAY_AGENT;
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
+use crate::bridge::detach;
 use crate::bridge::registry::ensure_private_dir;
-use crate::bridge::signals;
+use crate::bridge::remote::prewarm::{newest_verdict, PROMPTED, TOUCHID_PROBE};
+use crate::bridge::signals::{self, Stop};
 use crate::bridge::vm::lock::{try_lock_exclusive, FlockGuard};
 use crate::bridge::vm::registry::{read_row, RowStatus, GATE_PASSED};
 use crate::errors::{CliError, Result};
@@ -34,11 +43,13 @@ use ai_env_worker::agent::{decode_request, encode_response, AgentStatus, MintReq
 use ai_env_worker::globs::{valid_relay_id, valid_uuid};
 use ai_env_worker::keys::{Alg, SigningKey};
 use ai_env_worker::session::{self, SessionClaims, SESSION_MAX_S};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::signal::unix::SignalKind;
 
 /// The most connections served at once (WM-R39); the next is answered `busy`.
 pub(crate) const MAX_CONNECTIONS: usize = 16;
@@ -164,11 +175,47 @@ pub(crate) fn bind(socket: &Path) -> Result<(std::os::unix::net::UnixListener, (
     Ok((listener, (meta.dev(), meta.ino())))
 }
 
-/// `ai-env relay agent [--hours N]` (WM-R38 to WM-R40).
-pub fn cmd_agent(store: &Keystore, hours: Option<u32>) -> Result<()> {
-    if let Some(h) = hours.filter(|h| !(1..=RelayCfg::AGENT_HOURS_MAX).contains(h)) {
+/// What `ai-env relay agent` was asked (`cli::RelayCmd::Agent`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentArgs {
+    pub hours: Option<u32>,
+    /// `--detach`: the agent started detached ([`cmd_detach`]).
+    pub detach: bool,
+    /// `--stop`: the agent that answers stopped ([`cmd_stop`]).
+    pub stop: bool,
+    /// `--detached-child` (hidden): this process is the agent `--detach` started.
+    pub detached_child: bool,
+}
+
+/// `ai-env relay agent [--hours N] [--detach] | --stop` (WM-R38 to WM-R40; go-live W1: `make start` and `make stop`).
+pub fn cmd_agent(store: &Keystore, args: AgentArgs) -> Result<()> {
+    if args.stop {
+        return cmd_stop();
+    }
+    if let Some(h) = args.hours.filter(|h| !(1..=RelayCfg::AGENT_HOURS_MAX).contains(h)) {
         return Err(CliError::Usage(format!("relay agent: --hours {h} is outside 1..={}", RelayCfg::AGENT_HOURS_MAX)));
     }
+    if args.detach {
+        return cmd_detach(store, args.hours);
+    }
+    let served = serve_here(store, args.hours, args.detached_child);
+    if !args.detached_child {
+        return served;
+    }
+    // The detached agent's last line names its exit, in its log: `--detach` prints the log when no answer came.
+    served.map_err(|e| {
+        let code = e.exit_code();
+        if !matches!(e, CliError::Exit(_)) {
+            signals::say(&format!("ai-env: {e} (exit {code})"));
+        }
+        CliError::Exit(code)
+    })
+}
+
+/// The agent itself, in this process (WM-R38 to WM-R40): in the foreground, or as the agent `--detach` started
+/// (`detached`: its start line says how to stop it, and its `relay_agent` rows carry `detached=1`). Its unseal runs
+/// under its stop listeners ([`unseal_under_stops`]).
+fn serve_here(store: &Keystore, hours: Option<u32>, detached: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     let relay = relay_cfg(&paths)?;
     let hours = hours.unwrap_or(relay.agent_hours);
@@ -177,9 +224,9 @@ pub fn cmd_agent(store: &Keystore, hours: Option<u32>) -> Result<()> {
     let lock = prepare_socket(&paths)?;
     let notes = read_notes(&paths)?;
     if notes.worker_id != relay.worker_id {
-        return Err(CliError::Msg(format!("credentials/relay-worker.env was sealed for worker {}, but [relay].worker_id is {}", notes.worker_id, relay.worker_id)));
+        return Err(sealed_for(&notes.worker_id, &relay.worker_id));
     }
-    let keys = unseal(store, &paths)?;
+    let keys = unseal_under_stops(store, &paths)?;
     // Bound before the runtime's threads exist: the umask `bind` sets is the whole process's (WM-R38).
     let socket = paths.relay_agent_socket();
     let (std_listener, bound) = bind(&socket)?;
@@ -191,11 +238,18 @@ pub fn cmd_agent(store: &Keystore, hours: Option<u32>) -> Result<()> {
         }
     };
     let until = unix_now() + u64::from(hours) * 3600;
-    audit(&paths, RELAY_AGENT, &[("outcome", "started".to_string()), ("hours", hours.to_string())]);
+    let rows = |mut pairs: Vec<(&'static str, String)>| {
+        if detached {
+            pairs.push(("detached", "1".to_string()));
+        }
+        pairs
+    };
+    audit(&paths, RELAY_AGENT, &rows(vec![("outcome", "started".to_string()), ("hours", hours.to_string())]));
     // R-155: the sole key, when the container holds one, and the signer it signs as.
     let sole = keys.sole.as_ref().map_or_else(String::new, |k| format!(", sole key fp {} ({})", k.public_key().fingerprint(), RelayCfg::sole_id_of(&keys.worker_id)));
+    let stop = if detached { format!("detached (pid {}): ai-env relay agent --stop, or make stop, stops it", std::process::id()) } else { "Ctrl-C stops it".to_string() };
     signals::say(&format!(
-        "relay agent: worker {} (fp {}), session key fp {}{sole}; socket {}; until {} ({hours} h); Ctrl-C stops it",
+        "relay agent: worker {} (fp {}), session key fp {}{sole}; socket {}; until {} ({hours} h); {stop}",
         keys.worker_id,
         keys.worker.public_key().fingerprint(),
         keys.session.public_key().fingerprint(),
@@ -212,11 +266,355 @@ pub fn cmd_agent(store: &Keystore, hours: Option<u32>) -> Result<()> {
     // The runtime first (WM-R40): a connection task still running shares the keys, which go with it, so they
     // are dropped before the row and the line say so.
     drop(rt);
-    let pairs = [("outcome", out.end.word().to_string()), ("hours", hours.to_string()), ("signed", out.signed.to_string()), ("minted", out.minted.to_string())];
+    let pairs = rows(vec![("outcome", out.end.word().to_string()), ("hours", hours.to_string()), ("signed", out.signed.to_string()), ("minted", out.minted.to_string())]);
     audit(&paths, RELAY_AGENT, &pairs);
     signals::say(&format!("relay agent: {} ({} signed, {} minted); its keys are dropped", out.end.word(), out.signed, out.minted));
     drop(lock);
     Ok(())
+}
+
+/// The refusal of a container sealed for another worker id than `[relay].worker_id` (WM-R38), before any Touch ID.
+fn sealed_for(sealed: &str, configured: &str) -> CliError {
+    CliError::Msg(format!("credentials/relay-worker.env was sealed for worker {sealed}, but [relay].worker_id is {configured}"))
+}
+
+/// The unseal (one Touch ID) under this command's stop listeners, taken before the dialog and kept for [`serve`]
+/// (`signals`' rule: a credentialed command listens from its start to its end). A stop before or during the dialog
+/// closes it and ends the start, with a line that names its exit (130 after SIGINT, 143 after SIGTERM or SIGHUP), which
+/// the detached agent's log keeps; one after the answer waits in the kept listeners, and the agent stops as soon as it
+/// serves. On a runtime of its own, gone before the bind, whose umask is the whole process's.
+fn unseal_under_stops(store: &Keystore, paths: &Paths) -> Result<MacKeys> {
+    let rt = runtime()?;
+    let unsealed = rt.block_on(async {
+        let mut stops = signals::Stops::take()?;
+        let unsealed = match stops.pending().await {
+            Some(stop) => Ok(Err(stop)),
+            None => unseal_until(store, paths, stops.next()).await,
+        };
+        stops.keep();
+        unsealed
+    });
+    drop(rt);
+    match unsealed? {
+        Ok(keys) => Ok(keys),
+        Err(stop) => {
+            signals::say(&format!("relay agent: {} ({}) while waiting for Touch ID: the dialog was closed and this Mac's relay keys stayed sealed (exit {})", stop.word(), stop.name(), stop.status()));
+            Err(CliError::Exit(stop.status()))
+        }
+    }
+}
+
+/// The least an agent keeps when `--detach` finds it answering: with less left it is stopped and a new one started
+/// (go-live W1), and `relay status` warns.
+pub(crate) const RENEW_BELOW_S: u64 = 4 * 3600;
+/// How long `--stop`, and `--detach`'s renewal, wait for an agent's pid to end and its socket to go after SIGTERM.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How often `--stop` looks meanwhile.
+const STOP_POLL: Duration = Duration::from_millis(50);
+/// How often `--detach` asks its agent for its `status`.
+const DETACH_POLL: Duration = Duration::from_millis(200);
+/// What `--detach` waits for its agent's answer past the unseal's budget (`[creds].unseal_timeout_s`).
+const DETACH_SLACK: Duration = Duration::from_secs(15);
+/// `logs/relay-agent.log` is moved to `relay-agent.log.1` once it holds more than this (1 MiB).
+pub(crate) const LOG_ROTATE_BYTES: u64 = 1 << 20;
+/// The most of its agent's log `--detach` prints when no answer came: the end of what it wrote.
+const LOG_TAIL_MAX: u64 = 64 * 1024;
+
+/// `relay agent --detach [--hours N]` (go-live W1, `make start`): the agent started detached (`bridge::detach`: a
+/// session of its own, its stdout and stderr in `logs/relay-agent.log`), then waited for until it answers. Before any
+/// Touch ID, in order: the hours (`cmd_agent`), `[relay]`, the sealed keys' notes and their worker id, as the agent
+/// checks them; an agent that answers with [`RENEW_BELOW_S`] or more left is kept (exit 0, naming its pid, worker and
+/// end); the newest `touchid-gui` verdict must be `prompted` (the dialog reaches a process with no terminal), else
+/// exit 5 naming the probe and the foreground agent, before anything is stopped or started; an agent with less left
+/// is stopped as `--stop` stops it; the lock held with no answer is exit 1; the log is opened ([`open_log`]). Then the
+/// agent: this binary, canonical, as `relay agent --hours N --detached-child` with this keystore and bridge root as
+/// absolute paths (it runs at `/`), the stop signals at their defaults and [`detach::env`]'s environment; asked for its
+/// `status` every 200 ms for at most the unseal's budget and 15 s. Its answer, naming its pid, is one line: pid,
+/// worker, end, the log and how to stop it. Its end first (`kill(pid, 0)` fails) prints the log's lines since its start
+/// (ids and fingerprints only), exit 1; so does no answer in time, after its SIGTERM. Ctrl-C or SIGTERM meanwhile sends
+/// it SIGTERM, which closes its dialog, waits for its end, prints the same, and exits 130 or 143; SIGHUP is ignored, so
+/// a terminal closed during the dialog lets the start go on.
+fn cmd_detach(store: &Keystore, hours: Option<u32>) -> Result<()> {
+    let paths = Paths::resolve()?;
+    let cfg = checked_cfg(&paths)?;
+    let hours = hours.unwrap_or(cfg.relay.agent_hours);
+    let notes = read_notes(&paths)?;
+    if notes.worker_id != cfg.relay.worker_id {
+        return Err(sealed_for(&notes.worker_id, &cfg.relay.worker_id));
+    }
+    let running = agent_status(&paths);
+    if let Some(s) = &running {
+        let left = s.until.saturating_sub(unix_now());
+        if left >= RENEW_BELOW_S {
+            say(&format!("relay agent: already running (pid {}, worker {}, until {}, {} left): nothing started; ai-env relay agent --stop stops it", s.pid, s.worker_id, rfc3339_utc(s.until), time_left(left)));
+            return Ok(());
+        }
+    }
+    touchid_gui_prompted(&paths)?;
+    match &running {
+        Some(s) => {
+            say(&format!("relay agent: pid {} has {} left, under {} h: it is stopped, then a new one started", s.pid, time_left(s.until.saturating_sub(unix_now())), RENEW_BELOW_S / 3600));
+            stop_answering(&paths, s)?;
+        }
+        None if lock_held(&paths) => {
+            return Err(CliError::Msg(format!(
+                "a relay agent is starting or does not answer ({} is held, and nothing answers on {}): wait for its start to end, then ai-env relay status --local",
+                paths.relay_agent_lock().display(),
+                paths.relay_agent_socket().display()
+            )))
+        }
+        None => {}
+    }
+    let log_path = paths.relay_agent_log();
+    let log = open_log(&log_path)?;
+    {
+        use std::io::Write as _;
+        let _ = writeln!(&log, "{}: ai-env relay agent --detach --hours {hours}: starting (this start's pid {})", rfc3339_utc(unix_now()), std::process::id());
+    }
+    let offset = log.metadata().map(|m| m.len()).map_err(|e| CliError::Msg(format!("cannot inspect {}: {e}", log_path.display())))?;
+    let program = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| CliError::Msg(format!("relay agent --detach: cannot find this ai-env's own path: {e}")))?;
+    let keystore = std::path::absolute(store.root())?;
+    let hours_arg = hours.to_string();
+    let args: [&OsStr; 7] = ["--key-dir".as_ref(), keystore.as_os_str(), "relay".as_ref(), "agent".as_ref(), "--hours".as_ref(), hours_arg.as_ref(), "--detached-child".as_ref()];
+    let mut env = detach::env();
+    detach::set_var(&mut env, "AI_ENV_BRIDGE_DIR", std::path::absolute(&paths.root)?.as_os_str())?;
+    if let Some(config) = std::env::var_os("AI_ENV_BRIDGE_CONFIG").filter(|c| !c.is_empty()) {
+        detach::set_var(&mut env, "AI_ENV_BRIDGE_CONFIG", std::path::absolute(config)?.as_os_str())?;
+    }
+    // The listeners before the spawn, so a stop that comes during it is answered too; SIGHUP ignored from here on.
+    signals::note_dispositions();
+    ignore_hangup();
+    let rt = runtime()?;
+    let (mut int, mut term) = rt.block_on(async { Ok::<_, CliError>((signals::handle(libc::SIGINT, SignalKind::interrupt())?, signals::handle(libc::SIGTERM, SignalKind::terminate())?)) })?;
+    let pid = detach::spawn(&program, &args, &env, detach::Out::Log(&log), true).map_err(|e| CliError::Msg(format!("relay agent --detach: cannot start the agent: {e}")))?;
+    let budget = cfg.creds.unseal_budget() + DETACH_SLACK;
+    let deadline = Instant::now() + budget;
+    let socket = paths.relay_agent_socket();
+    let waited = rt.block_on(async {
+        loop {
+            if let Some(s) = answer_of(&socket).await.filter(|s| s.pid == pid) {
+                break Waited::Ready(s);
+            }
+            if !alive(pid) {
+                break Waited::Gone;
+            }
+            if Instant::now() >= deadline {
+                break Waited::Late;
+            }
+            tokio::select! {
+                biased;
+                Some(()) = signals::delivered(&mut int) => break Waited::Stopped(Stop::Int),
+                Some(()) = signals::delivered(&mut term) => break Waited::Stopped(Stop::Term),
+                () = tokio::time::sleep(DETACH_POLL) => {}
+            }
+        }
+    });
+    drop(rt);
+    let log_named = log_path.display();
+    match waited {
+        Waited::Ready(s) => {
+            say(&format!("relay agent: running detached (pid {}, worker {}, until {}); its log: {log_named}; ai-env relay agent --stop (make stop) stops it", s.pid, s.worker_id, rfc3339_utc(s.until)));
+            Ok(())
+        }
+        Waited::Gone => {
+            print_since(&log, offset);
+            Err(CliError::Msg(format!("relay agent --detach: the agent (pid {pid}) ended before it answered: its lines above, from {log_named}")))
+        }
+        Waited::Late => {
+            terminate(pid);
+            print_since(&log, offset);
+            Err(CliError::Msg(format!("relay agent --detach: the agent (pid {pid}) did not answer within {} s, and was sent SIGTERM: its lines above, from {log_named}", budget.as_secs())))
+        }
+        Waited::Stopped(stop) => {
+            terminate(pid);
+            print_since(&log, offset);
+            signals::say(&format!("relay agent --detach: {} ({}) while the agent (pid {pid}) started: it was sent SIGTERM, which closes its Touch ID dialog; its lines above, from {log_named}", stop.word(), stop.name()));
+            Err(CliError::Exit(stop.status()))
+        }
+    }
+}
+
+/// How `--detach`'s wait for its agent ended.
+enum Waited {
+    /// Its `status` answer, naming its pid.
+    Ready(AgentStatus),
+    /// Its pid ended first.
+    Gone,
+    /// No answer within the unseal's budget and [`DETACH_SLACK`].
+    Late,
+    /// Ctrl-C or SIGTERM to `--detach` itself.
+    Stopped(Stop),
+}
+
+/// The newest `touchid-gui` verdict of `lab/probes.jsonl` (`remote::prewarm`'s reading): `prompted`, or exit 5 naming
+/// the probe and the foreground agent, before anything is stopped or started. A detached agent has no terminal, and
+/// only that verdict says its Touch ID dialog reaches the screen (S7's probe).
+fn touchid_gui_prompted(paths: &Paths) -> Result<()> {
+    match newest_verdict(paths, TOUCHID_PROBE) {
+        Some(v) if v == PROMPTED => Ok(()),
+        newest => Err(CliError::AuthUnavailable(format!(
+            "relay agent --detach: no {TOUCHID_PROBE} verdict says the Touch ID dialog reaches a process with no terminal on this Mac (the newest is {}, not {PROMPTED}): run ai-env lab run {TOUCHID_PROBE} in the Mac's own session, never over ssh, or run the agent in a terminal of its own: ai-env relay agent",
+            newest.as_deref().unwrap_or("none")
+        ))),
+    }
+}
+
+/// Whether another process holds `state/relay-agent.lock`: an agent starting (before its Touch ID nothing answers), or
+/// one that does not answer. An absent lock file, or one that cannot be opened, is no holder.
+fn lock_held(paths: &Paths) -> bool {
+    let lock = paths.relay_agent_lock();
+    std::fs::symlink_metadata(&lock).is_ok() && matches!(try_lock_exclusive(&lock), Ok(None))
+}
+
+/// `logs/relay-agent.log`, for `--detach`'s agent: its directory a private 0700 one; the file moved to
+/// `relay-agent.log.1` once past [`LOG_ROTATE_BYTES`] (the `.1` it replaces dropped); then opened to read and to
+/// append (`O_APPEND`), created 0600, never through a symlink (`O_NOFOLLOW`), and refused unless it is a regular file
+/// of this uid (a wider mode is narrowed to 0600 on the descriptor).
+fn open_log(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir)?;
+    }
+    let refuse = |why: &str| CliError::Msg(format!("{} {why}: move it away, then start the agent again", path.display()));
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > LOG_ROTATE_BYTES) {
+        let older = path.with_extension("log.1");
+        std::fs::rename(path, &older).map_err(|e| CliError::Msg(format!("cannot move {} to {}: {e}", path.display(), older.display())))?;
+    }
+    let file = match std::fs::OpenOptions::new().read(true).append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(path) {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(refuse("is a symlink")),
+        Err(e) => return Err(CliError::Msg(format!("cannot open {}: {e}", path.display()))),
+    };
+    let meta = file.metadata().map_err(|e| CliError::Msg(format!("cannot inspect {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() || meta.uid() != euid() {
+        return Err(refuse("is not a regular file of this user"));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        // fchmod on the descriptor held, never a chmod by path.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|e| CliError::Msg(format!("cannot chmod {}: {e}", path.display())))?;
+    }
+    Ok(file)
+}
+
+/// What the agent wrote to `log` since `offset` (its start), at most [`LOG_TAIL_MAX`] bytes of its end, one line each on
+/// stderr, indented: the agent's lines and its unseal's, ids and fingerprints only.
+fn print_since(log: &std::fs::File, offset: u64) {
+    use std::os::unix::fs::FileExt as _;
+    let len = log.metadata().map_or(offset, |m| m.len());
+    let from = offset.max(len.saturating_sub(LOG_TAIL_MAX));
+    let mut buf = vec![0_u8; usize::try_from(len.saturating_sub(from)).unwrap_or(0)];
+    let n = log.read_at(&mut buf, from).unwrap_or(0);
+    for line in String::from_utf8_lossy(&buf[..n]).lines() {
+        signals::say(&format!("  {line}"));
+    }
+}
+
+/// SIGHUP ignored by this process from here on (`--detach`'s wait); the agent gets its default back
+/// (`detach::spawn`'s `reset_stops`).
+fn ignore_hangup() {
+    // SAFETY: signal(3) setting SIGHUP to SIG_IGN; no handler of this process runs for it.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+}
+
+/// Whether `pid` still runs as a process this uid may signal (`kill(pid, 0)`).
+fn alive(pid: u32) -> bool {
+    // SAFETY: kill(2) with signal 0 only checks that the process exists and may be signalled.
+    libc::pid_t::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
+}
+
+/// SIGTERM to `pid`, then up to [`STOP_WAIT`] for it to end (best effort: `--detach` gives up on its agent).
+fn terminate(pid: u32) {
+    if let Ok(p) = libc::pid_t::try_from(pid) {
+        // SAFETY: kill(2) of the agent this process started.
+        unsafe { libc::kill(p, libc::SIGTERM) };
+    }
+    let start = Instant::now();
+    while alive(pid) && start.elapsed() < STOP_WAIT {
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
+/// Whether `pid` leads a session of its own (`getsid`), as an agent `--detach` started does: `relay status` then names
+/// its log.
+pub(crate) fn runs_detached(pid: u32) -> bool {
+    // SAFETY: getsid(2) only reads the session id of a process.
+    libc::pid_t::try_from(pid).is_ok_and(|p| p > 1 && unsafe { libc::getsid(p) } == p)
+}
+
+/// `N d N h`, `N h N min` or `N min`, rounded down: what is left of an agent, or of an egress record.
+pub(crate) fn time_left(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    if d > 0 {
+        format!("{d} d {h} h")
+    } else if h > 0 {
+        format!("{h} h {m} min")
+    } else {
+        format!("{m} min")
+    }
+}
+
+/// The `status` answer on `socket` within a second, if one answers (`ops::agent_status`, async: `--detach`'s wait runs
+/// on a runtime of its own).
+async fn answer_of(socket: &Path) -> Option<AgentStatus> {
+    if std::fs::symlink_metadata(socket).is_err() {
+        return None;
+    }
+    match ai_env_worker::agent::request(socket, &Request::Status, Duration::from_secs(1)).await {
+        Ok(Response::Status(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// `relay agent --stop` (go-live W1, `make stop`): the agent that answers on this Mac's socket, stopped as
+/// [`stop_answering`] stops it, then `relay agent pid N stopped`. None answering is exit 0, saying so; a held lock then
+/// adds that an agent is starting (nothing answers before its Touch ID, and no pid file names it) or hangs.
+fn cmd_stop() -> Result<()> {
+    let paths = Paths::resolve()?;
+    let Some(s) = agent_status(&paths) else {
+        say("no relay agent answers on this Mac");
+        if lock_held(&paths) {
+            note(&format!(
+                "{} is held: an agent is starting (its Touch ID dialog may be up) or does not answer; a start ends with Ctrl-C where it runs, or with its dialog's Cancel",
+                paths.relay_agent_lock().display()
+            ));
+        }
+        return Ok(());
+    };
+    stop_answering(&paths, &s)?;
+    say(&format!("relay agent pid {} stopped", s.pid));
+    Ok(())
+}
+
+/// SIGTERM to the pid the agent's own `status` answer `s` names (never a pid file), then up to [`STOP_WAIT`] for it to
+/// end: on its way out it removes the socket it bound, drops its keys, writes its row and its line, and only then lets
+/// go of `state/relay-agent.lock`, which the kernel releases at its exit anyway. So it has ended once the socket is gone
+/// and the lock is free (a zombie its parent has not reaped yet included), or once its pid is gone. Still running then:
+/// exit 1 naming the pid.
+fn stop_answering(paths: &Paths, s: &AgentStatus) -> Result<()> {
+    let pid = libc::pid_t::try_from(s.pid).ok().filter(|p| *p > 1 && u32::try_from(*p).ok() != Some(std::process::id()));
+    let pid = pid.ok_or_else(|| CliError::Msg(format!("relay agent: the agent's status names pid {}, which is no agent to stop", s.pid)))?;
+    // SAFETY: kill(2) of the pid the agent's own status gave; the agent answers this uid alone (WM-R39).
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(CliError::Msg(format!("relay agent: cannot send SIGTERM to pid {pid}: {e}")));
+        }
+    }
+    let socket = paths.relay_agent_socket();
+    let start = Instant::now();
+    loop {
+        let socket_gone = std::fs::symlink_metadata(&socket).is_err();
+        if (socket_gone && !lock_held(paths)) || !alive(s.pid) {
+            if !socket_gone {
+                note(&format!("relay agent pid {pid} ended and left {}: the next agent removes it", socket.display()));
+            }
+            return Ok(());
+        }
+        if start.elapsed() >= STOP_WAIT {
+            return Err(CliError::Msg(format!("relay agent pid {pid} still runs {} s after SIGTERM: stop it where it runs (Ctrl-C), or kill {pid}", STOP_WAIT.as_secs())));
+        }
+        std::thread::sleep(STOP_POLL);
+    }
 }
 
 /// R-155: the agent's one warning at its start when `[relay].restricted` (as it reads it then) names a grant and the agent

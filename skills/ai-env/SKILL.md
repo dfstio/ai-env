@@ -283,6 +283,14 @@ the VMs and sessions (`credentials/aws.env`, Touch ID).
   nothing of AWS and no Touch ID: you may run them, and `make check-advisories` too (RustSec advisories
   over the lock). ai-env is public: never write a private source, host, address,
   worker id or grant into it; grants live in SSM only, and workers in private repositories.
+- Daily (README, "Daily: make start, make stop, make status"): `make start` is the user's, once a day, from a terminal
+  in the Mac's own session (Touch ID needs its GUI, so never over ssh): it runs the installed
+  `ai-env relay agent --detach --hours 24` (one Touch ID; the agent lives at most 24 h, and one with 4 h or more left is
+  kept), then `ai-env egress check --if-due 24` (two more Touch IDs, ops and the check's VM, on the day the egress record
+  is due, weekly). Never start either yourself. `make stop` (`ai-env relay agent --stop`) asks no Touch ID but ends the
+  user's agent: give the user the command. `make status` (`ai-env relay status --local`: the agent's time left and log,
+  the egress record's end) asks nothing of AWS and no Touch ID: you may run it. The detached agent writes ids and
+  fingerprints only to the bridge's `logs/relay-agent.log`; a start that fails prints what it holds.
 - The relay's public face reads like a network fault, by design. A host off `/ai-env/relay/peers` times
   out on 443: the kernel drops its SYN, and the relay's log holds no line for it. A connection closed
   before TLS is a ban (20 faults in 10 minutes ban a listed address for 15, unless it holds a tunnel or

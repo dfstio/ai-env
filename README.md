@@ -206,9 +206,10 @@ ai-env box    hook-install [REPO] [--dry-run] [--json]    # the pre-push hook th
 ai-env lab    list | show PROBE | run PROBE [ID] [--log FILE] [--manual VERDICT]   # probes → lab/probes.jsonl
 ai-env egress status [--json] | env [--shell] | reload [--if-changed]   # S5 operator commands, as ai-env-ops (see Identities; bridge feature)
 ai-env egress allow SLUG HOST [--remove] | suspend HOST [--restore]    # per-workspace extras (global on the proxy; allow: the deployer only) / the kill switch
-ai-env egress check [--vm ID] [--keep] [--json] [--if-needed]          # from a vpc VM: direct egress and DNS closed, the allowlist working, S3 for
-                                                          #   the transcripts bucket alone (S9), the relay's internet face closed (S13)
-                                                          #   → state/egress-verified.toml
+ai-env egress check [--vm ID] [--keep] [--json] [--if-needed | --if-due HOURS]   # from a vpc VM: direct egress and DNS closed, the allowlist working,
+                                                          #   S3 for the transcripts bucket alone (S9), the relay's internet face closed (S13)
+                                                          #   → state/egress-verified.toml; --if-due: nothing while the record has more than
+                                                          #   HOURS left, decided from this Mac's files before any Touch ID (make start)
 ai-env proxy  stop [--yes] | start | patch                             # the squid instance (stopped: no vpc VM has egress), as ai-env-ops
 ai-env relay  keygen [--force] [--sole] | pubkey [--worker|--session|--sole] [--verify] | ca [--der]   # this Mac's relay keys, sealed with
                                                           #   no Touch ID (--sole adds the sole key: one Touch ID) / printed (--verify: one Touch ID)
@@ -226,8 +227,9 @@ ai-env relay  status [--json] [--local] | start | stop    # the relay instance, 
 ai-env relay  access SESSION --allow G [--days N] | access SESSION --remove G | access --list [--json]   # a chat's grants in the relay, as
                                                           #   ai-env-ops: applied within about 70 s, with no restart (S13); a [relay].restricted
                                                           #   grant only to a chat of a sole_vm workspace, for 7 days (at most 30)
-ai-env relay  agent [--hours N]                           # one Touch ID, then it signs worker handshakes and mints VM session tokens
-                                                          #   until Ctrl-C or N hours (default 12, at most 24; S13)
+ai-env relay  agent [--hours N] [--detach] | agent --stop   # one Touch ID, then it signs worker handshakes and mints VM session tokens
+                                                          #   until Ctrl-C or N hours (default 12, at most 24; S13); --detach: in a session of
+                                                          #   its own, its lines in logs/relay-agent.log; --stop stops it (make start, make stop)
 ai-env as     deployer|ops|root|ambient [--account ACCOUNT] -- CMD ARGS...   # run CMD as one AWS identity, the marker AI_ENV_BRIDGE_AS set (Identities)
 ai-env as     --check deployer|ops|root|ambient                # make's guard: exit 0 when this process already runs as it, else 9
 ai-env shim   --claude PATH [--app-port 8080] …           # VM mode: MicroVM image entrypoint (shim feature)
@@ -2695,7 +2697,8 @@ Touch ID unseals the two, which are sealed again beside it, and with no containe
 on the 0600 socket `state/relay-agent.sock`: it signs the handshakes of a worker on this Mac, and mints
 tokens only for this Mac's live vpc VMs whose egress gate passed and for grants bridge.toml names, as
 `<worker_id>`, or as `<worker_id>-sole` for a chat on a VM placed for it alone while `[relay].restricted` names a grant,
-until Ctrl-C or `--hours` (12 by default, at most 24), then drops the keys.
+until Ctrl-C or `--hours` (12 by default, at most 24), then drops the keys. `--detach` starts it in a session of its own,
+`--stop` stops it, and `make start` and `make stop` run them (below, "Daily: make start, make stop, make status").
 `ai-env relay stop` stops the instance: VM relay calls then answer `unavailable`, and workers keep
 dialing until `ai-env relay start`.
 
@@ -2936,6 +2939,44 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
   It needs `cargo install cargo-deny --locked`, and neither `make test`, `make gates` nor `make deploy` runs it;
 - the relay's unit closes `/run/dbus` and systemd-resolved's socket to it, so its user resolves no name past
   the guard.
+
+### Daily: make start, make stop, make status
+
+No part of ai-env starts by itself after a reboot: no launchd job, no login item. Once a day, from a terminal in this
+Mac's own session, one line brings this Mac's side back, and the terminal can close afterwards:
+
+```sh
+make start    # the relay agent, detached for 24 h: one Touch ID; on the day the egress record is due, two more
+make status   # this Mac's relay keys, the agent (its time left, its log) and the egress record: no Touch ID, no AWS call
+make stop     # the agent stopped: no Touch ID
+```
+
+- **One Touch ID a day.** `make start` runs `ai-env relay agent --detach --hours 24` with the installed ai-env
+  (`$(INSTALL_ROOT)/bin/ai-env`, what `make install` put there; never `cargo run`), with no operator key, no runner
+  marker, no lab knob and no other `AWS_*` variable of the shell in its environment. It starts the agent in a session of
+  its own and waits until it answers: the terminal may close then. A terminal closed during the Touch ID dialog ends
+  `make` but not the start: the agent still comes up, and the egress step below waits for the next `make start`. An
+  agent that answers with 4 h or more left is kept, with no Touch ID; one with less is stopped and a new one started.
+- **24 h at most.** The agent lives at most 24 h (`--hours` and `[relay].agent_hours` stop there), so `make start` is
+  daily, not only after a reboot. `make status` shows its time left and warns under 4 h.
+- **The weekly egress renewal.** A passing `ai-env egress check` stands 7 days. After the agent, `make start` runs
+  `ai-env egress check --if-due 24`, which decides from this Mac's files alone, before any Touch ID: while the record of
+  the image version a new VM runs has more than 24 h left, one line and nothing else. On the day it is due, it runs as
+  `--if-needed` does: one Touch ID for ops, one for the check's own VM. `make status`'s `egress record` row says how long
+  the record has, and warns once 24 h or less are left.
+- **Touch ID needs this Mac's GUI session.** `--detach` refuses (exit 5, before any Touch ID) unless the newest
+  `touchid-gui` verdict is `prompted`: run `ai-env lab run touchid-gui` once from Cursor's terminal on the Mac. Never run
+  `make start` over ssh: no dialog would reach the screen. Without the verdict, keep the agent in a terminal of its own,
+  `ai-env relay agent`.
+- **The log.** The detached agent's lines (ids and fingerprints, never a key or a token) go to the bridge's
+  `logs/relay-agent.log`, 0600, moved to `relay-agent.log.1` past 1 MiB. `make status` names it, and a start that fails
+  prints what the agent wrote there.
+- **Stopping.** `make stop` runs `ai-env relay agent --stop`: SIGTERM to the pid the agent's own status answer names
+  (there is no pid file), then up to 10 s for it to end; with no agent answering it says so and exits 0. A start still
+  waiting for its Touch ID answers nothing yet: Ctrl-C it where it runs, or Cancel the dialog.
+- **Lines of your own.** The Makefile ends with `-include data/local.mk`. That optional file (`data/` is gitignored) may
+  append recipe lines to `start::`, `stop::` and `status::`, each prefixed with `-` so that it warns and never fails the
+  target.
 
 ### Identities: the deployer, ops and the runtime key
 

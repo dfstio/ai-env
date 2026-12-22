@@ -1734,7 +1734,8 @@
       "optional": [
         "hours",
         "signed",
-        "minted"
+        "minted",
+        "detached"
       ],
       "required": [
         "outcome"

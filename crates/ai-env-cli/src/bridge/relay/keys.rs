@@ -91,7 +91,7 @@ fn key_lines(id: &str, worker: &PublicKey, session: &PublicKey, sole: Option<&Pu
 }
 
 /// `bridge.toml` (its defaults without a file), its `[relay]` validated with the workspaces' own grants (WM-R46, R-153).
-fn checked_cfg(paths: &Paths) -> Result<BridgeConfig> {
+pub(crate) fn checked_cfg(paths: &Paths) -> Result<BridgeConfig> {
     let cfg = BridgeConfig::load(paths)?.unwrap_or_default();
     cfg.validate_relay()?;
     Ok(cfg)
@@ -315,6 +315,25 @@ fn parse_plaintext(plain: &[u8]) -> Result<(SigningKey, SigningKey, Option<Signi
 /// keys must be the ones the notes record, a sole key exactly when they record one (else exit 9: the container was
 /// tampered with or mixed up).
 pub fn unseal(store: &Keystore, paths: &Paths) -> Result<MacKeys> {
+    let (notes, job) = start_unseal(store, paths)?;
+    let plain = job.wait(crate::bridge::signals::say)?;
+    finish_unseal(notes, plain)
+}
+
+/// [`unseal`] for an async caller that listens for its stop signals (go-live W1: the relay agent, whose listeners it
+/// takes before the dialog and keeps for its serving): `stop` ends the wait early, the dialog closed with it, and is
+/// `Ok(Err(what stop gave))`; the rest as [`unseal`].
+pub(crate) async fn unseal_until<S>(store: &Keystore, paths: &Paths, stop: impl std::future::Future<Output = S>) -> Result<std::result::Result<MacKeys, S>> {
+    let (notes, job) = start_unseal(store, paths)?;
+    match job.wait_or(stop).await {
+        Ok(plain) => finish_unseal(notes, plain?).map(Ok),
+        Err(stopped) => Ok(Err(stopped)),
+    }
+}
+
+/// [`unseal`]'s checks before its dialog (the notes, `[creds].key`, the container, the keystore's key, age), then the
+/// dialog's job, started.
+fn start_unseal(store: &Keystore, paths: &Paths) -> Result<(MacKeyNotes, UnsealJob)> {
     let notes = read_notes(paths)?;
     let path = paths.relay_worker_env();
     let cfg = BridgeConfig::load(paths)?.unwrap_or_default();
@@ -323,9 +342,12 @@ pub fn unseal(store: &Keystore, paths: &Paths) -> Result<MacKeys> {
     let cont = crate::container::read(&text)?;
     let name = crate::select::resolve_for_decrypt(store, Some(cfg.creds.key.as_str()), &cont)?;
     let age = Arc::new(AgeTool::probe()?);
-    let plain = UnsealJob::start(age, store.identity_path(&name), cont.data, cfg.creds.unseal_budget(), format!("this Mac's relay keys ({FILE})"))
-        .with_prefix(voice::prefix())
-        .wait(crate::bridge::signals::say)?;
+    let job = UnsealJob::start(age, store.identity_path(&name), cont.data, cfg.creds.unseal_budget(), format!("this Mac's relay keys ({FILE})")).with_prefix(voice::prefix());
+    Ok((notes, job))
+}
+
+/// [`unseal`]'s plaintext, parsed and checked against `notes`, then dropped.
+fn finish_unseal(notes: MacKeyNotes, plain: Zeroizing<Vec<u8>>) -> Result<MacKeys> {
     let (worker, session, sole) = parse_plaintext(&plain)?;
     drop(plain);
     if !matches_notes(&notes, &worker, &session, sole.as_ref()) {

@@ -36,7 +36,7 @@ pub fn main(store: &Keystore, cmd: RelayCmd) -> Result<()> {
         RelayCmd::Status { json, local } => super::ops::cmd_status(json, local),
         RelayCmd::Start => super::ops::cmd_start(),
         RelayCmd::Stop => super::ops::cmd_stop(),
-        RelayCmd::Agent { hours } => super::agent::cmd_agent(store, hours),
+        RelayCmd::Agent { hours, detach, stop, detached_child } => super::agent::cmd_agent(store, super::agent::AgentArgs { hours, detach, stop, detached_child }),
         RelayCmd::Tls { cmd: RelayTlsCmd::Init { force } } => super::tls::cmd_tls_init(store, force),
         RelayCmd::Tls { cmd: RelayTlsCmd::Rotate } => super::tls::cmd_tls_rotate(store),
         RelayCmd::Ca { der } => super::tls::cmd_ca(der),

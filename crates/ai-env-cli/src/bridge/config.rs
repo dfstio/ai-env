@@ -315,6 +315,13 @@ impl Paths {
         self.root.join("state").join("relay-agent.lock")
     }
 
+    /// `logs/relay-agent.log` (go-live W1, 0600): where `ai-env relay agent --detach` starts its agent's stdout and
+    /// stderr (ids and fingerprints only), moved to `relay-agent.log.1` past 1 MiB.
+    #[must_use]
+    pub fn relay_agent_log(&self) -> PathBuf {
+        self.logs().join("relay-agent.log")
+    }
+
     /// `state/relay.lock` (S13, WM-R42): held by `ai-env relay allow|revoke|grant` around every read-modify-write
     /// of the relay's lists.
     #[must_use]

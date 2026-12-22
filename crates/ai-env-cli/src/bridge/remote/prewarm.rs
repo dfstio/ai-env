@@ -295,8 +295,8 @@ fn selected_versions(paths: &Paths, plan: &RunPlan) -> Vec<String> {
 }
 
 /// The newest verdict of `probe` in `lab/probes.jsonl` (none when there is
-/// no such row, or the file cannot be read).
-fn newest_verdict(paths: &Paths, probe: &str) -> Option<String> {
+/// no such row, or the file cannot be read); `relay agent --detach` asks it too.
+pub(crate) fn newest_verdict(paths: &Paths, probe: &str) -> Option<String> {
     let rows = crate::bridge::census::read_rows(&paths.probes(), None).ok()?;
     rows.iter().rev().find(|r| r.get("probe").and_then(|p| p.as_str()) == Some(probe)).and_then(|r| r.get("verdict")?.as_str().map(str::to_string))
 }

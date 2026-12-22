@@ -786,6 +786,9 @@ pub enum EgressCmd {
         /// Start nothing when the image version a new VM runs ([aws].image_version resolved live, as RunMicrovm does) already has a passing check with [aws].egress_connector_arn bound to that very build (createdAt) and to the connector's live facts, at most 7 days old and judged by the current DNS and egress rules (a pass recorded before DNS rule 1, or before S9's S3 cases, never counts: the check runs again and says why); an unaccepted DNS verdict is named (run it after every deploy)
         #[arg(long, conflicts_with_all = ["vm", "keep"])]
         if_needed: bool,
+        /// --if-needed, decided first from this Mac's files alone, before any Touch ID: while the pass recorded for the image version a new VM runs (state/infra.toml's active one) stays good for more than HOURS (1 to 167) of its 7 days, one line saying until when, and nothing else; otherwise --if-needed's path, which then checks again a pass with HOURS or less left too (make start: --if-due 24)
+        #[arg(long, value_name = "HOURS", conflicts_with_all = ["vm", "keep", "if_needed"])]
+        if_due: Option<u32>,
     },
 }
 
@@ -946,11 +949,20 @@ pub enum RelayCmd {
     Start,
     /// Stop the relay instance (as ai-env-ops): VM relay calls answer unavailable and workers keep dialing until ai-env relay start
     Stop,
-    /// Unseal this Mac's relay keys (one Touch ID), then sign worker handshakes and mint VM session tokens over a 0600 socket until Ctrl-C or --hours
+    /// Unseal this Mac's relay keys (one Touch ID), then sign worker handshakes and mint VM session tokens over a 0600 socket until Ctrl-C or --hours; --detach runs it detached (make start), --stop stops it (make stop)
     Agent {
         /// Hours until the agent drops its keys and exits, 1 to 24 (default [relay].agent_hours, 12)
         #[arg(long)]
         hours: Option<u32>,
+        /// Start the agent detached from this terminal (a session of its own, its output in logs/relay-agent.log) and wait until it answers: an agent with 4 h or more left is kept, one with less is stopped and started again; needs the newest touchid-gui verdict prompted
+        #[arg(long)]
+        detach: bool,
+        /// Stop the agent that answers on this Mac (SIGTERM to the pid its own status names) and wait up to 10 s for it to end; none answering is exit 0 (no Touch ID)
+        #[arg(long, conflicts_with_all = ["hours", "detach", "detached_child"])]
+        stop: bool,
+        /// The agent --detach started: its start line and its audit rows say so
+        #[arg(long, hide = true, conflicts_with = "detach")]
+        detached_child: bool,
     },
     /// The relay's TLS (as ai-env-deployer): make the relay CA and the relay's certificate, or a new certificate
     Tls {
@@ -1926,7 +1938,7 @@ fn doctor(store: &Keystore, file: &std::path::Path, json: bool) -> Result<()> {
 
 #[cfg(all(test, feature = "bridge"))]
 mod tests {
-    use super::{BoxCmd, Cli, Cmd, RelayCmd, RelayTlsCmd, SessionCmd, VmCmd, WrapperCmd, WrapperModeArg};
+    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, SessionCmd, VmCmd, WrapperCmd, WrapperModeArg};
     use clap::{CommandFactory as _, Parser as _};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2173,7 +2185,8 @@ mod tests {
     /// right after `proxy`. §RS.4.1: `allow
     /// --tls-key` conflicts with `--token-signer`; `allow-ip` takes a network and `--label`, or `--mine` (`--hours`
     /// with it alone, `--not-after` and `--wide` with the network alone); `revoke-ip` exactly one of a network and
-    /// `--label`.
+    /// `--label`. go-live W1: `agent --detach` takes `--hours`, `--stop` stands alone (with `--hours`, `--detach` or the
+    /// hidden `--detached-child`: exit 2), and `--detached-child` never comes with `--detach`.
     #[test]
     fn relay_commands_parse() {
         let relay = |args: &[&str]| -> RelayCmd {
@@ -2234,8 +2247,12 @@ mod tests {
         let RelayCmd::Status { json: true, local: true } = relay(&["status", "--json", "--local"]) else { panic!("status --json --local") };
         let RelayCmd::Start = relay(&["start"]) else { panic!("start") };
         let RelayCmd::Stop = relay(&["stop"]) else { panic!("stop") };
-        let RelayCmd::Agent { hours: None } = relay(&["agent"]) else { panic!("agent") };
-        let RelayCmd::Agent { hours: Some(0) } = relay(&["agent", "--hours", "0"]) else { panic!("agent --hours 0 parses: the range is the command's") };
+        let RelayCmd::Agent { hours: None, detach: false, stop: false, detached_child: false } = relay(&["agent"]) else { panic!("agent") };
+        let RelayCmd::Agent { hours: Some(0), .. } = relay(&["agent", "--hours", "0"]) else { panic!("agent --hours 0 parses: the range is the command's") };
+        // go-live W1: --detach with --hours (make start), --stop alone (make stop), and the hidden --detached-child.
+        let RelayCmd::Agent { hours: Some(24), detach: true, stop: false, detached_child: false } = relay(&["agent", "--detach", "--hours", "24"]) else { panic!("agent --detach --hours 24") };
+        let RelayCmd::Agent { hours: None, detach: false, stop: true, detached_child: false } = relay(&["agent", "--stop"]) else { panic!("agent --stop") };
+        let RelayCmd::Agent { hours: Some(24), detach: false, stop: false, detached_child: true } = relay(&["agent", "--hours", "24", "--detached-child"]) else { panic!("agent --detached-child") };
         let RelayCmd::Tls { cmd: RelayTlsCmd::Init { force: false } } = relay(&["tls", "init"]) else { panic!("tls init") };
         let RelayCmd::Tls { cmd: RelayTlsCmd::Init { force: true } } = relay(&["tls", "init", "--force"]) else { panic!("tls init --force") };
         let RelayCmd::Tls { cmd: RelayTlsCmd::Rotate } = relay(&["tls", "rotate"]) else { panic!("tls rotate") };
@@ -2280,6 +2297,10 @@ mod tests {
             &["relay", "keygen", "--sole", "g-a"],
             &["relay", "tls"],
             &["relay", "agent", "--hours", "x"],
+            &["relay", "agent", "--stop", "--detach"],
+            &["relay", "agent", "--stop", "--hours", "1"],
+            &["relay", "agent", "--stop", "--detached-child"],
+            &["relay", "agent", "--detach", "--detached-child"],
             &["relay", "start", "now"],
         ] {
             let e = parse(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
@@ -2288,6 +2309,25 @@ mod tests {
         let names: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).collect();
         let proxy = names.iter().position(|n| n == "proxy").expect("proxy");
         assert_eq!(names.get(proxy + 1).map(String::as_str), Some("relay"), "{names:?}");
+    }
+
+    /// go-live W1: `egress check --if-due HOURS` takes its hours (their range is the command's: `0` parses) and comes
+    /// with `--json` alone: with `--if-needed`, `--vm` or `--keep`, or without its hours, it is a usage error (exit 2).
+    #[test]
+    fn egress_check_if_due_parses_alone() {
+        let Cmd::Egress { cmd: EgressCmd::Check { vm: None, keep: false, json: false, if_needed: false, if_due: Some(24) } } = cmd(&["egress", "check", "--if-due", "24"]) else { panic!("check --if-due 24") };
+        let Cmd::Egress { cmd: EgressCmd::Check { json: true, if_due: Some(0), .. } } = cmd(&["egress", "check", "--if-due", "0", "--json"]) else { panic!("check --if-due 0 --json") };
+        let Cmd::Egress { cmd: EgressCmd::Check { if_needed: true, if_due: None, .. } } = cmd(&["egress", "check", "--if-needed"]) else { panic!("check --if-needed") };
+        for bad in [
+            &["egress", "check", "--if-due", "24", "--if-needed"][..],
+            &["egress", "check", "--if-due", "24", "--vm", "microvm-x"],
+            &["egress", "check", "--if-due", "24", "--keep"],
+            &["egress", "check", "--if-due"],
+            &["egress", "check", "--if-due", "x"],
+        ] {
+            let e = parse(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+            assert_eq!(e.exit_code(), 2, "{bad:?}: a usage error");
+        }
     }
 
     /// `wrapper status` parses with and without `--json`, takes nothing else

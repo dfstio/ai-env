@@ -31,7 +31,11 @@
 //! to the connector's live facts, and judged by the current DNS and egress
 //! rules (`egress::DNS_RULE`, `egress::EGRESS_RULE`: a pass recorded before
 //! either never counts, and the check runs again, saying why) (run it after
-//! every deploy).
+//! every deploy). go-live W1: `--if-due HOURS` decides first from this Mac's
+//! files alone, before the operator's Touch ID: while the pass recorded for
+//! the version `state/infra.toml` says is active stays good for more than
+//! HOURS, one line and nothing else; otherwise `--if-needed`'s path, which
+//! then checks again a pass with HOURS or less left (`make start`: 24).
 //!
 //! **Allowlisted hosts.** github.com (`proxy-github`, [`ALLOWLISTABLE`]) is
 //! a host the proxy refuses until an operator allowlists it (`ai-env egress
@@ -124,8 +128,8 @@ use crate::bridge::api::{EndpointClient, MicrovmApi, VmInfo, VmState};
 use crate::bridge::awscli;
 use crate::bridge::config::{is_rfc1918, BridgeConfig, Paths};
 use crate::bridge::egress::{
-    dns_accepted, is_aws_service_host, is_valid_host, normalize_connector, parse_squid_line, proxy_env, ConnectorFacts, EgressVerified, SquidLine, VerifiedRecord, DNS_RULE, EGRESS_RULE, LOG_GROUP, PROXY_IP,
-    PROXY_PORT, RELAY_IP, RELAY_PORT, VM_SUBNET_CIDR, VPC_CIDR,
+    dns_accepted, is_aws_service_host, is_valid_host, local_pass, normalize_connector, parse_squid_line, proxy_env, ConnectorFacts, EgressVerified, LocalPass, SquidLine, VerifiedRecord, DNS_RULE, EGRESS_RULE,
+    LOG_GROUP, MAX_RECORD_AGE_S, PROXY_IP, PROXY_PORT, RELAY_IP, RELAY_PORT, VM_SUBNET_CIDR, VPC_CIDR,
 };
 use crate::bridge::errors::BridgeError;
 use crate::bridge::identity;
@@ -1914,10 +1918,11 @@ struct Early {
 /// `created_at` the version's `createdAt`, to the second) and to the
 /// connector's live facts (`get-network-connector`); and the pass is younger
 /// than [`MAX_RECORD_AGE_S`](crate::bridge::egress::MAX_RECORD_AGE_S), the age
-/// at which the gate stops taking it (S7 D7). The third value notes a DNS
+/// at which the gate stops taking it (S7 D7), by more than `due_s` (go-live W1:
+/// `--if-due`'s hours; 0 for `--if-needed`). The third value notes a DNS
 /// verdict the gate does not accept (`[egress].accept_platform_dns` as
 /// configured now), which another check would not change.
-fn already_verified(ctx: &Ctx, plan: &run::RunPlan, connector: &str) -> Option<(String, VerifiedRecord, Option<String>)> {
+fn already_verified(ctx: &Ctx, plan: &run::RunPlan, connector: &str, due_s: u64) -> Option<(String, VerifiedRecord, Option<String>)> {
     let image_arn = plan.image_arn.as_str();
     let versions = crate::bridge::infra::read_live_image_versions(image_arn).ok()?;
     let listed = |v: &str| versions.iter().any(|x| x.image_version.as_deref() == Some(v));
@@ -1950,10 +1955,15 @@ fn already_verified(ctx: &Ctx, plan: &run::RunPlan, connector: &str) -> Option<(
     }
     // S7 D7: the gate takes a pass only while it is younger than MAX_RECORD_AGE_S, so `--if-needed` must check
     // again once it ages out — otherwise the gate would say "run `ai-env egress check`" and this would skip.
+    // go-live W1: `--if-due` checks again `due_s` before that, as its files said.
     let age = crate::wire::time::parse_rfc3339_utc(&rec.at).map(|at| crate::wire::time::unix_now().saturating_sub(at));
-    if age.is_none_or(|a| a > crate::bridge::egress::MAX_RECORD_AGE_S) {
-        let days = crate::bridge::egress::MAX_RECORD_AGE_S / (24 * 60 * 60);
+    let days = MAX_RECORD_AGE_S / (24 * 60 * 60);
+    if age.is_none_or(|a| a > MAX_RECORD_AGE_S) {
         eprintln!("egress check: the recorded pass of image version {version} ({}) is older than {days} days, which the credential gate no longer takes: checking again", rec.at);
+        return None;
+    }
+    if due_s > 0 && age.is_some_and(|a| a + due_s >= MAX_RECORD_AGE_S) {
+        eprintln!("egress check: the recorded pass of image version {version} ({}) has {} h or less left of its {days} days (--if-due): checking again", rec.at, due_s / 3600);
         return None;
     }
     let doc = awscli::aws_json("lambda-core", &["get-network-connector", "--identifier", connector]).ok()?;
@@ -1961,8 +1971,7 @@ fn already_verified(ctx: &Ctx, plan: &run::RunPlan, connector: &str) -> Option<(
     if !rec.connector_facts.complete() || facts != rec.connector_facts {
         return None;
     }
-    let note = (!dns_accepted(&rec.dns, &ctx.cfg.egress))
-        .then(|| format!("its DNS verdict {} is not accepted ({}): the credential gate refuses this pass until it is (another check would see the same)", rec.dns, ctx.cfg.egress.dns_acceptance()));
+    let note = dns_note_of(ctx, &rec);
     Some((version, rec, note))
 }
 
@@ -2044,8 +2053,32 @@ fn check_plan(ctx: &Ctx) -> Result<run::RunPlan> {
     Ok(plan)
 }
 
-/// `ai-env egress check [--vm ID] [--keep] [--json] [--if-needed]` (see the module doc).
-pub fn cmd_check(store: &Keystore, vm: Option<&str>, keep: bool, json: bool, if_needed: bool) -> Result<()> {
+/// `--if-due`'s largest HOURS: a pass stands [`MAX_RECORD_AGE_S`] (7 days), and a due time must leave some of it.
+const IF_DUE_MAX: u32 = (MAX_RECORD_AGE_S / 3600) as u32 - 1;
+
+/// `--if-due HOURS` (go-live W1, `make start`): the pass recorded for the image version a new VM runs, judged from this
+/// Mac's files alone (`egress::local_pass` on the check's own plan: `[aws].image_arn` and `[aws].image_version`,
+/// `state/infra.toml`'s active version), while it stays good for more than `hours`: no AWS call, no Touch ID. `None`
+/// otherwise (the operator, then `--if-needed`'s path), a file that cannot be read included.
+fn not_due(ctx: &Ctx, plan: &run::RunPlan, connector: &str, hours: u32) -> Option<LocalPass> {
+    let state = read_infra_state(&ctx.paths).ok().flatten();
+    let verified = EgressVerified::load(&ctx.paths).ok()?;
+    let pass = local_pass(&plan.image_arn, &plan.want_version, connector, state.as_ref(), &verified).ok()?;
+    (pass.until > unix_now() + u64::from(hours) * 3600).then_some(pass)
+}
+
+/// The note on a pass whose DNS verdict the gate does not accept (`[egress].accept_platform_dns` as configured now),
+/// which another check would not change.
+fn dns_note_of(ctx: &Ctx, rec: &VerifiedRecord) -> Option<String> {
+    (!dns_accepted(&rec.dns, &ctx.cfg.egress))
+        .then(|| format!("its DNS verdict {} is not accepted ({}): the credential gate refuses this pass until it is (another check would see the same)", rec.dns, ctx.cfg.egress.dns_acceptance()))
+}
+
+/// `ai-env egress check [--vm ID] [--keep] [--json] [--if-needed | --if-due HOURS]` (see the module doc).
+pub fn cmd_check(store: &Keystore, vm: Option<&str>, keep: bool, json: bool, if_needed: bool, if_due: Option<u32>) -> Result<()> {
+    if let Some(h) = if_due.filter(|h| !(1..=IF_DUE_MAX).contains(h)) {
+        return Err(CliError::Usage(format!("egress check: --if-due {h} is outside 1..={IF_DUE_MAX} (a pass stands {} days)", MAX_RECORD_AGE_S / (24 * 60 * 60))));
+    }
     let ctx = Ctx::load()?;
     let connector = configured_connector(&ctx.cfg)?;
     // S8 operators: the check's network verification sends the proxy's status document, so a stale ai-env is
@@ -2054,11 +2087,32 @@ pub fn cmd_check(store: &Keystore, vm: Option<&str>, keep: bool, json: bool, if_
     if let Ok(Some(state)) = read_infra_state(&ctx.paths) {
         super::cli::check_documents_of(&ctx.paths, &state)?;
     }
+    if let Some(hours) = if_due {
+        // go-live W1: decided from this Mac's files before the operator's Touch ID, which a pass that stays good
+        // spares (`make start` runs it every day).
+        if let Some(pass) = not_due(&ctx, &check_plan(&ctx)?, &connector, hours) {
+            let (rec, dns_note) = (&pass.record, dns_note_of(&ctx, &pass.record));
+            if json {
+                let doc = serde_json::json!({
+                    "skipped": true, "image_version": pass.version, "connector": normalize_connector(&connector), "recorded_vm": rec.vm_id, "recorded_at": rec.at,
+                    "until": rfc3339_utc(pass.until), "dns": rec.dns, "dns_accepted": dns_note.is_none(),
+                });
+                outln!("{}", serde_json::to_string_pretty(&doc).map_err(|e| CliError::Msg(format!("cannot render JSON: {e}")))?);
+            } else {
+                let left = pass.until.saturating_sub(unix_now()) / 3600;
+                outln!("egress check: image version {}'s passing check with {} (VM {}, {}) is good until {} ({left} h left, more than --if-due {hours}): nothing started, no Touch ID asked (from this Mac's files: --if-needed reads it live)", pass.version, normalize_connector(&connector), rec.vm_id, rec.at, rfc3339_utc(pass.until));
+                if let Some(note) = dns_note {
+                    outln!("egress check: note: {note}");
+                }
+            }
+            return Ok(());
+        }
+    }
     identity::operator().map_err(|e| identity::labelled("egress check", e))?;
-    if if_needed {
+    if if_needed || if_due.is_some() {
         // Resolved from exactly what the check's own RunMicrovm would get (a value it refuses never skips).
         let plan = check_plan(&ctx)?;
-        if let Some((version, rec, dns_note)) = already_verified(&ctx, &plan, &connector) {
+        if let Some((version, rec, dns_note)) = already_verified(&ctx, &plan, &connector, if_due.map_or(0, |h| u64::from(h) * 3600)) {
             if json {
                 let doc = serde_json::json!({
                     "skipped": true, "image_version": version, "connector": normalize_connector(&connector), "recorded_vm": rec.vm_id, "recorded_at": rec.at, "dns": rec.dns,

@@ -6302,3 +6302,90 @@ fn test_aws_wall_1_runs_the_three_wall_tests_or_refuses_before_them() {
     assert!(out.status.success(), "{}", all(&out));
     assert_eq!(calls, vec![compiled, format!("{tail} live_s10_ [TESTS=1 SLOW= S10=1] [LAB=]")], "WALL in the environment is ignored: S10's suite");
 }
+
+// ---- go-live W1: make start, make stop, make status ----
+
+/// The installed ai-env, stood in for: each run appends `argv <its arguments>`, then `env <name>` for each name of its
+/// environment that the daily targets must never pass on (any AWS_*, a lab knob, the runner's marker, the passphrase).
+const DAILY_STAND_IN: &str = "#!/bin/sh\nprintf 'argv %s\\n' \"$*\" >> \"$DAILY_LOG\"\n/usr/bin/env | /usr/bin/sed -n -E 's/^((AWS_|AI_ENV_BRIDGE_LAB_|PULUMI_)[A-Za-z0-9_]*|AI_ENV_BRIDGE_AS)=.*/env \\1/p' >> \"$DAILY_LOG\"\n";
+
+/// go-live W1: `make start`, `stop` and `status` run the installed ai-env ($(INSTALL_ROOT)/bin/ai-env; AI_ENV_BIN on the
+/// command line), never `cargo run`. `make -n` shows each line under $(NO_KEY), the lab knobs' unset and an unset of
+/// every AWS_* name make knows (the environment's among them); run for real, no AWS_* name, lab knob, runner marker or
+/// passphrase reaches it, start's two lines run in order, and the three targets need no build. A missing binary names
+/// `make install`. data/local.mk, when present, appends its own lines to each rule (one prefixed - never fails it), and
+/// `make help` lists the three.
+#[test]
+fn the_daily_targets_run_the_installed_ai_env_without_a_key_or_a_lab_knob() {
+    let t = tempfile::tempdir().unwrap();
+    let w = planted_repo(t.path(), false);
+    let bin = bin_with(t.path(), &[("logged.sh", "cargo")]);
+    let tools = t.path().join("tools.log");
+    let root = t.path().join("installed");
+    let ai_env = root.join("bin").join("ai-env");
+    std::fs::create_dir_all(ai_env.parent().unwrap()).unwrap();
+    std::fs::write(&ai_env, DAILY_STAND_IN).unwrap();
+    std::fs::set_permissions(&ai_env, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let daily = t.path().join("daily.log");
+    let install_root = format!("INSTALL_ROOT={}", root.display());
+    let dirty: Vec<(String, String)> = super::aws_keys::identity_env("ops", super::aws_keys::OPS_TAIL)
+        .into_iter()
+        .chain([("AWS_PROFILE", "example"), ("AWS_CONFIG_FILE", "/dev/null"), ("AWS_REGION", "eu-west-3"), ("AI_ENV_BRIDGE_LAB_FAKE_API", "/dev/null"), ("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "1")].map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect();
+    // INSTALL_ROOT first, so a later one in `args` wins.
+    let make_daily = |args: &[&str]| make_in(t.path(), &bin, &w, &[]).arg(&install_root).args(args).envs(dirty.iter().map(|(k, v)| (k.as_str(), v.as_str()))).env("FAKE_LOG", &tools).env("DAILY_LOG", &daily).bounded();
+    // The dry run: the installed binary, under the keyless environment, every line.
+    let out = make_daily(&["-n", "start", "stop", "status"]);
+    assert!(out.status.success(), "{}", all(&out));
+    let text = stdout(&out);
+    let quoted = format!("'{}'", ai_env.display());
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains(&quoted)).collect();
+    let wanted = ["relay agent --detach --hours 24", "egress check --if-due 24", "relay agent --stop", "relay status --local"];
+    assert_eq!(lines.len(), 7, "three binary checks and four commands: {text}");
+    let commands: Vec<&str> = lines.iter().filter(|l| !l.starts_with("test -x ")).filter_map(|l| l.split_once(&format!("{quoted} ")).map(|(_, c)| c)).collect();
+    assert_eq!(commands, wanted, "{text}");
+    for line in lines.iter().filter(|l| !l.starts_with("test -x ")) {
+        assert!(line.starts_with(&format!("{NO_KEY} env -u AI_ENV_BRIDGE_LAB_FAKE_API ")) && line.contains(" env -u AWS_ACCESS_KEY_ID -u AWS_CONFIG_FILE -u AWS_PAGER -u AWS_PROFILE -u AWS_REGION -u AWS_SECRET_ACCESS_KEY "), "{line}");
+    }
+    assert!(!text.contains("cargo") && !text.contains("$(AI_ENV)"), "never cargo run: {text}");
+    assert_eq!(read(&tools), "", "make -n ran nothing");
+    assert_eq!(read(&daily), "", "make -n ran nothing");
+    // For real: the stand-in's argv in order, and none of the dirty names reached it.
+    let out = make_daily(&["start", "stop", "status"]);
+    assert!(out.status.success(), "{}", all(&out));
+    assert_eq!(lines_of(&daily), wanted.map(|c| format!("argv {c}")), "argv only, no AWS_*, lab knob or marker");
+    assert_eq!(read(&tools), "", "no build");
+    // AI_ENV_BIN on the command line, and a missing binary: the target names make install.
+    let other = t.path().join("elsewhere");
+    let out = make_daily(&["status", &format!("AI_ENV_BIN={}", ai_env.display()), &format!("INSTALL_ROOT={}", other.display())]);
+    assert!(out.status.success(), "{}", all(&out));
+    // AI_ENV_BIN exported in the shell (a test's, a debug build's) is not the command line's: the installed one runs, and
+    // the exported one never does, under `make -e` either.
+    let decoy = t.path().join("decoy-ai-env");
+    std::fs::write(&decoy, "#!/bin/sh\necho decoy >> \"$DAILY_LOG\"\n").unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for switches in [&[][..], &["-e"]] {
+        std::fs::write(&daily, "").unwrap();
+        let out = make_in(t.path(), &bin, &w, switches).arg(&install_root).arg("status").envs(dirty.iter().map(|(k, v)| (k.as_str(), v.as_str()))).env("DAILY_LOG", &daily).env("AI_ENV_BIN", &decoy).bounded();
+        assert!(out.status.success(), "{switches:?}: {}", all(&out));
+        assert_eq!(lines_of(&daily), ["argv relay status --local"], "{switches:?}: the installed ai-env, never the exported AI_ENV_BIN");
+    }
+    let out = make_daily(&["status", &format!("INSTALL_ROOT={}", other.display())]);
+    assert!(!out.status.success(), "{}", all(&out));
+    assert!(stderr(&out).contains(&format!("status: no ai-env at {}/bin/ai-env: make install puts it there (or AI_ENV_BIN=<path> on the command line)", other.display())), "{}", all(&out));
+    // data/local.mk appends to the rules: its lines run after the public ones, and a - line that fails never fails make.
+    std::fs::write(&daily, "").unwrap();
+    std::fs::create_dir_all(w.join("data")).unwrap();
+    std::fs::write(w.join("data/local.mk"), "start::\n\t-@echo private start line\n\nstatus::\n\t-@false\n").unwrap();
+    let out = make_daily(&["start"]);
+    assert!(out.status.success(), "{}", all(&out));
+    assert_eq!(lines_of(&daily), ["argv relay agent --detach --hours 24", "argv egress check --if-due 24"]);
+    assert_eq!(stdout(&out), "private start line\n", "{}", all(&out));
+    let out = make_daily(&["status"]);
+    assert!(out.status.success(), "a private - line warns, never fails: {}", all(&out));
+    let help = stdout(&make_in(t.path(), &bin, &w, &["help"]).bounded());
+    for target in ["start", "stop", "status"] {
+        let line = help.lines().map(|l| l.replace("\u{1b}[36m", "").replace("\u{1b}[0m", "")).find(|l| l.split_whitespace().next() == Some(target)).unwrap_or_else(|| panic!("{target} not in make help: {help}"));
+        assert!(line.contains("Touch ID"), "{target}'s help says its Touch IDs: {line}");
+    }
+}

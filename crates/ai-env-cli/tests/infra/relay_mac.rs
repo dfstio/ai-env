@@ -3393,3 +3393,538 @@ fn relay_status_restricted_rows() {
     let (_, doc) = s.json();
     assert!(doc["access"][0].get("restricted").is_none(), "{doc}");
 }
+
+// ---- go-live W1: `relay agent --detach` and `--stop` (make start, make stop), and `relay status --local`'s rows -------
+
+const DETACHED_LOG: &str = "logs/relay-agent.log";
+
+/// Whether `pid` still runs (`kill(pid, 0)`).
+fn alive(pid: u32) -> bool {
+    // SAFETY: kill(2) with signal 0 only asks whether the process exists.
+    unsafe { libc::kill(i32::try_from(pid).unwrap(), 0) == 0 }
+}
+
+/// The agent `pid` ended: its socket gone and its lock free when `--stop` returned, and its pid gone soon after
+/// (launchd reaps a detached agent, this test a foreground one).
+fn ended(w: &World, pid: u32) {
+    assert!(!w.paths().relay_agent_socket().exists(), "the socket is gone");
+    assert!(ai_env_cli::bridge::vm::lock::try_lock_exclusive(&w.paths().relay_agent_lock()).unwrap().is_some(), "the agent let go of its lock");
+    wait_for("the agent's pid to end", Duration::from_secs(5), || !alive(pid));
+}
+
+/// The agent's pid as `text` names it after `before` (`… (pid N` or `… pid N …`).
+fn pid_after(text: &str, before: &str) -> u32 {
+    let at = text.find(before).unwrap_or_else(|| panic!("no {before:?} in: {text}")) + before.len();
+    text[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or_else(|_| panic!("no pid after {before:?} in: {text}"))
+}
+
+impl World {
+    /// `lab/probes.jsonl` gains a `touchid-gui` row with `verdict`, the newest (`ai-env lab run touchid-gui` writes it).
+    fn touchid_gui(&self, verdict: &str) {
+        let lab = self.bridge().join("lab");
+        fs::create_dir_all(&lab).unwrap();
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(lab.join("probes.jsonl")).unwrap();
+        writeln!(f, "{}", serde_json::json!({"probe": "touchid-gui", "verdict": verdict, "stage": "S7"})).unwrap();
+    }
+
+    /// The agent's `status` answer on this tree's socket, if one answers within 2 s.
+    fn agent_answer(&self) -> Option<ai_env_worker::agent::AgentStatus> {
+        use ai_env_worker::agent::{request, Request, Response};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        match rt.block_on(request(&self.paths().relay_agent_socket(), &Request::Status, Duration::from_secs(2))) {
+            Ok(Response::Status(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The detached agent's log.
+    fn detached_log(&self) -> String {
+        fs::read_to_string(self.bridge().join(DETACHED_LOG)).unwrap_or_default()
+    }
+
+    /// `bin/age` made a wrapper that appends its environment's names, one per line, to the file it returns, then runs the
+    /// fake age, moved to `bin/real/age` (its log still says `age`).
+    fn age_logs_its_environment(&self) -> PathBuf {
+        let bin = self.root().join("bin");
+        fs::create_dir_all(bin.join("real")).unwrap();
+        fs::rename(bin.join("age"), bin.join("real").join("age")).unwrap();
+        let log = self.root().join("age-env.log");
+        let script = format!("#!/bin/sh\n/usr/bin/env | /usr/bin/sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' >> '{}'\nexec '{}' \"$@\"\n", log.display(), bin.join("real").join("age").display());
+        fs::write(bin.join("age"), script).unwrap();
+        fs::set_permissions(bin.join("age"), fs::Permissions::from_mode(0o755)).unwrap();
+        log
+    }
+
+    /// `relay keygen`, `[relay] grant = "default"`, and a `prompted` touchid-gui row: a tree `--detach` starts in.
+    fn ready_to_detach(&self) {
+        self.config("[relay]\ngrant = \"default\"\n");
+        assert_eq!(code(&self.run(&["keygen"], Who::Nobody)), 0);
+        self.touchid_gui("prompted");
+    }
+}
+
+/// Stops whatever agent a test left (`relay agent --stop`, then SIGKILL to each pid it was told of that still runs), so
+/// no agent outlives its test and its tree under /tmp. Declared after the [`World`], so dropped before it.
+struct StopOnDrop<'a> {
+    w: &'a World,
+    pids: std::cell::RefCell<Vec<u32>>,
+}
+
+impl<'a> StopOnDrop<'a> {
+    fn new(w: &'a World) -> StopOnDrop<'a> {
+        StopOnDrop { w, pids: std::cell::RefCell::new(Vec::new()) }
+    }
+
+    fn track(&self, pid: u32) {
+        self.pids.borrow_mut().push(pid);
+    }
+}
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = run(&mut self.w.cmd(&["agent", "--stop"], Who::Nobody));
+        for pid in self.pids.borrow().iter().copied().filter(|p| alive(*p)) {
+            // SAFETY: kill(2) of an agent this test started.
+            unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGKILL) };
+        }
+    }
+}
+
+/// go-live W1: `relay agent --detach` from a parent in its own session (a terminal's job): the hangup of that whole group
+/// during the Touch ID dialog stops neither the parent, which goes on waiting, nor the agent, which leads a session of its
+/// own (getsid); the parent's one line names the agent's pid, worker, end, log and stop command. The agent answers after
+/// its parent is gone; its environment held no `AWS_*` name and no runner marker, which the parent's did; its log is 0600
+/// and holds its start line, detached; `relay status --local` shows it with its log; `--stop` ends it (exit 0: its pid
+/// gone, its socket gone, its stop line in the log, both audit rows `detached=1`); a second `--stop` finds nothing and
+/// exits 0. One Touch ID in all.
+#[test]
+fn relay_agent_detached_survives_its_terminal_and_stops_cleanly() {
+    use std::os::unix::process::CommandExt as _;
+    let w = World::new();
+    w.ready_to_detach();
+    let (worker, session) = sealed_keys(&w);
+    let stop = StopOnDrop::new(&w);
+    let env_log = w.age_logs_its_environment();
+    w.reset();
+    let (pidfile, go) = (w.root().join("age.pid"), w.root().join("age.go"));
+    let mut cmd = w.cmd(&["agent", "--detach", "--hours", "5"], Who::Ops);
+    cmd.env("AWS_PROFILE", "example").env("AWS_REGION", "eu-central-1").env("FAKE_AGE_PIDFILE", &pidfile).env("FAKE_AGE_WAIT_FILE", &go);
+    // SAFETY: setsid(2) between fork and exec, async-signal-safe: the parent leads a session and a group of its own.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut parent = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let parent_pid = parent.id();
+    wait_for("the agent's Touch ID dialog (its age)", Duration::from_secs(20), || fs::read_to_string(&pidfile).is_ok_and(|p| p.ends_with('\n')));
+    let age_pid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    // The terminal closes during the dialog: SIGHUP to the parent's whole group.
+    // SAFETY: killpg(2) of the group of the child this test started.
+    assert_eq!(unsafe { libc::killpg(i32::try_from(parent_pid).unwrap(), libc::SIGHUP) }, 0);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(parent.try_wait().unwrap().is_none(), "the parent ignores the hangup and waits on");
+    assert!(alive(age_pid), "the dialog stays up: the agent is in no group of the parent's");
+    fs::write(&go, "").unwrap();
+    let out = finish(parent, RUN_LIMIT, "ai-env relay agent --detach");
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(w.age_calls("-d"), 1, "one Touch ID");
+    let log = w.bridge().join(DETACHED_LOG);
+    let line = stdout(&out);
+    let pid = pid_after(&line, "relay agent: running detached (pid ");
+    stop.track(pid);
+    assert!(line.contains(&format!("(pid {pid}, worker mac, until ")) && line.ends_with(&format!("); its log: {}; ai-env relay agent --stop (make stop) stops it\n", log.display())), "{line}");
+    assert_ne!(pid, parent_pid);
+    // SAFETY: getsid(2) only reads the session of a process.
+    assert_eq!(unsafe { libc::getsid(i32::try_from(pid).unwrap()) }, i32::try_from(pid).unwrap(), "the agent leads a session of its own");
+    let s = w.agent_answer().expect("the agent answers with its parent gone");
+    assert_eq!((s.pid, s.worker_id.as_str()), (pid, "mac"));
+    // What reached the agent: no AWS_* name and no runner marker; the bridge's own settings and the fakes' did.
+    let names: Vec<String> = fs::read_to_string(&env_log).unwrap().lines().map(str::to_string).collect();
+    assert!(names.iter().any(|n| n == "AI_ENV_BRIDGE_DIR") && names.iter().any(|n| n == "FAKE_AGE_LOG"), "{names:?}");
+    assert!(names.iter().all(|n| !n.starts_with("AWS_") && n != "AI_ENV_BRIDGE_AS"), "{names:?}");
+    // The log: 0600 in a 0700 directory, the start line detached.
+    assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(log.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    let text = w.detached_log();
+    let socket = w.paths().relay_agent_socket();
+    assert!(text.contains(&format!("relay agent: worker mac (fp {}), session key fp {}; socket {}; until ", worker.fingerprint(), session.fingerprint(), socket.display())), "{text}");
+    assert!(text.contains(&format!("(5 h); detached (pid {pid}): ai-env relay agent --stop, or make stop, stops it\n")), "{text}");
+    assert!(text.contains(": ai-env relay agent --detach --hours 5: starting (this start's pid "), "the start's header: {text}");
+    // relay status --local: running, its time left, detached with its log.
+    let o = w.run(&["status", "--local"], Who::Nobody);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let row = stdout(&o).lines().find(|l| l.contains(" agent: ")).unwrap_or_default().to_string();
+    assert!(row.starts_with(&format!("[ok ] agent: running (pid {pid}, worker mac, until ")) && row.contains(" min left, 0 signed, 0 minted); detached, its log ") && row.ends_with(&log.display().to_string()), "{row}");
+    // --stop: when it returns (waited for at once, not polled), the agent has written its last line and its row and let
+    // go of its lock, and its socket is gone.
+    let o = w.cmd(&["agent", "--stop"], Who::Nobody).stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
+    assert!(w.detached_log().contains("relay agent: stopped (0 signed, 0 minted); its keys are dropped\n"), "its last line, written when --stop returns: {}", w.detached_log());
+    assert_eq!(w.audit("relay_agent").last().map(|r| r["detail"]["outcome"].clone()), Some(serde_json::json!("stopped")), "its row, written when --stop returns");
+    ended(&w, pid);
+    assert_eq!((code(&o), stdout(&o)), (0, format!("relay agent pid {pid} stopped\n")), "{}", stderr(&o));
+    let rows = w.audit("relay_agent");
+    let seen: Vec<(&str, &str)> = rows.iter().map(|r| (r["detail"]["outcome"].as_str().unwrap_or_default(), r["detail"]["detached"].as_str().unwrap_or_default())).collect();
+    assert_eq!(seen, [("started", "1"), ("stopped", "1")], "{rows:?}");
+    // Again: nothing answers, exit 0.
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    assert_eq!((code(&o), stdout(&o), stderr(&o)), (0, "no relay agent answers on this Mac\n".to_string(), String::new()));
+}
+
+/// go-live W1: a detached agent whose unseal fails (age refuses the decrypt) ends at once: `--detach` sees its pid end,
+/// prints its log's lines since its start (the failure and its exit) and exits 1, well under the unseal's budget; no
+/// socket, no agent, the lock free.
+#[test]
+fn a_detached_agent_whose_unseal_fails_exits_fast_with_its_log() {
+    let w = World::new();
+    w.ready_to_detach();
+    let _stop = StopOnDrop::new(&w);
+    w.reset();
+    let started = Instant::now();
+    let o = run(w.cmd(&["agent", "--detach", "--hours", "5"], Who::Nobody).env("FAKE_AGE_FAIL", "decrypt"));
+    let took = started.elapsed();
+    assert_eq!(code(&o), 1, "{}{}", stdout(&o), stderr(&o));
+    assert!(took < Duration::from_secs(20), "well under the 60 s unseal budget: {took:?}");
+    let err = stderr(&o);
+    let pid = pid_after(&err, "relay agent --detach: the agent (pid ");
+    assert!(err.contains("\n  ai-env: age decryption failed: age: error: fake decryption failure (exit 1)\n"), "the log's lines, indented: {err}");
+    assert!(err.ends_with(&format!(") ended before it answered: its lines above, from {}\n", w.bridge().join(DETACHED_LOG).display())), "{err}");
+    assert!(!err.contains(": starting (this start's pid "), "the lines since its start only: {err}");
+    assert_eq!(w.age_calls("-d"), 1);
+    assert!(!alive(pid) && !w.paths().relay_agent_socket().exists() && w.agent_answer().is_none());
+    assert!(ai_env_cli::bridge::vm::lock::try_lock_exclusive(&w.paths().relay_agent_lock()).unwrap().is_some(), "no agent holds the lock");
+    assert!(w.audit("relay_agent").is_empty(), "nothing started");
+}
+
+/// go-live W1: a parent that ignores SIGINT, SIGTERM and SIGHUP (make, nohup, a non-interactive shell's background job)
+/// passes none of it on: the detached agent gets their defaults back, so `--stop`'s SIGTERM ends it cleanly.
+#[test]
+fn a_detached_agent_starts_from_a_parent_that_ignores_sigterm_and_stops() {
+    use std::os::unix::process::CommandExt as _;
+    let w = World::new();
+    w.ready_to_detach();
+    let stop = StopOnDrop::new(&w);
+    w.reset();
+    let mut cmd = w.cmd(&["agent", "--detach", "--hours", "5"], Who::Nobody);
+    // SAFETY: signal(3) between fork and exec, async-signal-safe: the three stop signals ignored, as nohup leaves them.
+    unsafe {
+        cmd.pre_exec(|| {
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+            Ok(())
+        });
+    }
+    let o = run(&mut cmd);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let pid = pid_after(&stdout(&o), "running detached (pid ");
+    stop.track(pid);
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    assert_eq!((code(&o), stdout(&o)), (0, format!("relay agent pid {pid} stopped\n")), "{}", stderr(&o));
+    assert!(w.detached_log().contains("relay agent: stopped (0 signed, 0 minted)"), "{}", w.detached_log());
+    ended(&w, pid);
+}
+
+/// go-live W1: a parent that blocks SIGINT, SIGTERM and SIGHUP (a terminal can pass a blocked mask down to what it
+/// starts, and a mask outlives exec) passes no block on either: the detached agent gets the three unblocked, so
+/// `--stop`'s SIGTERM ends it cleanly.
+#[test]
+fn a_detached_agent_starts_from_a_parent_that_blocks_the_stop_signals_and_stops() {
+    use std::os::unix::process::CommandExt as _;
+    let w = World::new();
+    w.ready_to_detach();
+    let stop = StopOnDrop::new(&w);
+    w.reset();
+    let mut cmd = w.cmd(&["agent", "--detach", "--hours", "5"], Who::Nobody);
+    // SAFETY: sigemptyset(3), sigaddset(3) and sigprocmask(2) between fork and exec, async-signal-safe, on a set of this
+    // closure's own: the three stop signals blocked, as such a terminal leaves them.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut stops: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut stops);
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::sigaddset(&raw mut stops, sig);
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &raw const stops, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let o = run(&mut cmd);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let pid = pid_after(&stdout(&o), "running detached (pid ");
+    stop.track(pid);
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    assert_eq!((code(&o), stdout(&o)), (0, format!("relay agent pid {pid} stopped\n")), "{}", stderr(&o));
+    assert!(w.detached_log().contains("relay agent: stopped (0 signed, 0 minted)"), "{}", w.detached_log());
+    ended(&w, pid);
+}
+
+/// go-live W1: without a `prompted` touchid-gui verdict (no row, or a newer `terminal-only` one), `--detach` is refused
+/// before any Touch ID and before any spawn (exit 5, naming the probe and the foreground agent): no age call, no log,
+/// no agent. An agent that answers with 4 h or more left needs no Touch ID and is kept all the same (exit 0); one with
+/// less is refused before anything is stopped: it answers on.
+#[test]
+fn detach_is_refused_before_any_touch_id_without_a_prompted_touchid_gui_row() {
+    let w = World::new();
+    w.config("[relay]\ngrant = \"default\"\n");
+    assert_eq!(code(&w.run(&["keygen"], Who::Nobody)), 0);
+    let stop = StopOnDrop::new(&w);
+    for (rows, newest) in [(&[][..], "none"), (&["prompted", "terminal-only"][..], "terminal-only")] {
+        for verdict in rows {
+            w.touchid_gui(verdict);
+        }
+        let o = w.run(&["agent", "--detach", "--hours", "5"], Who::Nobody);
+        assert_eq!(code(&o), 5, "{}{}", stdout(&o), stderr(&o));
+        assert_eq!(
+            stderr(&o),
+            format!("ai-env: relay agent --detach: no touchid-gui verdict says the Touch ID dialog reaches a process with no terminal on this Mac (the newest is {newest}, not prompted): run ai-env lab run touchid-gui in the Mac's own session, never over ssh, or run the agent in a terminal of its own: ai-env relay agent\n")
+        );
+        assert_eq!(w.age_calls("-d"), 0, "no Touch ID");
+        assert!(!w.bridge().join(DETACHED_LOG).exists() && !w.paths().relay_agent_socket().exists() && w.agent_answer().is_none(), "no spawn");
+    }
+    // Still terminal-only: a foreground agent of 5 h is kept, one of 1 h (under 4 h) is neither stopped nor renewed.
+    for (hours, kept) in [("5", true), ("1", false)] {
+        let fg = w.cmd(&["agent", "--hours", hours], Who::Nobody).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let fg_pid = fg.id();
+        stop.track(fg_pid);
+        wait_for("the foreground agent's answer", Duration::from_secs(20), || w.agent_answer().is_some_and(|s| s.pid == fg_pid));
+        let o = w.run(&["agent", "--detach", "--hours", "24"], Who::Nobody);
+        assert_eq!(code(&o), if kept { 0 } else { 5 }, "{hours} h: {}{}", stdout(&o), stderr(&o));
+        assert_eq!(kept, stdout(&o).starts_with(&format!("relay agent: already running (pid {fg_pid}, worker mac, until ")), "{hours} h: {}", stdout(&o));
+        assert!(kept || stderr(&o).contains("(the newest is terminal-only, not prompted)"), "{hours} h: {}", stderr(&o));
+        assert_eq!(w.age_calls("-d"), 0, "{hours} h: no Touch ID");
+        assert_eq!(w.agent_answer().map(|s| s.pid), Some(fg_pid), "{hours} h: nothing stopped, nothing started");
+        let o = w.run(&["agent", "--stop"], Who::Nobody);
+        assert_eq!((code(&o), stdout(&o)), (0, format!("relay agent pid {fg_pid} stopped\n")), "{}", stderr(&o));
+        let out = finish(fg, RUN_LIMIT, "the foreground agent");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    assert!(!w.bridge().join(DETACHED_LOG).exists(), "no detached agent was ever started");
+}
+
+/// go-live W1: an agent that answers with 4 h or more left is kept (a foreground one too): `--detach` names it and asks
+/// for no Touch ID, and `relay status --local` names no log for a foreground agent; `--stop` stops a foreground agent
+/// too. One with less left is renewed: stopped as `--stop` does, then a new one started (one Touch ID). The lock held
+/// with no answer refuses a start (exit 1), and `--stop` then says so too (exit 0).
+#[test]
+fn detach_with_an_agent_running_names_it_and_renews_one_under_4_hours() {
+    let w = World::new();
+    w.ready_to_detach();
+    let stop = StopOnDrop::new(&w);
+    let fg = w.cmd(&["agent", "--hours", "5"], Who::Nobody).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let fg_pid = fg.id();
+    stop.track(fg_pid);
+    wait_for("the foreground agent's answer", Duration::from_secs(20), || w.agent_answer().is_some());
+    let o = w.run(&["agent", "--detach", "--hours", "24"], Who::Nobody);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).starts_with(&format!("relay agent: already running (pid {fg_pid}, worker mac, until ")) && stdout(&o).ends_with(" min left): nothing started; ai-env relay agent --stop stops it\n"), "{}", stdout(&o));
+    assert_eq!(w.age_calls("-d"), 0, "no Touch ID");
+    let o = w.run(&["status", "--local"], Who::Nobody);
+    assert!(stdout(&o).contains(&format!("[ok ] agent: running (pid {fg_pid}, worker mac, until ")) && !stdout(&o).contains("detached"), "{}", stdout(&o));
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    assert_eq!((code(&o), stdout(&o)), (0, format!("relay agent pid {fg_pid} stopped\n")), "{}", stderr(&o));
+    let out = finish(fg, RUN_LIMIT, "the foreground agent");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("; Ctrl-C stops it\n") && stderr(&out).contains("relay agent: stopped (0 signed, 0 minted)"), "{}", stderr(&out));
+    // A detached agent of 1 h, under 4 h: the next --detach stops it, then starts another.
+    let o = w.run(&["agent", "--detach", "--hours", "1"], Who::Nobody);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let first = pid_after(&stdout(&o), "running detached (pid ");
+    stop.track(first);
+    let o = w.run(&["status", "--local"], Who::Nobody);
+    let row = stdout(&o).lines().find(|l| l.contains(" agent: ")).unwrap_or_default().to_string();
+    assert!(row.starts_with(&format!("[warn] agent: running (pid {first}, ")) && row.ends_with(": under 4 h left, make start renews it (one Touch ID)"), "{row}");
+    assert_eq!(code(&o), 0, "a [warn] never changes the exit");
+    let o = w.run(&["agent", "--detach", "--hours", "24"], Who::Nobody);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let second = pid_after(&stdout(&o), "running detached (pid ");
+    stop.track(second);
+    let renewal = stdout(&o).lines().next().unwrap_or_default().to_string();
+    assert!(renewal.starts_with(&format!("relay agent: pid {first} has ")) && renewal.ends_with(" min left, under 4 h: it is stopped, then a new one started"), "{}", stdout(&o));
+    assert!(second != first && alive(second));
+    wait_for("the renewed agent's pid to end", Duration::from_secs(5), || !alive(first));
+    assert_eq!(w.age_calls("-d"), 1, "the new agent's Touch ID");
+    let rows = w.audit("relay_agent");
+    let seen: Vec<(&str, &str)> = rows.iter().map(|r| (r["detail"]["outcome"].as_str().unwrap_or_default(), r["detail"]["detached"].as_str().unwrap_or("-"))).collect();
+    assert_eq!(seen, [("started", "-"), ("stopped", "-"), ("started", "1"), ("stopped", "1"), ("started", "1")], "{rows:?}");
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    // The lock held, nothing answering (an agent in its dialog, or one that hangs): a start is refused, --stop says so.
+    let held = ai_env_cli::bridge::vm::lock::try_lock_exclusive(&w.paths().relay_agent_lock()).unwrap().expect("free");
+    let o = w.run(&["agent", "--detach", "--hours", "24"], Who::Nobody);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let lock = w.paths().relay_agent_lock();
+    assert!(stderr(&o).contains(&format!("a relay agent is starting or does not answer ({} is held, and nothing answers on ", lock.display())), "{}", stderr(&o));
+    assert_eq!(w.age_calls("-d"), 0);
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    assert_eq!((code(&o), stdout(&o)), (0, "no relay agent answers on this Mac\n".to_string()));
+    assert!(stderr(&o).contains(&format!("{} is held: an agent is starting (its Touch ID dialog may be up) or does not answer", lock.display())), "{}", stderr(&o));
+    drop(held);
+}
+
+/// go-live W1: the detached agent runs at `/`, so `--detach` hands it the keystore (`--key-dir`) and the bridge root
+/// (`AI_ENV_BRIDGE_DIR`) as absolute paths, its argv holding nothing else but `relay agent --hours N --detached-child`:
+/// started from the tree with both given relative, it starts, answers and stops as from anywhere else.
+#[test]
+fn a_detach_with_relative_bridge_and_key_dirs_hands_the_agent_absolute_ones() {
+    let w = World::new();
+    w.ready_to_detach();
+    let stop = StopOnDrop::new(&w);
+    w.reset();
+    let relative = |args: &[&str]| {
+        let mut cmd = w.cmd(args, Who::Nobody);
+        cmd.current_dir(w.root()).env("AI_ENV_BRIDGE_DIR", "bridge").env("AI_ENV_DIR", "keys");
+        run(&mut cmd)
+    };
+    let o = relative(&["agent", "--detach", "--hours", "5"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let pid = pid_after(&stdout(&o), "running detached (pid ");
+    stop.track(pid);
+    assert_eq!(w.agent_answer().map(|s| s.pid), Some(pid), "it answers on the tree's socket");
+    assert_eq!(w.age_calls("-d"), 1, "one Touch ID");
+    let real = fs::canonicalize(w.root()).unwrap();
+    let ps = Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().unwrap();
+    let argv = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+    assert!(argv.ends_with(&format!(" --key-dir {} relay agent --hours 5 --detached-child", real.join("keys").display())), "{argv}");
+    assert!(w.detached_log().contains("; until "), "its log, under the tree's bridge: {}", w.detached_log());
+    let o = relative(&["agent", "--stop"]);
+    assert_eq!((code(&o), stdout(&o)), (0, format!("relay agent pid {pid} stopped\n")), "{}", stderr(&o));
+    ended(&w, pid);
+}
+
+/// go-live W1: the detached agent's log is created 0600 in a 0700 directory, narrowed to 0600 when it was wider, moved to
+/// `relay-agent.log.1` once past 1 MiB (at 1 MiB it stays), and never followed through a symlink, nor taken when it is
+/// no regular file (a FIFO): both are refused before any Touch ID.
+#[test]
+fn the_log_is_0600_and_rotates_past_1_mib() {
+    let w = World::new();
+    w.ready_to_detach();
+    let _stop = StopOnDrop::new(&w);
+    let log = w.bridge().join(DETACHED_LOG);
+    let older = w.bridge().join("logs/relay-agent.log.1");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::set_permissions(log.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&log, vec![b'x'; (1 << 20) + 1]).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    let detach = || {
+        let o = w.run(&["agent", "--detach", "--hours", "5"], Who::Nobody);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let o = w.run(&["agent", "--stop"], Who::Nobody);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    };
+    detach();
+    assert_eq!(fs::metadata(&older).unwrap().len(), (1 << 20) + 1, "the full log moved aside");
+    let text = w.detached_log();
+    assert!(text.len() < 64 * 1024 && text.contains(": ai-env relay agent --detach --hours 5: starting") && text.contains("relay agent: stopped (0 signed, 0 minted)"), "{text}");
+    assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(log.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    // At 1 MiB, and wider than 0600: kept in place, narrowed.
+    fs::write(&log, vec![b'y'; 1 << 20]).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    detach();
+    assert!(fs::metadata(&log).unwrap().len() > 1 << 20 && fs::read(&log).unwrap().starts_with(b"yyyy"), "not moved at 1 MiB");
+    assert_eq!(fs::metadata(&older).unwrap().len(), (1 << 20) + 1, "the older one is untouched");
+    assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600, "narrowed");
+    // A symlink: refused before any Touch ID, and nothing written through it.
+    fs::remove_file(&log).unwrap();
+    let target = w.root().join("elsewhere.log");
+    std::os::unix::fs::symlink(&target, &log).unwrap();
+    let o = w.run(&["agent", "--detach", "--hours", "5"], Who::Nobody);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert_eq!(stderr(&o), format!("ai-env: {} is a symlink: move it away, then start the agent again\n", log.display()));
+    assert!(w.age_calls("-d") == 0 && !target.exists() && w.agent_answer().is_none());
+    // A FIFO: opened without blocking, then refused as no regular file, before any Touch ID.
+    fs::remove_file(&log).unwrap();
+    let fifo = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) on a NUL-terminated path of this test's tree.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+    let o = w.run(&["agent", "--detach", "--hours", "5"], Who::Nobody);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert_eq!(stderr(&o), format!("ai-env: {} is not a regular file of this user: move it away, then start the agent again\n", log.display()));
+    assert!(w.age_calls("-d") == 0 && w.agent_answer().is_none());
+}
+
+/// go-live W1: a stop during the Touch ID dialog ends the start. `--stop` cannot reach it (nothing answers before the
+/// Touch ID, and no pid file names it): it says so and leaves the dialog. SIGTERM to the waiting `--detach` (as a
+/// Ctrl-C would be SIGINT) sends the agent SIGTERM: its listeners, taken before its unseal, close the dialog (the fake
+/// age logs the TERM), its log says so with exit 143, and `--detach` prints that and exits 143; nothing is left.
+#[test]
+fn a_stop_during_the_dialog_closes_it() {
+    let w = World::new();
+    w.ready_to_detach();
+    let stop = StopOnDrop::new(&w);
+    w.reset();
+    let pidfile = w.root().join("age.pid");
+    let parent = w.cmd(&["agent", "--detach", "--hours", "5"], Who::Nobody).env("FAKE_AGE_HANG", "1").env("FAKE_AGE_PIDFILE", &pidfile).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for("the agent's Touch ID dialog (its age)", Duration::from_secs(20), || fs::read_to_string(&pidfile).is_ok_and(|p| p.ends_with('\n')));
+    let age_pid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    let o = run(&mut w.cmd(&["agent", "--stop"], Who::Nobody));
+    assert_eq!((code(&o), stdout(&o)), (0, "no relay agent answers on this Mac\n".to_string()), "{}", stderr(&o));
+    assert!(stderr(&o).contains("is held: an agent is starting (its Touch ID dialog may be up) or does not answer"), "{}", stderr(&o));
+    assert!(alive(age_pid), "--stop leaves the dialog");
+    // SAFETY: kill(2) of the child this test started, not yet waited for.
+    assert_eq!(unsafe { libc::kill(i32::try_from(parent.id()).unwrap(), libc::SIGTERM) }, 0);
+    let out = finish(parent, RUN_LIMIT, "ai-env relay agent --detach");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(143), "{err}");
+    let pid = pid_after(&err, "relay agent --detach: terminated (SIGTERM) while the agent (pid ");
+    stop.track(pid);
+    assert!(err.contains("\n  relay agent: terminated (SIGTERM) while waiting for Touch ID: the dialog was closed and this Mac's relay keys stayed sealed (exit 143)\n"), "{err}");
+    assert!(err.ends_with(&format!(") started: it was sent SIGTERM, which closes its Touch ID dialog; its lines above, from {}\n", w.bridge().join(DETACHED_LOG).display())), "{err}");
+    assert!(w.detached_log().contains("(exit 143)\n"), "{}", w.detached_log());
+    assert!(fs::read_to_string(w.age_log()).unwrap().contains(&format!("age TERM {age_pid}")), "the dialog was closed");
+    assert!(!alive(pid) && !alive(age_pid) && !w.paths().relay_agent_socket().exists());
+    assert!(ai_env_cli::bridge::vm::lock::try_lock_exclusive(&w.paths().relay_agent_lock()).unwrap().is_some(), "no agent holds the lock");
+    assert!(w.audit("relay_agent").is_empty(), "nothing started");
+}
+
+/// go-live W1: `relay status --local`'s egress row, from this Mac's files alone (`[aws]`, `state/infra.toml`'s active
+/// version, `state/egress-verified.toml`): `[ok ]` while the pass stays good for more than 24 h, `[warn]` with 24 h or
+/// less, once it lapsed, and with none (no active version recorded for `[aws].image_arn`, which alone names the image as
+/// for `egress check --if-due`, or no pass for it); never the exit code, and `--json` carries it under `mac`.
+#[test]
+fn relay_status_local_shows_the_egress_record_and_never_changes_its_exit() {
+    use ai_env_cli::bridge::egress::{ConnectorFacts, EgressVerified, VerifiedRecord, DNS_RULE, EGRESS_RULE};
+    let w = World::new();
+    assert_eq!(code(&w.run(&["keygen"], Who::Nobody)), 0);
+    let image = "arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent";
+    let row = |w: &World| {
+        let o = w.run(&["status", "--local"], Who::Nobody);
+        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        assert!(w.aws_calls().is_empty() && w.age_calls("-d") == 0);
+        stdout(&o).lines().find(|l| l.contains(" egress record: ")).unwrap_or_else(|| panic!("no egress row: {}", stdout(&o))).to_string()
+    };
+    let renew = "make start renews it (two more Touch IDs: ops, then the check's VM)";
+    let none_active = format!("[warn] egress record: none for the image version a new VM runs (state/infra.toml records no active version of [aws].image_arn (make infra-status WRITE=1)): {renew}");
+    assert_eq!(row(&w), none_active);
+    let infra = w.bridge().join("state").join("infra.toml");
+    let text = fs::read_to_string(&infra).unwrap();
+    fs::write(&infra, format!("{text}latest_active_image_version = \"1.0\"\n")).unwrap();
+    // state/infra.toml's image, active version 1.0, is not [aws].image_arn, which bridge.toml lacks: no VM runs it, and
+    // `egress check --if-due` reads none either.
+    assert_eq!(row(&w), none_active);
+    w.config(&format!("image_arn = \"{image}\"\n"));
+    assert_eq!(row(&w), format!("[warn] egress record: none for the image version a new VM runs (no passing `ai-env egress check` is recorded for image version 1.0 with [aws].egress_connector_arn): {renew}"));
+    let facts = ConnectorFacts { id: "nc-0a1b2c3d4e5f60718".into(), version: "1".into(), network_protocol: "IPv4".into(), subnet_ids: vec!["subnet-0aaa1111bbbb2222c".into()], security_group_ids: vec!["sg-0ddd3333eeee4444f".into()] };
+    let now = ai_env_cli::wire::time::unix_now();
+    let seed = |age_s: u64| {
+        let at = ai_env_cli::wire::time::rfc3339_utc(now - age_s);
+        let rec = VerifiedRecord { image_arn: image.into(), image_version: "1.0".into(), connector: CONNECTOR.into(), vm_id: "microvm-earlier".into(), at: at.clone(), dns: "no-dns".into(), dns_rule: DNS_RULE, egress_rule: EGRESS_RULE, connector_facts: facts.clone(), image_created_at: Some(1_789_804_800), ..VerifiedRecord::default() };
+        fs::write(w.bridge().join("state").join("egress-verified.toml"), toml::to_string(&EgressVerified { records: vec![rec], ..EgressVerified::default() }).unwrap()).unwrap();
+        (at, ai_env_cli::wire::time::rfc3339_utc(now - age_s + 7 * 86_400))
+    };
+    let (at, until) = seed(2 * 86_400);
+    let ok = row(&w);
+    assert!(ok.starts_with(&format!("[ok ] egress record: image version 1.0 passed at {at}, good until {until} (4 d 23 h left)")) || ok.starts_with(&format!("[ok ] egress record: image version 1.0 passed at {at}, good until {until} (5 d 0 h left)")), "{ok}");
+    let (at, until) = seed(6 * 86_400 + 12 * 3600);
+    let due = row(&w);
+    assert!(due.starts_with(&format!("[warn] egress record: image version 1.0 passed at {at}, good until {until} (11 h 59 min left)")) || due.starts_with(&format!("[warn] egress record: image version 1.0 passed at {at}, good until {until} (12 h 0 min left)")), "{due}");
+    assert!(due.ends_with(&format!("): {renew}")), "{due}");
+    let (at, until) = seed(8 * 86_400);
+    assert_eq!(row(&w), format!("[warn] egress record: image version 1.0 passed at {at}, good until {until}: lapsed, the credential gate refuses it; {renew}"));
+    let o = w.run(&["status", "--local", "--json"], Who::Nobody);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!((doc["mac"]["egress_record"]["image_version"].as_str(), doc["mac"]["egress_record"]["at"].as_str()), (Some("1.0"), Some(at.as_str())), "{doc}");
+    assert_eq!(doc.as_object().map(serde_json::Map::len), Some(8), "the eight keys alone: {doc}");
+}

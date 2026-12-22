@@ -1142,6 +1142,49 @@ fn recorded_check<'a>(cfg: &BridgeConfig, row: &VmRow, verified: &'a EgressVerif
     Ok(record)
 }
 
+// ---- go-live W1: the record as this Mac's files tell it -----------------------------------------------------------
+
+/// The pass recorded for the image version a new VM runs, as this Mac's files alone tell it ([`local_pass`]):
+/// `ai-env egress check --if-due` and `relay status`'s egress row read it with no AWS call and no Touch ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPass {
+    /// The image version, resolved as [`local_pass`] says.
+    pub version: String,
+    pub record: VerifiedRecord,
+    /// Unix seconds: when the credential gate stops taking it, its `at` and [`MAX_RECORD_AGE_S`].
+    pub until: u64,
+}
+
+/// The pass recorded for the image version a new VM runs, judged from files alone (pure; go-live W1). `want` is
+/// `[aws].image_version`: `active` is the latest active version `state` records for `image_arn` (the provisional
+/// reading the credential gate's precheck and the prewarm take too), `N.M` itself, `N` as `N` or `N.0`. Its record with
+/// `connector` must be judged by the current DNS and egress rules ([`DNS_RULE`], [`EGRESS_RULE`]), bound to a build and
+/// to the connector's facts (that they are this very build's and the connector's live ones, only `--if-needed` reads,
+/// as the operator) and dated; it is returned however old. Why there is none, otherwise.
+pub fn local_pass(image_arn: &str, want: &str, connector: &str, state: Option<&InfraState>, verified: &EgressVerified) -> Result<LocalPass, String> {
+    let want = want.trim();
+    let versions = if want == "active" {
+        let recorded = state.filter(|s| s.image_arn.trim() == image_arn).and_then(|s| s.latest_active_image_version.as_deref()).map(str::trim).filter(|v| !v.is_empty());
+        vec![recorded.ok_or("state/infra.toml records no active version of [aws].image_arn (make infra-status WRITE=1)")?.to_string()]
+    } else if want.contains('.') {
+        vec![want.to_string()]
+    } else {
+        vec![want.to_string(), format!("{want}.0")]
+    };
+    let found = versions.iter().find_map(|v| verified.find(image_arn, v, connector).map(|r| (v.clone(), r.clone())));
+    let Some((version, record)) = found else {
+        return Err(format!("no passing `ai-env egress check` is recorded for image version {} with [aws].egress_connector_arn", versions.join(" or ")));
+    };
+    if record.dns_rule < DNS_RULE || record.egress_rule < EGRESS_RULE {
+        return Err(format!("image version {version}'s pass was judged by an earlier rule (DNS rule {}, now {DNS_RULE}; egress rule {}, now {EGRESS_RULE})", record.dns_rule, record.egress_rule));
+    }
+    if record.image_created_at.is_none() || !record.connector_facts.complete() {
+        return Err(format!("image version {version}'s pass is bound to no build or to no connector facts"));
+    }
+    let at = crate::wire::time::parse_rfc3339_utc(&record.at).ok_or_else(|| format!("image version {version}'s pass has no readable time ({:?})", record.at))?;
+    Ok(LocalPass { version, until: at + MAX_RECORD_AGE_S, record })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1926,5 +1969,47 @@ mod tests {
         measured.record(VerifiedRecord { connector_facts: no_version.clone(), at: REC_AT.into(), ..rec("2.0", id_conn) }, 100);
         let id_live = s(&[id_conn]);
         credential_gate(&id_cfg, &id_row, &LiveEcho { connectors: &id_live, connector: Some(&no_version), ..live }, &measured, &at(DNS_NONE), NOW).unwrap();
+    }
+
+    /// go-live W1: the pass of the image version a new VM runs, from files alone. `active` is the version
+    /// `state/infra.toml` records for that image (none recorded, or another image's: why); `N.M` itself; `N` as `N` or
+    /// `N.0`; the connector compared normalised; a pass of an earlier DNS or egress rule, one bound to no build or no
+    /// connector facts, and one with no readable time are none; an old one is returned with its end, `at` plus 7 days.
+    #[test]
+    fn local_pass_reads_the_pass_of_the_version_a_new_vm_runs_from_files_alone() {
+        let image = crate::bridge::api::FAKE_IMAGE_ARN;
+        let state = |version: Option<&str>| InfraState { image_arn: image.into(), latest_active_image_version: version.map(str::to_string), ..InfraState::default() };
+        let mut verified = EgressVerified::default();
+        verified.record(rec("2.0", CONN), 100);
+        let rec_at = crate::wire::time::parse_rfc3339_utc("2026-10-01T10:00:00Z").unwrap();
+        let p = local_pass(image, "active", &format!("{CONN}:1"), Some(&state(Some("2.0"))), &verified).unwrap();
+        assert_eq!((p.version.as_str(), p.record.vm_id.as_str(), p.until), ("2.0", "microvm-1", rec_at + MAX_RECORD_AGE_S), "the connector compared normalised");
+        assert_eq!(local_pass(image, "2.0", CONN, None, &verified).map(|p| p.version), Ok("2.0".to_string()), "N.M needs no state");
+        assert_eq!(local_pass(image, "2", CONN, None, &verified).map(|p| p.version), Ok("2.0".to_string()), "N reads as N or N.0");
+        let why = |want: &str, st: Option<&InfraState>, v: &EgressVerified| local_pass(image, want, CONN, st, v).unwrap_err();
+        assert!(why("active", None, &verified).contains("records no active version of [aws].image_arn (make infra-status WRITE=1)"));
+        assert!(why("active", Some(&state(None)), &verified).contains("records no active version"));
+        let other_image = InfraState { image_arn: "arn:aws:lambda:eu-central-1:123456789012:microvm-image:another".into(), ..state(Some("2.0")) };
+        assert!(why("active", Some(&other_image), &verified).contains("records no active version"), "another image's version is not this one's");
+        assert!(why("active", Some(&state(Some("3.0"))), &verified).contains("no passing `ai-env egress check` is recorded for image version 3.0"));
+        assert!(why("3", None, &verified).contains("for image version 3 or 3.0"));
+        assert!(why("2.0", None, &EgressVerified::default()).contains("no passing"));
+        let only = |r: VerifiedRecord| {
+            let mut v = EgressVerified::default();
+            v.record(r, 100);
+            v
+        };
+        for (r, says) in [
+            (VerifiedRecord { dns_rule: 0, ..rec("2.0", CONN) }, "an earlier rule (DNS rule 0, now 1; egress rule 2, now 2)"),
+            (VerifiedRecord { egress_rule: 1, ..rec("2.0", CONN) }, "an earlier rule (DNS rule 1, now 1; egress rule 1, now 2)"),
+            (VerifiedRecord { image_created_at: None, ..rec("2.0", CONN) }, "bound to no build or to no connector facts"),
+            (VerifiedRecord { connector_facts: ConnectorFacts::default(), ..rec("2.0", CONN) }, "bound to no build or to no connector facts"),
+            (VerifiedRecord { at: "whenever".into(), ..rec("2.0", CONN) }, "has no readable time (\"whenever\")"),
+        ] {
+            let w = why("2.0", None, &only(r));
+            assert!(w.starts_with("image version 2.0's pass ") && w.contains(says), "{w}");
+        }
+        let old = local_pass(image, "2.0", CONN, None, &only(VerifiedRecord { at: "2020-01-01T00:00:00Z".into(), ..rec("2.0", CONN) })).unwrap();
+        assert_eq!(old.until, crate::wire::time::parse_rfc3339_utc("2020-01-08T00:00:00Z").unwrap(), "an old pass is returned, with its end");
     }
 }

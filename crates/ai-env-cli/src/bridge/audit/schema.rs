@@ -359,7 +359,8 @@ pub static EVENTS: &[EventSpec] = &[
     ev("relay_grant", &["id", "outcome"], &["rules", "version"], NO, NoSession, NONE),
     ev("relay_start", &["id", "outcome"], &["ms"], NO, NoSession, NONE),
     ev("relay_stop", &["id", "outcome"], &["ms"], NO, NoSession, NONE),
-    ev("relay_agent", &["outcome"], &["hours", "signed", "minted"], NO, NoSession, NONE),
+    // go-live W1: `detached` (`1`), the rows of an agent `relay agent --detach` started.
+    ev("relay_agent", &["outcome"], &["hours", "signed", "minted", "detached"], NO, NoSession, NONE),
     // §RS.4.3: ids, words and numbers only; the address is never a value (the relay's own peer lines carry addresses).
     ev("relay_allow_ip", &["label", "prefix", "outcome"], &["not_after", "version", "mine"], NO, NoSession, NONE),
     ev("relay_revoke_ip", &["outcome"], &["label", "prefix", "not_after", "version"], NO, NoSession, NONE),
