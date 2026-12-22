@@ -184,6 +184,8 @@ fn save(
     opts: &EditOpts,
     key_name: &str,
 ) -> Result<()> {
+    // microvm61b: `ai-env worker edit`'s check of the entries comes first (`hook`; none outside the bridge).
+    hook::before_save(&state.doc.rows, scratch, prekey)?;
     let recipients = store.recipients_path(key_name);
     let rows = &state.doc.rows;
     let trailing = state.doc.trailing_newline;
@@ -231,4 +233,25 @@ fn save(
     scratch.wipe();
     let ciphertext = result?;
     write_atomic(&opts.file, container::write(&ciphertext).as_bytes())
+}
+
+// microvm61b: the check `ai-env worker edit` runs before each save (`hook::with_check`), the bridge's alone. Gated by
+// module, as the crate gates: without the bridge (the VM's build, the classic one) `before_save` is a no-op the
+// compiler removes, and the lines above keep their numbers, which the VM's `image/ai-env` holds for the two `expect`s
+// (a line added above them changes that binary, and with it the image a deploy makes).
+#[cfg(feature = "bridge")]
+pub mod hook;
+#[cfg(not(feature = "bridge"))]
+mod hook {
+    use super::{Prekey, Row, Scratch};
+
+    /// Without the bridge no session has a check: every save that parses is kept.
+    #[inline(always)]
+    pub(super) fn before_save(
+        _rows: &[Row],
+        _scratch: &mut Scratch,
+        _prekey: &Prekey,
+    ) -> crate::errors::Result<()> {
+        Ok(())
+    }
 }

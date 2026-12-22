@@ -83,7 +83,8 @@ pub struct EventSpec {
 /// The constants of the 42 events written as string literals before S11, then
 /// part B's two (`vm_observed`, `panel_serve`), then S13's seven (`relay_*`,
 /// plans/s13-contracts.md §WM-worker-mac.6.7), the relay security plan's two and
-/// its `relay_access`. `remote::audit_event` and `accounts::audit_event` keep theirs.
+/// its `relay_access`, then microvm61b's two (`worker_*`). `remote::audit_event`
+/// and `accounts::audit_event` keep theirs.
 pub mod event {
     pub const VM_RUN: &str = "vm_run";
     pub const VM_REUSE: &str = "vm_reuse";
@@ -159,8 +160,14 @@ pub mod event {
     /// `unchanged`, `removed`, `absent`); `grant`, `access` (the chat's access id), `not_after` (an allow's), `version`,
     /// `pruned` (a write's count of the lapsed entries it took).
     pub const RELAY_ACCESS: &str = "relay_access";
+    /// microvm61b: `worker import` sealed a worker's config: `worker_id`, `names` (how many it imported, a count),
+    /// `sources` (the files that gave a value, a count); `update` (`yes` with `--update`).
+    pub const WORKER_IMPORT: &str = "worker_import";
+    /// microvm61b: `worker push` wrote `/ai-env/workers/<worker_id>/env`: `worker_id`, `version`, `fp16` (the
+    /// canonical text's 16-hex fingerprint), `names` (a count); `from` (`prev` with `--prev`).
+    pub const WORKER_PUSH: &str = "worker_push";
     /// Every event above, in the registry's order.
-    pub const ALL: [&str; 54] = [
+    pub const ALL: [&str; 56] = [
         VM_RUN,
         VM_REUSE,
         VM_ADOPT,
@@ -215,6 +222,8 @@ pub mod event {
         RELAY_ALLOW_IP,
         RELAY_REVOKE_IP,
         RELAY_ACCESS,
+        WORKER_IMPORT,
+        WORKER_PUSH,
     ];
 }
 
@@ -248,7 +257,7 @@ const fn ev(name: &'static str, required: &'static [&'static str], optional: &'s
 
 use SessionFrom::{Detail, Envelope, None as NoSession};
 
-/// Every event, in this order: `remote::audit_event::ALL` (37), `accounts::audit_event::ALL` (6), [`event::ALL`] (54).
+/// Every event, in this order: `remote::audit_event::ALL` (37), `accounts::audit_event::ALL` (6), [`event::ALL`] (56).
 pub static EVENTS: &[EventSpec] = &[
     // ---- remote::audit_event (S8 to S10, A1; then S11 part A's six) ----
     // S13 (WM-R53): `relay`, the spawn's session-token word (`minted`, `no_agent`, …), unless it is `off`.
@@ -366,6 +375,9 @@ pub static EVENTS: &[EventSpec] = &[
     ev("relay_revoke_ip", &["outcome"], &["label", "prefix", "not_after", "version"], NO, NoSession, NONE),
     // §RS.13, R-152: the chat's access id is `access`; it is on this Mac alone, and the relay never logs it (R-145).
     ev("relay_access", &["op", "outcome"], &["grant", "access", "not_after", "version", "pruned"], NO, NoSession, NONE),
+    // microvm61b: ids, counts, words and a 16-hex fingerprint; never a variable's name nor a value.
+    ev("worker_import", &["worker_id", "names", "sources"], &["update"], NO, NoSession, NONE),
+    ev("worker_push", &["worker_id", "version", "fp16", "names"], &["from"], NO, NoSession, NONE),
 ];
 
 /// The registered event `name`.
@@ -463,7 +475,7 @@ mod tests {
         let modules: Vec<&str> = crate::bridge::remote::audit_event::ALL.iter().chain(crate::bridge::accounts::audit_event::ALL.iter()).chain(event::ALL.iter()).copied().collect();
         let names: Vec<&str> = EVENTS.iter().map(|s| s.name).collect();
         assert_eq!(names, modules, "EVENTS is remote::audit_event::ALL, then accounts::audit_event::ALL, then event::ALL");
-        assert_eq!(EVENTS.len(), 97);
+        assert_eq!(EVENTS.len(), 99);
         let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "unique names");
         for s in EVENTS {

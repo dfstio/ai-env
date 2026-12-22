@@ -45,6 +45,7 @@ use crate::bridge::identity::{self, DEPLOYER_USER, OPS_USER};
 use crate::bridge::errors::BridgeError;
 use crate::bridge::logging::open_log_file;
 use crate::bridge::probes::{append_row, Expectation, ProbeRow};
+use crate::bridge::workers::{valid_worker_id, ID_RULE, WORKER_PARAMETER_PREFIX, WORKER_ROLE_PREFIX};
 use crate::bridge::wrapper::commit_settings;
 use crate::errors::{CliError, Result};
 use crate::outln;
@@ -86,6 +87,24 @@ fn scalar<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>
 fn required<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     use serde::de::Error;
     scalar(d)?.ok_or_else(|| D::Error::custom("must be a non-empty string"))
+}
+
+/// An object of strings, or null; an empty object reads as absent. Anything else is refused, naming the key.
+fn string_map<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<BTreeMap<String, String>>, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(m) if m.is_empty() => Ok(None),
+        serde_json::Value::Object(m) => m
+            .into_iter()
+            .map(|(k, v)| match v {
+                serde_json::Value::String(s) => Ok((k, s)),
+                _ => Err(D::Error::custom(format!("{k:?}: expected a string"))),
+            })
+            .collect::<std::result::Result<BTreeMap<_, _>, _>>()
+            .map(Some),
+        _ => Err(D::Error::custom("expected an object of strings or null")),
+    }
 }
 
 /// `pulumi stack output --json` of the S3 program (camelCase outputs).
@@ -220,6 +239,16 @@ pub struct StackOutputs {
     pub relay_artifact_sha256: Option<String>,
     #[serde(default, deserialize_with = "scalar")]
     pub relay_version: Option<String>,
+    // microvm61b (infra/workers.ts): the workers on your own servers, through IAM Roles Anywhere: the trust anchor (the
+    // relay CA), the profile, each worker's role by its id, and the prefix of the parameters they read.
+    #[serde(default, deserialize_with = "scalar")]
+    pub worker_trust_anchor_arn: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub worker_profile_arn: Option<String>,
+    #[serde(default, deserialize_with = "string_map")]
+    pub worker_role_arns: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub worker_parameter_prefix: Option<String>,
 }
 
 /// What to do when the outputs lack the two keys every successful deploy
@@ -345,6 +374,55 @@ pub fn check_relay(o: &StackOutputs) -> std::result::Result<(), String> {
         return refuse("relayArtifactSha256", v, "a SHA-256 (64 lowercase hex digits)");
     }
     Ok(())
+}
+
+/// microvm61b: the workers' outputs (infra/workers.ts), applied with [`check_relay`] before anything is read live or
+/// written: `workerParameterPrefix` must be [`WORKER_PARAMETER_PREFIX`] (what `ai-env worker push` writes under),
+/// `workerTrustAnchorArn` and `workerProfileArn` an IAM Roles Anywhere trust anchor and profile of the stack's account
+/// in [`REGION`] ([`is_rolesanywhere_arn`]), and each `workerRoleArns` entry a worker id's role,
+/// `ai-env-worker-<id>` of that account ([`worker_role_arn`]). Absent outputs pass (a stack with no worker).
+pub fn check_workers(o: &StackOutputs) -> std::result::Result<(), String> {
+    let refuse = |key: &str, v: &str, why: &str| Err(format!("stack output {key} {v:?} is not {why}; nothing written"));
+    let account = o.account_id.as_deref().or_else(|| arn_account(&o.image_arn)).unwrap_or_default();
+    if let Some(v) = o.worker_parameter_prefix.as_deref().filter(|v| *v != WORKER_PARAMETER_PREFIX) {
+        return refuse("workerParameterPrefix", v, &format!("{WORKER_PARAMETER_PREFIX}, the prefix ai-env worker push writes under: update ai-env"));
+    }
+    for (key, v, kind) in [("workerTrustAnchorArn", &o.worker_trust_anchor_arn, "trust-anchor"), ("workerProfileArn", &o.worker_profile_arn, "profile")] {
+        if let Some(v) = v.as_deref().filter(|v| !is_rolesanywhere_arn(v, kind, account)) {
+            return refuse(key, v, &format!("an IAM Roles Anywhere {kind} of the stack's account in {REGION} (arn:aws:rolesanywhere:{REGION}:{account}:{kind}/<id>)"));
+        }
+    }
+    for (id, arn) in o.worker_role_arns.iter().flatten() {
+        if !valid_worker_id(id) {
+            return Err(format!("stack output workerRoleArns names {id:?}, which is not a worker id ({ID_RULE}); nothing written"));
+        }
+        let want = worker_role_arn(account, id);
+        if *arn != want {
+            return refuse(&format!("workerRoleArns.{id}"), arn, &want);
+        }
+    }
+    Ok(())
+}
+
+/// Worker `id`'s role in `account`: `arn:aws:iam::<account>:role/ai-env-worker-<id>`.
+#[must_use]
+pub fn worker_role_arn(account: &str, id: &str) -> String {
+    format!("arn:aws:iam::{account}:role/{WORKER_ROLE_PREFIX}{id}")
+}
+
+/// Whether `arn` is an IAM Roles Anywhere `kind` (`trust-anchor`, `profile`) of `account` in [`REGION`], its id as
+/// AWS draws them: `[a-f0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}`.
+#[must_use]
+pub fn is_rolesanywhere_arn(arn: &str, kind: &str, account: &str) -> bool {
+    let Some(id) = arn.strip_prefix(&format!("arn:aws:rolesanywhere:{REGION}:{account}:{kind}/")) else { return false };
+    let b = id.as_bytes();
+    let hex = |c: &u8| c.is_ascii_digit() || (b'a'..=b'f').contains(c);
+    let word = |c: &u8| c.is_ascii_digit() || c.is_ascii_lowercase();
+    b.len() == 36 && b.iter().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => *c == b'-',
+        0..=7 => hex(c),
+        _ => word(c),
+    })
 }
 
 /// A dotted-quad IPv4 address on the internet: not private, loopback, link-local, unspecified, broadcast, multicast or
@@ -674,6 +752,17 @@ pub struct InfraState {
     pub relay_artifact_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_version: Option<String>,
+    /// microvm61b: the workers' IAM Roles Anywhere trust anchor (the relay CA) and profile, the prefix of their
+    /// parameters, and each worker's role by its id (outputs `workerTrustAnchorArn`, `workerProfileArn`,
+    /// `workerParameterPrefix`, `workerRoleArns`): what `ai-env worker server-config` prints for a server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_trust_anchor_arn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_profile_arn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_parameter_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_role_arns: Option<BTreeMap<String, String>>,
     /// The connector's Id, from the live read (the echo gate accepts the Id
     /// form only when `connector_arn` equals `[aws].egress_connector_arn`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -756,6 +845,10 @@ impl InfraState {
             relay_port: o.relay_port.clone(),
             relay_artifact_sha256: o.relay_artifact_sha256.clone(),
             relay_version: o.relay_version.clone(),
+            worker_trust_anchor_arn: o.worker_trust_anchor_arn.clone(),
+            worker_profile_arn: o.worker_profile_arn.clone(),
+            worker_parameter_prefix: o.worker_parameter_prefix.clone(),
+            worker_role_arns: o.worker_role_arns.clone(),
             connector_id: None,
             connector_state: None,
             connector_state_source: None,
@@ -1418,6 +1511,7 @@ pub fn cmd_status(write: bool, json_in: Option<&Path>, stack: &str, cwd: &Path) 
     check_egress(&outputs).map_err(CliError::Aws)?;
     check_identities(&outputs).map_err(CliError::Aws)?;
     check_relay(&outputs).map_err(CliError::Aws)?;
+    check_workers(&outputs).map_err(CliError::Aws)?;
     let entries = aws_entries(&outputs);
 
     let paths = Paths::resolve()?;
@@ -2482,6 +2576,79 @@ mod tests {
         // A stack before S13: no relay output, nothing to refuse.
         check_relay(&parse_outputs(&s5_outputs_json().to_string()).unwrap()).unwrap();
         check_relay(&parse_outputs(&outputs_json().to_string()).unwrap()).unwrap();
+    }
+
+    /// microvm61b: the workers' four outputs reach the state and read back from its file; each foreign one is
+    /// refused naming the output, its value and why; a stack without workers, unknown outputs and a state file
+    /// written before them still pass and read.
+    #[test]
+    fn the_worker_outputs_reach_the_state_and_foreign_ones_are_refused() {
+        use serde_json::{json, Value};
+        const ANCHOR: &str = "arn:aws:rolesanywhere:eu-central-1:123456789012:trust-anchor/0199a1b2-0000-7000-8000-0000000012a3";
+        const PROFILE: &str = "arn:aws:rolesanywhere:eu-central-1:123456789012:profile/0199a1b2-0000-7000-8000-0000000012b4";
+        const ROLE_A: &str = "arn:aws:iam::123456789012:role/ai-env-worker-worker-a";
+        let workers: Vec<(&str, Value)> = vec![
+            ("workerTrustAnchorArn", json!(ANCHOR)),
+            ("workerProfileArn", json!(PROFILE)),
+            ("workerRoleArns", json!({"worker-a": ROLE_A, "worker.b": "arn:aws:iam::123456789012:role/ai-env-worker-worker.b"})),
+            ("workerParameterPrefix", json!("/ai-env/workers")),
+            ("workerSomethingNew", json!({"nested": [1]})),
+        ];
+        let outputs = |pairs: &[(&str, Value)]| {
+            let mut j = s5_outputs_json();
+            for (k, v) in pairs {
+                j[*k] = v.clone();
+            }
+            parse_outputs(&j.to_string())
+        };
+        let o = outputs(&workers).unwrap();
+        check_workers(&o).unwrap();
+        let mut s = InfraState::from_outputs(&o, "dev", "2026-11-13T00:00:00Z".into());
+        assert_eq!((s.worker_trust_anchor_arn.as_deref(), s.worker_profile_arn.as_deref(), s.worker_parameter_prefix.as_deref()), (Some(ANCHOR), Some(PROFILE), Some("/ai-env/workers")));
+        assert_eq!(s.worker_role_arns.as_ref().and_then(|m| m.get("worker-a")).map(String::as_str), Some(ROLE_A));
+        // The live read's fields come after the roles' table in the struct: `infra status --write` sets them, and TOML
+        // still writes every value before the table.
+        s.connector_id = Some("nc-0123456789abcdef".into());
+        s.connector_state = Some("ACTIVE".into());
+        s.connector_state_source = Some("live 2026-11-13T00:00:00Z".into());
+        let text = s.render().unwrap();
+        assert!(text.contains(&format!("\nworker_trust_anchor_arn = \"{ANCHOR}\"\n")) && text.contains("[worker_role_arns]\n") && text.contains("\"worker.b\" = "), "{text}");
+        let (value, table) = (text.find("\nconnector_state_source = \"live "), text.find("\n[worker_role_arns]\n"));
+        assert!(matches!((value, table), (Some(v), Some(t)) if v < t), "{text}");
+        assert_eq!(toml::from_str::<InfraState>(&text).unwrap(), s, "the state reads back");
+        // A state file written before microvm61b reads, its worker fields absent.
+        let old = "stack = \"dev\"\nwritten = \"2026-10-29T10:00:00Z\"\nregion = \"eu-central-1\"\nimage_arn = \"x\"\nrelay_public_ip = \"203.0.113.10\"\nsome_later_key = 1\n";
+        let read: InfraState = toml::from_str(old).unwrap();
+        assert!(read.worker_role_arns.is_none() && read.worker_trust_anchor_arn.is_none() && read.relay_public_ip.as_deref() == Some("203.0.113.10"));
+        // An empty map is absent; a map of something else, or no map, is refused when parsed.
+        assert_eq!(outputs(&[("workerRoleArns", json!({}))]).unwrap().worker_role_arns, None);
+        assert_eq!(outputs(&[("workerRoleArns", Value::Null)]).unwrap().worker_role_arns, None);
+        assert!(outputs(&[("workerRoleArns", json!({"worker-a": 7}))]).unwrap_err().contains("\"worker-a\": expected a string"));
+        assert!(outputs(&[("workerRoleArns", json!(["worker-a"]))]).unwrap_err().contains("expected an object of strings or null"));
+        for (key, bad, why) in [
+            ("workerParameterPrefix", json!("/ai-env/relay"), "is not /ai-env/workers, the prefix ai-env worker push writes under: update ai-env".to_string()),
+            ("workerTrustAnchorArn", json!("arn:aws:rolesanywhere:eu-central-1:12345678901:trust-anchor/0199a1b2-0000-7000-8000-0000000012a3"), "is not an IAM Roles Anywhere trust-anchor of the stack's account in eu-central-1 (arn:aws:rolesanywhere:eu-central-1:123456789012:trust-anchor/<id>)".to_string()),
+            ("workerTrustAnchorArn", json!(PROFILE), "is not an IAM Roles Anywhere trust-anchor of the stack's account in eu-central-1 (arn:aws:rolesanywhere:eu-central-1:123456789012:trust-anchor/<id>)".to_string()),
+            ("workerProfileArn", json!("arn:aws:rolesanywhere:eu-west-3:123456789012:profile/0199a1b2-0000-7000-8000-0000000012b4"), "is not an IAM Roles Anywhere profile of the stack's account in eu-central-1 (arn:aws:rolesanywhere:eu-central-1:123456789012:profile/<id>)".to_string()),
+            ("workerProfileArn", json!("arn:aws:rolesanywhere:eu-central-1:123456789012:profile/0199A1B2-0000-7000-8000-0000000012B4"), "is not an IAM Roles Anywhere profile of the stack's account in eu-central-1 (arn:aws:rolesanywhere:eu-central-1:123456789012:profile/<id>)".to_string()),
+        ] {
+            let pairs: Vec<(&str, Value)> = workers.iter().map(|(k, v)| (*k, if *k == key { bad.clone() } else { v.clone() })).collect();
+            let Value::String(shown) = &bad else { unreachable!() };
+            assert_eq!(check_workers(&outputs(&pairs).unwrap()).unwrap_err(), format!("stack output {key} {shown:?} {why}; nothing written"));
+        }
+        for (roles, want) in [
+            (json!({"worker-a": "arn:aws:iam::123456789012:role/ai-env-relay"}), format!("stack output workerRoleArns.worker-a \"arn:aws:iam::123456789012:role/ai-env-relay\" is not {ROLE_A}; nothing written")),
+            (json!({"worker-a": "arn:aws:iam::12345678901:role/ai-env-worker-worker-a"}), format!("stack output workerRoleArns.worker-a \"arn:aws:iam::12345678901:role/ai-env-worker-worker-a\" is not {ROLE_A}; nothing written")),
+            (json!({"Worker-A": ROLE_A}), format!("stack output workerRoleArns names \"Worker-A\", which is not a worker id ({}); nothing written", crate::bridge::workers::ID_RULE)),
+            (json!({"a".repeat(51): ROLE_A}), format!("stack output workerRoleArns names \"{}\", which is not a worker id ({}); nothing written", "a".repeat(51), crate::bridge::workers::ID_RULE)),
+        ] {
+            let pairs: Vec<(&str, Value)> = workers.iter().map(|(k, v)| (*k, if *k == "workerRoleArns" { roles.clone() } else { v.clone() })).collect();
+            assert_eq!(check_workers(&outputs(&pairs).unwrap()).unwrap_err(), want);
+        }
+        assert!(is_rolesanywhere_arn(ANCHOR, "trust-anchor", "123456789012") && !is_rolesanywhere_arn(&format!("{ANCHOR}0"), "trust-anchor", "123456789012"));
+        assert!(!is_rolesanywhere_arn("arn:aws:rolesanywhere:eu-central-1:123456789012:trust-anchor/g199a1b2-0000-7000-8000-0000000012a3", "trust-anchor", "123456789012"), "the first group is hex");
+        // A stack without workers: nothing to refuse.
+        check_workers(&parse_outputs(&s5_outputs_json().to_string()).unwrap()).unwrap();
     }
 
     fn golden_connector() -> serde_json::Value {

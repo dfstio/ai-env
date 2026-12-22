@@ -5,7 +5,7 @@
 //       (--show-sames: a plan of an existing stack lists its unchanged resources only with it, and the inventory is
 //       counted over all of them; a plan without them fails closed, "missing from the plan")
 //       (check-plan.sh compiles this file alone, like print-policies.ts, and passes --egress-config and
-//       --image-config of its infra/ unless given again)
+//       --image-config of its infra/ unless given again; --stack-env config/<stack>.env names the stack's workers)
 //
 // Why: the resource transform (egress.ts guardEgress) runs inside the program, the engine does not order stack
 // transforms, and a preview of new resources cannot compare ids. This check sees what the engine will create: every
@@ -48,6 +48,14 @@
 // group's rules by checkRule; the VM group's second rule and NACL entries by checkRule and checkNacl; ai-env-ops' policy
 // built from the relay instance too.
 //
+// microvm61b (plans/go-live-plan.md W2): the workers of --stack-env's WORKERS and RELAY_CA_PEM (the stack's settings file,
+// config/<stack>.env, read as the program reads it: workers-spec.ts; ops.sh plan-gate passes it; without it, or without
+// WORKERS in it, the stack has no worker, and any worker resource is outside the inventory): their trust anchor (the
+// RELAY_CA_PEM certificate byte for byte, enabled, nothing else), each worker's role (its trust policies.ts
+// workerTrustPolicy for the anchor's ARN, built from the anchor by URN: unknown only while the anchor is created or
+// replaced, and then never known) and inline policy (workerRolePolicy), the profile (900 s, exactly the workers' roles by
+// URN and by value where known, nothing else), each created after ai-env-deploy-dns and ai-env-ops.
+//
 // Exit: 0 the plan matches; 1 it does not (each violation on stderr); 2 bad arguments or not a JSON plan.
 import * as fs from "fs";
 import * as path from "path";
@@ -63,9 +71,10 @@ import {
     S3_ENDPOINT_SERVICE, SSM_INSTANCE_POLICY_ARN, STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, attachmentName, buildRolePolicy, deployDnsPolicy,
     deployEgressPolicy, deployPolicy, deployerPolicy, executionRolePolicy, lambdaTrustPolicy, operatorRolePolicy, operatorTrustPolicy, opsPolicy, policyArn, proxyRolePolicy,
     proxyTrustPolicy, RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, relayRolePolicy, relayTrustPolicy, roleArn, runtimePolicy, s3EndpointPolicy, transcriptsBucketName,
-    transcriptsBucketPolicy,
+    transcriptsBucketPolicy, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, rolesAnywhereArn, workerRoleName, workerRolePolicy, workerTrustPolicy,
 } from "../policies";
 import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, renderRelayUserData } from "../relay-spec";
+import { NO_WORKERS, WorkersSpec, loadWorkersSpec, workerResourceCount } from "../workers-spec";
 
 /**
  * S9: the transcripts bucket's lifecycle (contracts §7.2), written out again (not imported from transcripts.ts, a Pulumi
@@ -96,7 +105,7 @@ const GONE = new Set(["delete", "delete-replaced", "discard", "discard-replaced"
 const STACK_TYPE = "pulumi:pulumi:Stack";
 
 function usage(msg: string): never {
-    process.stderr.write(`check-plan: ${msg}\nusage: pulumi preview --json --show-sames --show-reads | check-plan --mode none|firewall --account-id <12 digits> --egress-config <file> --image-config <file>\n`);
+    process.stderr.write(`check-plan: ${msg}\nusage: pulumi preview --json --show-sames --show-reads | check-plan --mode none|firewall --account-id <12 digits> --egress-config <file> --image-config <file> [--stack-env <config/<stack>.env>]\n`);
     process.exit(2);
 }
 
@@ -184,6 +193,17 @@ try {
 } catch (e) {
     bad((e as Error).message);
 }
+// microvm61b: the stack's workers, from its settings file as the program reads it (workers-spec.ts). Without --stack-env
+// the stack has none; a file that cannot be read or judged is refused, and then the plan holds none either.
+const stackEnvFile = args.get("stack-env");
+let workers: WorkersSpec = NO_WORKERS;
+if (stackEnvFile !== undefined) {
+    try {
+        workers = loadWorkersSpec(stackEnvFile);
+    } catch (e) {
+        bad(`--stack-env: ${(e as Error).message}`);
+    }
+}
 for (const d of plan.diagnostics ?? []) if (d.severity === "error") bad(`the preview reported an error: ${String(d.message).trim().split("\n")[0]}`);
 
 // ---- the planned resources (the new state of every step that keeps or makes a resource) ----
@@ -243,7 +263,7 @@ if (stacks.length !== 1) bad(`${stacks.length} ${STACK_TYPE} resources, expected
 const stackUrn = stacks[0]?.urn ?? "";
 
 // ---- inventory: every type and name exactly ----
-const inventory = stackInventory(cfg, image);
+const inventory = stackInventory(cfg, image, workers);
 const found = new Map<string, Res[]>();
 for (const r of all) if (r.type !== STACK_TYPE) found.set(r.type, [...(found.get(r.type) ?? []), r]);
 const types = [...new Set([...inventory.keys(), ...found.keys()])].sort();
@@ -262,10 +282,11 @@ for (const t of types) {
 console.log(`  ${String(all.length).padStart(3)}  resources in total, the stack included (expected ${expectedTotal})`);
 if (all.length !== expectedTotal) bad(`${all.length} resources, expected ${expectedTotal}`);
 // The inventory's own size is pinned (contracts §7.1: S9 took it from 67 and 72 to 75 and 80; S13 took it from 75, 80
-// and 83 to 94, 99 and 102, the relay's nineteen; LD-R56 to 95, 100 and 103, its boot object): a resource added to the
-// stack changes this pin too, where review sees it.
-const pinnedTotal = cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 103 : 100) : 95;
-if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (95 in none, 100 in firewall, 103 with the query log)`);
+// and 83 to 94, 99 and 102, the relay's nineteen; LD-R56 to 95, 100 and 103, its boot object; microvm61b adds the
+// workers' 2 and 2 per worker, none without WORKERS): a resource added to the stack changes this pin too, where review
+// sees it.
+const pinnedTotal = (cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 103 : 100) : 95) + workerResourceCount(workers);
+if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (95 in none, 100 in firewall, 103 with the query log; with WORKERS 2 more and 2 per worker)`);
 
 // ---- every resource: a child of the stack, the pinned provider of its package, unprotected, in the region ----
 const providerUrn = (name: string) => all.find((r) => r.type.startsWith("pulumi:providers:") && r.name === name)?.urn;
@@ -328,6 +349,8 @@ const T = {
     bucketPolicy: "aws:s3/bucketPolicy:BucketPolicy",
     // S13.
     eip: "aws:ec2/eip:Eip", eipAssoc: "aws:ec2/eipAssociation:EipAssociation", object: "aws:s3/bucketObjectv2:BucketObjectv2",
+    // microvm61b.
+    trustAnchor: "aws:rolesanywhere/trustAnchor:TrustAnchor", workersProfile: "aws:rolesanywhere/profile:Profile",
 };
 
 // ---- IAM: role-level policy inputs refused, every document exactly the policies.ts function's output ----
@@ -460,6 +483,88 @@ const managed = new Map<string, (n: Names) => PolicyDocument>([
 for (const r of found.get("aws:iam/policy:Policy") ?? []) {
     const fn = managed.get(r.name);
     if (fn !== undefined) iamDoc(r, "policy", fn.name, () => fn(names));
+}
+
+// ---- microvm61b: the workers' trust anchor, roles and profile (workers.ts) ----
+if (workers.workers.length > 0) {
+    const short = (x: Res) => x.urn.split("::").slice(-2).join("::");
+    const record = (v: unknown) => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+    // An input left out, or set to an empty list (what grants nothing), is unset.
+    const others = (o: Record<string, unknown>, allowed: readonly string[]) => userKeys(o).filter((k) => !allowed.includes(k) && !(Array.isArray(o[k]) && (o[k] as unknown[]).length === 0));
+    // The anchor: the relay CA's certificate bundle, exactly the RELAY_CA_PEM file, enabled, nothing else (no notification
+    // settings but AWS's own). Its ARN, which each worker role's trust names, is its oldState id's on a stack that has it.
+    const anchor = one(T.trustAnchor, WORKERS_RESOURCE);
+    let anchorArn: string | undefined;
+    if (anchor !== EMPTY) {
+        for (const k of others(anchor.i, ["name", "enabled", "source", "tags"])) bad(`${anchor.type} ${anchor.name}: input ${k} must be unset (the relay CA's certificate, enabled, and nothing else)`);
+        eq("workers trust anchor name", anchor.i.name, WORKERS_RESOURCE);
+        eq("workers trust anchor enabled", anchor.i.enabled, true);
+        const source = record(anchor.i.source), data = record(source.sourceData);
+        eq("workers trust anchor sourceType", source.sourceType, "CERTIFICATE_BUNDLE");
+        for (const k of others(source, ["sourceType", "sourceData"])) bad(`${anchor.type} ${anchor.name}: source.${k} must be unset`);
+        for (const k of others(data, ["x509CertificateData"])) bad(`${anchor.type} ${anchor.name}: source.sourceData.${k} must be unset (the relay CA's certificate alone)`);
+        if (data.x509CertificateData !== workers.relayCaPem) bad(`${anchor.type} ${anchor.name}: source.sourceData.x509CertificateData is not ${workers.relayCaPemFile} (RELAY_CA_PEM), the relay CA's certificate`);
+        if (known(anchor.id)) {
+            // AWS's trust anchor ids (bridge/infra.rs is_rolesanywhere_arn): reported rather than pasted into the documents.
+            if (/^[a-f0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}$/.test(anchor.id)) anchorArn = rolesAnywhereArn(names, "trust-anchor", anchor.id);
+            else bad(`${anchor.type} ${anchor.name}: its id ${json(anchor.id).slice(0, 80)} is not a trust anchor id, so the workers' trust cannot be compared`);
+        }
+    }
+    // Each worker's role: its trust built from the anchor (by URN), workerTrustPolicy for the anchor's ARN once the anchor
+    // exists; while the anchor is created or replaced its ARN is unknown, and so must the trust be (known, it was built
+    // from something else). Its inline policy: workerRolePolicy, built from the account alone, so always compared.
+    const roles = workers.workers.map((w) => one(T.role, workerRoleName(w.id)));
+    workers.workers.forEach((w, i) => {
+        const role = roles[i];
+        if (role !== EMPTY && anchor !== EMPTY) {
+            if (!(role.deps.assumeRolePolicy ?? []).includes(anchor.urn)) bad(`${role.type} ${role.name}: assumeRolePolicy does not depend on ${short(anchor)} (workerTrustPolicy's aws:SourceArn names the trust anchor)`);
+            if (anchorArn !== undefined) {
+                const arn = anchorArn;
+                iamDoc(role, "assumeRolePolicy", "workerTrustPolicy", () => workerTrustPolicy(arn, w.id));
+            } else if (known_(role.i.assumeRolePolicy)) {
+                bad(`${role.type} ${role.name}: assumeRolePolicy is known while the trust anchor's ARN is not (a ${anchor.op} step): it is not built from the anchor (workerTrustPolicy's aws:SourceArn)`);
+            } else if (!CREATING.has(anchor.op)) {
+                bad(`${role.type} ${role.name}: assumeRolePolicy is unknown, and so is the ARN of the trust anchor, on its ${anchor.op} step: cannot prove it is workerTrustPolicy()`);
+            }
+        }
+        const policy = one(T.rolePolicy, workerRoleName(w.id));
+        if (policy === EMPTY) return;
+        ref(policy, "role", [role]);
+        iamDoc(policy, "policy", "workerRolePolicy", () => workerRolePolicy(names, w.id, w.cidrs));
+    });
+    // The profile: 900 s sessions of exactly the workers' roles, in WORKERS' order, by URN and, where known, by value (an
+    // ARN unknown only while its role is created or replaced); no session policy, managed policy or instance property.
+    const profile = one(T.workersProfile, WORKERS_RESOURCE);
+    if (profile !== EMPTY) {
+        for (const k of others(profile.i, ["name", "enabled", "durationSeconds", "roleArns", "tags"])) bad(`${profile.type} ${profile.name}: input ${k} must be unset (the workers' roles' own policies are what a session may do)`);
+        eq("workers profile name", profile.i.name, WORKERS_RESOURCE);
+        eq("workers profile enabled", profile.i.enabled, true);
+        eq("workers profile durationSeconds", profile.i.durationSeconds, WORKER_SESSION_SECONDS);
+        ref(profile, "roleArns", roles, false);
+        const want = workers.workers.map((w) => roleArn(names, workerRoleName(w.id)));
+        const arns = profile.i.roleArns;
+        if (arns === UNKNOWN) {
+            if (!roles.some((r) => CREATING.has(r.op))) bad(`${profile.type} ${profile.name}: roleArns is unknown while no worker role is created or replaced: cannot prove it is exactly the workers' roles`);
+        } else if (!Array.isArray(arns) || arns.length !== want.length) {
+            bad(`${profile.type} ${profile.name}: roleArns ${json(arns)} is not exactly the workers' roles (${want.join(", ")})`);
+        } else {
+            arns.forEach((a, i) => {
+                if (known(a)) {
+                    if (a !== want[i]) bad(`${profile.type} ${profile.name}: roleArns[${i}] ${a} is not ${want[i]}`);
+                } else if (!CREATING.has(roles[i].op)) {
+                    bad(`${profile.type} ${profile.name}: roleArns[${i}] is unknown while ${workerRoleName(workers.workers[i].id)} is neither created nor replaced: cannot prove it is that role`);
+                }
+            });
+        }
+    }
+    // Their rights first (the critic's finding 4): each created or replaced after ai-env-deploy-dns (the deployer's Roles
+    // Anywhere rights and PassWorkerRoles) and ai-env-ops (WriteWorkerEnv), as workers.ts's dependsOn says.
+    const rights = [one(T.policy, DEPLOY_DNS_POLICY_NAME), one(T.policy, OPS_POLICY_NAME)].filter((p) => p !== EMPTY);
+    for (const r of [anchor, profile, ...roles]) {
+        if (r === EMPTY || !CREATING.has(r.op)) continue;
+        const before = rights.filter((p) => !r.dependencies.includes(p.urn));
+        if (before.length > 0) bad(`${r.type} ${r.name}: a ${r.op} step that does not depend on ${before.map(short).join(", ")} (workers.ts makes it after the policies that let the deployer make it and ops push its config)`);
+    }
 }
 
 // ---- the budget ----

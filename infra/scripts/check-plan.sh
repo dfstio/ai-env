@@ -3,10 +3,15 @@
 # scratch preview and by `make deploy` over the real stack's preview before `pulumi up`.
 #
 #   pulumi preview --json --show-sames --show-reads --stack <stack> \
-#       | infra/scripts/check-plan.sh --mode none|firewall --account-id <12 digits> [--egress-config F] [--image-config F]
+#       | infra/scripts/check-plan.sh --mode none|firewall --account-id <12 digits> [--egress-config F] [--image-config F] [--stack-env F]
 #
 # --account-id is the caller's (`aws sts get-caller-identity --query Account`): the IAM documents are compared with
 # the policies.ts functions' output for it. Pass it as an argument only; never write it to a file.
+#
+# --stack-env is the stack's settings file, config/<stack>.env (ops.sh plan-gate passes it; microvm61b): its WORKERS and
+# RELAY_CA_PEM, read as the program reads them (workers-spec.ts), name the workers whose IAM Roles Anywhere resources the
+# plan must hold. Never a default: without it the stack has no worker, so a plan with one is refused (the offline tests
+# run this with no settings file, whatever this checkout's own config/dev.env says).
 #
 # --show-sames is required on an existing stack: its unchanged resources are in the plan only with it, and the plan
 # check counts the whole inventory (without it, it fails closed: "missing from the plan").

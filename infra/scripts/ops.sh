@@ -809,9 +809,10 @@ for (const s of plan.steps) {
 
 # plan-gate: make deploy's gate before anything is recorded or changed, over the real stack's `pulumi preview --json
 # --show-sames --show-reads` on stdin (held in a variable, never written: it carries the account id). The plan check
-# (scripts/check-plan.sh --mode <dnsMode> --account-id <the caller's>: the inventory, the egress spec and the IAM
-# documents, plans/s5-plan.md "W1 review") and the replacement guard both run, so both verdicts are shown; either
-# refusal is exit 1, before `pulumi up`. The account id is an argument only, never written.
+# (scripts/check-plan.sh --mode <dnsMode> --account-id <the caller's> --stack-env config/<stack>.env: the inventory, the
+# egress spec and the IAM documents, plans/s5-plan.md "W1 review"; microvm61b: the workers that file's WORKERS names) and
+# the replacement guard both run, so both verdicts are shown; either refusal is exit 1, before `pulumi up`. The account
+# id is an argument only, never written.
 # --known-documents POLICY... (make deploy-policies, whose `pulumi up --target` updates those policies alone): each must
 # be in the plan with its document known. The plan check accepts an unknown document while a resource it names is
 # created or replaced (the proxy instance, for ai-env-ops'), and the whole deploy builds it from the new resource; a
@@ -831,7 +832,7 @@ cmd_plan_gate() {
     mode=$(econf dnsMode)
     test -n "$mode" || { echo "deploy: no dnsMode in $infra/egress-config.json: the plan check cannot run; nothing deployed"; exit 1; }
     acct=$(account_id) || { echo "deploy: the plan check needs the caller's account id: nothing deployed"; exit 1; }
-    if printf '%s' "$plan" | "$infra/scripts/check-plan.sh" --mode "$mode" --account-id "$acct"; then :; else
+    if printf '%s' "$plan" | "$infra/scripts/check-plan.sh" --mode "$mode" --account-id "$acct" --stack-env "$infra/config/$stack.env"; then :; else
         st=$?
         echo "deploy: the plan check refused the plan (exit $st, above)"
         rc=1

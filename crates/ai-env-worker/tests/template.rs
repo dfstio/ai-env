@@ -15,7 +15,9 @@ fn tree() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the tree")
 }
 
-/// Every file of the template (no `target/`, no lock), as paths relative to it.
+/// Every file of the template (no `target/`, no `__pycache__/`, no lock), as paths relative to it. A `__pycache__`
+/// is python3's bytecode beside `secrets/`'s tests run without -B (`make test-templates` passes -B): never part of the
+/// template, and the root .gitignore keeps it out of git.
 fn files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
@@ -24,7 +26,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
             let path = entry.expect("an entry").path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
             if path.is_dir() {
-                if name != "target" {
+                if name != "target" && name != "__pycache__" {
                     dirs.push(path);
                 }
             } else if name != "Cargo.lock" {
@@ -178,4 +180,27 @@ fn the_template_builds_against_this_tree() {
     ] {
         assert!(tested.contains(&format!("{test} ... ok")), "{tested}");
     }
+}
+
+/// microvm61b: the template's file list leaves out a build's `target/`, every `__pycache__/` (python3's bytecode, no
+/// UTF-8 text, which `secrets/`'s tests leave when they run without -B) and the lock; every other file, nested or
+/// hidden, is listed, so the test above reads and copies the template's own files alone.
+#[test]
+fn a_template_file_list_leaves_out_target_python_bytecode_and_the_lock() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = root.path().join(rel);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(path, bytes).expect("a file");
+    };
+    write(".gitignore", b"/target\n");
+    write("Cargo.toml", b"[package]\n");
+    write("Cargo.lock", b"version = 4\n");
+    write("src/main.rs", b"fn main() {}\n");
+    write("secrets/fetch-worker-env", b"#!/usr/bin/env python3\n");
+    write("target/debug/my-worker", b"\x7fELF\xff");
+    write("secrets/__pycache__/test_fetch_worker_env.cpython-39.pyc", b"\x61\x0d\x0d\x0a\xff\xfe");
+    write("__pycache__/x.cpython-313.pyc", b"\xff");
+    let listed: Vec<String> = files(root.path()).iter().map(|p| p.display().to_string()).collect();
+    assert_eq!(listed, [".gitignore", "Cargo.toml", "secrets/fetch-worker-env", "src/main.rs"]);
 }

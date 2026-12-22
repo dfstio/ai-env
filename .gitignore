@@ -3,6 +3,8 @@
 /logs
 /data
 .DS_Store
+# python3's bytecode, from a run without -B (templates/worker/secrets' unittests; make test-templates passes -B)
+__pycache__/
 # cross-built VM binaries (image/Dockerfile is committed, the binaries are not)
 /image/ai-env
 /image/ai-env-relay-client

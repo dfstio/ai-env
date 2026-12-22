@@ -1790,6 +1790,35 @@
       ],
       "session": "none",
       "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "worker_import",
+      "optional": [
+        "update"
+      ],
+      "required": [
+        "worker_id",
+        "names",
+        "sources"
+      ],
+      "session": "none",
+      "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "worker_push",
+      "optional": [
+        "from"
+      ],
+      "required": [
+        "worker_id",
+        "version",
+        "fp16",
+        "names"
+      ],
+      "session": "none",
+      "vm_keys": []
     }
   ],
   "v": 2

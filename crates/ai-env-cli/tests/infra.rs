@@ -3,7 +3,7 @@
 //! `infra versions-diff`, `creds aws-set`, (S7) `creds setup-token|status|forget`, (A1) `creds account
 //! add|use|list|forget` (`infra/accounts.rs`), and (S8 operators) `ai-env as`
 //! and the operator identity (`infra/identity.rs`) and `creds deployer-key` (`infra/handover.rs`), with the key
-//! shapes of `common/aws_keys.rs`. Each area lives in its own file
+//! shapes of `common/aws_keys.rs`; (microvm61b) `worker import|edit|push|status|server-config` (`infra/workers.rs`). Each area lives in its own file
 //! under tests/infra/ (declared with `#[path]`, so the undeclared-test lint
 //! only sees this root). No test touches AWS, the real keystore or the real
 //! bridge directory: every run gets a temp `AI_ENV_BRIDGE_DIR`/`AI_ENV_DIR`.
@@ -36,3 +36,5 @@ mod relay;
 mod relay_mac;
 #[path = "infra/relay_joint.rs"]
 mod relay_joint;
+#[path = "infra/workers.rs"]
+mod workers;

@@ -39,8 +39,14 @@
 # subnet's NACL entries, its profile, PassRole to EC2 alone, the SSM agent policy alone on its role), section 9 the
 # relay role's binary and (LD-R56) boot script through the endpoint, and a section 10 the relay's role itself with the
 # AWS managed SSM agent policy (its seven parameters, the decryption of its TLS pair alone, its binary and boot script, its
-# log group; no MicroVM, connector, role, command or write right). The caller's account id only lives in shell
-# variables: nothing here writes it to a file. Read-only against AWS; region always $REGION.
+# log group; no MicroVM, connector, role, command or write right). microvm61b (plans/go-live-plan.md W2): section 1
+# validates a worker's role's trust and policy too (print-policies' placeholder worker-a); section 6 adds ai-env-ops'
+# push of a worker's config (never its read, deletion or label), section 7 the deployer's IAM Roles Anywhere rights
+# (the creates, lists and ListTagsForResource simulated on "*", which AWS gives no resource type, the rest on the
+# anchor's, a profile's and a subject's ARNs; PassRole of the workers' roles to Roles Anywhere alone; the creation of
+# the Roles Anywhere service-linked role, not of another service's; no worker's config read), and a section 11 a
+# worker's role (its own config from its server alone, decrypted through SSM alone). The caller's account id only lives
+# in shell variables: nothing here writes it to a file. Read-only against AWS; region always $REGION.
 #
 # Env (set by infra/infra.mk): AI_ENV_REPO_ROOT, REGION, POLICIES_OUT.
 set -euo pipefail
@@ -415,6 +421,10 @@ sim allowed "ops: start and stop the relay" "$relay_i" - ec2:StartInstances ec2:
 for p in artifact workers grants token-signers peers access; do sim allowed "ops: the relay's $p" "$relay_prefix/$p" - ssm:GetParameters; done
 # R-147: `ai-env relay access`, as the panel's approval runs it: the one relay parameter ops writes.
 sim allowed "ops: write the relay's access" "$relay_prefix/access" - ssm:PutParameter
+# microvm61b: `ai-env worker push`, a worker's config (WriteWorkerEnv). Its ARN is built here, never printed, so a wrong
+# shape in policies.ts fails the row.
+worker_a_env="arn:aws:ssm:$region:$acct:parameter/ai-env/workers/worker-a/env"
+sim allowed "ops: push a worker's config" "$worker_a_env" - ssm:PutParameter
 sim allowed "ops: read the relay's log group" "$relay_group" - logs:FilterLogEvents logs:StartLiveTail
 sim allowed "ops: read the relay's log group's streams" "$relay_group:*" - logs:FilterLogEvents logs:StartLiveTail
 for d in "${proxy_docs[@]}"; do sim allowed "ops: send ${d##*/}" "$d" - ssm:SendCommand; done
@@ -564,7 +574,17 @@ sim implicitDeny "ops: a command or a session on the relay" "$relay_i" - ssm:Sen
 sim implicitDeny "ops: the relay's role, disks, network" "$relay_i" - \
     ec2:RebootInstances ec2:AssociateIamInstanceProfile ec2:ReplaceIamInstanceProfileAssociation ec2:DisassociateIamInstanceProfile \
     ec2:AttachNetworkInterface ec2:AssociateAddress ec2:AttachVolume ec2:DetachVolume ec2:CreateImage ec2:ModifyInstanceCreditSpecification
-test "$failed" -eq 0 || { echo "check-policies: the ops policy does not match plans/s8-operators-plan.md §1 and plans/s13-contracts.md §I (above)" >&2; exit 1; }
+# microvm61b: a worker's config is written, never read, deleted or labelled (a decryption needs a read through SSM:
+# aws/ssm's key policy admits nothing else), nothing beside it under the workers' prefix is written, and ops has no hand
+# on the workers' roles or their IAM Roles Anywhere profile.
+sim implicitDeny "ops: read, delete or label a worker's config" "$worker_a_env" - \
+    ssm:GetParameter ssm:GetParameters ssm:GetParameterHistory ssm:DeleteParameter ssm:LabelParameterVersion
+sim implicitDeny "ops: list the workers' configs" "arn:aws:ssm:$region:$acct:parameter/ai-env/workers" - ssm:GetParametersByPath
+sim implicitDeny "ops: write beside a worker's config" "arn:aws:ssm:$region:$acct:parameter/ai-env/workers/worker-a/other" - ssm:PutParameter
+sim implicitDeny "ops: pass or change a worker's role" "arn:aws:iam::$acct:role/ai-env-worker-worker-a" - iam:PassRole iam:UpdateAssumeRolePolicy iam:PutRolePolicy
+sim implicitDeny "ops: the workers' profile" "arn:aws:rolesanywhere:$region:$acct:profile/0199a1b2-0000-7000-8000-0000000000a1" - \
+    rolesanywhere:UpdateProfile rolesanywhere:DisableProfile rolesanywhere:DeleteProfile
+test "$failed" -eq 0 || { echo "check-policies: the ops policy does not match plans/s8-operators-plan.md §1, plans/s13-contracts.md §I and plans/go-live-plan.md W2 (above)" >&2; exit 1; }
 
 # ---- 7. ai-env-deployer: its five policies together (the three deploy policies, its supplement, ai-env-ops) ----
 # The context entry carries iam:PolicyARN for the attach and detach rows (the supplement's ArnEquals conditions).
@@ -637,7 +657,35 @@ sim implicitDeny "deployer: pass the relay role to Lambda" "$relay_role" "$to_la
 sim allowed "deployer: the SSM agent policy on the relay role" "$relay_role" "$(with_policy "$(pp --arn ssm-instance-policy)")" iam:AttachRolePolicy iam:DetachRolePolicy
 sim implicitDeny "deployer: the operator policy on the relay role" "$relay_role" "$(with_policy "$(pp --arn operator-policy)")" iam:AttachRolePolicy
 sim implicitDeny "deployer: a session on the relay" "$relay_i" - ssm:StartSession
-test "$failed" -eq 0 || { echo "check-policies: ai-env-deployer's five policies do not match plans/s8-operators-plan.md §1 and plans/s13-contracts.md §I (above)" >&2; exit 1; }
+# microvm61b: the workers' IAM Roles Anywhere resources (ai-env-deploy-dns' five statements). The creates, the lists and
+# ListTagsForResource have no resource type: simulated on "*", as AWS judges them (a row on an ARN would pass a grant
+# those calls never match: the first deploy would stop on AccessDenied). The rest on this account's anchor, profile and
+# subject, placeholder ids of the real shape; PassRole of a worker's role to Roles Anywhere alone (CreateProfile's
+# dependent action); a worker's config pushed (as ops) or deleted (a decommissioning), never read; the service-linked
+# role AWSServiceRoleForRolesAnywhere created, which the account's first trust anchor does with the deployer's rights,
+# and no other service's but Lambda's (deploy-egress' LambdaServiceLinkedRole): SSM's stands for them.
+ra_arn="arn:aws:rolesanywhere:$region:$acct"
+worker_role="arn:aws:iam::$acct:role/ai-env-worker-worker-a"
+to_rolesanywhere="ContextKeyName=iam:PassedToService,ContextKeyValues=rolesanywhere.amazonaws.com,ContextKeyType=string"
+sim allowed "deployer: the workers' creates and lists" "*" - rolesanywhere:CreateTrustAnchor rolesanywhere:CreateProfile rolesanywhere:ListTrustAnchors \
+    rolesanywhere:ListProfiles rolesanywhere:ListSubjects rolesanywhere:ListTagsForResource
+sim allowed "deployer: the workers' trust anchor" "$ra_arn:trust-anchor/0199a1b2-0000-7000-8000-0000000000a1" - rolesanywhere:GetTrustAnchor \
+    rolesanywhere:UpdateTrustAnchor rolesanywhere:DeleteTrustAnchor rolesanywhere:EnableTrustAnchor rolesanywhere:DisableTrustAnchor rolesanywhere:TagResource \
+    rolesanywhere:UntagResource rolesanywhere:PutNotificationSettings rolesanywhere:ResetNotificationSettings
+sim allowed "deployer: the workers' profile" "$ra_arn:profile/0199a1b2-0000-7000-8000-0000000000a1" - rolesanywhere:GetProfile rolesanywhere:UpdateProfile \
+    rolesanywhere:DeleteProfile rolesanywhere:EnableProfile rolesanywhere:DisableProfile rolesanywhere:TagResource rolesanywhere:UntagResource
+sim allowed "deployer: a worker's subject" "$ra_arn:subject/0199a1b2-0000-7000-8000-0000000000a1" - rolesanywhere:GetSubject
+sim allowed "deployer: pass a worker's role to Roles Anywhere" "$worker_role" "$to_rolesanywhere" iam:PassRole
+sim implicitDeny "deployer: pass a worker's role to EC2" "$worker_role" "$to_ec2" iam:PassRole
+sim implicitDeny "deployer: pass the relay role to Roles Anywhere" "$relay_role" "$to_rolesanywhere" iam:PassRole
+sim allowed "deployer: push or delete a worker's config" "$worker_a_env" - ssm:PutParameter ssm:DeleteParameter
+sim implicitDeny "deployer: read a worker's config" "$worker_a_env" - ssm:GetParameter ssm:GetParameters ssm:GetParameterHistory
+with_service_name() { printf 'ContextKeyName=iam:AWSServiceName,ContextKeyValues=%s,ContextKeyType=string' "$1"; }
+sim allowed "deployer: Roles Anywhere's service-linked role" "arn:aws:iam::$acct:role/aws-service-role/rolesanywhere.amazonaws.com/AWSServiceRoleForRolesAnywhere" \
+    "$(with_service_name rolesanywhere.amazonaws.com)" iam:CreateServiceLinkedRole
+sim implicitDeny "deployer: another service's service-linked role" "arn:aws:iam::$acct:role/aws-service-role/ssm.amazonaws.com/AWSServiceRoleForAmazonSSM" \
+    "$(with_service_name ssm.amazonaws.com)" iam:CreateServiceLinkedRole
+test "$failed" -eq 0 || { echo "check-policies: ai-env-deployer's five policies do not match plans/s8-operators-plan.md §1, plans/s13-contracts.md §I and plans/go-live-plan.md W2 (above)" >&2; exit 1; }
 
 # ---- 9. S9: the transcript store (contracts §7.3 to §7.5): the principal × endpoint matrix ----
 # simulate-custom-policy evaluates no VPC endpoint policy, and with a resource policy it takes an IAM user as the caller
@@ -764,6 +812,28 @@ sim implicitDeny "relay: no role of its own" "$relay_role" - iam:PassRole iam:Pu
 sim implicitDeny "relay: no command or session" "$relay_i" - ssm:SendCommand ssm:StartSession
 test "$failed" -eq 0 || { echo "check-policies: the relay role does not match plans/s13-contracts.md §I (above)" >&2; exit 1; }
 
+# ---- 11. microvm61b: a worker's role (print-policies' worker-a, from 203.0.113.10/32) ----
+# What its server's fetcher does as ai-env-worker-worker-a (templates/worker/secrets): one GetParameter of its own config
+# from its server, decrypted by SSM; and nothing else: another worker's config, the same read from another address, a
+# decryption of another parameter, outside SSM or naming none, a write, a list, the relay's TLS pair. The parameters'
+# ARNs are built here, so a wrong ARN shape in policies.ts fails the allowed rows; the KMS key is section 10's.
+docs=("$(pp --name worker)")
+worker_b_env="arn:aws:ssm:$region:$acct:parameter/ai-env/workers/worker-b/env"
+from_ip() { printf 'ContextKeyName=aws:SourceIp,ContextKeyValues=%s,ContextKeyType=ip' "$1"; }
+sim allowed "worker: its config from its server" "$worker_a_env" "$(from_ip 203.0.113.10)" ssm:GetParameter
+sim implicitDeny "worker: another worker's config" "$worker_b_env" "$(from_ip 203.0.113.10)" ssm:GetParameter
+sim explicitDeny "worker: its config from elsewhere" "$worker_a_env" "$(from_ip 198.51.100.7)" ssm:GetParameter
+sim allowed "worker: decrypt its config through SSM" "$kms_key" "$(kms_ctx "$worker_a_env")" kms:Decrypt
+sim explicitDeny "worker: decrypt another worker's config" "$kms_key" "$(kms_ctx "$worker_b_env")" kms:Decrypt
+sim implicitDeny "worker: decrypt its config outside SSM" "$kms_key" \
+    "$(printf '[{"ContextKeyName":"kms:EncryptionContext:PARAMETER_ARN","ContextKeyValues":["%s"],"ContextKeyType":"string"}]' "$worker_a_env")" kms:Decrypt
+sim explicitDeny "worker: decrypt naming no parameter" "$kms_key" - kms:Decrypt
+sim implicitDeny "worker: write, label or batch-read its config" "$worker_a_env" "$(from_ip 203.0.113.10)" \
+    ssm:PutParameter ssm:DeleteParameter ssm:LabelParameterVersion ssm:GetParameters ssm:GetParameterHistory
+sim implicitDeny "worker: list the workers' configs" "arn:aws:ssm:$region:$acct:parameter/ai-env/workers" "$(from_ip 203.0.113.10)" ssm:GetParametersByPath
+sim implicitDeny "worker: the relay's TLS pair" "$relay_tls" "$(from_ip 203.0.113.10)" ssm:GetParameter ssm:GetParameters
+test "$failed" -eq 0 || { echo "check-policies: a worker's role does not match plans/go-live-plan.md W2 (above)" >&2; exit 1; }
+
 # ---- 8. every action a deny row names exists ----
 # simulate-custom-policy accepts invented names, so a deny row naming a misspelled action passes without proving
 # anything. Each is validated as section 1 validates the documents (its canary proved an invented name is an ERROR):
@@ -790,4 +860,4 @@ while IFS= read -r d; do
 done <<<"$chunks"
 test "$bad" -eq 0 || { echo "check-policies: a deny row names an action that does not exist (above): it passes without proving anything" >&2; exit 1; }
 printf 'validate-policy %-16s %-16s %d actions, no ERROR\n' "deny rows" IDENTITY_POLICY "$(wc -l <<<"$deny_names" | tr -d ' ')"
-echo "check-policies: ok (Access Analyzer clean of ERROR and SECURITY_WARNING; runtime policy matches §9 and S5; the proxy role holds its own parameters and log group only; the operator role creates ENIs only in the VM subnet with the VM security group, under the pinned managed policy; ai-env-ops runs the proxy's three documents and reads, nothing that deploys or widens egress; ai-env-deployer's five policies manage themselves, the ops user and the keys within their documented limits; the transcript store admits the runtime user's v1/ through the endpoint only and refuses the VM's role and anonymous callers; the relay's role reads its seven parameters, decrypts its TLS pair alone, reads its binary through the endpoint and writes its log group, and ops never reads that pair; every action a deny row names exists)"
+echo "check-policies: ok (Access Analyzer clean of ERROR and SECURITY_WARNING; runtime policy matches §9 and S5; the proxy role holds its own parameters and log group only; the operator role creates ENIs only in the VM subnet with the VM security group, under the pinned managed policy; ai-env-ops runs the proxy's three documents and reads, nothing that deploys or widens egress; ai-env-deployer's five policies manage themselves, the ops user and the keys within their documented limits; the transcript store admits the runtime user's v1/ through the endpoint only and refuses the VM's role and anonymous callers; the relay's role reads its seven parameters, decrypts its TLS pair alone, reads its binary through the endpoint and writes its log group, and ops never reads that pair; a worker's role reads its own config from its server alone, decrypted through SSM alone, ops pushes the workers' configs and never reads them, and the deployer manages their IAM Roles Anywhere resources; every action a deny row names exists)"

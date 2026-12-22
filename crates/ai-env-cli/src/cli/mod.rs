@@ -274,6 +274,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: RelayCmd,
     },
+    /// Workers on your own servers: a worker's config sealed on this Mac (import, edit: Touch ID), pushed to its SecureString /ai-env/workers/ID/env (push: as ai-env-ops, the key of ai-env as …, else credentials/ops.env; never as root or ambient), its last push and token expiries (status) and its server's settings (server-config: no AWS, no Touch ID)
+    #[cfg(feature = "bridge")]
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCmd,
+    },
     /// Run CMD as one AWS operator identity: deployer (its key pasted from Strongbox), ops (credentials/ops.env, one Touch ID), root (the bootstrap and break-glass only) or ambient (the aws CLI's own credentials, never the root)
     #[cfg(feature = "bridge")]
     As {
@@ -989,6 +995,61 @@ pub enum RelayTlsCmd {
     },
     /// Issue a new certificate for the relay under the sealed CA (one Touch ID) and write /ai-env/relay/tls
     Rotate,
+}
+
+/// `ai-env worker …` (feature `bridge`, microvm61b): a worker's config, sealed on this Mac and pushed to its SecureString.
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum WorkerCmd {
+    /// Seal a worker's config from the files its map names into credentials/workers/ID.env (a plaintext .env or standard input: no Touch ID; an ai-env container: one each); prints each name, where it came from and what it is, never a value
+    Import {
+        /// The worker's id, as ai-env relay allow names it
+        id: String,
+        /// The map: per line <TARGET> <FILE> <SOURCE> required|optional, or <TARGET> const:<VALUE> required|optional; FILE relative to the map's directory, or - for standard input (a dotenv text piped in, read once, at most 64 KiB, never a terminal: ssh SERVER "grep -E '^(export +)?NAME=' PATH" | ai-env worker import …); the first line of a target that gives a value wins
+        #[arg(long, value_name = "FILE")]
+        map: PathBuf,
+        /// Only these targets, comma-separated or repeated (with --update: the rest stay as sealed)
+        #[arg(long, value_name = "NAMES", value_delimiter = ',', requires = "update")]
+        only: Vec<String>,
+        /// Replace the names the map gives in the sealed config (one Touch ID) and keep the rest; the old container becomes ID.env.prev, still sealed, when it was the one last pushed (else ID.env.prev keeps that one)
+        #[arg(long)]
+        update: bool,
+        /// Then push it, as ai-env worker push does, from the text in hand (no second unseal)
+        #[arg(long)]
+        push: bool,
+    },
+    /// Edit a worker's sealed config in the secure form (one Touch ID): a save that breaks its rules is refused, naming the variable and the rule; the container before the session becomes ID.env.prev when it was the one last pushed
+    Edit {
+        /// The worker's id
+        id: String,
+        /// Allow running inside tmux/screen (their servers keep a copy of the screen)
+        #[arg(long)]
+        insecure_terminal: bool,
+    },
+    /// Push a worker's sealed config (one Touch ID) to its SecureString /ai-env/workers/ID/env on the aws CLI's stdin, as ai-env-ops (the key of ai-env as …, else credentials/ops.env: one more Touch ID); refused under ai-env as root or ambient
+    Push {
+        /// The worker's id
+        id: String,
+        /// Unseal and check it, print its names, sizes and classes, and stop: no AWS call
+        #[arg(long, conflicts_with = "if_changed")]
+        check: bool,
+        /// Push only when the container changed since the last push (state/workers/ID.toml), and never the container a --prev push rolled back from until it changes: otherwise no Touch ID and no AWS call
+        #[arg(long)]
+        if_changed: bool,
+        /// Push ID.env.prev (the config last pushed before the container changed; before any push, the one the last change replaced): a config rollback, which --if-changed keeps until the container changes
+        #[arg(long)]
+        prev: bool,
+    },
+    /// Each worker's last push, whether its container changed since, and its tokens' days left ([warn] under 7, [NO ] expired: exit 1); no AWS call, no Touch ID
+    Status {
+        /// Only this worker
+        id: Option<String>,
+    },
+    /// A worker's server settings, KEY=VALUE lines from state/infra.toml: the relay's address and name, the region, the Roles Anywhere ARNs and the parameter; no AWS call, no Touch ID
+    ServerConfig {
+        /// The worker's id
+        id: String,
+    },
 }
 
 /// `ai-env infra …` (feature `bridge`): the S3 infrastructure helpers the Makefile drives.
@@ -1903,6 +1964,8 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "bridge")]
         Cmd::Relay { cmd } => crate::bridge::relay::cli::main(&store, cmd),
         #[cfg(feature = "bridge")]
+        Cmd::Worker { cmd } => crate::bridge::workers::main(&store, cmd),
+        #[cfg(feature = "bridge")]
         Cmd::As { identity, account, check, command } => crate::bridge::identity::cmd_as(&store, identity, account.as_deref(), check, &command),
         #[cfg(feature = "shim")]
         Cmd::Shim(_) => unreachable!("shim is dispatched before the keystore is resolved"),
@@ -1938,7 +2001,7 @@ fn doctor(store: &Keystore, file: &std::path::Path, json: bool) -> Result<()> {
 
 #[cfg(all(test, feature = "bridge"))]
 mod tests {
-    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, SessionCmd, VmCmd, WrapperCmd, WrapperModeArg};
+    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, SessionCmd, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
     use clap::{CommandFactory as _, Parser as _};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2328,6 +2391,55 @@ mod tests {
             let e = parse(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
             assert_eq!(e.exit_code(), 2, "{bad:?}: a usage error");
         }
+    }
+
+    /// microvm61b: each `worker` command parses with its flags (`--only` comma-separated or repeated); `--only`
+    /// needs `--update`, `--check` excludes `--if-changed`, and a missing id is a usage error (exit 2); `worker` comes
+    /// right after `relay`, and `push`'s help says who it runs as.
+    #[test]
+    fn worker_commands_parse() {
+        let worker = |args: &[&str]| -> WorkerCmd {
+            let all: Vec<&str> = std::iter::once("worker").chain(args.iter().copied()).collect();
+            match cmd(&all) {
+                Cmd::Worker { cmd } => cmd,
+                _ => panic!("{args:?}: not worker"),
+            }
+        };
+        let WorkerCmd::Import { id, map, only, update: false, push: false } = worker(&["import", "worker-a", "--map", "import.example"]) else { panic!("import") };
+        assert_eq!((id.as_str(), map.as_path(), only.len()), ("worker-a", std::path::Path::new("import.example"), 0));
+        let WorkerCmd::Import { only, update: true, push: true, .. } = worker(&["import", "worker-a", "--map", "m", "--only", "A,B", "--only", "C", "--update", "--push"]) else {
+            panic!("import --only --update --push")
+        };
+        assert_eq!(only, ["A", "B", "C"], "comma-separated and repeated");
+        let WorkerCmd::Edit { id, insecure_terminal: false } = worker(&["edit", "worker-a"]) else { panic!("edit") };
+        assert_eq!(id, "worker-a");
+        let WorkerCmd::Push { check: false, if_changed: false, prev: false, .. } = worker(&["push", "worker-a"]) else { panic!("push") };
+        let WorkerCmd::Push { check: true, if_changed: false, prev: true, .. } = worker(&["push", "worker-a", "--check", "--prev"]) else { panic!("push --check --prev") };
+        let WorkerCmd::Push { check: false, if_changed: true, prev: false, .. } = worker(&["push", "worker-a", "--if-changed"]) else { panic!("push --if-changed") };
+        let WorkerCmd::Status { id: None } = worker(&["status"]) else { panic!("status") };
+        let WorkerCmd::Status { id: Some(id) } = worker(&["status", "worker-a"]) else { panic!("status ID") };
+        assert_eq!(id, "worker-a");
+        let WorkerCmd::ServerConfig { id } = worker(&["server-config", "worker-a"]) else { panic!("server-config") };
+        assert_eq!(id, "worker-a");
+        for bad in [
+            &["worker", "import", "worker-a"][..],
+            &["worker", "import", "--map", "m"],
+            &["worker", "import", "worker-a", "--map", "m", "--only", "A"],
+            &["worker", "edit"],
+            &["worker", "push"],
+            &["worker", "push", "worker-a", "--check", "--if-changed"],
+            &["worker", "server-config"],
+            &["worker", "status", "a", "b"],
+            &["worker"],
+        ] {
+            let e = parse(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+            assert_eq!(e.exit_code(), 2, "{bad:?}: a usage error");
+        }
+        let names: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).collect();
+        let relay = names.iter().position(|n| n == "relay").expect("relay");
+        assert_eq!(names.get(relay + 1).map(String::as_str), Some("worker"), "{names:?}");
+        let help = long_help("worker", "push");
+        assert!(help.contains("as ai-env-ops") && help.contains("refused under ai-env as root or ambient") && help.contains("no AWS call"), "{help}");
     }
 
     /// `wrapper status` parses with and without `--json`, takes nothing else

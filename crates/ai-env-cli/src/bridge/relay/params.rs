@@ -191,8 +191,9 @@ pub(crate) fn gate(cmd: &str, args: &[String]) -> Result<()> {
 /// (plans/s13-contracts.md §Q.8 F5). Their aws child keeps the user's own aws config (identity's
 /// `AMBIENT_PINS`), whose `cli_history = enabled` would record each call's parameters in
 /// `~/.aws/cli/history/history.db`, the `tls` value with the relay's private key among them; a deployer's child
-/// reads no config (`AWS_CONFIG_FILE=/dev/null`).
-fn tls_refused(declared: Option<&std::result::Result<Operator, String>>) -> bool {
+/// reads no config (`AWS_CONFIG_FILE=/dev/null`). `ai-env worker push` refuses the same markers, for the same reason
+/// (microvm61b).
+pub(crate) fn tls_refused(declared: Option<&std::result::Result<Operator, String>>) -> bool {
     matches!(declared, Some(Ok(Operator::Ambient { .. })))
 }
 

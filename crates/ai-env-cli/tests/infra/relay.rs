@@ -281,8 +281,9 @@ fn the_relay_documents_of_policies_ts_are_the_pinned_ones() {
     }
 }
 
-/// The ops policy's size, as `every_document_fits_its_quota_offline` counts it: 6 144 is its quota.
-const OPS_SIZE: usize = 5752;
+/// The ops policy's size, as `every_document_fits_its_quota_offline` counts it: 6 144 is its quota. microvm61b's
+/// WriteWorkerEnv took it from R-147's 5 752 to 5 908.
+const OPS_SIZE: usize = 5908;
 
 /// I-T4: every document the printer lists is within its IAM quota, counted as check-policies.sh counts it (managed and
 /// inline 6 144, trust policies and `runtime` 2 048, the endpoint's and the bucket's 20 480): a statement too many fails
@@ -311,9 +312,9 @@ fn every_document_fits_its_quota_offline() {
 
 /// I-T5: ai-env-ops starts and stops the relay instance and reads its six non-secret parameters (`peers` since R-93 and
 /// `access` since R-147, for `ai-env relay status`), writes `access` alone of them with `ssm:PutParameter` alone (R-147,
-/// `WriteRelayAccess`; `suspended` is the only other parameter it writes), and nothing more of it: never the TLS pair,
-/// never a relay parameter by a wildcard, never a command or a session on the relay instance; it reads the relay's log
-/// group and lists the account's addresses.
+/// `WriteRelayAccess`; `suspended` and, since microvm61b, the workers' configs are the only others it writes), and
+/// nothing more of it: never the TLS pair, never a relay parameter by a wildcard, never a command or a session on the
+/// relay instance; it reads the relay's log group and lists the account's addresses.
 #[test]
 fn ops_starts_the_relay_and_reads_its_parameters_but_the_tls_pair() {
     let ops = document("ops");
@@ -330,7 +331,7 @@ fn ops_starts_the_relay_and_reads_its_parameters_but_the_tls_pair() {
     assert_eq!(write.as_object().unwrap().len(), 4, "no condition: {write}");
     let writes_parameters = |s: &&Value| list(&s["Action"]).iter().any(|a| a.starts_with("ssm:") && !a.contains("Get") && !a.contains("Describe") && !a.contains("SendCommand"));
     let writers: Vec<&str> = ops["Statement"].as_array().unwrap().iter().filter(writes_parameters).map(|s| s["Sid"].as_str().unwrap()).collect();
-    assert_eq!(writers, ["WriteRelayAccess", "WriteSuspendedParameter"], "exactly one statement more of ssm writes");
+    assert_eq!(writers, ["WriteRelayAccess", "WriteWorkerEnv", "WriteSuspendedParameter"], "exactly one statement more of ssm writes, and microvm61b's");
     for s in ops["Statement"].as_array().unwrap() {
         let sid = s["Sid"].as_str().unwrap_or("(no Sid)");
         let actions = list(&s["Action"]);
@@ -2955,4 +2956,811 @@ fn the_advisory_gate_reads_deny_toml() {
     let (o, calls) = gate(&[]);
     assert!(!o.status.success() && stdout(&o) == "cargo install cargo-deny --locked\n", "no cargo-deny: {}", all(&o));
     assert!(calls.is_empty(), "{calls:?}");
+}
+
+// ---- microvm61b: the workers on servers of your own (infra/workers-spec.ts, workers.ts, policies.ts) ----
+
+/// The trust anchor id of the check-plan plans below (the uuid placeholder pattern).
+const WORKER_ANCHOR_ID: &str = "0199a1b2-0000-7000-8000-0000000012a3";
+const TRUST_ANCHOR: &str = "aws:rolesanywhere/trustAnchor:TrustAnchor";
+const WORKERS_PROFILE: &str = "aws:rolesanywhere/profile:Profile";
+/// The deploy-dns policy's size (6 144 its quota): microvm61b's five statements took it from 2 173 to 3 848.
+const DEPLOY_DNS_SIZE: usize = 3848;
+
+/// A worker role's trust as policies.ts workerTrustPolicy must write it, for the trust anchor `anchor` and the worker `id`.
+fn worker_trust(anchor: &str, id: &str) -> Value {
+    json!({"Version": "2012-10-17", "Statement": [{
+        "Sid": "WorkerCertificate", "Effect": "Allow", "Principal": {"Service": "rolesanywhere.amazonaws.com"},
+        "Action": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+        "Condition": {"StringEquals": {"aws:PrincipalTag/x509Subject/CN": id, "aws:PrincipalTag/x509Issuer/CN": "ai-env relay CA"}, "ArnEquals": {"aws:SourceArn": anchor}},
+    }]})
+}
+
+/// A worker role's policy as policies.ts workerRolePolicy must write it, for [`ACCOUNT`], the worker `id` and its networks.
+fn worker_policy(id: &str, cidrs: &[&str]) -> Value {
+    let parameter = format!("arn:aws:ssm:eu-central-1:{ACCOUNT}:parameter/ai-env/workers/{id}/env");
+    let mut statements = vec![
+        json!({"Sid": "ReadTheWorkerEnv", "Effect": "Allow", "Action": ["ssm:GetParameter"], "Resource": [parameter]}),
+        json!({"Sid": "DecryptTheWorkerEnv", "Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": [format!("arn:aws:kms:eu-central-1:{ACCOUNT}:key/*")],
+            "Condition": {"StringEquals": {"kms:EncryptionContext:PARAMETER_ARN": parameter, "kms:ViaService": "ssm.eu-central-1.amazonaws.com"}}}),
+        json!({"Sid": "NoOtherDecrypt", "Effect": "Deny", "Action": ["kms:Decrypt"], "Resource": ["*"], "Condition": {"StringNotEquals": {"kms:EncryptionContext:PARAMETER_ARN": parameter}}}),
+    ];
+    if !cidrs.is_empty() {
+        statements.push(json!({"Sid": "OnlyFromTheHost", "Effect": "Deny", "Action": ["ssm:GetParameter"], "Resource": ["*"], "Condition": {"NotIpAddress": {"aws:SourceIp": cidrs}}}));
+    }
+    json!({"Version": "2012-10-17", "Statement": statements})
+}
+
+/// IAM's wildcard match of `pattern` (`*` any run, `?` one character) against `value`, as a Resource or an Action matches.
+fn iam_match(pattern: &str, value: &str) -> bool {
+    let (p, v) = (pattern.as_bytes(), value.as_bytes());
+    let mut row = vec![false; v.len() + 1];
+    row[0] = true;
+    for &c in p {
+        let mut next = vec![false; v.len() + 1];
+        if c == b'*' {
+            let mut seen = false;
+            for j in 0..=v.len() {
+                seen |= row[j];
+                next[j] = seen;
+            }
+        } else {
+            for j in 1..=v.len() {
+                next[j] = row[j - 1] && (c == b'?' || c == v[j - 1]);
+            }
+        }
+        row = next;
+    }
+    row[v.len()]
+}
+
+/// A relay CA's certificate as `ai-env relay ca` prints it, made at run time (I-R78: nothing key-shaped in the source),
+/// with that CA kept for a leaf under it.
+fn relay_ca_pem() -> (String, ai_env_worker::certs::Issued) {
+    let ca = ai_env_worker::certs::relay_ca(now()).expect("a relay CA");
+    (ai_env_worker::certs::pem("CERTIFICATE", &ca.cert_der), ca)
+}
+
+/// microvm61b: print-policies prints a worker's role for its placeholder worker (worker-a from 203.0.113.10/32, the
+/// uuid placeholder's anchor id), last: its trust admits Roles Anywhere alone, for that CN under the relay CA through
+/// that anchor; its policy reads that worker's config alone, decrypts it through SSM alone, and from its server alone.
+/// Without a network the Deny is left out; several networks are kept in their order.
+#[test]
+fn a_workers_role_reads_its_own_config_alone() {
+    let listed = pp(&[]);
+    assert!(listed.ends_with("\nworker-trust\tRESOURCE_POLICY\tAWS::IAM::AssumeRolePolicyDocument\nworker\tIDENTITY_POLICY\t-\n"), "{listed}");
+    let anchor = format!("arn:aws:rolesanywhere:eu-central-1:{ACCOUNT}:trust-anchor/0199a1b2-0000-7000-8000-0000000000a1");
+    assert_eq!(document("worker-trust"), worker_trust(&anchor, "worker-a"));
+    assert_eq!(document("worker"), worker_policy("worker-a", &["203.0.113.10/32"]));
+    let r = node(
+        "const n = { accountId: '123456789012', region: 'eu-central-1' };\n\
+         console.log(JSON.stringify({ none: pol.workerRolePolicy(n, 'worker-b', []), two: pol.workerRolePolicy(n, 'worker-b', ['198.51.100.0/24', '2001:db8::/64']) }));",
+        &[],
+    );
+    assert_eq!(r["none"], worker_policy("worker-b", &[]));
+    assert_eq!(r["two"], worker_policy("worker-b", &["198.51.100.0/24", "2001:db8::/64"]));
+}
+
+/// microvm61b: ai-env-deploy-dns carries the deployer's rights to the workers' IAM Roles Anywhere resources, after its
+/// three DNS statements: the creates, the lists and ListTagsForResource on "*" (AWS gives them no resource type), the
+/// rest of the anchor's and the profile's lifecycle and a subject's read on this account's ARNs, PassRole of the workers'
+/// roles to Roles Anywhere alone, the deletion of a worker's config, and the creation of Roles Anywhere's service-linked
+/// role alone, which the account's first trust anchor makes with the deployer's rights; its description is the
+/// bootstrap's. ai-env-ops writes the workers' configs (WriteWorkerEnv, PutParameter alone, no condition), and no
+/// statement of the deployer's five policies reads one.
+#[test]
+fn the_deployer_manages_the_workers_trust_and_ops_writes_their_configs_alone() {
+    let dns = document("deploy-dns");
+    let sids: Vec<&str> = dns["Statement"].as_array().unwrap().iter().map(|s| s["Sid"].as_str().unwrap()).collect();
+    assert_eq!(sids, ["DnsFirewall", "DnsFirewallUnscoped", "DnsQueryLogGroup", "WorkerTrustUnscoped", "WorkerTrust", "PassWorkerRoles", "WorkerParameters", "RolesAnywhereServiceLinkedRole"]);
+    let unscoped = statement(&dns, "WorkerTrustUnscoped");
+    assert_eq!(list(&unscoped["Resource"]), ["*"]);
+    assert_eq!(
+        list(&unscoped["Action"]),
+        ["CreateTrustAnchor", "CreateProfile", "ListTrustAnchors", "ListProfiles", "ListSubjects", "ListTagsForResource"].map(|a| format!("rolesanywhere:{a}"))
+    );
+    let scoped = statement(&dns, "WorkerTrust");
+    assert_eq!(list(&scoped["Resource"]), ["trust-anchor", "profile", "subject"].map(|k| format!("arn:aws:rolesanywhere:eu-central-1:{ACCOUNT}:{k}/*")));
+    assert_eq!(
+        list(&scoped["Action"]),
+        [
+            "GetTrustAnchor", "UpdateTrustAnchor", "DeleteTrustAnchor", "EnableTrustAnchor", "DisableTrustAnchor", "GetProfile", "UpdateProfile", "DeleteProfile", "EnableProfile",
+            "DisableProfile", "TagResource", "UntagResource", "GetSubject", "PutNotificationSettings", "ResetNotificationSettings",
+        ]
+        .map(|a| format!("rolesanywhere:{a}"))
+    );
+    assert!(unscoped.get("Condition").is_none() && scoped.get("Condition").is_none(), "{dns}");
+    let pass = statement(&dns, "PassWorkerRoles");
+    assert_eq!((list(&pass["Action"]), list(&pass["Resource"])), (vec!["iam:PassRole".to_string()], vec![format!("arn:aws:iam::{ACCOUNT}:role/ai-env-worker-*")]));
+    assert_eq!(pass["Condition"], json!({"StringEquals": {"iam:PassedToService": "rolesanywhere.amazonaws.com"}}));
+    let deletes = statement(&dns, "WorkerParameters");
+    let every_config = format!("arn:aws:ssm:eu-central-1:{ACCOUNT}:parameter/ai-env/workers/*/env");
+    assert_eq!((list(&deletes["Action"]), list(&deletes["Resource"])), (vec!["ssm:DeleteParameter".to_string()], vec![every_config.clone()]));
+    // The account's first CreateTrustAnchor makes Roles Anywhere create AWSServiceRoleForRolesAnywhere with the caller's
+    // rights (AWSRolesAnywhereFullAccess' CreateRolesAnywhereServiceLinkedRole): that role alone, for that service alone.
+    let linked = statement(&dns, "RolesAnywhereServiceLinkedRole");
+    assert_eq!(
+        (linked["Effect"].as_str(), list(&linked["Action"]), list(&linked["Resource"])),
+        (Some("Allow"), vec!["iam:CreateServiceLinkedRole".to_string()], vec![format!("arn:aws:iam::{ACCOUNT}:role/aws-service-role/rolesanywhere.amazonaws.com/AWSServiceRoleForRolesAnywhere")])
+    );
+    assert_eq!(linked["Condition"], json!({"StringEquals": {"iam:AWSServiceName": "rolesanywhere.amazonaws.com"}}));
+    assert_eq!(pp(&["--name", "deploy-dns"]).trim().chars().count(), DEPLOY_DNS_SIZE);
+    let described = node("console.log(JSON.stringify(pol.policyDescription('ai-env-deploy-dns')));", &[]);
+    assert_eq!(described, "ai-env deploy/destroy, egress dnsMode firewall (held by ai-env-deployer): DNS Firewall and query logging", "frozen: a new one replaces the policy");
+    let ops = document("ops");
+    let write = statement(&ops, "WriteWorkerEnv");
+    assert_eq!((write["Effect"].as_str(), list(&write["Action"]), list(&write["Resource"])), (Some("Allow"), vec!["ssm:PutParameter".to_string()], vec![every_config]));
+    assert_eq!(write.as_object().unwrap().len(), 4, "no condition: {write}");
+    // No read of a worker's config, nor a list of them, anywhere the deployer or ops holds a right.
+    let config = format!("arn:aws:ssm:eu-central-1:{ACCOUNT}:parameter/ai-env/workers/worker-a/env");
+    let path = format!("arn:aws:ssm:eu-central-1:{ACCOUNT}:parameter/ai-env/workers");
+    let reads = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParameterHistory", "ssm:GetParametersByPath"];
+    for name in ["deploy", "deploy-egress", "deploy-dns", "deployer", "ops"] {
+        let d = document(name);
+        for s in d["Statement"].as_array().unwrap().iter().filter(|s| s["Effect"] == "Allow") {
+            let reading = list(&s["Action"]).iter().any(|a| reads.iter().any(|r| iam_match(a, r)));
+            let reaching = list(&s["Resource"]).iter().any(|r| iam_match(r, &config) || iam_match(r, &path));
+            assert!(!(reading && reaching), "{name}'s {} reads a worker's config: {s}", s["Sid"]);
+        }
+    }
+    assert!(iam_match("ssm:Get*", "ssm:GetParameter") && iam_match("*", &config) && !iam_match("arn:aws:ssm:*:*:parameter/ai-env/relay/*", &config), "the matcher itself");
+}
+
+/// microvm61b: neither of the stack's parameter prefixes reaches the workers' configs, which each worker's own role alone
+/// reads: the proxy's role reads `<parameterPrefix>/*` and the deployer both prefixes' parameters, so a prefix that
+/// holds `/ai-env/workers`, is it, or lies under it is refused, naming it; one that merely starts with its letters passes.
+#[test]
+fn the_stacks_parameter_prefixes_never_reach_the_workers_configs() {
+    let rule = |k: &str, p: &str| format!("{k} {p} must be neither inside /ai-env/workers nor contain it (the workers' configs, which each worker's own role alone reads)");
+    let cases: [(&str, &str, Option<String>); 6] = [
+        ("parameterPrefix", "/ai-env", Some(rule("parameterPrefix", "/ai-env"))),
+        ("parameterPrefix", "/ai-env/workers", Some(rule("parameterPrefix", "/ai-env/workers"))),
+        ("parameterPrefix", "/ai-env/workers/proxy", Some(rule("parameterPrefix", "/ai-env/workers/proxy"))),
+        ("relayParameterPrefix", "/ai-env/workers", Some(rule("relayParameterPrefix", "/ai-env/workers"))),
+        ("relayParameterPrefix", "/ai-env/workers/worker-a", Some(rule("relayParameterPrefix", "/ai-env/workers/worker-a"))),
+        ("parameterPrefix", "/ai-env/workers-proxy", None),
+    ];
+    let json_cases = Value::Array(cases.iter().map(|(k, v, _)| json!([k, v])).collect()).to_string();
+    let r = node(
+        r#"const allow = spec.readAllowText(path.join(infra, 'proxy'));
+const refused = (s) => { try { spec.assertEgressSpec(s, allow); return ''; } catch (e) { return e.message; } };
+console.log(JSON.stringify(JSON.parse(process.env.RT_CASES).map(([k, v]) => refused(spec.egressSpec({ ...cfg, [k]: v })))));"#,
+        &[("RT_CASES", &json_cases)],
+    );
+    for ((k, v, want), got) in cases.iter().zip(r.as_array().unwrap()) {
+        let got = got.as_str().unwrap();
+        match want {
+            Some(want) => assert!(got.contains(want.as_str()), "{k} {v}: want {want:?} in {got:?}"),
+            None => assert_eq!(got, "", "{k} {v}: passes"),
+        }
+    }
+}
+
+/// microvm61b: WORKERS is read as the README writes it (entries separated by blanks, each `<id>:<cidr>[,<cidr>]`, an
+/// IPv6 network in RFC 5952's form); each wrong entry is refused naming it and the rule it breaks, never taken in part:
+/// the id's grammar and length, the relay's own certificate's CN `ai-env-relay` as an id (its role would trust the
+/// relay's certificate; an id that merely starts with it passes), a worker twice, no network, a network wider than an
+/// IPv4 /24 or an IPv6 /64, host bits, no prefix length, a dotted IPv6 tail, a network twice, a comment on the line.
+#[test]
+fn workers_are_read_as_written_and_each_wrong_entry_is_refused() {
+    let long = "a".repeat(51);
+    let id_rule = |id: &str, entry: &str| {
+        format!("WORKERS entry \"{entry}\": worker id \"{id}\": 1 to 50 of a-z, 0-9, ., _ and -, starting with a letter or a digit (its role ai-env-worker-<id> must fit IAM's 64 characters)")
+    };
+    let network = |entry: &str, cidr: &str, why: &str| format!("WORKERS entry \"{entry}\": \"{cidr}\" {why}");
+    let bad: Vec<(String, String)> = vec![
+        ("worker-a".into(), "WORKERS entry \"worker-a\" is not <worker-id>:<cidr>[,<cidr>]".into()),
+        ("Worker-A:203.0.113.10/32".into(), id_rule("Worker-A", "Worker-A:203.0.113.10/32")),
+        ("-a:203.0.113.10/32".into(), id_rule("-a", "-a:203.0.113.10/32")),
+        (format!("{long}:203.0.113.10/32"), id_rule(&long, &format!("{long}:203.0.113.10/32"))),
+        (
+            "worker-a:203.0.113.10/32 ai-env-relay:198.51.100.7/32".into(),
+            "WORKERS entry \"ai-env-relay:198.51.100.7/32\": worker id \"ai-env-relay\" is the CN of the relay's own certificate (its role would trust the relay's certificate, issued by the same CA): give the worker another id".into(),
+        ),
+        ("worker-a:203.0.113.10/32 worker-a:198.51.100.7/32".into(), "WORKERS names the worker worker-a twice: one entry per worker, its networks separated by commas".into()),
+        ("worker-a:".into(), "WORKERS entry \"worker-a:\": no egress network (its role would read its config from anywhere): <worker-id>:<cidr>[,<cidr>]".into()),
+        ("worker-a:198.51.100.0/23".into(), network("worker-a:198.51.100.0/23", "198.51.100.0/23", "is wider than an IPv4 /24")),
+        ("worker-a:0.0.0.0/0".into(), network("worker-a:0.0.0.0/0", "0.0.0.0/0", "is wider than an IPv4 /24")),
+        ("worker-a:203.0.113.10/24".into(), network("worker-a:203.0.113.10/24", "203.0.113.10/24", "is not an IPv4 network (a.b.c.d/n, no leading zero, its host bits zero)")),
+        ("worker-a:2001:db8::/48".into(), network("worker-a:2001:db8::/48", "2001:db8::/48", "is wider than an IPv6 /64")),
+        ("worker-a:2001:db8::1/64".into(), network("worker-a:2001:db8::1/64", "2001:db8::1/64", "has host bits set (write the network's own address)")),
+        ("worker-a:203.0.113.10".into(), network("worker-a:203.0.113.10", "203.0.113.10", "is not <address>/<prefix length>")),
+        (
+            "worker-a:::ffff:203.0.113.10/128".into(),
+            network("worker-a:::ffff:203.0.113.10/128", "::ffff:203.0.113.10/128", "is not an IPv6 network (hex groups and one ::, no zone, no dotted IPv4 tail)"),
+        ),
+        ("worker-a:203.0.113.10/32,203.0.113.10/32".into(), "WORKERS entry \"worker-a:203.0.113.10/32,203.0.113.10/32\": 203.0.113.10/32 twice".into()),
+        ("worker-a:2001:db8::/64,2001:DB8:0::/64".into(), "WORKERS entry \"worker-a:2001:db8::/64,2001:DB8:0::/64\": 2001:db8::/64 twice".into()),
+        ("worker-a:203.0.113.10/32 # its server".into(), "WORKERS entry \"#\" is not <worker-id>:<cidr>[,<cidr>]".into()),
+    ];
+    let entries = serde_json::to_string(&bad.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>()).unwrap();
+    let r = node(
+        r#"const ws = require(path.join(out, 'workers-spec.js'));
+const parse = (v) => { try { return ws.parseWorkers(v); } catch (e) { return e.message; } };
+console.log(JSON.stringify({ good: parse(process.env.RT_GOOD), empty: parse(' \t '), bad: JSON.parse(process.env.RT_BAD).map(parse) }));"#,
+        &[("RT_GOOD", "  worker-a:203.0.113.10/32\tworker.b_2:198.51.100.0/24,2001:DB8:0:0:0:0:0:0/64,2001:db8::1/128 ai-env-relay-c:203.0.113.11/32  "), ("RT_BAD", entries.as_str())],
+    );
+    assert_eq!(
+        r["good"],
+        json!([
+            {"id": "worker-a", "cidrs": ["203.0.113.10/32"]},
+            {"id": "worker.b_2", "cidrs": ["198.51.100.0/24", "2001:db8::/64", "2001:db8::1/128"]},
+            {"id": "ai-env-relay-c", "cidrs": ["203.0.113.11/32"]}
+        ])
+    );
+    assert_eq!(r["empty"], json!([]), "no entry, no worker");
+    for (i, (entry, want)) in bad.iter().enumerate() {
+        assert_eq!(r["bad"][i], want.as_str(), "{entry}");
+    }
+}
+
+/// microvm61b: RELAY_CA_PEM is the relay CA's certificate as `ai-env relay ca` prints it, in infra/config, read with
+/// WORKERS alone (none without it, whatever RELAY_CA_PEM says); every other file is refused naming the settings file,
+/// the path and why: no RELAY_CA_PEM, a path outside config/, a missing file, a symlink, two certificates, a key beside
+/// it, CRLF line ends, a body that is no certificate, the relay's own leaf (no CA). The loader takes a quoted value, and a
+/// missing settings file is refused naming the example.
+#[test]
+fn the_anchor_is_the_relay_cas_certificate_alone() {
+    let (pem, ca) = relay_ca_pem();
+    let leaf = ai_env_worker::certs::pem("CERTIFICATE", &ai_env_worker::certs::relay_leaf(&ca, std::net::Ipv4Addr::new(203, 0, 113, 10), now()).unwrap().cert_der);
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("infra/config");
+    std::fs::create_dir_all(&config).unwrap();
+    let (env, file) = (config.join("t.env"), config.join("t.relay-ca.pem"));
+    let spec_of = |lines: &str, body: Option<&str>| -> Value {
+        std::fs::write(&env, lines).unwrap();
+        let _ = std::fs::remove_file(&file);
+        if let Some(b) = body {
+            std::fs::write(&file, b).unwrap();
+        }
+        node(
+            "const ws = require(path.join(out, 'workers-spec.js'));\n\
+             try { console.log(JSON.stringify(ws.loadWorkersSpec(process.env.RT_ENV))); } catch (e) { console.log(JSON.stringify(e.message)); }",
+            &[("RT_ENV", env.to_str().unwrap())],
+        )
+    };
+    let workers = "BUDGET_EMAIL=you@example.com\nWORKERS=\"worker-a:203.0.113.10/32 worker-b:198.51.100.7/32\"\nRELAY_CA_PEM=config/t.relay-ca.pem\n";
+    let good = spec_of(workers, Some(pem.as_str()));
+    assert_eq!(good["relayCaPem"], pem.as_str());
+    assert_eq!((good["relayCaPemFile"].as_str(), good["workers"].as_array().map(Vec::len)), (Some("config/t.relay-ca.pem"), Some(2)));
+    let none = json!({"workers": [], "relayCaPem": "", "relayCaPemFile": ""});
+    assert_eq!(spec_of("BUDGET_EMAIL=you@example.com\nRELAY_CA_PEM=../nowhere.pem\n", None), none, "no WORKERS: none, RELAY_CA_PEM unread");
+    assert_eq!(spec_of("WORKERS=\nRELAY_CA_PEM=config/t.relay-ca.pem\n", None), none, "an empty WORKERS: none");
+    let refused = |v: &Value, want: &str| {
+        let text = v.as_str().unwrap_or_else(|| panic!("taken: {v}"));
+        assert!(text.starts_with(&format!("{}: ", env.display())) && text.contains(want), "want {want}: {text}");
+    };
+    refused(&spec_of("WORKERS=worker-a:203.0.113.10/32\n", Some(pem.as_str())), "WORKERS is set but RELAY_CA_PEM is not: ai-env relay ca > infra/config/<stack>.relay-ca.pem");
+    for path in ["../t.relay-ca.pem", "config/sub/t.relay-ca.pem", "config/t.relay-ca.crt", "t.relay-ca.pem"] {
+        refused(&spec_of(&format!("WORKERS=worker-a:203.0.113.10/32\nRELAY_CA_PEM={path}\n"), Some(pem.as_str())), &format!("RELAY_CA_PEM={path} is not config/<name>.pem"));
+    }
+    refused(&spec_of(workers, None), "not found: ai-env relay ca >");
+    let one = "is not exactly one PEM CERTIFICATE";
+    refused(&spec_of(workers, Some(format!("{pem}{pem}").as_str())), one);
+    refused(&spec_of(workers, Some(format!("{pem}{}", ai_env_worker::certs::pem("PRIVATE KEY", b"not a key")).as_str())), one);
+    refused(&spec_of(workers, Some(pem.replace('\n', "\r\n").as_str())), one);
+    refused(&spec_of(workers, Some(format!("{pem}\n").as_str())), one);
+    refused(&spec_of(workers, Some(ai_env_worker::certs::pem("CERTIFICATE", b"not a certificate").as_str())), "holds no X.509 certificate");
+    refused(&spec_of(workers, Some(leaf.as_str())), "is not a CA's certificate (basicConstraints CA:TRUE)");
+    // A CA of another name: the relay CA's own certificate, its subject and issuer CN rewritten to another of the same
+    // length (it still parses; nothing here checks a signature).
+    let renamed: Vec<u8> = {
+        let (from, to) = (b"ai-env relay CA", b"ai-env relay XX");
+        let mut der = ca.cert_der.clone();
+        let hits: Vec<usize> = (0..=der.len() - from.len()).filter(|&i| &der[i..i + from.len()] == from).collect();
+        assert_eq!(hits.len(), 2, "the CA's CN as its subject and its issuer");
+        for i in hits {
+            der[i..i + from.len()].copy_from_slice(to);
+        }
+        der
+    };
+    refused(
+        &spec_of(workers, Some(ai_env_worker::certs::pem("CERTIFICATE", &renamed).as_str())),
+        "is CN=ai-env relay XX's, not CN=ai-env relay CA's (each worker role trusts that issuer's CN alone): ai-env relay ca > infra/config/<stack>.relay-ca.pem",
+    );
+    // A symlink, even to the right file.
+    let elsewhere = t.path().join("relay-ca.pem");
+    std::fs::write(&elsewhere, &pem).unwrap();
+    std::fs::write(&env, workers).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    let linked = node(
+        "const ws = require(path.join(out, 'workers-spec.js'));\n\
+         try { console.log(JSON.stringify(ws.loadWorkersSpec(process.env.RT_ENV))); } catch (e) { console.log(JSON.stringify(e.message)); }",
+        &[("RT_ENV", env.to_str().unwrap())],
+    );
+    refused(&linked, "is not a regular file (a symlink is not followed)");
+    std::fs::remove_file(&file).unwrap();
+    let gone = node(
+        "const ws = require(path.join(out, 'workers-spec.js'));\n\
+         try { ws.loadWorkersSpec(process.env.RT_ENV); console.log('null'); } catch (e) { console.log(JSON.stringify(e.message)); }",
+        &[("RT_ENV", config.join("gone.env").to_str().unwrap())],
+    );
+    assert!(gone.as_str().is_some_and(|m| m.ends_with("gone.env not found: copy config/dev.env.example to it and set BUDGET_EMAIL")), "{gone}");
+}
+
+/// microvm61b: with WORKERS the inventory holds the workers' trust anchor and profile and each worker's role and inline
+/// policy: 2 and 2 per worker more in every mode (workerResourceCount); without (the two-argument call), I-T7's counts.
+#[test]
+fn the_inventory_takes_two_and_two_per_worker() {
+    let r = node(
+        r#"const image = JSON.parse(fs.readFileSync(path.join(infra, 'image-config.json'), 'utf-8'));
+const names = { imageName: String(image.imageName), logGroup: String(image.logGroup) };
+const ws = require(path.join(out, 'workers-spec.js'));
+const workers = { workers: [{ id: 'worker-a', cidrs: ['203.0.113.10/32'] }, { id: 'worker.b', cidrs: ['198.51.100.0/24'] }] };
+const total = (inv) => 1 + [...inv.values()].reduce((n, xs) => n + xs.length, 0);
+const inv = spec.stackInventory(cfg, names, workers);
+console.log(JSON.stringify({
+  totals: [cfg, { ...cfg, dnsMode: 'firewall' }, { ...cfg, dnsMode: 'firewall', enableDnsQueryLog: true }].map((c) => total(spec.stackInventory(c, names, workers))),
+  none: [total(spec.stackInventory(cfg, names, { workers: [] })), total(spec.stackInventory(cfg, names))],
+  counts: [ws.workerResourceCount(workers), ws.workerResourceCount({ workers: [] })],
+  inv: Object.fromEntries(['aws:rolesanywhere/trustAnchor:TrustAnchor', 'aws:rolesanywhere/profile:Profile', 'aws:iam/role:Role', 'aws:iam/rolePolicy:RolePolicy'].map((t) => [t, inv.get(t)])),
+  absent: [spec.stackInventory(cfg, names).has('aws:rolesanywhere/trustAnchor:TrustAnchor'), spec.stackInventory(cfg, names).has('aws:rolesanywhere/profile:Profile')],
+}));"#,
+        &[],
+    );
+    assert_eq!((r["totals"].clone(), r["none"].clone(), r["counts"].clone()), (json!([101, 106, 109]), json!([95, 95]), json!([6, 0])));
+    assert_eq!(r["inv"][TRUST_ANCHOR], json!(["ai-env-workers"]));
+    assert_eq!(r["inv"][WORKERS_PROFILE], json!(["ai-env-workers"]));
+    for t in ["aws:iam/role:Role", "aws:iam/rolePolicy:RolePolicy"] {
+        let names = list(&r["inv"][t]);
+        assert!(names.ends_with(&["ai-env-relay".to_string(), "ai-env-worker-worker-a".to_string(), "ai-env-worker-worker.b".to_string()]), "{t}: {names:?}");
+    }
+    assert_eq!(r["absent"], json!([false, false]));
+}
+
+/// [`GUARD_PRELUDE`]'s guard with microvm61b's workers worker-a and worker-b (the anchor's certificate a placeholder text:
+/// the guard compares it whole), each role's ARN tracked known (`RT_ROLES=known`: an update's, an existing stack's) or
+/// unknown (a create, or one a targeted run skips); `ANCHOR`, `BUNDLE`, `PROFILE` and `ARN` build the inputs, and
+/// `run(cases)` is GUARD_PRELUDE's.
+const WORKER_GUARD_PRELUDE: &str = r#"const path = require('path');
+const out = process.env.RT_OUT, infra = process.env.RT_INFRA;
+const pulumi = require('@pulumi/pulumi');
+let transform;
+pulumi.runtime.registerResourceTransform = (t) => { transform = t; };
+const spec = require(path.join(out, 'egress-spec.js'));
+const cfg = spec.loadEgressConfig(path.join(infra, 'egress-config.json'));
+const PEM = 'the relay CA certificate', OTHER = 'another CA certificate';
+const workers = { workers: [{ id: 'worker-a', cidrs: ['203.0.113.10/32'] }, { id: 'worker-b', cidrs: ['198.51.100.0/24'] }], relayCaPem: PEM, relayCaPemFile: 'config/t.relay-ca.pem' };
+const guard = require(path.join(out, 'egress.js')).guardEgress(spec.egressSpec(cfg), require(path.join(out, 'image.js')).loadImageConfig(path.join(infra, 'image-config.json')),
+  spec.readProxyDocuments(path.join(infra, 'proxy', 'documents')), workers);
+const ARN = (id) => 'arn:aws:iam::123456789012:role/ai-env-worker-' + id;
+guard.track('account', pulumi.output('123456789012'));
+for (const id of ['worker-a', 'worker-b']) guard.track('worker-role:' + id, pulumi.output(process.env.RT_ROLES === 'known' ? ARN(id) : pulumi.unknown));
+const tags = { Project: 'ai-env' };
+const A = 'aws:rolesanywhere/trustAnchor:TrustAnchor', P = 'aws:rolesanywhere/profile:Profile';
+const ANCHOR = (source, more) => ({ name: 'ai-env-workers', enabled: true, source, tags, ...more });
+const BUNDLE = (pem) => ({ sourceType: 'CERTIFICATE_BUNDLE', sourceData: { x509CertificateData: pem } });
+const PROFILE = (roleArns, more) => ({ name: 'ai-env-workers', enabled: true, durationSeconds: 900, roleArns, tags, ...more });
+const run = async (cases) => {
+  const r = {};
+  for (const [what, type, name, props] of cases) {
+    try { await transform({ type, name, custom: true, props, opts: {} }); r[what] = ''; } catch (e) { r[what] = e.message; }
+  }
+  console.log(JSON.stringify(r));
+  process.exit(0);
+};
+"#;
+
+/// [`WORKER_GUARD_PRELUDE`], then `cases`, as [`guard_results`] runs [`GUARD_PRELUDE`]'s; `roles` is RT_ROLES.
+fn worker_guard_results(cases: &str, preview: bool, roles: &str) -> serde_json::Map<String, Value> {
+    let infra = infra();
+    let mut cmd = Command::new("node");
+    cmd.arg("-e")
+        .arg(format!("{WORKER_GUARD_PRELUDE}{cases}"))
+        .env("NODE_PATH", infra.join("node_modules"))
+        .env("RT_OUT", compiled_guard())
+        .env("RT_INFRA", &infra)
+        .env("RT_ROLES", roles)
+        .env("PULUMI_NODEJS_DRY_RUN", if preview { "true" } else { "false" })
+        .stdin(Stdio::null());
+    let o = bounded(&mut cmd, "node");
+    assert!(o.status.success(), "node: {}", all(&o));
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("node printed no JSON ({e}): {}", all(&o)));
+    r.as_object().unwrap().clone()
+}
+
+/// microvm61b: the guard holds the workers' trust anchor to the RELAY_CA_PEM certificate (a bundle, enabled, nothing
+/// else set) and their profile to 900 s sessions of exactly the workers' roles in WORKERS' order (each by the ARN the
+/// role got: unknown in a preview of a create, and in an update only while that role is a create a targeted run skips);
+/// their roles and inline policies pass as every role's, a role of a worker WORKERS does not name is outside the
+/// inventory, and so is an anchor in a stack without workers.
+#[test]
+fn the_guard_holds_the_workers_anchor_and_profile() {
+    let refused = |ty: &str, why: &str| format!("egress guard (infra/egress.ts) refused {ty} ai-env-workers: {why}");
+    let preview = worker_guard_results(
+        r#"const U = pulumi.unknown, UO = pulumi.output(pulumi.unknown);
+run([
+  ['anchor', A, 'ai-env-workers', ANCHOR(BUNDLE(PEM))],
+  ['anchor of another CA', A, 'ai-env-workers', ANCHOR(BUNDLE(OTHER))],
+  ['anchor of a private CA', A, 'ai-env-workers', ANCHOR({ sourceType: 'AWS_ACM_PCA', sourceData: { acmPcaArn: 'arn:aws:acm-pca:eu-central-1:123456789012:certificate-authority/x' } })],
+  ['anchor disabled', A, 'ai-env-workers', ANCHOR(BUNDLE(PEM), { enabled: false })],
+  ['anchor with notifications', A, 'ai-env-workers', ANCHOR(BUNDLE(PEM), { notificationSettings: [{ event: 'CA_CERTIFICATE_EXPIRY', threshold: 1 }] })],
+  ['anchor renamed', A, 'ai-env-workers', ANCHOR(BUNDLE(PEM), { name: 'other' })],
+  ['profile', P, 'ai-env-workers', PROFILE([U, UO])],
+  ['profile of an hour', P, 'ai-env-workers', PROFILE([U, U], { durationSeconds: 3600 })],
+  ['profile with another role', P, 'ai-env-workers', PROFILE([U, U, U])],
+  ['profile with one role', P, 'ai-env-workers', PROFILE([U])],
+  ['profile with a session policy', P, 'ai-env-workers', PROFILE([U, U], { sessionPolicy: '{}' })],
+  ['profile with a managed policy', P, 'ai-env-workers', PROFILE([U, U], { managedPolicyArns: ['arn:aws:iam::aws:policy/AdministratorAccess'] })],
+  ['profile requiring instance properties', P, 'ai-env-workers', PROFILE([U, U], { requireInstanceProperties: true })],
+  ['role', 'aws:iam/role:Role', 'ai-env-worker-worker-a', { name: 'ai-env-worker-worker-a', description: 'd', assumeRolePolicy: UO, tags }],
+  ['role policy', 'aws:iam/rolePolicy:RolePolicy', 'ai-env-worker-worker-b', { name: 'ai-env-worker-worker-b', role: U, policy: '{}' }],
+  ['a role of no worker', 'aws:iam/role:Role', 'ai-env-worker-worker-c', { name: 'ai-env-worker-worker-c', assumeRolePolicy: '{}', tags }],
+]);"#,
+        true,
+        "unknown",
+    );
+    for ok in ["anchor", "profile", "role", "role policy"] {
+        assert_eq!(preview[ok], "", "{ok}");
+    }
+    let pem_rule = "source.sourceData.x509CertificateData is not config/t.relay-ca.pem (RELAY_CA_PEM): the anchor is the relay CA, the issuer of the workers' certificates";
+    assert_eq!(preview["anchor of another CA"], refused(TRUST_ANCHOR, pem_rule));
+    assert_eq!(
+        preview["anchor of a private CA"],
+        refused(
+            TRUST_ANCHOR,
+            &format!("source.sourceData.acmPcaArn is outside the stack spec (the relay CA's certificate alone); source.sourceType must be \"CERTIFICATE_BUNDLE\", got \"AWS_ACM_PCA\"; {pem_rule}")
+        )
+    );
+    assert_eq!(preview["anchor disabled"], refused(TRUST_ANCHOR, "enabled must be true, got false"));
+    assert_eq!(preview["anchor with notifications"], refused(TRUST_ANCHOR, "input notificationSettings is outside the stack spec"));
+    assert_eq!(preview["anchor renamed"], refused(TRUST_ANCHOR, "name must be \"ai-env-workers\", got \"other\""));
+    assert_eq!(preview["profile of an hour"], refused(WORKERS_PROFILE, "durationSeconds must be 900, got 3600"));
+    let roles = "roleArns must be exactly the workers' roles (ai-env-worker-worker-a, ai-env-worker-worker-b)";
+    assert_eq!(preview["profile with another role"], refused(WORKERS_PROFILE, &format!("{roles}, got [null,null,null]")));
+    assert_eq!(preview["profile with one role"], refused(WORKERS_PROFILE, &format!("{roles}, got [null]")));
+    for (case, input) in [("profile with a session policy", "sessionPolicy"), ("profile with a managed policy", "managedPolicyArns"), ("profile requiring instance properties", "requireInstanceProperties")] {
+        assert_eq!(preview[case], refused(WORKERS_PROFILE, &format!("input {input} is outside the stack spec")), "{case}");
+    }
+    assert_eq!(
+        preview["a role of no worker"],
+        "egress guard (infra/egress.ts) refused aws:iam/role:Role ai-env-worker-worker-c: not in the stack inventory (infra/egress-spec.ts stackInventory): aws:iam/role:Role ai-env-worker-worker-c"
+    );
+    assert_eq!(preview.len(), 16, "{preview:?}");
+
+    // An update: the roles' ARNs known, compared in their order.
+    let update = worker_guard_results(
+        r#"run([
+  ['profile', P, 'ai-env-workers', PROFILE([ARN('worker-a'), ARN('worker-b')])],
+  ['profile, the roles swapped', P, 'ai-env-workers', PROFILE([ARN('worker-b'), ARN('worker-a')])],
+  ['profile with the relay role', P, 'ai-env-workers', PROFILE([ARN('worker-a'), 'arn:aws:iam::123456789012:role/ai-env-relay'])],
+  ['profile, a role undefined', P, 'ai-env-workers', PROFILE([ARN('worker-a'), undefined])],
+]);"#,
+        false,
+        "known",
+    );
+    let arn = |id: &str| format!("arn:aws:iam::{ACCOUNT}:role/ai-env-worker-{id}");
+    assert_eq!(update["profile"], "");
+    assert_eq!(
+        update["profile, the roles swapped"],
+        refused(
+            WORKERS_PROFILE,
+            &format!(
+                "roleArns[0] {} is not the egress worker-role:worker-a ({}); roleArns[1] {} is not the egress worker-role:worker-b ({})",
+                arn("worker-b"),
+                arn("worker-a"),
+                arn("worker-a"),
+                arn("worker-b")
+            )
+        )
+    );
+    assert_eq!(
+        update["profile with the relay role"],
+        refused(WORKERS_PROFILE, &format!("roleArns[1] arn:aws:iam::{ACCOUNT}:role/ai-env-relay is not the egress worker-role:worker-b ({})", arn("worker-b")))
+    );
+    assert_eq!(
+        update["profile, a role undefined"],
+        refused(WORKERS_PROFILE, "roleArns[1] must reference the egress worker-role:worker-b (unknown in an update while the egress worker-role:worker-b's id is known)")
+    );
+    // The update of a targeted run that skips the workers' creates (deploy-policies before they exist): every input
+    // computed from them undefined, a list's element null.
+    let skipped = worker_guard_results(
+        r#"run([
+  ['profile', P, 'ai-env-workers', PROFILE([undefined, null])],
+  ['anchor', A, 'ai-env-workers', ANCHOR(BUNDLE(PEM))],
+  ['role', 'aws:iam/role:Role', 'ai-env-worker-worker-b', { name: 'ai-env-worker-worker-b', description: 'd', tags }],
+  ['role policy', 'aws:iam/rolePolicy:RolePolicy', 'ai-env-worker-worker-a', { name: 'ai-env-worker-worker-a', policy: '{}' }],
+]);"#,
+        false,
+        "unknown",
+    );
+    let refused_any: Vec<_> = skipped.iter().filter(|(_, v)| *v != "").collect();
+    assert!(refused_any.is_empty() && skipped.len() == 4, "the targeted update's inputs are refused: {refused_any:?}");
+    // A stack without workers (GUARD_PRELUDE's guard): no anchor.
+    let none = guard_results(
+        "run([['anchor', 'aws:rolesanywhere/trustAnchor:TrustAnchor', 'ai-env-workers', { name: 'ai-env-workers', enabled: true, source: { sourceType: 'CERTIFICATE_BUNDLE', sourceData: { x509CertificateData: 'x' } }, tags }]]);",
+        true,
+    );
+    assert_eq!(
+        none["anchor"],
+        "egress guard (infra/egress.ts) refused aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: not in the stack inventory (infra/egress-spec.ts stackInventory): aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers"
+    );
+}
+
+/// [`check_plan_compiling`] with `--stack-env env`, as ops.sh plan-gate runs it: its compile in `out`.
+fn worker_plan_compiling(steps: &[Value], env: &Path, out: &Path) -> Output {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("plan.json");
+    std::fs::write(&file, json!({"steps": steps, "diagnostics": []}).to_string()).unwrap();
+    let mut cmd = Command::new("/bin/bash");
+    isolate(&mut cmd, t.path());
+    cmd.arg(infra().join("scripts/check-plan.sh"))
+        .args(["--mode", "none", "--account-id", ACCOUNT, "--stack-env"])
+        .arg(env)
+        .env("PLAN_CHECK_OUT", out)
+        .stdin(std::fs::File::open(&file).unwrap());
+    bounded(&mut cmd, "check-plan.sh")
+}
+
+/// A later plan over [`worker_plan_compiling`]'s compile in `out`, as [`check_plan_again`] runs one, `--stack-env env`
+/// added when given.
+fn worker_plan_again(steps: &[Value], env: Option<&Path>, out: &Path) -> Output {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("plan.json");
+    std::fs::write(&file, json!({"steps": steps, "diagnostics": []}).to_string()).unwrap();
+    let mut cmd = Command::new("node");
+    isolate(&mut cmd, t.path());
+    cmd.arg(out.join("scripts/check-plan.js"))
+        .arg("--egress-config")
+        .arg(infra().join("egress-config.json"))
+        .arg("--image-config")
+        .arg(infra().join("image-config.json"))
+        .args(["--mode", "none", "--account-id", ACCOUNT]);
+    if let Some(env) = env {
+        cmd.arg("--stack-env").arg(env);
+    }
+    cmd.stdin(std::fs::File::open(&file).unwrap());
+    bounded(&mut cmd, "check-plan.js")
+}
+
+/// microvm61b: the plan check reads the workers from --stack-env (a settings file and its RELAY_CA_PEM, as ops.sh
+/// plan-gate passes config/<stack>.env) and holds their resources over I-T11's plan (its other inputs empty, refused for
+/// their own reasons): a fresh stack's workers (each trust unknown while the anchor is created, each policy compared,
+/// the roles' ARNs unknown while they are created) and an existing stack's (every document and ARN compared, the
+/// anchor's ARN its id's) print no worker line; each change below prints its own.
+#[test]
+fn the_plan_check_holds_the_workers_to_their_documents() {
+    let (pem, _ca) = relay_ca_pem();
+    let (other, _other_ca) = relay_ca_pem();
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("infra/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("t.relay-ca.pem"), &pem).unwrap();
+    let env = config.join("t.env");
+    std::fs::write(&env, "BUDGET_EMAIL=you@example.com\nWORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.0/24,2001:db8::/64\nRELAY_CA_PEM=config/t.relay-ca.pem\n").unwrap();
+    let no_workers = config.join("none.env");
+    std::fs::write(&no_workers, "BUDGET_EMAIL=you@example.com\n").unwrap();
+
+    let (role_ty, policy_ty) = ("aws:iam/role:Role", "aws:iam/rolePolicy:RolePolicy");
+    let role = |id: &str| format!("ai-env-worker-{id}");
+    let anchor_arn = format!("arn:aws:rolesanywhere:eu-central-1:{ACCOUNT}:trust-anchor/{WORKER_ANCHOR_ID}");
+    let role_arn = |id: &str| format!("arn:aws:iam::{ACCOUNT}:role/ai-env-worker-{id}");
+    let cidrs = |id: &str| if id == "worker-a" { vec!["203.0.113.10/32"] } else { vec!["198.51.100.0/24", "2001:db8::/64"] };
+    let rights = [urn("aws:iam/policy:Policy", "ai-env-deploy-dns"), urn("aws:iam/policy:Policy", "ai-env-ops")];
+    let tags = json!({"Project": "ai-env"});
+    // The workers' six steps: created (a fresh stack), or kept with their ids in oldState (an existing one).
+    let workers = |existing: bool| -> Vec<Value> {
+        let step = |ty: &str, name: &str, inputs: Value, deps: Value, depends: Vec<String>, id: &str| {
+            let mut s = create(ty, name);
+            s["newState"]["inputs"] = inputs;
+            s["newState"]["propertyDependencies"] = deps;
+            s["newState"]["dependencies"] = json!(depends);
+            if existing {
+                s["op"] = json!("same");
+                s["oldState"] = json!({"urn": s["urn"].clone(), "type": ty, "id": id});
+            }
+            s
+        };
+        let mut steps = vec![step(
+            TRUST_ANCHOR,
+            "ai-env-workers",
+            json!({"name": "ai-env-workers", "enabled": true, "source": {"sourceType": "CERTIFICATE_BUNDLE", "sourceData": {"x509CertificateData": pem}}, "tags": tags}),
+            json!({}),
+            rights.to_vec(),
+            WORKER_ANCHOR_ID,
+        )];
+        for id in ["worker-a", "worker-b"] {
+            let trust = if existing { json!(worker_trust(&anchor_arn, id).to_string()) } else { json!(UNKNOWN) };
+            steps.push(step(
+                role_ty,
+                &role(id),
+                json!({"name": role(id), "description": "d", "assumeRolePolicy": trust, "tags": tags}),
+                json!({"assumeRolePolicy": [urn(TRUST_ANCHOR, "ai-env-workers")]}),
+                [rights.to_vec(), vec![urn(TRUST_ANCHOR, "ai-env-workers")]].concat(),
+                &role(id),
+            ));
+            steps.push(step(
+                policy_ty,
+                &role(id),
+                json!({"name": role(id), "role": if existing { json!(role(id)) } else { json!(UNKNOWN) }, "policy": worker_policy(id, &cidrs(id)).to_string()}),
+                json!({"role": [urn(role_ty, &role(id))]}),
+                vec![urn(role_ty, &role(id))],
+                &format!("{}:{}", role(id), role(id)),
+            ));
+        }
+        let arns = if existing { json!([role_arn("worker-a"), role_arn("worker-b")]) } else { json!([UNKNOWN, UNKNOWN]) };
+        steps.push(step(
+            WORKERS_PROFILE,
+            "ai-env-workers",
+            json!({"name": "ai-env-workers", "enabled": true, "durationSeconds": 900, "roleArns": arns, "tags": tags}),
+            json!({"roleArns": [urn(role_ty, &role("worker-a")), urn(role_ty, &role("worker-b"))]}),
+            [rights.to_vec(), vec![urn(role_ty, &role("worker-a")), urn(role_ty, &role("worker-b"))]].concat(),
+            "0199a1b2-0000-7000-8000-0000000012b4",
+        ));
+        steps
+    };
+    let base = inventory_plan();
+    let fresh = [base.clone(), workers(false)].concat();
+    let existing = [base.clone(), workers(true)].concat();
+    // `steps` with `ty` `name`'s step changed by `f`.
+    let edit = |steps: &[Value], ty: &str, name: &str, f: &dyn Fn(&mut Value)| -> Vec<Value> {
+        let mut s = steps.to_vec();
+        let u = urn(ty, name);
+        f(s.iter_mut().find(|x| x["urn"] == u.as_str()).unwrap_or_else(|| panic!("no step {u}")));
+        s
+    };
+    // The workers' lines, and the inventory's own (its pin counts the workers too).
+    let worker_lines = |o: &Output| -> Vec<String> {
+        let words = ["ai-env-worker", "stack-env", "trust anchor", "workers profile", "not in the stack inventory", "missing from the plan", "resources, expected", "the stack inventory holds"];
+        stderr(o).lines().filter(|l| words.iter().any(|w| l.contains(w))).map(str::to_string).collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let o = worker_plan_compiling(&fresh, &env, &out);
+    assert_eq!(o.status.code(), Some(1), "the plan's other inputs are empty: {}", all(&o));
+    assert_eq!(worker_lines(&o), Vec::<String>::new(), "a fresh stack's workers: {}", all(&o));
+    let o = worker_plan_again(&existing, Some(env.as_path()), &out);
+    assert_eq!(worker_lines(&o), Vec::<String>::new(), "an existing stack's workers: {}", all(&o));
+
+    let doc_without = |id: &str, f: &dyn Fn(&mut Value)| {
+        let mut d = worker_trust(&anchor_arn, id);
+        f(&mut d);
+        json!(d.to_string())
+    };
+    let swapped = format!("aws:rolesanywhere/profile:Profile ai-env-workers: roleArns[0] {} is not {}", role_arn("worker-b"), role_arn("worker-a"));
+    let mut cases: Vec<(Vec<&str>, Vec<Value>, Option<&Path>)> = vec![];
+    // The trust: without its subject's CN, through any anchor, unknown while the anchor exists, or known while it is
+    // created (and so built from no anchor).
+    let no_cn = doc_without("worker-a", &|d| {
+        d["Statement"][0]["Condition"]["StringEquals"].as_object_mut().unwrap().remove("aws:PrincipalTag/x509Subject/CN");
+    });
+    cases.push((
+        vec!["aws:iam/role:Role ai-env-worker-worker-a: assumeRolePolicy is not policies.ts workerTrustPolicy(); a statement differs"],
+        edit(&existing, role_ty, &role("worker-a"), &|s| s["newState"]["inputs"]["assumeRolePolicy"] = no_cn.clone()),
+        Some(env.as_path()),
+    ));
+    let any_anchor = doc_without("worker-b", &|d| d["Statement"][0]["Condition"]["ArnEquals"]["aws:SourceArn"] = json!(format!("arn:aws:rolesanywhere:eu-central-1:{ACCOUNT}:trust-anchor/*")));
+    cases.push((
+        vec!["aws:iam/role:Role ai-env-worker-worker-b: assumeRolePolicy is not policies.ts workerTrustPolicy(); a statement differs"],
+        edit(&existing, role_ty, &role("worker-b"), &|s| s["newState"]["inputs"]["assumeRolePolicy"] = any_anchor.clone()),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:iam/role:Role ai-env-worker-worker-a: assumeRolePolicy is unknown on a same step whose inputs all exist: cannot prove it is workerTrustPolicy()"],
+        edit(&existing, role_ty, &role("worker-a"), &|s| s["newState"]["inputs"]["assumeRolePolicy"] = json!(UNKNOWN)),
+        Some(env.as_path()),
+    ));
+    let literal = json!(worker_trust("*", "worker-a").to_string());
+    cases.push((
+        vec![
+            "aws:iam/role:Role ai-env-worker-worker-a: assumeRolePolicy does not depend on aws:rolesanywhere/trustAnchor:TrustAnchor::ai-env-workers",
+            "aws:iam/role:Role ai-env-worker-worker-a: assumeRolePolicy is known while the trust anchor's ARN is not (a create step)",
+        ],
+        edit(&fresh, role_ty, &role("worker-a"), &|s| {
+            s["newState"]["inputs"]["assumeRolePolicy"] = literal.clone();
+            s["newState"]["propertyDependencies"] = json!({});
+        }),
+        Some(env.as_path()),
+    ));
+    // The inline policy: widened to every worker's config, without its address Deny, or on the other worker's role.
+    let widened = json!(worker_policy("*", &cidrs("worker-b")).to_string());
+    cases.push((
+        vec!["aws:iam/rolePolicy:RolePolicy ai-env-worker-worker-b: policy is not policies.ts workerRolePolicy(); a statement differs"],
+        edit(&fresh, policy_ty, &role("worker-b"), &|s| s["newState"]["inputs"]["policy"] = widened.clone()),
+        Some(env.as_path()),
+    ));
+    let anywhere = json!(worker_policy("worker-a", &[]).to_string());
+    cases.push((
+        vec!["aws:iam/rolePolicy:RolePolicy ai-env-worker-worker-a: policy is not policies.ts workerRolePolicy(); missing OnlyFromTheHost"],
+        edit(&existing, policy_ty, &role("worker-a"), &|s| s["newState"]["inputs"]["policy"] = anywhere.clone()),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:iam/rolePolicy:RolePolicy ai-env-worker-worker-a: role depends on aws:iam/role:Role::ai-env-worker-worker-b, expected aws:iam/role:Role::ai-env-worker-worker-a"],
+        edit(&existing, policy_ty, &role("worker-a"), &|s| {
+            s["newState"]["inputs"]["role"] = json!(role("worker-b"));
+            s["newState"]["propertyDependencies"] = json!({"role": [urn(role_ty, &role("worker-b"))]});
+        }),
+        Some(env.as_path()),
+    ));
+    // The profile: another role beside the workers', the workers' swapped, its list unknown with no role created, by URN
+    // another role, an hour, a session policy.
+    let relay_arn = format!("arn:aws:iam::{ACCOUNT}:role/ai-env-relay");
+    cases.push((
+        vec!["aws:rolesanywhere/profile:Profile ai-env-workers: roleArns ", "is not exactly the workers' roles"],
+        edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["roleArns"] = json!([role_arn("worker-a"), role_arn("worker-b"), relay_arn])),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec![swapped.as_str()],
+        edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["roleArns"] = json!([role_arn("worker-b"), role_arn("worker-a")])),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:rolesanywhere/profile:Profile ai-env-workers: roleArns is unknown while no worker role is created or replaced"],
+        edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["roleArns"] = json!(UNKNOWN)),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:rolesanywhere/profile:Profile ai-env-workers: roleArns depends on aws:iam/role:Role::ai-env-relay, aws:iam/role:Role::ai-env-worker-worker-a, aws:iam/role:Role::ai-env-worker-worker-b, expected"],
+        edit(&fresh, WORKERS_PROFILE, "ai-env-workers", &|s| {
+            s["newState"]["propertyDependencies"]["roleArns"].as_array_mut().unwrap().push(json!(urn(role_ty, "ai-env-relay")));
+        }),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["workers profile durationSeconds: 3600, expected 900"],
+        edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["durationSeconds"] = json!(3600)),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:rolesanywhere/profile:Profile ai-env-workers: input sessionPolicy must be unset"],
+        edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["sessionPolicy"] = json!("{}")),
+        Some(env.as_path()),
+    ));
+    // The anchor: another CA's certificate, a private CA, disabled, with notification settings, an id not AWS's.
+    cases.push((
+        vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/t.relay-ca.pem (RELAY_CA_PEM), the relay CA's certificate"],
+        edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["source"]["sourceData"]["x509CertificateData"] = json!(other)),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec![
+            "workers trust anchor sourceType: \"AWS_ACM_PCA\", expected \"CERTIFICATE_BUNDLE\"",
+            "aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.acmPcaArn must be unset (the relay CA's certificate alone)",
+        ],
+        edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| {
+            s["newState"]["inputs"]["source"] = json!({"sourceType": "AWS_ACM_PCA", "sourceData": {"acmPcaArn": "arn:aws:acm-pca:eu-central-1:123456789012:certificate-authority/x"}});
+        }),
+        Some(env.as_path()),
+    ));
+    cases.push((vec!["workers trust anchor enabled: false, expected true"], edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["enabled"] = json!(false)), Some(env.as_path())));
+    cases.push((
+        vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: input notificationSettings must be unset"],
+        edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["notificationSettings"] = json!([{"event": "CA_CERTIFICATE_EXPIRY", "threshold": 1}])),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: its id \"anchor-1\" is not a trust anchor id"],
+        edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["oldState"]["id"] = json!("anchor-1")),
+        Some(env.as_path()),
+    ));
+    // Their order: created before the policies that let the deployer make them and ops push the configs.
+    cases.push((
+        vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: a create step that does not depend on aws:iam/policy:Policy::ai-env-deploy-dns"],
+        edit(&fresh, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["dependencies"] = json!([urn("aws:iam/policy:Policy", "ai-env-ops")])),
+        Some(env.as_path()),
+    ));
+    cases.push((
+        vec!["aws:rolesanywhere/profile:Profile ai-env-workers: a create step that does not depend on aws:iam/policy:Policy::ai-env-deploy-dns, aws:iam/policy:Policy::ai-env-ops"],
+        edit(&fresh, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["dependencies"] = json!([urn(role_ty, &role("worker-a")), urn(role_ty, &role("worker-b"))])),
+        Some(env.as_path()),
+    ));
+    // A worker WORKERS does not name; the workers with no settings file, one without WORKERS, or one that is not there.
+    let mut third = existing.clone();
+    third.push(create(role_ty, &role("worker-c")));
+    cases.push((vec!["aws:iam/role:Role: not in the stack inventory: ai-env-worker-worker-c"], third, Some(env.as_path())));
+    cases.push((vec!["aws:rolesanywhere/trustAnchor:TrustAnchor: not in the stack inventory: ai-env-workers", "aws:rolesanywhere/profile:Profile: not in the stack inventory: ai-env-workers"], existing.clone(), None));
+    cases.push((vec!["aws:iam/role:Role: not in the stack inventory: ai-env-worker-worker-a, ai-env-worker-worker-b"], existing.clone(), Some(no_workers.as_path())));
+    let gone = config.join("gone.env");
+    cases.push((vec!["--stack-env: ", "gone.env not found: copy config/dev.env.example to it"], existing.clone(), Some(gone.as_path())));
+
+    for (wants, steps, stack_env) in &cases {
+        let o = worker_plan_again(steps, *stack_env, &out);
+        assert_eq!(o.status.code(), Some(1), "{wants:?}: {}", all(&o));
+        for want in wants {
+            assert!(stderr(&o).contains(want), "want {want}: {}", worker_lines(&o).join("\n"));
+        }
+    }
 }

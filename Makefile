@@ -1,6 +1,6 @@
 # ai-env — build/test driver for the classic tool and the MicroVM bridge.
 # Style: DFST/monitoring/Makefile (`make help` lists targets from `## comments`).
-.PHONY: help build check-bins test test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
+.PHONY: help build check-bins test test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
         relay-proto relay-proto-check check-advisories start stop status
 
@@ -123,6 +123,7 @@ check-bins: ## T0.1/T0.1b: shim-only and no-feature builds yield ai-env only; ex
 	@target/matrix/none/debug/ai-env egress --help >/dev/null 2>&1; test $$? -eq 2 || { echo "expected exit 2 for 'egress' without bridge"; exit 1; }
 	@target/matrix/none/debug/ai-env proxy --help >/dev/null 2>&1;  test $$? -eq 2 || { echo "expected exit 2 for 'proxy' without bridge"; exit 1; }
 	@target/matrix/none/debug/ai-env box --help >/dev/null 2>&1;    test $$? -eq 2 || { echo "expected exit 2 for 'box' without bridge"; exit 1; }
+	@target/matrix/none/debug/ai-env worker --help >/dev/null 2>&1; test $$? -eq 2 || { echo "expected exit 2 for 'worker' without bridge"; exit 1; }
 	@target/matrix/none/debug/ai-env shim-io --help >/dev/null 2>&1; test $$? -eq 2 || { echo "expected exit 2 for 'shim-io' without shim"; exit 1; }
 	@target/matrix/shim/debug/ai-env box --help >/dev/null 2>&1;    test $$? -eq 2 || { echo "expected exit 2 for 'box' in the shim-only build"; exit 1; }
 	@out=$$($(CARGO) build -p $(PKG) --bin ai-env-claude --no-default-features --features shim 2>&1); rc=$$?; \
@@ -137,12 +138,19 @@ check-bins: ## T0.1/T0.1b: shim-only and no-feature builds yield ai-env only; ex
 # each test line raises its shell's soft limit to 10240 when it is lower (never lowers it, never fails the line).
 TEST_NOFILE = n=$$(ulimit -n); { [ "$$n" = unlimited ] || [ "$$n" -ge 10240 ]; } || ulimit -n 10240 2>/dev/null || true;
 
-test: ## Unit + integration tests in all four feature sets; S11: the audit is strict (AI_ENV_AUDIT_STRICT=1: an unregistered event or key fails its write); S13: the worker's shared half alone too
+test: test-templates ## Unit + integration tests in all four feature sets; S11: the audit is strict (AI_ENV_AUDIT_STRICT=1: an unregistered event or key fails its write); S13: the worker's shared half alone too; and test-templates first
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test --workspace
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p ai-env-worker --no-default-features --lib
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features shim
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features bridge
+
+# The worker template's server fetcher (templates/worker/secrets): its unittests, python3's standard library alone, with
+# no network and no AWS (HTTPS replaced or served on 127.0.0.1, the owner check and exec replaced, a fake
+# aws_signing_helper). -B keeps __pycache__ out of the template, whose own test (crates/ai-env-worker/tests/template.rs)
+# reads every file of it as text.
+test-templates: ## The worker template's secrets fetcher (templates/worker/secrets/fetch-worker-env): its python3 unittests, no network, no AWS; also part of make test
+	python3 -I -B -m unittest discover -s templates/worker/secrets -p 'test_*.py'
 
 # Live targets never run against a fake: every lab knob of the developer's shell is dropped (S5:
 # AI_ENV_BRIDGE_LAB_FAKE_SHELL, the scripted shell of `ai-env egress check` under the fake backend; S7: the

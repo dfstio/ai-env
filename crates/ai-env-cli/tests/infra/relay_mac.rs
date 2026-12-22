@@ -3659,6 +3659,42 @@ fn a_detached_agent_starts_from_a_parent_that_blocks_the_stop_signals_and_stops(
     ended(&w, pid);
 }
 
+/// go-live W1: `--stop` says an agent stopped only once it has ended. One that outlives its SIGTERM (a foreground agent
+/// started with SIGTERM ignored keeps ignoring it) is waited for the whole 10 s, then named with how to stop it (exit 1,
+/// nothing on stdout); it answers on, and its Ctrl-C (SIGINT) still ends it.
+#[test]
+fn stop_names_an_agent_that_outlives_its_sigterm_after_10_s_and_exits_1() {
+    use std::os::unix::process::CommandExt as _;
+    let w = World::new();
+    w.ready_to_detach();
+    let stop = StopOnDrop::new(&w);
+    let mut cmd = w.cmd(&["agent", "--hours", "5"], Who::Nobody);
+    // SAFETY: signal(3) between fork and exec, async-signal-safe: SIGTERM ignored, as nohup leaves it.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let fg = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let fg_pid = fg.id();
+    stop.track(fg_pid);
+    wait_for("the foreground agent's answer", Duration::from_secs(20), || w.agent_answer().is_some_and(|s| s.pid == fg_pid));
+    let started = Instant::now();
+    let o = w.run(&["agent", "--stop"], Who::Nobody);
+    let took = started.elapsed();
+    assert_eq!((code(&o), stdout(&o)), (1, String::new()), "{}", stderr(&o));
+    assert_eq!(stderr(&o), format!("ai-env: relay agent pid {fg_pid} still runs 10 s after SIGTERM: stop it where it runs (Ctrl-C), or kill {fg_pid}\n"));
+    assert!(took >= Duration::from_secs(10), "--stop waits its 10 s: {took:?}");
+    assert_eq!(w.agent_answer().map(|s| s.pid), Some(fg_pid), "the agent answers on");
+    // SAFETY: kill(2) of the agent this test started: SIGINT, which it was not started ignoring.
+    assert_eq!(unsafe { libc::kill(i32::try_from(fg_pid).unwrap(), libc::SIGINT) }, 0);
+    let out = finish(fg, RUN_LIMIT, "the foreground agent");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("relay agent: stopped (0 signed, 0 minted)"), "{}", stderr(&out));
+    ended(&w, fg_pid);
+}
+
 /// go-live W1: without a `prompted` touchid-gui verdict (no row, or a newer `terminal-only` one), `--detach` is refused
 /// before any Touch ID and before any spawn (exit 5, naming the probe and the foreground agent): no age call, no log,
 /// no agent. An agent that answers with 4 h or more left needs no Touch ID and is kept all the same (exit 0); one with
@@ -3858,6 +3894,7 @@ fn a_stop_during_the_dialog_closes_it() {
     let parent = w.cmd(&["agent", "--detach", "--hours", "5"], Who::Nobody).env("FAKE_AGE_HANG", "1").env("FAKE_AGE_PIDFILE", &pidfile).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_for("the agent's Touch ID dialog (its age)", Duration::from_secs(20), || fs::read_to_string(&pidfile).is_ok_and(|p| p.ends_with('\n')));
     let age_pid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    stop.track(age_pid);
     let o = run(&mut w.cmd(&["agent", "--stop"], Who::Nobody));
     assert_eq!((code(&o), stdout(&o)), (0, "no relay agent answers on this Mac\n".to_string()), "{}", stderr(&o));
     assert!(stderr(&o).contains("is held: an agent is starting (its Touch ID dialog may be up) or does not answer"), "{}", stderr(&o));

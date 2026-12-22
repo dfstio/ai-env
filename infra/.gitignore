@@ -6,6 +6,8 @@ Pulumi.*.yaml
 # Per-stack settings (budget email, limit); only the examples are committed.
 config/*.env
 !config/*.env.example
+# microvm61b: the relay CA's certificate a stack's RELAY_CA_PEM names (`ai-env relay ca > infra/config/<stack>.relay-ca.pem`).
+config/*.pem
 # tsc output (the program itself runs through Pulumi's ts-node; check-policies compiles into target/).
 bin/
 *.js

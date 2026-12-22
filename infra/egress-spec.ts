@@ -26,12 +26,18 @@
 // inventory gains the relay's nineteen resources (relay.ts; LD-R56 adds the twentieth, its boot object); and the template
 // renderer moves here from egress.ts (renderTemplate, embedded: LD-I14), so relay-spec.ts, which renders the relay's
 // boot, stays Pulumi-free.
+//
+// microvm61b: the inventory takes the workers of the stack's WORKERS (workers-spec.ts): their trust anchor, their
+// profile, and each worker's role and inline policy; and neither parameter prefix may reach the workers' configs.
 import * as fs from "fs";
 import * as path from "path";
 import {
     BUCKET_PREFIX, BUDGET_NAME, BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, EgressNames, PROXY_PARAMETERS, REGION, RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, RUNTIME_POLICY_NAME,
-    STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, attachmentName, dnsQueryLogGroupName, transcriptsBucketHost,
+    STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE, WORKER_PARAMETER_PREFIX, attachmentName, dnsQueryLogGroupName, transcriptsBucketHost,
+    workerRoleName,
 } from "./policies";
+// A type alone: workers-spec.ts imports this module's cidr() at run time.
+import type { WorkersSpec } from "./workers-spec";
 
 export const DNS_MODES = ["none", "firewall"] as const;
 export type DnsMode = (typeof DNS_MODES)[number];
@@ -556,6 +562,13 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
     if (!absolute.test(relayPrefix) || relayPrefix.startsWith("/aws") || relayPrefix.startsWith("/ssm") || inside(relayPrefix, cfg.parameterPrefix) || inside(cfg.parameterPrefix, relayPrefix)) {
         err(`relayParameterPrefix ${relayPrefix} must be an absolute /a/b path outside /aws and /ssm, without a trailing /, neither inside parameterPrefix ${cfg.parameterPrefix} nor containing it (the proxy's role reads ${cfg.parameterPrefix}/*)`);
     }
+    // microvm61b: neither reaches the workers' configs (policies.ts WORKER_PARAMETER_PREFIX), which each worker's own role
+    // alone reads: the proxy's role reads <parameterPrefix>/*, the deployer both prefixes' parameters.
+    for (const [k, p] of [["parameterPrefix", cfg.parameterPrefix], ["relayParameterPrefix", relayPrefix]] as const) {
+        if (inside(p, WORKER_PARAMETER_PREFIX) || inside(WORKER_PARAMETER_PREFIX, p)) {
+            err(`${k} ${p} must be neither inside ${WORKER_PARAMETER_PREFIX} nor contain it (the workers' configs, which each worker's own role alone reads)`);
+        }
+    }
     for (const k of ["connectorName", "proxyRoleName", "operatorRoleName", "proxyInstanceProfileName", "vmSecurityGroupName", "proxySecurityGroupName", "relaySecurityGroupName"] as const) {
         if (!NAME.test(cfg[k])) err(`${k} ${cfg[k]} is not a plain name`);
     }
@@ -787,13 +800,17 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
  * object and artifact parameter; before S13, 75, 80 and 83; S9 added eight: transcripts.ts's bucket ai-env-transcripts
  * with its versioning, encryption, ownership controls, public access block, lifecycle and policy, and egress.ts's S3
  * gateway endpoint ai-env-s3; before S9, 67 and 72). A resource added to the program must be added here, or the preview
- * fails.
+ * fails. microvm61b: with `workers` (the stack's WORKERS, workers-spec.ts; none by default), their IAM Roles Anywhere
+ * trust anchor and profile ai-env-workers and each worker's role and inline policy ai-env-worker-<id> (workers.ts): 2
+ * more, and 2 per worker (workerResourceCount); without WORKERS, none, and the counts above.
  */
-export function stackInventory(cfg: EgressConfig, image: ImageNames): Inventory {
+export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pick<WorkersSpec, "workers"> = { workers: [] }): Inventory {
     const firewall = cfg.dnsMode === "firewall";
     const queryLog = firewall && cfg.enableDnsQueryLog;
     const spec = egressSpec(cfg);
     const rules = (dir: "ingress" | "egress") => SG_KEYS.flatMap((sg) => spec.securityGroups[sg].rules.filter((r) => r.direction === dir).map((r) => ruleName(spec, sg, r)));
+    const workerRoles = workers.workers.map((w) => workerRoleName(w.id));
+    const anyWorker = workerRoles.length > 0 ? [WORKERS_RESOURCE] : [];
     const entries: [string, string[]][] = [
         ["pulumi:providers:aws", [PROVIDERS.aws]],
         ["pulumi:providers:aws-native", [PROVIDERS.awsNative]],
@@ -809,10 +826,13 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames): Inventory 
         // S13: the relay's binary and (LD-R56) boot script beside the image zip, its log group, its role and inline policy (relay.ts).
         ["aws:s3/bucketObjectv2:BucketObjectv2", ["image-zip", NET.relayArtifact, NET.relayBoot]],
         ["aws:cloudwatch/logGroup:LogGroup", ["image-log-group", NET.logGroup, ...(queryLog ? [NET.dnsLogGroup] : []), NET.relayLogGroup]],
-        ["aws:iam/role:Role", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME]],
+        ["aws:iam/role:Role", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...workerRoles]],
         // The operator role's is its Deny (policies.ts operatorRolePolicy): an inline policy on the role itself is
         // refused by the guard and the plan check.
-        ["aws:iam/rolePolicy:RolePolicy", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME]],
+        ["aws:iam/rolePolicy:RolePolicy", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...workerRoles]],
+        // microvm61b: the workers' IAM Roles Anywhere trust anchor (the relay CA) and profile, with WORKERS only.
+        ["aws:rolesanywhere/trustAnchor:TrustAnchor", anyWorker],
+        ["aws:rolesanywhere/profile:Profile", anyWorker],
         // S8 operators: ai-env-runtime (S3), ai-env-ops and ai-env-deployer; MacRuntimePolicy stays the only inline
         // user policy (on ai-env-runtime); the five managed policies are attached as USER_POLICY_ATTACHMENTS says.
         ["aws:iam/user:User", [...STACK_USERS]],

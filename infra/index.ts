@@ -9,13 +9,15 @@
 // (transcripts.ts) and the S3 gateway endpoint on the proxy's route table (egress.ts), with five outputs. S13
 // (plans/s13-contracts.md §I-infra) adds the relay (relay.ts): an always-on instance in the proxy subnet with an Elastic
 // IP, its role, log group, hash-pinned binary and artifact parameter, the egress rules to its private port, and ten outputs.
+// microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own (workers.ts): with WORKERS in
+// config/<stack>.env (workers-spec.ts), an IAM Roles Anywhere trust anchor holding the relay CA's certificate, a profile
+// and one role per worker, and four outputs; without it, nothing.
 //
 // Why it looks like this: the MicroVM API exists in one region only, so both providers are explicit objects with
 // the region from a constant and the program refuses a stack whose aws:region or aws-native:region says otherwise
 // (a default provider would follow the CLI's default region). No secret exists in config, outputs or state (D17,
 // D23); per-stack settings come from config/<stack>.env as in DFST/monitoring. Outputs feed `ai-env infra status`
 // (bridge.toml [aws] and state/infra.toml).
-import * as fs from "fs";
 import * as path from "path";
 import * as pulumi from "@pulumi/pulumi";
 import * as aws from "@pulumi/aws";
@@ -25,9 +27,11 @@ import { createEgress, guardEgress } from "./egress";
 import { assertEgressSpec, assertProxyDocuments, egressNames, egressSpec, loadEgressConfig, readAllowText, readProxyDocuments } from "./egress-spec";
 import { createIam } from "./iam";
 import { createArtifacts, createImage, loadImageConfig, loadImageJson } from "./image";
-import { Names, PROJECT, REGION, canonicalPolicySha256, transcriptsBucketName } from "./policies";
+import { Names, PROJECT, REGION, WORKER_PARAMETER_PREFIX, canonicalPolicySha256, transcriptsBucketName } from "./policies";
 import { createRelay, loadRelayJson } from "./relay";
 import { createTranscripts } from "./transcripts";
+import { createWorkers } from "./workers";
+import { loadEnvConfig, workersSpec } from "./workers-spec";
 
 const stack = pulumi.getStack();
 
@@ -37,20 +41,6 @@ for (const pkg of ["aws", "aws-native"]) {
     if (configured !== undefined && configured !== REGION) {
         throw new Error(`${pkg}:region is ${configured} in stack ${stack}, but ai-env is pinned to ${REGION} (the MicroVM API answers 403 elsewhere): pulumi config rm ${pkg}:region --stack ${stack}`);
     }
-}
-
-// config/<stack>.env: KEY=VALUE lines, # comments (the DFST/monitoring loadEnvConfig pattern). Settings only, never secrets.
-function loadEnvConfig(file: string): Record<string, string> {
-    if (!fs.existsSync(file)) throw new Error(`${file} not found: copy config/dev.env.example to it and set BUDGET_EMAIL`);
-    const env: Record<string, string> = {};
-    for (const raw of fs.readFileSync(file, "utf-8").split("\n")) {
-        const line = raw.trim();
-        if (!line || line.startsWith("#")) continue;
-        const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
-        if (!m) throw new Error(`${file}: not a KEY=VALUE line: ${line}`);
-        env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
-    }
-    return env;
 }
 
 // The egress spec (S5): refused before any resource is registered, then guarded: the transform checks every resource
@@ -67,10 +57,14 @@ assertEgressSpec(egress, allowText); // scratch:assert
 const documents = readProxyDocuments();
 assertProxyDocuments(documents); // scratch:assert-documents
 const imageConfig = loadImageConfig();
-const guard = guardEgress(egress, imageConfig, documents);
-
+// The stack's settings (config/<stack>.env, workers-spec.ts loadEnvConfig). microvm61b: its workers (WORKERS and
+// RELAY_CA_PEM) are judged before the guard, whose inventory holds their resources; none without WORKERS.
 const envFile = path.join(__dirname, "config", `${stack}.env`);
-const budget = budgetSettings(loadEnvConfig(envFile), envFile);
+const stackEnv = loadEnvConfig(envFile);
+const workerSpec = workersSpec(stackEnv, envFile);
+const guard = guardEgress(egress, imageConfig, documents, workerSpec);
+
+const budget = budgetSettings(stackEnv, envFile);
 const imageJson = loadImageJson();
 // S13: the relay's binary (make relay-artifact), hashed again like the image zip.
 const relayJson = loadRelayJson();
@@ -112,6 +106,8 @@ const opsNames: pulumi.Output<Names> = pulumi.all([names, net.instance.id, relay
 const iam = createIam(names, deployNames, runtimeNames, opsNames, tags, awsProvider);
 const image = createImage(imageConfig, REGION, tags, { buildRole: iam.buildRole, buildPolicy: iam.buildPolicy, artifacts }, nativeProvider);
 const monthly = createBudget(budget, REGION, tags, awsProvider);
+// microvm61b: the workers' trust anchor, roles and profile (none without WORKERS), after the policies that allow them.
+const workers = createWorkers(workerSpec, accountId, iam, guard, tags, awsProvider);
 
 // Consumed by `ai-env infra status` (camelCase; none of them is secret).
 export const region = REGION;
@@ -183,3 +179,10 @@ export const relayParameterPrefix = egressConfig.relayParameterPrefix;
 export const relayPort = egressConfig.relayPort;
 export const relayArtifactSha256 = relayJson.sha256;
 export const relayVersion = relayJson.version;
+// microvm61b (bridge/infra.rs check_workers; `ai-env infra status` records them in state/infra.toml, and `ai-env worker
+// server-config` prints them for a server): the workers' trust anchor and profile, each worker's role by its id, and
+// their parameters' prefix; ARNs and names only. Absent without WORKERS.
+export const workerTrustAnchorArn = workers?.anchor.arn;
+export const workerProfileArn = workers?.profile.arn;
+export const workerRoleArns = workers === undefined ? undefined : pulumi.all(Object.fromEntries([...workers.roles].map(([id, role]) => [id, role.arn])));
+export const workerParameterPrefix = workers === undefined ? undefined : WORKER_PARAMETER_PREFIX;

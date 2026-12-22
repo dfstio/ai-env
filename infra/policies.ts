@@ -41,6 +41,13 @@
 // ai-env-ops' (start, stop, its non-secret parameters and its log group, `access` alone written, R-147: never the TLS
 // pair, never a command or a session). Its root units read the parameters and ship the logs; the internet-facing relay
 // process holds no credential at all (LD-I2).
+//
+// microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own, through IAM Roles Anywhere: each
+// worker's role (workerTrustPolicy: its relay client certificate's CN under the relay CA, through the stack's trust
+// anchor; workerRolePolicy: its own SecureString /ai-env/workers/<id>/env read, decrypted through SSM alone, from its
+// server's egress networks alone), the deployer's rights to the anchor, the profile and those roles (five statements in
+// ai-env-deploy-dns, deployDnsPolicy, the service-linked role the account's first anchor makes among them), and
+// ai-env-ops' write of a worker's config, never its read (WriteWorkerEnv).
 
 import * as crypto from "crypto";
 
@@ -145,6 +152,25 @@ export const RELAY_KEY_PREFIX = "relay/ai-env-relay-";
 export const RELAY_PARAMETERS = ["artifact", "workers", "grants", "token-signers", "peers", "access", "tls"] as const;
 export type RelayParameter = (typeof RELAY_PARAMETERS)[number];
 export const RELAY_TLS: RelayParameter = "tls";
+
+/**
+ * microvm61b: each worker on a server of your own reads its config from the SecureString `<prefix>/<id>/env`
+ * (bridge::workers::WORKER_PARAMETER_PREFIX; the stack output workerParameterPrefix), which ai-env-ops writes through
+ * `ai-env worker push` and only the worker's role reads. Never a Pulumi resource (as the relay's `tls`, LD-I5).
+ */
+export const WORKER_PARAMETER_PREFIX = "/ai-env/workers";
+/** microvm61b: a worker's role is this and its id (bridge::workers::WORKER_ROLE_PREFIX), under deployPolicy's Roles (`role/ai-env-*`). */
+export const WORKER_ROLE_PREFIX = "ai-env-worker-";
+/** microvm61b: a worker id's longest length (bridge::workers::WORKER_ID_MAX): its role's name must fit IAM's 64 characters. */
+export const WORKER_ID_MAX = 50;
+/** microvm61b: the name of the workers' IAM Roles Anywhere trust anchor and of their profile, in AWS and in Pulumi. */
+export const WORKERS_RESOURCE = "ai-env-workers";
+/** microvm61b: the relay CA's CN (crates/ai-env-worker/src/certs.rs CA_CN), the issuer every worker's certificate names. */
+export const RELAY_CA_CN = "ai-env relay CA";
+/** microvm61b: the service that assumes the workers' roles. */
+export const ROLES_ANYWHERE_SERVICE = "rolesanywhere.amazonaws.com";
+/** microvm61b: how long a worker's session credentials live (the profile's durationSeconds; its fetch takes one). */
+export const WORKER_SESSION_SECONDS = 900;
 
 /** S9: the transcripts bucket of `accountId`. */
 export function transcriptsBucketName(accountId: string): string {
@@ -316,6 +342,26 @@ export function relayInstanceArn(n: Names): string {
     return `arn:aws:ec2:${n.region}:${n.accountId}:instance/${id}`;
 }
 
+/** microvm61b: worker `id`'s role, `ai-env-worker-<id>`. */
+export function workerRoleName(id: string): string {
+    return `${WORKER_ROLE_PREFIX}${id}`;
+}
+
+/** microvm61b: worker `id`'s parameter, `/ai-env/workers/<id>/env` (`*` for every worker's). */
+export function workerParameterName(id: string): string {
+    return `${WORKER_PARAMETER_PREFIX}/${id}/env`;
+}
+
+/** microvm61b: worker `id`'s parameter's ARN (`*`: every worker's); the account and the region alone. */
+export function workerParameterArn(n: Pick<Names, "accountId" | "region">, id: string): string {
+    return `arn:aws:ssm:${n.region}:${n.accountId}:parameter${workerParameterName(id)}`;
+}
+
+/** microvm61b: an IAM Roles Anywhere resource of the account, `<kind>/<id>` (`*` for every one of the kind). */
+export function rolesAnywhereArn(n: Pick<Names, "accountId" | "region">, kind: "trust-anchor" | "profile" | "subject", id: string): string {
+    return `arn:aws:rolesanywhere:${n.region}:${n.accountId}:${kind}/${id}`;
+}
+
 /** An IAM user of this account. */
 export function userArn(n: Names, user: string): string {
     return `arn:aws:iam::${n.accountId}:user/${user}`;
@@ -425,6 +471,46 @@ export function relayRolePolicy(n: Names): PolicyDocument {
             Action: ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
         },
     );
+}
+
+/**
+ * microvm61b: trust of worker `id`'s role `ai-env-worker-<id>`: IAM Roles Anywhere alone, for a certificate whose
+ * subject's CN is the worker id and whose issuer's CN is the relay CA's, presented to the stack's trust anchor
+ * (`anchorArn`, aws:SourceArn, which binds the account too). The server proves who it is with its worker's relay client
+ * certificate (`ai-env relay allow … --tls-key`), so the relay CA is the anchor: the relay's own server leaf (CN
+ * ai-env-relay), the Mac worker's (CN mac) and every other worker's certificate under that CA match no other role. Roles
+ * Anywhere sets the session's tags and source identity (`CN=<id>`) from the certificate: sts:TagSession and
+ * sts:SetSourceIdentity.
+ */
+export function workerTrustPolicy(anchorArn: string, id: string): PolicyDocument {
+    return doc({
+        Sid: "WorkerCertificate", Effect: "Allow", Principal: { Service: ROLES_ANYWHERE_SERVICE }, Action: ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
+        Condition: { StringEquals: { "aws:PrincipalTag/x509Subject/CN": id, "aws:PrincipalTag/x509Issuer/CN": RELAY_CA_CN }, ArnEquals: { "aws:SourceArn": anchorArn } },
+    });
+}
+
+/**
+ * microvm61b: worker `id`'s role policy, what its server's fetcher does (templates/worker/secrets): one ssm:GetParameter
+ * of its own SecureString, decrypted by SSM, from its server's egress networks (`cidrs`) alone. relayRolePolicy's
+ * decryption pattern: aws/ssm's key policy admits every principal of the account through SSM, so the Deny is what holds
+ * the decryption to this one parameter; the Allow keeps the role working if the key ever becomes a customer managed one.
+ * OnlyFromTheHost sits on the direct call only (KMS is reached through SSM), and is left out for no `cidrs`. Nothing
+ * else: no other parameter, no write, no list.
+ */
+export function workerRolePolicy(n: Pick<Names, "accountId" | "region">, id: string, cidrs: readonly string[]): PolicyDocument {
+    const parameter = workerParameterArn(n, id);
+    const statements: Statement[] = [
+        { Sid: "ReadTheWorkerEnv", Effect: "Allow", Action: ["ssm:GetParameter"], Resource: [parameter] },
+        {
+            Sid: "DecryptTheWorkerEnv", Effect: "Allow", Action: ["kms:Decrypt"], Resource: [`arn:aws:kms:${n.region}:${n.accountId}:key/*`],
+            Condition: { StringEquals: { "kms:EncryptionContext:PARAMETER_ARN": parameter, "kms:ViaService": `ssm.${n.region}.amazonaws.com` } },
+        },
+        { Sid: "NoOtherDecrypt", Effect: "Deny", Action: ["kms:Decrypt"], Resource: ["*"], Condition: { StringNotEquals: { "kms:EncryptionContext:PARAMETER_ARN": parameter } } },
+    ];
+    if (cidrs.length > 0) {
+        statements.push({ Sid: "OnlyFromTheHost", Effect: "Deny", Action: ["ssm:GetParameter"], Resource: ["*"], Condition: { NotIpAddress: { "aws:SourceIp": [...cidrs] } } });
+    }
+    return doc(...statements);
 }
 
 /**
@@ -814,7 +900,21 @@ export function deployEgressPolicy(n: Names): PolicyDocument {
     );
 }
 
-/** ai-env-deploy-dns (S5, dnsMode "firewall" only): the block-all DNS Firewall rule group and, with enableDnsQueryLog, query logging. */
+/**
+ * ai-env-deploy-dns (S5, dnsMode "firewall" only): the block-all DNS Firewall rule group and, with enableDnsQueryLog, query
+ * logging. microvm61b: it also carries the deployer's rights to the workers' IAM Roles Anywhere resources (workers.ts),
+ * because ai-env-deploy and ai-env-deploy-egress are near the 6144-character cap and a sixth managed policy would need the
+ * account root (the deployer never creates a policy). Its frozen description (POLICY_DESCRIPTIONS) still says DNS only: a
+ * new description would replace the policy. Five statements: WorkerTrustUnscoped, the creates, the lists and
+ * ListTagsForResource, which the service authorization reference gives no resource type, so "*" is their only scope (an
+ * ARN there would be denied at the first deploy); WorkerTrust, the rest of the anchor's and the profile's lifecycle and a
+ * subject's read, on this account's trust-anchor/*, profile/* and subject/*; PassWorkerRoles, CreateProfile's dependent
+ * iam:PassRole, of the workers' roles to Roles Anywhere alone; WorkerParameters, the deletion of a worker's config when it
+ * is decommissioned; RolesAnywhereServiceLinkedRole, iam:CreateServiceLinkedRole of AWSServiceRoleForRolesAnywhere alone,
+ * which IAM Roles Anywhere creates with the caller's rights at the account's first trust anchor (its user guide, "Using
+ * service-linked roles"; AWSRolesAnywhereFullAccess grants it as CreateRolesAnywhereServiceLinkedRole). Never a
+ * parameter read: no deployer policy reads a worker's config (ai-env-ops writes it).
+ */
 export function deployDnsPolicy(n: Names): PolicyDocument {
     const acct = n.accountId;
     return doc(
@@ -841,6 +941,31 @@ export function deployDnsPolicy(n: Names): PolicyDocument {
         {
             Sid: "DnsQueryLogGroup", Effect: "Allow", Resource: dnsQueryLogGroupArns(n),
             Action: ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy", "logs:TagResource", "logs:UntagResource", "logs:ListTagsForResource"],
+        },
+        // microvm61b: the workers' trust anchor and profile (above).
+        {
+            Sid: "WorkerTrustUnscoped", Effect: "Allow", Resource: ["*"],
+            Action: ["rolesanywhere:CreateTrustAnchor", "rolesanywhere:CreateProfile", "rolesanywhere:ListTrustAnchors", "rolesanywhere:ListProfiles",
+                "rolesanywhere:ListSubjects", "rolesanywhere:ListTagsForResource"],
+        },
+        {
+            Sid: "WorkerTrust", Effect: "Allow", Resource: (["trust-anchor", "profile", "subject"] as const).map((kind) => rolesAnywhereArn(n, kind, "*")),
+            Action: ["rolesanywhere:GetTrustAnchor", "rolesanywhere:UpdateTrustAnchor", "rolesanywhere:DeleteTrustAnchor", "rolesanywhere:EnableTrustAnchor",
+                "rolesanywhere:DisableTrustAnchor", "rolesanywhere:GetProfile", "rolesanywhere:UpdateProfile", "rolesanywhere:DeleteProfile", "rolesanywhere:EnableProfile",
+                "rolesanywhere:DisableProfile", "rolesanywhere:TagResource", "rolesanywhere:UntagResource", "rolesanywhere:GetSubject",
+                "rolesanywhere:PutNotificationSettings", "rolesanywhere:ResetNotificationSettings"],
+        },
+        {
+            Sid: "PassWorkerRoles", Effect: "Allow", Action: ["iam:PassRole"], Resource: [roleArn(n, workerRoleName("*"))],
+            Condition: { StringEquals: { "iam:PassedToService": ROLES_ANYWHERE_SERVICE } },
+        },
+        { Sid: "WorkerParameters", Effect: "Allow", Resource: [workerParameterArn(n, "*")], Action: ["ssm:DeleteParameter"] },
+        // The account's first trust anchor makes Roles Anywhere create its service-linked role with the caller's rights,
+        // so that CreateTrustAnchor needs this one (as the first connector needs Lambda's: LambdaServiceLinkedRole).
+        {
+            Sid: "RolesAnywhereServiceLinkedRole", Effect: "Allow", Action: ["iam:CreateServiceLinkedRole"],
+            Resource: [`arn:aws:iam::${acct}:role/aws-service-role/${ROLES_ANYWHERE_SERVICE}/AWSServiceRoleForRolesAnywhere`],
+            Condition: { StringEquals: { "iam:AWSServiceName": ROLES_ANYWHERE_SERVICE } },
         },
     );
 }
@@ -908,6 +1033,9 @@ export function deployerPolicy(n: Names): PolicyDocument {
  *     instance, and no statement grants ssm:StartSession.
  *   - R-147: one relay parameter written, `access` (`ai-env relay access`, one Touch ID per approval in the panel), by
  *     name and by no wildcard. Every other relay parameter stays the deployer's, and no delete or label reaches this one.
+ *   - microvm61b: the workers' configs written (`ai-env worker push`, WriteWorkerEnv: ssm:PutParameter on
+ *     `/ai-env/workers/<id>/env`), never read, deleted or labelled: no ssm:GetParameter* reaches them, and a decryption
+ *     needs one (aws/ssm's key policy admits only calls through SSM). Ops can overwrite a worker's config, never learn it.
  *   - ssm:SendCommand on exactly the three proxy documents plus that instance (SendCommand authorizes the document
  *     and every target separately): never AWS-RunShellScript, another document or instance, nor StartSession.
  *   - The four proxy parameters read; only `suspended` written (O3: widening egress, `extras`, is the deployer's).
@@ -942,6 +1070,8 @@ export function opsPolicy(n: Names): PolicyDocument {
         { Sid: "ReadRelayParameters", Effect: "Allow", Resource: RELAY_PARAMETERS.filter((p) => p !== RELAY_TLS).map((p) => relayParameterArn(n, p)), Action: ["ssm:GetParameters"] },
         // R-147: `ai-env relay access`, as the panel's approval runs it.
         { Sid: "WriteRelayAccess", Effect: "Allow", Resource: [relayParameterArn(n, "access")], Action: ["ssm:PutParameter"] },
+        // microvm61b: `ai-env worker push`, a worker's config: written, never read.
+        { Sid: "WriteWorkerEnv", Effect: "Allow", Resource: [workerParameterArn(n, "*")], Action: ["ssm:PutParameter"] },
         { Sid: "ProxyCommands", Effect: "Allow", Resource: [...proxyDocumentArns(n), instance], Action: ["ssm:SendCommand"] },
         { Sid: "ReadProxyParameters", Effect: "Allow", Resource: PROXY_PARAMETERS.map((p) => proxyParameterArn(n, p)), Action: ["ssm:GetParameters", "ssm:GetParameterHistory"] },
         { Sid: "WriteSuspendedParameter", Effect: "Allow", Resource: [proxyParameterArn(n, "suspended")], Action: ["ssm:PutParameter"] },
@@ -984,8 +1114,19 @@ export interface NamedPolicy {
     document: PolicyDocument;
 }
 
-/** Every document of the stack, in a stable order (the check-policies loop and the Pulumi program share it). */
-export function allPolicies(n: Names): NamedPolicy[] {
+/** microvm61b: one worker's documents: its id, its server's egress networks and the trust anchor's ARN. */
+export interface WorkerDocuments {
+    id: string;
+    cidrs: readonly string[];
+    anchorArn: string;
+}
+
+/**
+ * Every document of the stack, in a stable order (the check-policies loop and the Pulumi program share it); microvm61b:
+ * with `worker`, that worker's role's trust and policy last (print-policies passes a placeholder worker, whatever the
+ * stack's WORKERS says).
+ */
+export function allPolicies(n: Names, worker?: WorkerDocuments): NamedPolicy[] {
     return [
         { name: "build-trust", kind: "trust", document: lambdaTrustPolicy() },
         { name: "execution-trust", kind: "trust", document: lambdaTrustPolicy() },
@@ -1006,5 +1147,10 @@ export function allPolicies(n: Names): NamedPolicy[] {
         { name: "relay", kind: "identity", document: relayRolePolicy(n) },
         { name: "s3-endpoint", kind: "resource", document: s3EndpointPolicy(n) },
         { name: "transcripts-bucket", kind: "resource", document: transcriptsBucketPolicy(n) },
+        // microvm61b: a worker's role (workers.ts).
+        ...(worker === undefined ? [] : [
+            { name: "worker-trust", kind: "trust" as const, document: workerTrustPolicy(worker.anchorArn, worker.id) },
+            { name: "worker", kind: "identity" as const, document: workerRolePolicy(n, worker.id, worker.cidrs) },
+        ]),
     ];
 }

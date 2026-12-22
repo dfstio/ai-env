@@ -47,6 +47,9 @@ public. Keep that list in your repository's own pre-push hook.
    stopped: a check under the id of a running worker supersedes that worker's tunnel, and it stays offline
    for about a minute.
 
+To keep the worker's secrets off the server's disk, its unit can fetch them from AWS SSM at each start, with the
+client certificate below as its AWS identity: [secrets/README.md](secrets/README.md).
+
 ## The client certificate
 
 The relay requires one: it refuses at TLS a worker with no certificate under the relay CA, and gives no challenge

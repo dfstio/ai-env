@@ -230,6 +230,12 @@ ai-env relay  access SESSION --allow G [--days N] | access SESSION --remove G | 
 ai-env relay  agent [--hours N] [--detach] | agent --stop   # one Touch ID, then it signs worker handshakes and mints VM session tokens
                                                           #   until Ctrl-C or N hours (default 12, at most 24; S13); --detach: in a session of
                                                           #   its own, its lines in logs/relay-agent.log; --stop stops it (make start, make stop)
+ai-env worker import ID --map FILE [--only NAMES --update] [--push] | edit ID   # a worker's config sealed into credentials/workers/ID.env
+                                                          #   from the files a map names (a Touch ID per sealed source, one more with --update) /
+                                                          #   edited in the form (one Touch ID; Workers on your own servers)
+ai-env worker push ID [--check] [--if-changed] [--prev] | status [ID] | server-config ID   # it pushed to /ai-env/workers/ID/env as
+                                                          #   ai-env-ops (one Touch ID, and ops' own without ai-env as; --check: no AWS) /
+                                                          #   the last pushes and token expiries / the server's settings (no AWS, no Touch ID)
 ai-env as     deployer|ops|root|ambient [--account ACCOUNT] -- CMD ARGS...   # run CMD as one AWS identity, the marker AI_ENV_BRIDGE_AS set (Identities)
 ai-env as     --check deployer|ops|root|ambient                # make's guard: exit 0 when this process already runs as it, else 9
 ai-env shim   --claude PATH [--app-port 8080] …           # VM mode: MicroVM image entrypoint (shim feature)
@@ -2128,7 +2134,8 @@ The panel's start and stop are audited (`panel_serve`).
 
 **The audit.** `audit.jsonl` is at schema v2: every row's `detail.actor` says who wrote it (`cli`,
 `wrapper` or `panel`; the wrapper's detached `vm warm` says `wrapper`, `claude admit --auto` `cli`), and
-a registry of every event (97, S13's seven `relay_*`, the relay security plan's two and `relay_access` included, with their keys, the key that names a
+a registry of every event (99, S13's seven `relay_*`, the relay security plan's two and `relay_access`, and the two `worker_*` of
+workers on your own servers included, with their keys, the key that names a
 VM, where the session comes from and what each means for the cost) is frozen in
 `tests/fixtures/audit/schema-v2.json`: names and keys
 are never renamed. S11's events: `claude_admit`, `claude_stage`, `claude_fetch`, `claude_object_bad`,
@@ -2977,6 +2984,201 @@ make stop     # the agent stopped: no Touch ID
 - **Lines of your own.** The Makefile ends with `-include data/local.mk`. That optional file (`data/` is gitignored) may
   append recipe lines to `start::`, `stop::` and `status::`, each prefixed with `-` so that it warns and never fails the
   target.
+
+### Workers on your own servers
+
+**Why.** A worker that runs on a server of your own (not this Mac, not AWS) needs its sources' credentials:
+a database URL with its password, an API token. They stay sealed on this Mac, one ai-env container per
+worker under the bridge key, `credentials/workers/<id>.env`. The server gets them from one SSM SecureString,
+`/ai-env/workers/<id>/env`, at each start of the worker, and holds them in the worker's environment alone:
+no file on the server holds them, and Pulumi never sees them. The server's half (the fetcher, its unit
+drop-in and its configuration) is `templates/worker/secrets/README.md`.
+
+**Who reads and writes the parameter.**
+
+- ai-env-ops writes it, and only through `ai-env worker push`: the value goes on the aws CLI's stdin, never
+  into an argument or a file. Ops cannot read it: it may not read that parameter, and its key decrypts only
+  through such a read. A push is refused under `ai-env as root` and `ai-env as ambient` (exit 9), whose aws CLI
+  reads your own aws config, where `cli_history` would record the value.
+- The worker's role, `ai-env-worker-<id>`, reads it, only through IAM Roles Anywhere and only from the
+  server's egress address. The server proves who it is with the worker's relay client certificate (CN = the
+  worker id, issued by `ai-env relay allow … --tls-key`): the relay CA is the trust anchor, so no new CA.
+  Each role reads its own parameter alone, and decrypts it only through SSM.
+- The stack makes the trust anchor, the profile and the roles from two settings of
+  `infra/config/<stack>.env` (In AWS, below). After `make deploy`, `make infra-status WRITE=1` records
+  their ARNs for `ai-env worker server-config`.
+
+**In AWS.** With `WORKERS` in `infra/config/<stack>.env`, `make deploy` makes (`infra/workers.ts`):
+
+- the IAM Roles Anywhere trust anchor `ai-env-workers`, holding the relay CA's certificate: the file
+  `RELAY_CA_PEM` names, byte for byte;
+- one role `ai-env-worker-<id>` per worker. Its trust admits Roles Anywhere alone, for a certificate
+  whose subject's CN is the worker id and whose issuer's CN is `ai-env relay CA`, through that anchor:
+  the relay's own certificate (CN `ai-env-relay`) matches no role, each worker's its own alone. Its policy
+  reads `/ai-env/workers/<id>/env` alone, decrypts it only through SSM (an Allow and a Deny on that
+  parameter's encryption context, as the relay's role does) and refuses that read from any address
+  outside the worker's networks;
+- the profile `ai-env-workers`: sessions of 900 s, of exactly those roles.
+
+Without `WORKERS` none of them exists, and the stack is the one it was. The two settings, with
+placeholders (`infra/config/dev.env.example` holds them commented out):
+
+```sh
+ai-env relay ca > infra/config/dev.relay-ca.pem    # the relay CA's certificate; config/*.pem is never committed
+```
+
+```text
+WORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.7/32,2001:db8::/64
+RELAY_CA_PEM=config/dev.relay-ca.pem
+```
+
+- `WORKERS`: entries separated by blanks, each a worker id (the relay's id rule, at most 50 characters,
+  so that `ai-env-worker-<id>` fits IAM's 64) and, after a colon, its server's egress networks separated
+  by commas: IPv4 networks of /24 to /32, IPv6 ones of /64 to /128. The id `ai-env-relay` is reserved:
+  it is the CN of the relay's own certificate, under the same CA, so that worker's role would trust the
+  relay. An entry with that id, without a network, or with a wrong one, refuses the deploy before
+  anything changes, naming the entry and the rule.
+- `RELAY_CA_PEM`: `config/<name>.pem`, which must hold exactly one PEM certificate, a CA's, whose
+  subject is `CN=ai-env relay CA`: what `ai-env relay ca` prints, and nothing else.
+
+The deploy's plan check holds each worker's trust and policy to `infra/policies.ts`, the profile to
+exactly the workers' roles and the anchor to that file: any other plan, or a worker the settings do not
+name, is refused before `pulumi up`.
+
+**The deployer's rights.** The deployer makes them through five statements of `ai-env-deploy-dns`:
+`WorkerTrustUnscoped` (the creates, the lists and `ListTagsForResource`, on `*`: AWS gives those
+actions no resource type), `WorkerTrust` (the rest of the anchor's and the profile's lifecycle and a
+subject's read, on this account's anchors, profiles and subjects), `PassWorkerRoles` (`iam:PassRole` of
+the `ai-env-worker-*` roles to Roles Anywhere alone), `WorkerParameters` (deleting a worker's config)
+and `RolesAnywhereServiceLinkedRole` (`iam:CreateServiceLinkedRole` of `AWSServiceRoleForRolesAnywhere`
+alone: the account's first trust anchor makes IAM Roles Anywhere create that role, with the deployer's
+rights). They live there because `ai-env-deploy` and `ai-env-deploy-egress` are near IAM's
+6144-character limit and a sixth managed policy would need the account root (the deployer versions its
+five policies and never creates one); the policy's frozen description still says DNS, since a new one
+would replace the policy. Ops gains `WriteWorkerEnv`, `ssm:PutParameter` on `/ai-env/workers/*/env`
+and nothing else: no identity of the stack but a worker's own role reads a worker's config. The first
+deploy with workers takes the new policy versions first, the path of "When the deployer lacks a right"
+(under the identities below):
+
+```sh
+ai-env run -f "$HOME/.config/ai-env/pulumi.env" -- ai-env as deployer -- make deploy-policies deploy
+make infra-status WRITE=1
+```
+
+**Revoking a server.** The relay CA has no revocation list, so one certificate cannot be revoked alone.
+To stop every server's reads at once, disable the profile as the deployer (its id ends
+`worker_profile_arn` in `state/infra.toml`); sessions already given last at most 900 s. `make deploy`
+does not refresh, so it leaves the profile disabled until `aws rolesanywhere enable-profile`:
+
+```sh
+ai-env as deployer -- aws rolesanywhere disable-profile --profile-id <profile-id> --region eu-central-1
+```
+
+To retire one worker, remove it from `WORKERS` and run `make deploy`: its role goes, and with it every
+new session for its config (one already given lasts at most 900 s); without any worker left, the
+anchor and the profile go too. Its parameter stays (Pulumi never held it); delete it as the deployer
+with `aws ssm delete-parameter --name /ai-env/workers/<id>/env --region eu-central-1`.
+
+**The commands.** None of them prints a value: each names a variable, where its value came from and what it
+is (`a JWT, exp <UTC> (N d)`; `a URL <scheme>, query keys k1,k2` for a `mysql`, `http` or `https` URL alone;
+else `text N chars`, a value with another scheme too, since what stands before a `://` may be no scheme).
+
+| Command | Touch IDs | AWS calls |
+|---|---|---|
+| `ai-env worker import ID --map FILE [--only NAMES --update] [--push]` | one per sealed source (a plaintext file or standard input needs none); `--update` one more | none; `--push` as `push`, with no second unseal |
+| `ai-env worker edit ID` | one | none |
+| `ai-env worker push ID [--prev]` | one, and ops' key one more (asked by `ai-env as ops`, or by the push itself with no `ai-env as`) | one put, two when the parameter exists (create, then overwrite) |
+| `ai-env worker push ID --check` | one | none |
+| `ai-env worker push ID --if-changed` | none when the container did not change since the last push, or is the one a rollback left (Rollback, below) | none then |
+| `ai-env worker status [ID]`, `ai-env worker server-config ID` | none | none |
+
+```sh
+ai-env worker import worker-a --map import.worker-a   # seal it from the files the map names
+ai-env worker push worker-a --check                   # unseal and check it: names, sizes, classes
+ai-env as ops -- ai-env worker push worker-a          # pushed /ai-env/workers/worker-a/env v1 fp <16 hex> (5 names)
+ai-env worker status                                  # the last push, each token's days left
+ai-env worker server-config worker-a                  # the server's settings, KEY=VALUE lines
+```
+
+**The map.** It holds names, never a value: one entry per line, blank lines and `#` comment lines skipped.
+A line is `<TARGET> <FILE> <SOURCE> required|optional`, or `<TARGET> const:<VALUE> required|optional`.
+`FILE` is relative to the map's directory: a plaintext dotenv file (never read through a symlink; a warning
+when its group or others may read it), or an ai-env container (one Touch ID each, however many targets it
+gives); `-` is standard input (Renewing a value from a server, below), and a file named `-` is `./-`. A target
+may have several lines: the first that gives a value wins (a missing file or an empty value gives none), and a
+target is required when any of its lines says so.
+
+```text
+# import.worker-a
+API_TOKEN     .env          API_TOKEN       required
+DB_URL        .env.db       DATABASE_URL    required
+DB_URL        .env          DATABASE_URL    required
+LOG_LEVEL     const:info    optional
+```
+
+**The rules.** The container holds the canonical text, and so does the parameter: one `NAME=value` line per
+variable, sorted by name, LF endings, at most 4096 bytes. A name is `A-Z`, `0-9` and `_`, starting with a
+letter, at most 128 characters. A value is one or more printable ASCII characters with no space, no control
+character and none of `$ " ' \` (backslash), the backtick and `#`, so systemd, a shell and every dotenv reader
+read it alike. Nor does it hold `{{` or `}}`: SSM refuses a parameter value wrapped in double braces (its
+parameter references), so each is refused alone. The import reads dotenv quoting as `ai-env run` does (single
+quotes literal, double quotes with their escapes, an `export` prefix; no inline comment, no `$` expansion),
+then checks the value:
+
+- a source variable set twice in one file is refused (dotenvy keeps the first, ai-env's parser the last);
+- a URL whose user or password holds a refused character, a `{{` or a `}}` has its userinfo percent-encoded,
+  which the database client decodes; any other refused character or double brace refuses the import, naming
+  the variable and the class of the character (`a double brace` for those two), never the value;
+- a JWT shows its `exp`, warns under 3 days and is refused once expired;
+- an existing container is refused unless `--update`, which unseals it, replaces only the names the map
+  gives (`--only` narrows them) and keeps the old container as `<id>.env.prev`, still sealed.
+
+`ai-env worker edit ID` opens the container in the form of `ai-env edit`, and refuses a save that breaks
+these rules, naming the variable and the rule.
+
+**Rollback.** `ai-env worker push ID --prev` sends `<id>.env.prev`: a config rollback. `.prev` holds what
+ran before: an import or an edit makes the container it replaces `.prev` only when that one was the
+last pushed, so a change not pushed yet, or the container a rollback left, never takes its place, and a
+second rollback goes back to a config that ran. A rollback stays one: `push --if-changed` (a deploy's
+push) and `import --push` of the same values never send the container it rolled back from again, until
+that container changes, and `ai-env worker status` names it with its fix.
+
+**Rotation.** When a token is renewed at its source, one line seals and pushes it (two Touch IDs: the
+container and ops' key), then restart the worker on its server, which fetches again at each start:
+
+```sh
+ai-env worker import worker-a --map import.worker-a --only API_TOKEN --update --push
+```
+
+`ai-env worker status` warns 7 days before a recorded token expires and says `[NO ]` (exit 1) once it has.
+It and `server-config` read only this Mac's records: `state/workers/<id>.toml` (each push's version,
+fingerprint, names, time, each token's `exp` and the hashes of the containers it sent or rolled back from,
+never a value) and `state/infra.toml`. The audit gains
+`worker_import` (the worker id, how many names it imported, how many files gave one, standard input not counted,
+`update`) and `worker_push` (the worker id, the version, the fingerprint `fp16`, how many names, `from` for
+`--prev`).
+
+**Renewing a value from a server.** A token renewed on a server of yours, and only there, is taken from there: a
+map line whose `FILE` is `-` reads standard input, a dotenv text piped in, so the value goes from ssh's stdout into
+ai-env, which seals it, through no screen, file, argument or clipboard. One line, with a rotation's two Touch IDs
+(the container and ops' key):
+
+```text
+# renew.map
+TOKEN_TARGET  -  TOKEN  required
+```
+
+```sh
+ssh <server> "grep -E '^(export +)?TOKEN=' <path>" | ai-env worker import worker-a --map renew.map --only TOKEN_TARGET --update --push
+```
+
+Standard input is read whole and once, however many lines name `-` (they share it), before any source is read and
+before any of the import's Touch IDs or AWS calls, and no process the import starts ever gets it as its own. It
+holds at most 64 KiB (more is refused, naming the limit) and is never a terminal: there the import is refused, since
+a secret typed at a terminal would show, so pipe the text in. Its lines follow the dotenv rules above (an `export`
+prefix, quotes, a variable set twice refused); an empty one gives no value, so a required target is refused, naming
+`standard input`, and nothing is sealed. stdout names where the value came from, `(from standard input:TOKEN)`,
+never the value.
 
 ### Identities: the deployer, ops and the runtime key
 

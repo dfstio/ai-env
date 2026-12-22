@@ -25,6 +25,7 @@
 //! agent, the relay's lists and TLS, the relay instance, and the VM session
 //! token minted at each remote spawn. The go-live's `make start`: a process started detached (`detach`), the relay
 //! agent's first.
+//! microvm61b: a worker's config sealed on this Mac and pushed to its SecureString (`workers`).
 //! Nothing here is compiled into the VM image.
 pub mod accounts;
 pub mod agent;
@@ -82,6 +83,7 @@ pub mod unseal;
 pub mod view;
 pub mod vm;
 pub mod voice;
+pub mod workers;
 pub mod workspace;
 pub mod wrapper;
 pub mod wrapper_status;

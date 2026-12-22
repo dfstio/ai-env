@@ -29,6 +29,10 @@
 // resources (relay.ts): its instance by name, its Elastic IP and association, its boot object (LD-R56), its artifact
 // object, parameter, log group and SSM attachment. The template renderer is egress-spec.ts's renderTemplate (LD-I14): the
 // proxy's files render byte for byte as before.
+//
+// microvm61b: the guard takes the stack's workers (workers-spec.ts, index.ts passes them): their trust anchor and profile
+// join the inventory and its cases (the anchor exactly the RELAY_CA_PEM certificate, the profile exactly the workers'
+// roles), their roles and inline policies the IAM cases every role has.
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -43,11 +47,12 @@ import {
 } from "./egress-spec";
 import {
     CONNECTOR_OPERATOR_POLICY_ARN, Names, POLICY_DESCRIPTIONS, PolicyDocument, REGION, RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, RUNTIME_USER_NAME, S3_ENDPOINT_SERVICE,
-    SSM_INSTANCE_POLICY_ARN, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, attachmentName, canonicalPolicyText, operatorRolePolicy, operatorTrustPolicy, proxyRolePolicy,
-    proxyTrustPolicy, s3EndpointPolicy, transcriptsBucketName, transcriptsBucketPolicy,
+    SSM_INSTANCE_POLICY_ARN, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, attachmentName, canonicalPolicyText, operatorRolePolicy,
+    operatorTrustPolicy, proxyRolePolicy, proxyTrustPolicy, s3EndpointPolicy, transcriptsBucketName, transcriptsBucketPolicy, workerRoleName,
 } from "./policies";
 import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, relayBootPin } from "./relay-spec";
 import { TRANSCRIPTS_LIFECYCLE } from "./transcripts";
+import { NO_WORKERS, WorkersSpec } from "./workers-spec";
 
 /** The operator role must be assumable before CreateNetworkConnector (IAM is eventually consistent; image.ts waits 15 s). */
 const CONNECTOR_IAM_PROPAGATION_MS = 30_000;
@@ -163,15 +168,19 @@ const T = {
     publicAccess: "aws:s3/bucketPublicAccessBlock:BucketPublicAccessBlock",
     lifecycle: "aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration",
     bucketPolicy: "aws:s3/bucketPolicy:BucketPolicy",
+    // microvm61b: the workers' IAM Roles Anywhere trust anchor and profile (workers.ts).
+    trustAnchor: "aws:rolesanywhere/trustAnchor:TrustAnchor",
+    workersProfile: "aws:rolesanywhere/profile:Profile",
 } as const;
 
 /**
  * Ids the guard compares references against (tracked right after each resource is created). S9 adds the stack's
  * account (the policies the guard compares are built for it), the S3 gateway endpoint and the transcripts bucket; S13
- * the relay instance and its Elastic IP (a VPC address's id is its allocation id), and `sg:relay` through SgKey.
+ * the relay instance and its Elastic IP (a VPC address's id is its allocation id), and `sg:relay` through SgKey;
+ * microvm61b each worker's role by its id, its ARN tracked (the profile's roleArns name them).
  */
 type IdKey = "vpc" | "dhcp" | "igw" | "nacl" | "fw-list" | "fw-group" | "query-log" | `subnet:${"proxy" | "vms"}` | `rt:${"proxy" | "vms"}` | `sg:${SgKey}`
-    | "account" | "s3-endpoint" | "transcripts" | "relay-instance" | "relay-eip";
+    | "account" | "s3-endpoint" | "transcripts" | "relay-instance" | "relay-eip" | `worker-role:${string}`;
 
 export interface EgressGuard {
     /** Records a resource's id for the guard's reference checks (call right after creating the resource). */
@@ -254,10 +263,14 @@ function sealTransforms(): void {
  * update. In a preview of new resources the references (vpcId, subnet and SG ids) are unknown: check-plan.ts checks
  * them by URN; during an update the guard compares them with the ids the egress resources got. `documents` are the
  * proxy's SSM documents as index.ts read them (readProxyDocuments): each Document resource must carry exactly its file.
+ * microvm61b: `workers` are the stack's WORKERS and RELAY_CA_PEM as index.ts read them (workers-spec.ts; none by
+ * default): the inventory holds their resources, the trust anchor must carry exactly that certificate and the profile
+ * exactly their roles (by the ARNs workers.ts tracks); their roles' documents are check-plan.ts's to compare, as every
+ * role's.
  */
-export function guardEgress(spec: EgressSpec, image: ImageNames, documents: ProxyDocuments): EgressGuard {
+export function guardEgress(spec: EgressSpec, image: ImageNames, documents: ProxyDocuments, workers: WorkersSpec = NO_WORKERS): EgressGuard {
     const cfg = spec.cfg;
-    const inventory = stackInventory(cfg, image);
+    const inventory = stackInventory(cfg, image, workers);
     const ids = new Map<IdKey, Promise<string>>();
     // Whether each tracked id is known: false for a create a targeted run skips (`ref`).
     const known = new Map<IdKey, Promise<boolean>>();
@@ -706,6 +719,36 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             ref("bucket", "transcripts", props.bucket);
             policyIs(props.policy, (acct, endpoint) => transcriptsBucketPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct), s3EndpointId: endpoint }), true);
             break;
+        // microvm61b: the workers' trust anchor: the relay CA's certificate bundle, exactly the RELAY_CA_PEM file (a
+        // literal, never computed), enabled; no notification settings but AWS's own.
+        case T.trustAnchor: {
+            only("name", "enabled", "source", "tags");
+            eq("name", WORKERS_RESOURCE);
+            eq("enabled", true);
+            const source = (props.source ?? {}) as Props;
+            const data = (source.sourceData ?? {}) as Props;
+            for (const k of Object.keys(source)) if (isSet(source[k]) && k !== "sourceType" && k !== "sourceData") bad(`source.${k} is outside the stack spec`);
+            for (const k of Object.keys(data)) if (isSet(data[k]) && k !== "x509CertificateData") bad(`source.sourceData.${k} is outside the stack spec (the relay CA's certificate alone)`);
+            if (source.sourceType !== "CERTIFICATE_BUNDLE") bad(`source.sourceType must be "CERTIFICATE_BUNDLE", got ${show(source.sourceType)}`);
+            if (data.x509CertificateData !== workers.relayCaPem) bad(`source.sourceData.x509CertificateData is not ${workers.relayCaPemFile} (RELAY_CA_PEM): the anchor is the relay CA, the issuer of the workers' certificates`);
+            break;
+        }
+        // microvm61b: the workers' profile: 900 s sessions of exactly the workers' roles, in WORKERS' order (each
+        // element a reference to the role's ARN: unknown while that role is a create, as `ref` takes it); no session
+        // policy, managed policy or instance property of its own.
+        case T.workersProfile: {
+            only("name", "enabled", "durationSeconds", "roleArns", "tags");
+            eq("name", WORKERS_RESOURCE);
+            eq("enabled", true);
+            eq("durationSeconds", WORKER_SESSION_SECONDS);
+            const arns = props.roleArns;
+            if (!Array.isArray(arns) || arns.length !== workers.workers.length) {
+                bad(`roleArns must be exactly the workers' roles (${workers.workers.map((w) => workerRoleName(w.id)).join(", ")}), got ${show(arns)}`);
+                break;
+            }
+            arns.forEach((a, i) => ref(`roleArns[${i}]`, `worker-role:${workers.workers[i].id}`, a === null ? undefined : a));
+            break;
+        }
         default:
             // In the inventory, but without checks here: S3's artifacts bucket and its public access block.
             break;

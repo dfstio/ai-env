@@ -307,6 +307,16 @@ the VMs and sessions (`credentials/aws.env`, Touch ID).
   first of the relay's two boot scripts gave up, and `make deploy` sees no diff. Its reason is in the
   instance's system log, which only the account root can read: report what you see and stop, since that
   is the user's decision.
+- Workers on your own servers (README, "Workers on your own servers"): `ai-env worker import`, `edit` and
+  `push` are the user's to run (each asks for a Touch ID, and a push changes what a server's worker reads at
+  its next start), `--push` and `--prev` too: give the user the command and never start one yourself. Never
+  read a map's source files, a worker's container (`credentials/workers/<id>.env`, its `.prev`) or
+  `/ai-env/workers/*`, and never write a value into a map: a map holds names, and `const:` only settings that
+  are no secret. A push refused under `ai-env as root` or `ambient` (exit 9) is right: give the user
+  `ai-env as ops -- …`. `ai-env worker status`, `ai-env worker server-config` and `ai-env worker push --help`
+  ask nothing of AWS and no Touch ID: you may run them. `status` names a token that expires within 7 days
+  (`[warn]`) or has (`[NO ]`): tell the user, whose rotation is one `import … --only NAME --update --push`.
+  `server-config` prints ARNs that name the account: keep them on the terminal.
 - In the user's shell a bare `aws` call finds no credentials of the stack's account, by design (it
   fails, or answers as another account's default profile), and ai-env never falls back to the
   shell's own AWS settings. For a read, run `ai-env as ops -- aws …` (the user answers one Touch
