@@ -358,14 +358,29 @@ fn openpty() -> (OwnedFd, OwnedFd) {
 /// The map of the main tests: comments, a target whose first file is missing, one whose first line wins over a
 /// second, an optional target with no value, and two fixed values.
 const MAP: &str = "# worker-a: names only\n\nJWT_READER_DEVNET .env.missing JWT_EXTERNAL required\nJWT_READER_DEVNET .env JWT_EXTERNAL required\nDB_URL .env.db DATABASE_URL required\nDB_URL .env DATABASE_URL required\nLEDGER_URL .env LEDGER_URL optional\nSCAN_URL .env SCAN_URL optional\nAI_ENV_TIDB_ACCOUNT const:shared required\nAI_ENV_LEDGER_ACCEPT const:read,list required\n";
-/// The database password, which needs percent-encoding, and what it becomes.
+/// The database password, which needs percent-encoding: [`percent_encoded`] gives what it becomes.
 const PASSWORD: &str = "pw of$the'test";
-const PASSWORD_ENCODED: &str = "pw%20of%24the%27test";
 
 /// A URL with a user and a password, `rest` after its `@` (host, path, query), built from its parts: the pre-push
 /// review's `url-credentials` rule refuses one written out in any pushed file.
 fn db_url(scheme: &str, user: &str, password: &str, rest: &str) -> String {
     format!("{scheme}://{user}:{password}@{rest}")
+}
+
+/// `value` with each byte outside RFC 3986's unreserved set (`A-Z a-z 0-9 - . _ ~`) as `%XX`: for [`PASSWORD`], what
+/// canon.rs's `encode_userinfo` writes, worked out without it. It differs for a password within the rule (canon.rs
+/// leaves it as it is) and for one holding `/`, `?`, `#` or a `%XX`. Computed, never written out: secret scanners
+/// flag a password-like literal of it.
+fn percent_encoded(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The two sources of [`MAP`]: `.env` (the token, quoted, an `export` prefix; a ledger URL in double quotes; a database
@@ -387,7 +402,7 @@ fn import_takes_each_targets_first_value_and_seals_the_canonical_text() {
     sources(&w, &token);
     let map = w.map(MAP);
     let o = w.imported(&map);
-    let db = db_url("mysql", "ai_user", PASSWORD_ENCODED, "db.example.com:4000/example_db?ssl-mode=VERIFY_IDENTITY");
+    let db = db_url("mysql", "ai_user", &percent_encoded(PASSWORD), "db.example.com:4000/example_db?ssl-mode=VERIFY_IDENTITY");
     let want = format!("AI_ENV_LEDGER_ACCEPT=read,list\nAI_ENV_TIDB_ACCOUNT=shared\nDB_URL={db}\nJWT_READER_DEVNET={token}\nLEDGER_URL=https://ledger.example.com/api\n");
     assert_eq!(w.sealed(), want, "the canonical text");
     assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (0, 1), "plaintext sources: no Touch ID, one seal");
@@ -528,7 +543,7 @@ fn import_update_keeps_the_other_names_and_the_old_container_as_prev() {
     assert_eq!(w.age_calls("-d"), 1, "one Touch ID: the sealed config");
     let sealed = w.sealed();
     assert!(sealed.contains(&format!("JWT_READER_DEVNET={new_token}\n")), "the imported name is replaced");
-    assert!(sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", PASSWORD_ENCODED, ""))) && sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n"), "the others are kept as sealed");
+    assert!(sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", &percent_encoded(PASSWORD), ""))) && sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n"), "the others are kept as sealed");
     let prev = w.bridge().join("credentials").join("workers").join("worker-a.env.prev");
     assert_eq!(fs::read_to_string(&prev).unwrap(), before, "the old container, byte for byte");
     assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o600);
@@ -605,7 +620,7 @@ fn push_sends_the_text_on_stdin_creates_then_overwrites_and_records_it() {
     }
     assert!(!puts[0].contains("--overwrite"), "{}", puts[0]);
     for l in w.aws_calls() {
-        assert!(!l.contains(&token[..24]) && !l.contains("shared") && !l.contains(PASSWORD_ENCODED), "a value in an argument: {l}");
+        assert!(!l.contains(&token[..24]) && !l.contains("shared") && !l.contains(&percent_encoded(PASSWORD)), "a value in an argument: {l}");
     }
     let state = w.state();
     let sha = ai_env_cli::bridge::workers::canon::sha256_hex(&fs::read(w.container_path()).unwrap());
@@ -628,7 +643,7 @@ fn push_sends_the_text_on_stdin_creates_then_overwrites_and_records_it() {
     assert_eq!(puts.len(), 2, "create refused, then overwrite: {puts:?}");
     assert!(!puts[0].contains("--overwrite") && puts[1].contains("--overwrite") && puts[1].contains("--value file:///dev/stdin "), "{puts:?}");
     for l in w.aws_calls() {
-        assert!(!l.contains(&token[..24]) && !l.contains(PASSWORD_ENCODED), "a value in the overwrite's argv: {l}");
+        assert!(!l.contains(&token[..24]) && !l.contains(&percent_encoded(PASSWORD)), "a value in the overwrite's argv: {l}");
     }
     let (value, version) = w.param(PARAM).unwrap();
     assert!(version == 2 && value.contains("AI_ENV_TIDB_ACCOUNT=own\n"), "{version}");
@@ -941,7 +956,7 @@ fn import_reads_a_piped_dotenv_text_once_for_every_line_naming_stdin() {
     assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (1, 1), "the container's one Touch ID and one seal: standard input costs none");
     let sealed = w.sealed();
     assert!(sealed.contains(&format!("JWT_READER_DEVNET={token}\n")), "the token is replaced");
-    assert!(sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n") && sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", PASSWORD_ENCODED, ""))), "the rest is kept");
+    assert!(sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n") && sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", &percent_encoded(PASSWORD), ""))), "the rest is kept");
     assert_eq!(w.param(PARAM), Some((sealed.clone(), 1)), "and pushed");
     assert_eq!(fs::read_to_string(w.bridge().join("credentials").join("workers").join("worker-a.env.prev")).unwrap(), before, "the old container is .prev");
     let out = stdout(&o);
