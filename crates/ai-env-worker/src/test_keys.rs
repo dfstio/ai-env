@@ -1,0 +1,24 @@
+//! The unit tests' signing keys, made when the tests run.
+
+use std::sync::OnceLock;
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+
+use crate::keys::SigningKey;
+
+/// The seed of [`test_key`] number `n`: random up to its last byte, `n`, so two numbers are never one key.
+pub(crate) fn key_seed(n: u8) -> [u8; 32] {
+    static SEED: OnceLock<[u8; 32]> = OnceLock::new();
+    let mut seed = *SEED.get_or_init(|| {
+        let mut random = [0u8; 32];
+        SystemRandom::new().fill(&mut random).expect("random bytes");
+        random
+    });
+    seed[31] = n;
+    seed
+}
+
+/// This process's test key number `n`: made at run time, the same for the same `n`.
+pub(crate) fn test_key(n: u8) -> SigningKey {
+    SigningKey::from_seed(&key_seed(n)).expect("a key")
+}

@@ -1,0 +1,3188 @@
+//! `ai-env egress …` and `ai-env proxy …` (S5): the operator commands over
+//! the shared proxy. Every AWS call is the aws CLI as the operator
+//! (`bridge::awscli`, region and endpoint pinned), never the runtime key;
+//! the stack's ids come from `state/infra.toml` only (`make infra-status
+//! WRITE=1` writes it), never from Pulumi. `ai-env egress check` lives in
+//! `egress::check`.
+//!
+//! Every command but `egress env` loads `bridge.toml` (the S5 keys
+//! validated) and `state/infra.toml`, then checks, before its first other
+//! aws call, that the CLI's credentials belong to the account of
+//! `[aws].egress_connector_arn` (exit 1 otherwise). No SDK. The operator is
+//! `bridge::identity`'s: the key of the `ai-env as` runner, else the sealed
+//! ops key (one Touch ID per process), never the shell's own AWS settings.
+//!
+//! - `egress status`: one row per check (ok | DRIFT | unknown) of the
+//!   connector, its ENIs, the VM subnet's effective route table and network
+//!   ACL, the security groups (the VM's, the proxy's, S13's relay's and the
+//!   default), the VPC (IPv6, DNS attributes, the DNS
+//!   Firewall in `firewall` mode, DHCP servers, endpoints, peering, NAT), the
+//!   proxy instance, its SSM agent, squid, the parameter hashes
+//!   `ai-env-proxy-reload --status` prints, and `squid.conf`/`allow` against
+//!   what the stack rendered. Drift is exit 1; anything that could not be
+//!   verified (and no drift) is exit 7; only a stopped proxy's skipped
+//!   checks are neither. S13 (plans/s13-contracts.md §I-infra.4.8): the
+//!   relay's rows, `relay-sg` and `relay-endpoint` (who answers on its
+//!   address), and the VM group's and NACL's relay rules, all by
+//!   [`RelayState`]: a state without the relay keeps S12's expectations and
+//!   skips the relay rows (shown unknown, so `egress check` cannot pass on
+//!   it); a partial record expects the relay's VM rules and leaves its rows
+//!   unknown.
+//! - `egress allow|suspend` edit the `extras`/`suspended` parameters under
+//!   `state/egress.lock`: the three lists are read in one call (a value that
+//!   does not parse is never overwritten), the effective set ((allow ∪
+//!   extras) − suspended) decides what is said, a value over 4 KB is refused
+//!   before any write, the put must advance the version by exactly one
+//!   (else the parameter's history says which hosts the overwrite allowed
+//!   again), then the proxy reloads; after a removal or a suspension its
+//!   `--status` must show the written value applied before anything is
+//!   claimed about the proxy. Any failure there prints [`STILL_ALLOWED`]
+//!   (when the host left the effective set, or an overwrite allowed hosts
+//!   again) and exits 7.
+//! - `egress reload` (under the same lock), `egress env` (no AWS call).
+//! - `proxy stop` (refused while a registry row may run a vpc VM, unless
+//!   `--yes`: exit 9; then waits for `stopped`), `proxy start` (waits for
+//!   running, SSM Online and squid serving the current parameters), `proxy
+//!   patch` (`dnf -y upgrade --security --releasever=latest` through SSM —
+//!   the AMI's locked release alone sees no update —, bounded inside the
+//!   document's timeout, its output logged on the proxy and only its tail in
+//!   the invocation's output, which the CLI does not print; the release and
+//!   squid printed before and after (squid's package from the status run
+//!   when SSM cut the after line), a squid restart, then the same proof).
+//! - A proxy id that is terminated or unknown to EC2 (the stack replaces the
+//!   instance on any user-data change) means `state/infra.toml` is stale:
+//!   every command says so and names `make infra-status WRITE=1`.
+use super::ops::{self, arr, text, Invocation, Param, ProxyDoc, Wait};
+use super::{
+    effective_hosts, fits_parameter, is_aws_service_host, is_valid_slug, normalize_connector, normalize_host, param_name, parse_extras, parse_hosts, parse_reload_status, proxy_env, render_extras, render_suspended, value_sha256, Extra,
+    PARAMETER_PREFIX, PARAMS, PARAM_MAX_BYTES, PROXY_PORT, RELAY_IP, RELAY_PORT, RESOLVERS,
+};
+use crate::bridge::audit::{self, AuditRow};
+use crate::bridge::awscli::require_operator_account;
+use crate::bridge::config::{is_rfc1918, BridgeConfig, Paths};
+use crate::bridge::infra::{read_infra_state, InfraState};
+use crate::bridge::registry::read_regular_file;
+use crate::bridge::vm::lock::lock_exclusive;
+use crate::bridge::vm::registry::{list_rows, RowStatus, VmRow};
+use crate::cli::{EgressCmd, ProxyCmd};
+use crate::errors::{CliError, Result};
+use crate::outln;
+use crate::store::Keystore;
+use super::{PATCH_DOCUMENT, RELOAD_DOCUMENT, STATUS_DOCUMENT};
+use crate::bridge::identity::{self, labelled, Operator, Role};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// `ai-env egress …`.
+pub fn main(store: &Keystore, cmd: EgressCmd) -> Result<()> {
+    match cmd {
+        EgressCmd::Status { json } => status(json),
+        EgressCmd::Allow { slug, host, remove } => allow(&slug, &host, remove),
+        EgressCmd::Suspend { host, restore } => suspend(&host, restore),
+        EgressCmd::Reload { if_changed } => reload(if_changed),
+        EgressCmd::Env { shell } => env(shell),
+        EgressCmd::Check { vm, keep, json, if_needed, if_due } => super::check::cmd_check(store, vm.as_deref(), keep, json, if_needed, if_due),
+    }
+}
+
+/// `ai-env proxy …`.
+pub fn proxy_main(cmd: ProxyCmd) -> Result<()> {
+    match cmd {
+        ProxyCmd::Stop { yes } => proxy_stop(yes),
+        ProxyCmd::Start => proxy_start(),
+        ProxyCmd::Patch => proxy_patch(),
+    }
+}
+
+/// The line a failed removal or suspension prints on stderr, alone: the
+/// proxy may still serve the host.
+pub const STILL_ALLOWED: &str = "STILL ALLOWED on the proxy; `make proxy-stop` to fail closed";
+
+/// The line any other reload prints on stderr, alone, when what the proxy
+/// serves is unknown (exit 3: the install and its rollback failed; a
+/// timeout; an exit outside the script's).
+pub const PROXY_STATE_UNKNOWN: &str = "the proxy's state is unknown: `make proxy-stop` to fail closed";
+
+/// How long `allow`, `suspend` and `reload` wait for `state/egress.lock`
+/// (its holder may be waiting for a reload on the proxy).
+const LOCK_BUDGET: Duration = Duration::from_secs(1200);
+
+const HINT: &str = "run `make infra-status WRITE=1`";
+
+/// The lists `egress allow|suspend` read together: what decides whether a host is served.
+const LISTS: [&str; 3] = ["allow", "extras", "suspended"];
+
+// ---- context ----------------------------------------------------------------------------
+
+/// What an operator command works from.
+struct Ctx {
+    paths: Paths,
+    cfg: BridgeConfig,
+    state: InfraState,
+    /// `[aws].egress_connector_arn`: the operator's account is its account.
+    connector: String,
+    /// `AI_ENV_BRIDGE_LAB_BACKOFF_MS` (debug builds): polls in milliseconds.
+    backoff_ms: Option<u64>,
+}
+
+impl Ctx {
+    /// `bridge.toml` (must exist; the S5 keys valid; the connector set) and
+    /// `state/infra.toml` (must exist): exit 1 with the hint otherwise.
+    fn load() -> Result<Ctx> {
+        let paths = Paths::resolve()?;
+        let cfg = BridgeConfig::load(&paths)?.ok_or_else(|| CliError::Msg(format!("{} not found: {HINT} (it writes [aws])", paths.config.display())))?;
+        cfg.aws.validate_egress()?;
+        let connector = cfg.aws.egress_connector_arn.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
+        let connector = connector.ok_or_else(|| CliError::Msg(format!("[aws].egress_connector_arn is not set in {}: {HINT} (the operator's account is the connector's)", paths.config.display())))?;
+        let state = read_infra_state(&paths)?
+            .ok_or_else(|| CliError::Msg(format!("{} not found: {HINT} (the egress and proxy commands read the stack's ids from it, never from Pulumi)", paths.infra_state().display())))?;
+        let backoff_ms = crate::bridge::lab::vm_knobs().backoff_ms;
+        if backoff_ms.is_some() {
+            note("LAB KNOB ACTIVE (AI_ENV_BRIDGE_LAB_BACKOFF_MS): polls scaled to milliseconds (debug build)");
+        }
+        Ok(Ctx { paths, cfg, state, connector, backoff_ms })
+    }
+
+    /// The S5 field `name` of `state/infra.toml`; with a `prefix` it must be
+    /// an AWS id of that kind (`i-`, `sg-`, …: never anything the aws CLI
+    /// could read as an option).
+    fn need<'a>(&self, name: &str, value: &'a Option<String>, prefix: &str) -> Result<&'a str> {
+        let path = self.paths.infra_state();
+        let v = value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| CliError::Msg(format!("{} has no {name} (written before S5?): {HINT}", path.display())))?;
+        if !prefix.is_empty() && !is_aws_id(v, prefix) {
+            return Err(CliError::Msg(format!("{} {name} = {v:?} is not a {prefix}… id: {HINT}", path.display())));
+        }
+        Ok(v)
+    }
+
+    fn instance(&self) -> Result<&str> {
+        self.need("proxy_instance_id", &self.state.proxy_instance_id, "i-")
+    }
+
+    /// The parameters this build edits are `PARAMETER_PREFIX/…`: the stack's
+    /// prefix must be the same.
+    fn check_prefix(&self) -> Result<()> {
+        let p = self.need("parameter_prefix", &self.state.parameter_prefix, "")?;
+        if p == PARAMETER_PREFIX {
+            Ok(())
+        } else {
+            Err(CliError::Msg(format!("{} parameter_prefix = {p:?}, but this ai-env manages {PARAMETER_PREFIX}: {HINT}, or update ai-env", self.paths.infra_state().display())))
+        }
+    }
+
+    /// The proxy documents `state/infra.toml` names are the ones this ai-env
+    /// sends ([`check_documents_of`]), before the identity is resolved.
+    fn check_documents(&self) -> Result<()> {
+        check_documents_of(&self.paths, &self.state)
+    }
+
+    /// The operator identity (S8 operators: the runner's key, else
+    /// `credentials/ops.env` and its one Touch ID, else exit 5), then its
+    /// account check, before any other aws call: the identity's refusals keep
+    /// their class, another account is exit 1.
+    fn operator(&self, what: &str) -> Result<()> {
+        identity::operator().map_err(|e| labelled(what, e))?;
+        require_operator_account(&self.connector).map(|_| ()).map_err(|e| labelled(what, e))
+    }
+
+    fn wait(&self, w: Wait) -> Wait {
+        w.scaled(self.backoff_ms)
+    }
+
+    /// The bridge's private `state/` directory (the put-parameter temp file goes there).
+    fn state_dir(&self) -> PathBuf {
+        self.paths.egress_lock().parent().map_or_else(|| self.paths.root.join("state"), std::path::Path::to_path_buf)
+    }
+}
+
+/// The proxy documents (S8 operators): when `state` (`state/infra.toml` at
+/// `paths`) names any of the three, each one named must be the document this
+/// ai-env sends, else exit 1 naming both sets (an absent one shows as `-`);
+/// absent names pass (a post-deploy reload runs before the state is
+/// refreshed). Document names never come from `bridge.toml`.
+pub(crate) fn check_documents_of(paths: &Paths, state: &InfraState) -> Result<()> {
+    let named = [state.proxy_reload_document.as_deref(), state.proxy_status_document.as_deref(), state.proxy_patch_document.as_deref()];
+    let sent = [RELOAD_DOCUMENT, STATUS_DOCUMENT, PATCH_DOCUMENT];
+    if named.iter().zip(sent).all(|(name, want)| name.is_none_or(|n| n == want)) {
+        return Ok(());
+    }
+    let shown: Vec<&str> = named.iter().map(|n| n.unwrap_or("-")).collect();
+    Err(CliError::Msg(format!(
+        "{} names the proxy documents {}; this ai-env sends {}: update ai-env, or make infra-status WRITE=1",
+        paths.infra_state().display(),
+        shown.join(", "),
+        sent.join(", ")
+    )))
+}
+
+/// Whether `egress allow` (add or `--remove`) is refused before any unseal or
+/// AWS call (S8 operators, O3): `extras` widens what every vpc VM may reach
+/// and only ai-env-deployer writes it, so no marker (the resolver would pick
+/// `credentials/ops.env`) or a valid `ops:` marker is refused; the deployer,
+/// root and ambient markers pass (IAM decides for them), and a marker the
+/// resolver refuses is left to its own refusal.
+fn allow_refused(declared: Option<&std::result::Result<Operator, String>>) -> bool {
+    match declared {
+        None => true,
+        Some(Ok(op)) => op.role() == Some(Role::Ops),
+        Some(Err(_)) => false,
+    }
+}
+
+/// The text of [`allow_refused`] (exit 9): the command to run instead, as is.
+fn allow_refusal(slug: &str, host: &str, remove: bool) -> String {
+    let (what, flag) = if remove { ("egress allow --remove", " --remove") } else { ("egress allow", "") };
+    format!(
+        "{what}: {} widens what every vpc VM may reach and only ai-env-deployer writes it: run ai-env as deployer -- ai-env egress allow {slug} {host}{flag} (ai-env egress suspend {host} stops serving a host as ai-env-ops)",
+        param_name("extras")
+    )
+}
+
+/// `prefix` followed by 8 or 17 lowercase hex digits (`i-0123456789abcdef0`).
+fn is_aws_id(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|h| matches!(h.len(), 8 | 17) && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+}
+
+/// 64 lowercase hex digits.
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// The proxy's address: `[aws].proxy_private_ip`, else the state's
+/// `proxy_private_ip`, else [`PROXY_IP`] (RFC 1918 values only).
+fn proxy_ip(cfg: &BridgeConfig, state: Option<&InfraState>) -> String {
+    super::effective_proxy_ip(cfg.aws.proxy_private_ip.as_deref(), state).0.to_string()
+}
+
+/// One `ai-env: …` line on stderr (never a panic on a closed pipe).
+fn note(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "ai-env: {line}");
+}
+
+/// One line on stdout, best effort: unlike `outln!`, a closed pipe never
+/// ends a command early, so a reload still runs after the parameter write
+/// and the exit code still says what happened (drift, a failed reload).
+fn say(line: &str) {
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
+/// One line on stderr, alone (the fail-closed lines).
+fn alone(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// One audit row (its actor `AuditRow::new`'s, S11); a failure to write is a
+/// warning (what it records already happened). Never a parameter value.
+fn audit(paths: &Paths, event: &str, pairs: &[(&str, String)]) {
+    if let Err(e) = audit::append(&paths.audit(), &AuditRow::new(event, None, audit::detail(pairs))) {
+        note(&format!("warning: audit row {event} not written: {e}"));
+    }
+}
+
+/// An aws failure of `what`: exit 7.
+fn aws(what: &str) -> impl Fn(String) -> CliError + '_ {
+    move |e| CliError::Aws(format!("{what}: {e}"))
+}
+
+/// Hold `state/egress.lock` around `f`: every read-modify-write of the
+/// proxy's parameters and every reload, so two operators never lose each
+/// other's edit.
+fn locked<T>(paths: &Paths, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().map_err(|e| CliError::Msg(format!("cannot start the async runtime: {e}")))?;
+    let guard = rt.block_on(lock_exclusive(&paths.egress_lock(), LOCK_BUDGET, "the egress lock"))?;
+    let out = f();
+    drop(guard);
+    out
+}
+
+// ---- the proxy instance -----------------------------------------------------------------
+
+/// What `state/infra.toml`'s proxy id names now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProxyState {
+    /// `pending`, `running`, `stopping`, `stopped`.
+    Live(String),
+    /// Terminated, shutting down, or unknown to EC2: the stack replaced it
+    /// (any user-data change does) and the state file is stale.
+    Gone,
+}
+
+/// The proxy's state; `Err` when it could not be read.
+pub(super) fn proxy_state(instance: &str) -> std::result::Result<ProxyState, String> {
+    match ops::instance_state(instance) {
+        Ok(s) if matches!(s.as_str(), "terminated" | "shutting-down") => Ok(ProxyState::Gone),
+        Ok(s) => Ok(ProxyState::Live(s)),
+        Err(e) if e.contains("InvalidInstanceID.NotFound") => Ok(ProxyState::Gone),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a command says about a proxy id that no longer exists.
+pub(super) fn proxy_gone(instance: &str) -> String {
+    format!("state/infra.toml names a proxy that no longer exists ({instance}): {HINT} (the stack's current proxy may still serve the old list)")
+}
+
+/// The proxy's state for `proxy stop|start|patch`: a gone proxy is exit 1
+/// (the state file is stale), an unreadable one exit 7.
+fn live_proxy(what: &str, instance: &str) -> Result<String> {
+    match proxy_state(instance) {
+        Ok(ProxyState::Live(s)) => Ok(s),
+        Ok(ProxyState::Gone) => Err(CliError::Msg(format!("{what}: {}", proxy_gone(instance)))),
+        Err(e) => Err(CliError::Aws(format!("{what}: {e}"))),
+    }
+}
+
+// ---- the reload on the proxy ------------------------------------------------------------
+
+/// What asking the proxy to reload came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reload {
+    /// SSM `Success` and exit 0: applied, or (`--if-changed`) nothing changed
+    /// since the last apply.
+    Applied { unchanged: bool, line: String },
+    /// The instance is stopped (or stopping, unless the change must stop a
+    /// host being served): the boot reload applies the parameters.
+    Stopped(String),
+    /// `Failed`, exit 1: the old config keeps serving.
+    Refused(String),
+    /// `Failed`, exit 2: the proxy could not read its parameters; nothing changed.
+    FetchFailed(String),
+    /// Exit 3 (the install and its rollback failed), a timeout, a cancel,
+    /// any other exit: what squid serves is unknown.
+    StateUnknown(String),
+    /// `state/infra.toml` names a proxy that no longer exists.
+    Gone(String),
+    /// Not run (the instance starting, SSM unreachable).
+    Failed(String),
+}
+
+impl Reload {
+    /// The audit `result`.
+    fn result(&self) -> &'static str {
+        match self {
+            Reload::Applied { unchanged: false, .. } => "applied",
+            Reload::Applied { unchanged: true, .. } => "unchanged",
+            Reload::Stopped(_) => "proxy-stopped",
+            Reload::Refused(_) => "refused",
+            Reload::FetchFailed(_) => "fetch-failed",
+            Reload::StateUnknown(_) => "state-unknown",
+            Reload::Gone(_) => "proxy-gone",
+            Reload::Failed(_) => "failed",
+        }
+    }
+
+    /// Why it failed, `None` when it did not.
+    fn failure(&self) -> Option<&str> {
+        match self {
+            Reload::Refused(m) | Reload::FetchFailed(m) | Reload::StateUnknown(m) | Reload::Gone(m) | Reload::Failed(m) => Some(m),
+            Reload::Applied { .. } | Reload::Stopped(_) => None,
+        }
+    }
+}
+
+/// The stderr line of a failed reload, alone, before the error: [`STILL_ALLOWED`]
+/// when the host must stop being served (`still_allowed`), else
+/// [`PROXY_STATE_UNKNOWN`] when what the proxy serves is unknown.
+fn fail_closed_line(reload: &Reload, still_allowed: bool) {
+    if reload.failure().is_none() {
+        return;
+    }
+    if still_allowed {
+        alone(STILL_ALLOWED);
+    } else if matches!(reload, Reload::StateUnknown(_)) {
+        alone(PROXY_STATE_UNKNOWN);
+    }
+}
+
+/// `ai-env-proxy-reload [--if-changed]` on the proxy through SSM (the
+/// reload document, `ProxyDoc::Reload`) when the instance runs (its
+/// `--status` is a command of its own: [`status_line`]).
+/// `deny`: the change must stop a host being served, so a `stopping` proxy
+/// (still serving) is a failure, not a stop.
+fn reload_proxy(ctx: &Ctx, instance: &str, if_changed: bool, comment: &str, deny: bool) -> Reload {
+    let state = match proxy_state(instance) {
+        Ok(ProxyState::Live(s)) => s,
+        Ok(ProxyState::Gone) => return Reload::Gone(proxy_gone(instance)),
+        Err(e) => return Reload::Failed(e),
+    };
+    match state.as_str() {
+        "running" => {}
+        "stopped" => return Reload::Stopped(state),
+        "stopping" if !deny => return Reload::Stopped(state),
+        other => return Reload::Failed(format!("the proxy {instance} is {other}: not reloaded (`ai-env egress reload` once it runs or has stopped)")),
+    }
+    let inv = match ops::run_document(instance, ProxyDoc::Reload { if_changed }, comment, ctx.wait(Wait::RELOAD)) {
+        Ok(inv) => inv,
+        Err(e) => return Reload::Failed(e),
+    };
+    let last = inv.last_line().to_string();
+    match (inv.status.as_str(), inv.code) {
+        ("Success", 0) => Reload::Applied { unchanged: if_changed && inv.stderr.contains("unchanged since the last apply"), line: last },
+        ("Failed", 1) => Reload::Refused(format!("the reload was refused (exit 1): the proxy kept its old config ({last})")),
+        ("Failed", 2) => Reload::FetchFailed(format!("the proxy could not fetch its parameters (exit 2): nothing changed ({last})")),
+        (_, 3) => Reload::StateUnknown(format!("the install failed and its rollback too (exit 3): what squid serves is unknown ({last})")),
+        (s, c) => Reload::StateUnknown(format!("the reload ended {s} (exit {c}): what squid serves is unknown ({last})")),
+    }
+}
+
+/// After a removal or a suspension: the proxy's `--status`, taken after the
+/// reload, must show the new value applied (`applied=yes`, and
+/// `sha256_<param>` the hash of the value written).
+fn verify_applied(status: Option<&BTreeMap<String, String>>, param: &str, value: &str) -> std::result::Result<(), String> {
+    let Some(st) = status else { return Err("the proxy printed no --status line after it".into()) };
+    let applied = st.get("applied").map(String::as_str);
+    if applied != Some("yes") {
+        return Err(format!("the proxy's --status says applied={}", applied.unwrap_or("(none)")));
+    }
+    match st.get(&format!("sha256_{param}")) {
+        Some(h) if *h == value_sha256(value) => Ok(()),
+        Some(_) => Err(format!("the proxy's --status shows another {param} than the one written")),
+        None => Err(format!("the proxy's --status has no sha256_{param}")),
+    }
+}
+
+// ---- egress allow / suspend / reload / env ----------------------------------------------
+
+/// `allow`, `extras` and `suspended` as SSM holds them now.
+struct Lists {
+    allow: Vec<String>,
+    extras: Vec<Extra>,
+    suspended: BTreeSet<String>,
+    /// The exact values and their versions.
+    raw: BTreeMap<&'static str, Param>,
+}
+
+impl Lists {
+    fn raw(&self, param: &str) -> &Param {
+        &self.raw[param]
+    }
+
+    /// The hosts the proxy serves ([`effective_hosts`]), with `param`
+    /// (`extras` or `suspended`) holding `value` instead of what was read.
+    fn effective_with(&self, param: &str, value: &str) -> std::result::Result<BTreeSet<String>, String> {
+        let extras = if param == "extras" { parse_extras(value)? } else { self.extras.clone() };
+        let suspended: BTreeSet<String> = if param == "suspended" { parse_hosts(value)?.into_iter().collect() } else { self.suspended.clone() };
+        Ok(effective_hosts(&self.allow, &extras, &suspended))
+    }
+}
+
+/// The proxy's effective allowlist as SSM holds the three lists now (the read
+/// `egress allow|suspend` make, without their lock): `check::live_allowlist`,
+/// for the live tests. Nothing here proves the proxy serves it (no `--status`).
+pub(super) fn read_effective(what: &str) -> Result<BTreeSet<String>> {
+    let l = read_lists(what)?;
+    Ok(effective_hosts(&l.allow, &l.extras, &l.suspended))
+}
+
+/// The three lists in one `get-parameters`; any of them that does not parse
+/// is exit 1 (nothing is written), a missing one exit 7.
+fn read_lists(what: &str) -> Result<Lists> {
+    let names: Vec<String> = LISTS.iter().map(|p| param_name(p)).collect();
+    let (mut got, missing) = ops::get_parameters(&names).map_err(aws(what))?;
+    if !missing.is_empty() {
+        return Err(CliError::Aws(format!("{what}: SSM has no {} (is the S5 stack deployed? make deploy)", missing.join(", "))));
+    }
+    let mut raw = BTreeMap::new();
+    for p in LISTS {
+        let v = got.remove(&param_name(p)).ok_or_else(|| CliError::Aws(format!("{what}: {} is not in the get-parameters answer", param_name(p))))?;
+        raw.insert(p, v);
+    }
+    let bad = |p: &str, e: String| CliError::Msg(format!("{what}: {} does not parse ({e}); nothing was written: correct it first (aws ssm put-parameter)", param_name(p)));
+    let allow = parse_hosts(&raw["allow"].value).map_err(|e| bad("allow", e))?;
+    let extras = parse_extras(&raw["extras"].value).map_err(|e| bad("extras", e))?;
+    let suspended = parse_hosts(&raw["suspended"].value).map_err(|e| bad("suspended", e))?.into_iter().collect();
+    Ok(Lists { allow, extras, suspended, raw })
+}
+
+/// One edit of `extras` or `suspended`.
+struct Edit<'a> {
+    what: &'a str,
+    /// The lists as read (the version check's diff needs them).
+    lists: &'a Lists,
+    param: &'static str,
+    /// What the parameter holds after the edit (the value read when unchanged).
+    value: String,
+    changed: bool,
+    /// A removal or a suspension: the host must stop being served.
+    deny: bool,
+    /// After the edit the host is outside (allow ∪ extras) − suspended.
+    gone: bool,
+    /// What the lists say now, printed once written (or found unchanged).
+    message: String,
+    /// What the proxy does now, printed only after the reload is proved.
+    claim: Option<String>,
+    /// The audit row of the write.
+    event: &'static str,
+    pairs: Vec<(&'static str, String)>,
+}
+
+/// After a put answered `version`, not one more than the version read:
+/// the hosts this overwrite allowed again — served with the value read and
+/// with the value written, but not with the version it replaced (another
+/// writer's newest, from the parameter's history), so the other writer had
+/// removed or suspended them. A host this edit itself adds is not one.
+fn reallowed(lists: &Lists, param: &str, name: &str, written: &str, version: u64) -> std::result::Result<Vec<String>, String> {
+    let history = ops::parameter_history(name)?;
+    let (_, replaced) = history.range(..version).next_back().ok_or_else(|| format!("{name} has no version before {version}"))?;
+    let read = lists.effective_with(param, &lists.raw(param).value)?;
+    let ours = lists.effective_with(param, written)?;
+    let theirs = lists.effective_with(param, replaced)?;
+    Ok(ours.intersection(&read).filter(|h| !theirs.contains(*h)).cloned().collect())
+}
+
+/// Write the edit (4 KB cap first, then the version check), reload the
+/// proxy, and for a removal or a suspension prove with its `--status` that
+/// it serves the written value. Exit 7 on any failure after the cap, with
+/// [`STILL_ALLOWED`] when the host left the effective set, or when an
+/// overwrite of another writer's version allowed hosts again.
+fn apply_edit(ctx: &Ctx, instance: &str, e: Edit<'_>) -> Result<()> {
+    let name = param_name(e.param);
+    let still = e.deny && e.gone;
+    if e.changed {
+        if !fits_parameter(&e.value) {
+            let hint = if e.param == "extras" { " (remove unused entries first: ai-env egress allow SLUG HOST --remove)" } else { "" };
+            return Err(CliError::Msg(format!("{}: {name} would be {} bytes, over the {PARAM_MAX_BYTES}-byte standard tier; nothing was written{hint}", e.what, e.value.len())));
+        }
+        let version = match ops::put_parameter(&ctx.state_dir(), &name, &e.value) {
+            Ok(v) => v,
+            Err(err) => {
+                // A timeout may have landed the write; either way the proxy was not reloaded.
+                if still {
+                    alone(STILL_ALLOWED);
+                }
+                return Err(CliError::Aws(format!("{}: {err}", e.what)));
+            }
+        };
+        audit(&ctx.paths, e.event, &e.pairs);
+        let read = e.lists.raw(e.param).version;
+        if version != read + 1 {
+            let detail = match reallowed(e.lists, e.param, &name, &e.value, version) {
+                Ok(hosts) if hosts.is_empty() => {
+                    if still {
+                        alone(STILL_ALLOWED);
+                    }
+                    String::new()
+                }
+                Ok(hosts) => {
+                    alone(STILL_ALLOWED);
+                    for h in &hosts {
+                        note(&format!("{h}: allowed again by this overwrite (the other writer had removed or suspended it)"));
+                    }
+                    format!("; it allowed again {}", hosts.join(", "))
+                }
+                Err(err) => {
+                    alone(STILL_ALLOWED);
+                    format!("; what it allowed again is unknown ({err})")
+                }
+            };
+            return Err(CliError::Aws(format!("{}: another writer changed {name} at the same time (version {read} became {version}, not {}){detail}: re-run", e.what, read + 1)));
+        }
+    }
+    say(&e.message);
+    let r = reload_proxy(ctx, instance, false, e.what, e.deny);
+    audit(&ctx.paths, crate::bridge::audit::event::EGRESS_RELOAD, &[("result", r.result().to_string())]);
+    let held = if e.changed { format!("{name} is written") } else { format!("{name} already holds it") };
+    match &r {
+        Reload::Applied { line, .. } => {
+            if e.deny {
+                let proof = match status_line(ctx, instance, e.what) {
+                    Ok((_, st)) => verify_applied(st.as_ref().map(|(_, pairs)| pairs), e.param, &e.value),
+                    Err(err) => Err(format!("its --status could not be read ({err})")),
+                };
+                if let Err(why) = proof {
+                    if still {
+                        alone(STILL_ALLOWED);
+                    }
+                    return Err(CliError::Aws(format!("{}: {held} and the reload exited 0, but {why}; `ai-env egress reload` retries", e.what)));
+                }
+                say(&format!("proxy: reloaded and verified ({line})"));
+            } else {
+                say(&format!("proxy: reloaded ({line})"));
+            }
+            if let Some(claim) = e.claim.as_deref().filter(|_| e.deny) {
+                say(claim);
+            }
+            Ok(())
+        }
+        Reload::Stopped(state) => {
+            say(&format!("the proxy is {state}: the change applies at its next start (`ai-env proxy start`)"));
+            Ok(())
+        }
+        _ => {
+            fail_closed_line(&r, still);
+            Err(CliError::Aws(format!("{}: {held}, but {}; `ai-env egress reload` retries", e.what, r.failure().unwrap_or("the reload failed"))))
+        }
+    }
+}
+
+/// Add (or remove) `slug` on `host`'s line; a host without a slug is
+/// dropped. `true` when the list changed.
+fn edit_extras(extras: &mut Vec<Extra>, slug: &str, host: &str, remove: bool) -> bool {
+    let at = extras.iter().position(|e| e.host == host);
+    match (at, remove) {
+        (Some(i), false) => extras[i].slugs.insert(slug.to_string()),
+        (None, false) => {
+            extras.push(Extra { host: host.to_string(), slugs: BTreeSet::from([slug.to_string()]) });
+            true
+        }
+        (Some(i), true) => {
+            let removed = extras[i].slugs.remove(slug);
+            if extras[i].slugs.is_empty() {
+                extras.remove(i);
+            }
+            removed
+        }
+        (None, true) => false,
+    }
+}
+
+fn allow(slug: &str, host: &str, remove: bool) -> Result<()> {
+    if !is_valid_slug(slug) {
+        return Err(CliError::Usage(format!("egress allow: {slug:?} is not a workspace slug (1–64 of A-Z a-z 0-9 . _ -)")));
+    }
+    let host = normalize_host(host).map_err(|e| CliError::Usage(format!("egress allow: {e}")))?;
+    // S7 D2: a VM's own IMDS credentials (the logs-only execution role, measured in S6 part B) work at an AWS
+    // endpoint and nowhere else, so this is the one class the allowlist never carries. `--remove` still works.
+    if !remove && is_aws_service_host(&host) {
+        return Err(CliError::Policy(format!(
+            "egress allow: {host} is an AWS service host, which the allowlist never carries: a VM reaches IMDS, whose credentials (the logs-only execution role) authenticate there and nowhere else (plan S7 D2, v6 §9). Use `--remove` to take one off."
+        )));
+    }
+    let ctx = Ctx::load()?;
+    ctx.check_prefix()?;
+    ctx.check_documents()?;
+    let instance = ctx.instance()?;
+    let what = if remove { "egress allow --remove" } else { "egress allow" };
+    if allow_refused(identity::declared().as_ref()) {
+        return Err(CliError::Policy(allow_refusal(slug, &host, remove)));
+    }
+    ctx.operator(what)?;
+    locked(&ctx.paths, || {
+        let l = read_lists(what)?;
+        let mut extras = l.extras.clone();
+        let changed = edit_extras(&mut extras, slug, &host, remove);
+        let name = param_name("extras");
+        let in_base = l.allow.contains(&host);
+        let suspended = l.suspended.contains(&host);
+        let listed_by: Vec<String> = extras.iter().find(|e| e.host == host).map(|e| e.slugs.iter().cloned().collect()).unwrap_or_default();
+        let effective = (in_base || !listed_by.is_empty()) && !suspended;
+        let mut message = match (remove, changed) {
+            (false, true) => format!("allowed {host} for {slug} ({} extra host(s) in {name})", extras.len()),
+            (false, false) => format!("{host} is already allowed for {slug}; nothing written"),
+            (true, true) => format!("removed {host} for {slug}"),
+            (true, false) => format!("{host} is not listed for {slug}; nothing written"),
+        };
+        if remove && effective {
+            let why: Vec<String> = [in_base.then(|| "in the base allowlist".to_string()), (!listed_by.is_empty()).then(|| format!("still listed by {}", listed_by.join(", ")))].into_iter().flatten().collect();
+            message.push_str(&format!("; it stays allowed: {}", why.join(", ")));
+        } else if remove {
+            message.push_str(if suspended { "; it is suspended" } else { "; no workspace lists it any more" });
+        } else if suspended {
+            message.push_str(&format!("; it stays denied: suspended (ai-env egress suspend {host} --restore)"));
+        } else if in_base {
+            message.push_str("; it is in the base allowlist too");
+        }
+        let value = if changed { render_extras(&extras) } else { l.raw("extras").value.clone() };
+        let claim = (remove && !effective).then(|| format!("the proxy denies {host} now"));
+        let pairs = vec![("slug", slug.to_string()), ("host", host.clone()), ("action", (if remove { "remove" } else { "add" }).to_string())];
+        apply_edit(&ctx, instance, Edit { what, lists: &l, param: "extras", value, changed, deny: remove, gone: !effective, message, claim, event: crate::bridge::audit::event::EGRESS_ALLOW, pairs })
+    })
+}
+
+fn suspend(host: &str, restore: bool) -> Result<()> {
+    let host = normalize_host(host).map_err(|e| CliError::Usage(format!("egress suspend: {e}")))?;
+    let ctx = Ctx::load()?;
+    ctx.check_prefix()?;
+    ctx.check_documents()?;
+    let instance = ctx.instance()?;
+    let what = if restore { "egress suspend --restore" } else { "egress suspend" };
+    ctx.operator(what)?;
+    locked(&ctx.paths, || {
+        let l = read_lists(what)?;
+        let mut hosts = l.suspended.clone();
+        let changed = if restore { hosts.remove(&host) } else { hosts.insert(host.clone()) };
+        let name = param_name("suspended");
+        let listed = l.allow.contains(&host) || l.extras.iter().any(|e| e.host == host);
+        let message = match (restore, changed) {
+            (false, true) => format!("suspended {host} ({} host(s) in {name})", hosts.len()),
+            (false, false) => format!("{host} is already suspended; nothing written"),
+            (true, true) if listed => format!("restored {host}: an allowlist lists it"),
+            (true, true) => format!("restored {host}; it is in no allowlist"),
+            (true, false) => format!("{host} is not suspended; nothing written"),
+        };
+        let value = if changed { render_suspended(&hosts.iter().cloned().collect::<Vec<_>>()) } else { l.raw("suspended").value.clone() };
+        let claim = (!restore).then(|| format!("the proxy denies {host} now"));
+        let pairs = vec![("host", host.clone()), ("action", (if restore { "restore" } else { "suspend" }).to_string())];
+        apply_edit(&ctx, instance, Edit { what, lists: &l, param: "suspended", value, changed, deny: !restore, gone: !restore, message, claim, event: crate::bridge::audit::event::EGRESS_SUSPEND, pairs })
+    })
+}
+
+fn reload(if_changed: bool) -> Result<()> {
+    let ctx = Ctx::load()?;
+    ctx.check_documents()?;
+    let instance = ctx.instance()?;
+    ctx.operator("egress reload")?;
+    locked(&ctx.paths, || {
+        let r = reload_proxy(&ctx, instance, if_changed, "ai-env egress reload", false);
+        audit(&ctx.paths, crate::bridge::audit::event::EGRESS_RELOAD, &[("result", r.result().to_string())]);
+        match &r {
+            Reload::Applied { unchanged, line } => say(&format!("proxy {instance}: {} ({line})", if *unchanged { "unchanged since the last apply" } else { "applied" })),
+            Reload::Stopped(state) => say(&format!("the proxy is {state}: it reads its parameters when it starts (`ai-env proxy start`)")),
+            Reload::Refused(m) | Reload::FetchFailed(m) | Reload::StateUnknown(m) | Reload::Gone(m) | Reload::Failed(m) => {
+                fail_closed_line(&r, false);
+                return Err(CliError::Aws(format!("egress reload: {m}")));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn env(shell: bool) -> Result<()> {
+    let paths = Paths::resolve()?;
+    let cfg = BridgeConfig::load(&paths)?.unwrap_or_default();
+    cfg.aws.validate_egress()?;
+    let state = read_infra_state(&paths)?;
+    for (k, v) in proxy_env(&proxy_ip(&cfg, state.as_ref()), PROXY_PORT) {
+        if shell {
+            outln!("export {k}='{v}'");
+        } else {
+            outln!("{k}={v}");
+        }
+    }
+    Ok(())
+}
+
+// ---- proxy stop / start / patch ---------------------------------------------------------
+
+/// Every row of `state/vms` that may still run a VM with VPC egress: its
+/// egress is not `internet` and it is not terminated (a row past its wall
+/// counts too: the registry may lag the service), and every row file that
+/// cannot be read. Named by file stem; no AWS call.
+fn vpc_vms(paths: &Paths) -> Result<Vec<String>> {
+    let dir = paths.vms();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CliError::Msg(format!("cannot list {}: {e}", dir.display()))),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".toml")).filter(|s| !s.starts_with('.')) else { continue };
+        match read_regular_file(&dir.join(&name)) {
+            Ok(None) => {}
+            Ok(Some(text)) => match toml::from_str::<VmRow>(&text) {
+                Ok(row) if row.egress == "internet" || row.status == RowStatus::Terminated => {}
+                Ok(_) => out.push(stem.to_string()),
+                Err(_) => out.push(format!("{stem} (unreadable)")),
+            },
+            Err(_) => out.push(format!("{stem} (unreadable)")),
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// A registry row of a live VM with VPC egress (not terminated, its wall
+/// not passed; a pending row counts): its stem, the first one found. While
+/// one runs, the connector must have ENIs.
+fn live_vpc_vm(paths: &Paths) -> std::result::Result<Option<String>, String> {
+    let now = crate::wire::time::unix_now();
+    let rows = list_rows(paths).map_err(|e| format!("state/vms: {e}"))?;
+    Ok(rows.into_iter().find(|r| r.egress == "vpc" && r.status != RowStatus::Terminated && r.wall_left(now).is_none_or(|l| l > 0)).map(|r| r.stem()))
+}
+
+fn proxy_stop(yes: bool) -> Result<()> {
+    let ctx = Ctx::load()?;
+    let instance = ctx.instance()?;
+    let vms = vpc_vms(&ctx.paths)?;
+    if !vms.is_empty() && !yes {
+        return Err(CliError::Policy(format!(
+            "proxy stop: {} row(s) of state/vms may still run a VM with VPC egress, which would lose every egress: {}; terminate them (ai-env vm terminate ID, ai-env vm gc --yes) or pass --yes",
+            vms.len(),
+            vms.join(", ")
+        )));
+    }
+    ctx.operator("proxy stop")?;
+    live_proxy("proxy stop", instance)?;
+    let now = ops::stop_instance(instance).map_err(aws("proxy stop"))?;
+    audit(&ctx.paths, crate::bridge::audit::event::PROXY_STOP, &[("instance", instance.to_string()), ("vpc_vms", vms.len().to_string())]);
+    note(&format!("proxy {instance}: {now}; waiting for stopped"));
+    wait_state(instance, "stopped", ctx.wait(Wait::INSTANCE)).map_err(aws("proxy stop"))?;
+    say(&format!("proxy {instance}: stopped; vpc VMs have no egress until `ai-env proxy start`"));
+    Ok(())
+}
+
+/// Wait until `instance` is in `want` (`running`, `stopped`).
+fn wait_state(instance: &str, want: &str, wait: Wait) -> std::result::Result<(), String> {
+    let mut last = String::new();
+    for n in 0..wait.tries.max(1) {
+        if n > 0 {
+            std::thread::sleep(wait.step);
+        }
+        let state = ops::instance_state(instance)?;
+        if state == want {
+            return Ok(());
+        }
+        if matches!(state.as_str(), "shutting-down" | "terminated") {
+            return Err(format!("{instance} is {state}"));
+        }
+        last = state;
+    }
+    Err(format!("{instance} is not {want} after {} s (last state {last})", wait.budget().as_secs()))
+}
+
+/// Wait until the SSM agent of `instance` reports Online.
+fn wait_online(instance: &str, wait: Wait) -> std::result::Result<(), String> {
+    let mut last = String::from("not registered");
+    for n in 0..wait.tries.max(1) {
+        if n > 0 {
+            std::thread::sleep(wait.step);
+        }
+        match ops::ssm_ping(instance)? {
+            Some(p) if p == "Online" => return Ok(()),
+            Some(p) => last = p,
+            None => {}
+        }
+    }
+    Err(format!("the SSM agent of {instance} is not Online after {} s ({last})", wait.budget().as_secs()))
+}
+
+/// A `--status` line and its pairs.
+type StatusLine = (String, BTreeMap<String, String>);
+
+/// One run of the status document (`rpm -q squid`, then
+/// `ai-env-proxy-reload --status`): its `rpm -q squid` line (S10, F6:
+/// `proxy patch`'s after line when SSM cut the patch's output), and the
+/// `--status` line (the last `squid=` line) with its pairs, each `None` when
+/// it printed none (no status line: it could not fetch the parameters).
+fn status_line(ctx: &Ctx, instance: &str, comment: &str) -> std::result::Result<(Option<String>, Option<StatusLine>), String> {
+    let inv = ops::run_document(instance, ProxyDoc::Status, comment, ctx.wait(Wait::STATUS))?;
+    let (rpm, line) = split_status_output(&inv.stdout);
+    let status = line.map(|l| parse_reload_status(l).map(|pairs| (l.to_string(), pairs))).transpose()?;
+    Ok((rpm.map(str::to_string), status))
+}
+
+/// squid serves the current parameters: active, they parse, and they are
+/// the set it was last configured with.
+fn serving(st: &BTreeMap<String, String>) -> bool {
+    let get = |k: &str| st.get(k).map(String::as_str);
+    get("squid") == Some("active") && get("parse") == Some("ok") && get("applied") == Some("yes")
+}
+
+/// Wait until `--status` says squid serves the current parameters: the
+/// status line. SSM refusing the command right after a start
+/// (`InvalidInstanceId`) and a status run that printed nothing are retried.
+fn wait_serving(ctx: &Ctx, instance: &str, wait: Wait) -> std::result::Result<String, String> {
+    let mut last = String::new();
+    for n in 0..wait.tries.max(1) {
+        if n > 0 {
+            std::thread::sleep(wait.step);
+        }
+        match status_line(ctx, instance, "ai-env proxy start") {
+            Ok((_, Some((line, pairs)))) if serving(&pairs) => return Ok(line),
+            Ok((_, Some((line, _)))) => last = line,
+            Ok((_, None)) => last = "no status line (the parameters could not be fetched)".into(),
+            Err(e) if e.contains("InvalidInstanceId") => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!("squid does not serve the current parameters after {} s ({last}); a reload refused at boot leaves it stopped (fail closed): ai-env egress status", wait.budget().as_secs()))
+}
+
+fn proxy_start() -> Result<()> {
+    let ctx = Ctx::load()?;
+    ctx.check_documents()?;
+    let instance = ctx.instance()?;
+    ctx.operator("proxy start")?;
+    live_proxy("proxy start", instance)?;
+    let now = ops::start_instance(instance).map_err(aws("proxy start"))?;
+    audit(&ctx.paths, crate::bridge::audit::event::PROXY_START, &[("instance", instance.to_string())]);
+    note(&format!("proxy {instance}: {now}; waiting for running, SSM Online, then squid"));
+    wait_state(instance, "running", ctx.wait(Wait::INSTANCE)).map_err(aws("proxy start"))?;
+    wait_online(instance, ctx.wait(Wait::SSM_ONLINE)).map_err(aws("proxy start"))?;
+    let line = wait_serving(&ctx, instance, ctx.wait(Wait::SQUID)).map_err(aws("proxy start"))?;
+    say(&format!("proxy {instance}: running, SSM Online"));
+    say(&line);
+    Ok(())
+}
+
+/// The patch: AL2023 locks dnf to the release of the instance's AMI
+/// (deterministic upgrades; the stack never replaces the proxy for a newer
+/// AMI), so `--security` alone sees no newer package: `--releasever=latest`
+/// takes the security updates of the newest release. The release package
+/// and squid are printed before and after; squid restarts only when the
+/// upgrade succeeded. S8 operators: `infra/proxy/documents/patch.json`'s
+/// `runCommand` is exactly these lines (`the_proxy_documents_are_what_the_cli_sends`).
+/// S10 (F6): SSM keeps only the first 24,000 characters of the output, which
+/// dnf's alone could pass, cutting the after line: dnf writes to
+/// [`PATCH_LOG`] on the proxy and only its last 20 lines are printed (on
+/// stderr when it fails, its error the last line, and its exit status kept).
+/// dnf runs under `timeout` (TERM after 1740 s, KILL 30 s later), inside the
+/// document's [`ops::PATCH_EXEC_S`], so a hung upgrade still prints its tail
+/// (exit 124; 137 after the KILL, which the kernel's out-of-memory kill of
+/// dnf also gives, and `proxy patch` names both) before SSM would end the script: no
+/// operator can read the log (ai-env-ops and ai-env-deployer send the three
+/// proxy documents only, never `AWS-RunShellScript`, nor a session).
+pub const PATCH_SCRIPT: [&str; 7] = [
+    "set -e",
+    r#"echo "before: $(rpm -q system-release) $(rpm -q squid)""#,
+    "log=/var/log/ai-env-proxy-patch.log",
+    r#"timeout -k 30 1740 dnf -y upgrade --security --releasever=latest >"$log" 2>&1 || { rc=$?; tail -n 20 "$log" >&2; exit "$rc"; }"#,
+    r#"tail -n 20 "$log""#,
+    r#"echo "after: $(rpm -q system-release) $(rpm -q squid)""#,
+    "systemctl restart squid",
+];
+
+/// The proxy's log of the patch's last dnf run (S10, F6), which
+/// [`PATCH_SCRIPT`] names on its `log=` line.
+pub const PATCH_LOG: &str = "/var/log/ai-env-proxy-patch.log";
+
+/// `proxy patch`'s after line when the patch's output has none (SSM cut it:
+/// the patch document before S10 printed all of dnf's output): squid's
+/// package from the status run that follows the patch (`rpm` is that run's
+/// `rpm -q squid` line), else the patch's last line (S10, F6). Said before a
+/// failed status run's error too: the patch itself succeeded.
+fn cut_after_line(instance: &str, rpm: Option<&str>, last: &str) -> String {
+    match rpm.map(str::trim).filter(|r| r.starts_with("squid-")) {
+        Some(squid) => format!("after:  {squid} (from the status run; SSM cut the patch's output)"),
+        None => format!("patched {instance} (no after line: {last})"),
+    }
+}
+
+/// The patch's `before:` and `after:` lines (what follows each marker), the
+/// first of each in its output.
+fn patch_lines(stdout: &str) -> (Option<String>, Option<String>) {
+    let marked = |m: &str| stdout.lines().map(str::trim).find_map(|l| l.strip_prefix(m)).map(str::to_string);
+    (marked("before: "), marked("after: "))
+}
+
+fn proxy_patch() -> Result<()> {
+    let ctx = Ctx::load()?;
+    ctx.check_documents()?;
+    let instance = ctx.instance()?;
+    ctx.operator("proxy patch")?;
+    let state = live_proxy("proxy patch", instance)?;
+    if state != "running" {
+        return Err(CliError::Aws(format!("proxy patch: the proxy {instance} is {state}: `ai-env proxy start` first")));
+    }
+    note(&format!("patching {instance} through SSM: dnf -y upgrade --security --releasever=latest (its output in {PATCH_LOG}), then systemctl restart squid"));
+    let inv: Invocation = ops::run_document(instance, ProxyDoc::Patch, "ai-env proxy patch", ctx.wait(Wait::PATCH)).map_err(aws("proxy patch"))?;
+    let ok = inv.succeeded();
+    audit(&ctx.paths, crate::bridge::audit::event::PROXY_PATCH, &[("instance", instance.to_string()), ("result", if ok { "ok".to_string() } else { format!("{} exit {}", inv.status, inv.code) })]);
+    patch_report(instance, &inv, || status_line(&ctx, instance, "ai-env proxy patch"), say)
+}
+
+/// What `proxy patch` says once the patch document ran, each line to `out`:
+/// the before line; then, when the patch succeeded, its after line, the
+/// status run (`status_run`: the status document after the restart), the
+/// after line from that run when SSM cut the patch's ([`cut_after_line`],
+/// S10, F6), and the status line, which must say squid serves the current
+/// parameters. Apart from SSM and stdout, so a unit test runs it.
+fn patch_report(instance: &str, inv: &Invocation, status_run: impl FnOnce() -> std::result::Result<(Option<String>, Option<StatusLine>), String>, mut out: impl FnMut(&str)) -> Result<()> {
+    let (before, after) = patch_lines(&inv.stdout);
+    if let Some(b) = &before {
+        out(&format!("before: {b}"));
+    }
+    if !inv.succeeded() {
+        // PATCH_SCRIPT runs dnf under `timeout -k 30 1740`: 124 is that bound for certain; 137 is a KILL, timeout's 30 s
+        // past it or the kernel's (out of memory on the proxy's 512 MiB).
+        let why = match inv.code {
+            124 => " (dnf did not finish within the patch's 1740 s bound: timeout ended it)",
+            137 => " (dnf was killed: timeout's KILL 30 s past the patch's 1740 s bound, or the kernel's, e.g. out of memory)",
+            _ => "",
+        };
+        return Err(CliError::Aws(format!("proxy patch: the patch ended {} (exit {}){why}: {}", inv.status, inv.code, inv.last_line())));
+    }
+    if let Some(a) = &after {
+        out(&format!("after:  {a}{}", if before.as_ref() == Some(a) { " (the release and squid unchanged)" } else { "" }));
+    }
+    let run = status_run();
+    if after.is_none() {
+        out(&cut_after_line(instance, run.as_ref().ok().and_then(|(rpm, _)| rpm.as_deref()), inv.last_line()));
+    }
+    let (_, status) = run.map_err(aws("proxy patch"))?;
+    match status {
+        Some((line, pairs)) => {
+            out(&line);
+            if !serving(&pairs) {
+                return Err(CliError::Aws(format!("proxy patch: squid does not serve the current parameters after the restart ({line}): ai-env egress status")));
+            }
+            Ok(())
+        }
+        None => Err(CliError::Aws("proxy patch: `ai-env-proxy-reload --status` printed no line after the restart (the parameters could not be fetched): ai-env egress status".into())),
+    }
+}
+
+// ---- egress status ----------------------------------------------------------------------
+
+/// One check's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Ok,
+    Drift,
+    /// Not verified (a call failed, an answer was incomplete): exit 7 unless something drifted.
+    Unknown,
+    /// Not checked because the proxy is stopped: shown as unknown, never a failure.
+    Skipped,
+}
+
+impl Verdict {
+    fn label(self) -> &'static str {
+        match self {
+            Verdict::Ok => "ok",
+            Verdict::Drift => "DRIFT",
+            Verdict::Unknown | Verdict::Skipped => "unknown",
+        }
+    }
+}
+
+type Judged = (Verdict, String);
+
+fn ok(detail: impl Into<String>) -> Judged {
+    (Verdict::Ok, detail.into())
+}
+
+fn unknown(detail: impl Into<String>) -> Judged {
+    (Verdict::Unknown, detail.into())
+}
+
+/// `Ok(detail)` when `problems` is empty, else drift naming them all.
+fn verdict(problems: &[String], detail: impl Into<String>) -> Judged {
+    if problems.is_empty() {
+        ok(detail)
+    } else {
+        (Verdict::Drift, problems.join("; "))
+    }
+}
+
+struct Row {
+    check: &'static str,
+    verdict: Verdict,
+    detail: String,
+}
+
+#[derive(Default)]
+struct Report {
+    rows: Vec<Row>,
+    /// The facts of the `get-network-connector` answer the `connector` row
+    /// judged ok (what `egress check` binds a pass to); `None` otherwise.
+    connector_facts: Option<super::ConnectorFacts>,
+    /// What squid serves ([`judge_served_parameters`]): the effective
+    /// allowlist `egress check` judges `proxy-github` by; `None` unless the
+    /// `parameters` row was ok against a status line saying squid serves
+    /// them ([`serving`]: active, parse ok, `applied=yes`).
+    allowlist: Option<BTreeSet<String>>,
+}
+
+impl Report {
+    fn push(&mut self, check: &'static str, (verdict, detail): Judged) {
+        self.rows.push(Row { check, verdict, detail });
+    }
+
+    /// `judge` over the answer, or unknown with the call's error.
+    fn call<T>(&mut self, check: &'static str, r: std::result::Result<T, String>, judge: impl FnOnce(T) -> Judged) {
+        match r {
+            Ok(v) => self.push(check, judge(v)),
+            Err(e) => self.push(check, unknown(e)),
+        }
+    }
+
+    fn named(&self, f: impl Fn(Verdict) -> bool) -> Vec<&'static str> {
+        self.rows.iter().filter(|r| f(r.verdict)).map(|r| r.check).collect()
+    }
+}
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn list(v: &[String]) -> String {
+    format!("[{}]", v.join(", "))
+}
+
+/// The connector: ACTIVE, its last update successful (or none), and its
+/// VPC egress configuration exactly the stack's VM subnet and security
+/// group, IPv4, `[MicroVm]`.
+fn judge_connector(doc: &Value, configured: &str, recorded: Option<&str>, subnet: &str, vm_sg: &str) -> Judged {
+    let mut p = Vec::new();
+    let reason = |code: &str, why: &str| {
+        let r = [text(doc, code), text(doc, why)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ");
+        if r.is_empty() {
+            String::new()
+        } else {
+            format!(" ({r})")
+        }
+    };
+    let state = text(doc, "State");
+    if state != "ACTIVE" {
+        p.push(format!("State {}{}", if state.is_empty() { "?" } else { state }, reason("StateReasonCode", "StateReason")));
+    }
+    match text(doc, "LastUpdateStatus") {
+        "" | "Successful" => {}
+        s => p.push(format!("LastUpdateStatus {s}{}", reason("LastUpdateStatusReasonCode", "LastUpdateStatusReason"))),
+    }
+    let arn = text(doc, "Arn");
+    if normalize_connector(arn) != normalize_connector(configured) {
+        p.push(format!("Arn {arn:?} is not [aws].egress_connector_arn {configured}"));
+    }
+    if let Some(r) = recorded.filter(|r| normalize_connector(r) != normalize_connector(configured)) {
+        p.push(format!("state/infra.toml records connector_arn {r}: {HINT}"));
+    }
+    match doc.get("Configuration").and_then(|c| c.get("VpcEgressConfiguration")) {
+        None => p.push("no Configuration.VpcEgressConfiguration".into()),
+        Some(c) => {
+            for (key, want) in [("SubnetIds", vec![subnet.to_string()]), ("SecurityGroupIds", vec![vm_sg.to_string()]), ("AssociatedComputeResourceTypes", vec!["MicroVm".to_string()])] {
+                let got = strs(c.get(key));
+                if got != want {
+                    p.push(format!("{key} {}, not exactly {}", list(&got), list(&want)));
+                }
+            }
+            if text(c, "NetworkProtocol") != "IPv4" {
+                p.push(format!("NetworkProtocol {:?}, not IPv4", text(c, "NetworkProtocol")));
+            }
+        }
+    }
+    verdict(&p, format!("ACTIVE, {subnet}, {vm_sg}, IPv4, [MicroVm]"))
+}
+
+/// The ENIs in the VM subnet (the connector's): each exactly in the VM
+/// security group, without IPv6 or a public address, whenever there are
+/// any. None at all is drift only while a registry row says a vpc VM runs
+/// (`live_vm`) with the connector ACTIVE: the ENIs may exist only while one
+/// runs (unmeasured; T5.1 measures it), so an idle stack's empty subnet is
+/// skipped, never drift.
+fn judge_enis(doc: &Value, vm_sg: &str, connector_active: bool, live_vm: &std::result::Result<Option<String>, String>) -> Judged {
+    let listed = doc.get("NetworkInterfaces").and_then(Value::as_array);
+    let enis = listed.map_or(&[][..], Vec::as_slice);
+    if enis.is_empty() {
+        let why = if listed.is_none() { "the answer lists no NetworkInterfaces" } else { "no ENI in the VM subnet" };
+        return match (connector_active, live_vm) {
+            (false, _) => unknown(format!("{why} (the connector is not ACTIVE)")),
+            (true, Ok(Some(vm))) => (Verdict::Drift, format!("{why}, but the connector is ACTIVE and the vpc VM {vm} runs")),
+            (true, Ok(None)) if listed.is_some() => (Verdict::Skipped, "no connector ENI (they may exist only while a vpc VM runs; T5.1 measures it)".into()),
+            (true, Ok(None)) => unknown(why),
+            (true, Err(e)) => unknown(format!("{why}; whether a vpc VM runs is unknown ({e})")),
+        };
+    }
+    let mut p = Vec::new();
+    let mut ips = Vec::new();
+    for e in enis {
+        let id = text(e, "NetworkInterfaceId");
+        let mut groups: Vec<String> = arr(e, "Groups").iter().map(|g| text(g, "GroupId").to_string()).collect();
+        groups.sort();
+        if groups != [vm_sg] {
+            p.push(format!("{id} has groups {}, not exactly [{vm_sg}]", list(&groups)));
+        }
+        if !arr(e, "Ipv6Addresses").is_empty() {
+            p.push(format!("{id} has IPv6 addresses"));
+        }
+        if let Some(public) = e.get("Association").map(|a| text(a, "PublicIp")).filter(|ip| !ip.is_empty()) {
+            p.push(format!("{id} has the public address {public}"));
+        }
+        let mut own: Vec<&str> = arr(e, "PrivateIpAddresses").iter().map(|a| text(a, "PrivateIpAddress")).filter(|ip| !ip.is_empty()).collect();
+        if own.is_empty() && !text(e, "PrivateIpAddress").is_empty() {
+            own.push(text(e, "PrivateIpAddress"));
+        }
+        ips.extend(own.into_iter().map(str::to_string));
+    }
+    verdict(&p, format!("{} ENI(s), {}, groups [{vm_sg}]", enis.len(), ips.join(", ")))
+}
+
+/// Every field a route can send traffic to.
+const ROUTE_TARGETS: [&str; 10] =
+    ["GatewayId", "NatGatewayId", "TransitGatewayId", "VpcPeeringConnectionId", "NetworkInterfaceId", "InstanceId", "EgressOnlyInternetGatewayId", "LocalGatewayId", "CarrierGatewayId", "CoreNetworkArn"];
+
+/// Where a route goes (every target field set, joined).
+fn route_target(r: &Value) -> String {
+    let t: Vec<&str> = ROUTE_TARGETS.iter().map(|k| text(r, k)).filter(|t| !t.is_empty()).collect();
+    if t.is_empty() {
+        "?".to_string()
+    } else {
+        t.join("+")
+    }
+}
+
+fn route_destination(r: &Value) -> String {
+    ["DestinationCidrBlock", "DestinationIpv6CidrBlock", "DestinationPrefixListId"].iter().map(|k| text(r, k)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("+")
+}
+
+/// A `local` route of the VPC: its only target is `local` and its only
+/// destination one of the VPC's IPv4 CIDRs.
+fn is_local_route(r: &Value, cidrs: &[String]) -> bool {
+    let targets: Vec<&str> = ROUTE_TARGETS.iter().map(|k| text(r, k)).filter(|t| !t.is_empty()).collect();
+    targets == ["local"] && text(r, "DestinationIpv6CidrBlock").is_empty() && text(r, "DestinationPrefixListId").is_empty() && cidrs.iter().any(|c| c == text(r, "DestinationCidrBlock"))
+}
+
+/// The IPv4 CIDRs of the VPC (its primary block and every associated one).
+fn vpc_cidrs(doc: &Value, vpc: &str) -> Vec<String> {
+    let Some(v) = arr(doc, "Vpcs").iter().find(|v| text(v, "VpcId") == vpc) else { return Vec::new() };
+    let mut out: Vec<String> = std::iter::once(text(v, "CidrBlock"))
+        .chain(arr(v, "CidrBlockAssociationSet").iter().filter(|a| a.get("CidrBlockState").is_none_or(|s| text(s, "State") == "associated")).map(|a| text(a, "CidrBlock")))
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The VM subnet's effective route table (its explicit association, else
+/// the VPC's main table) has `local` routes of the VPC's CIDRs only and no
+/// route propagation.
+fn judge_route_table(doc: &Value, subnet: &str, cidrs: &[String]) -> Judged {
+    let tables = arr(doc, "RouteTables");
+    let associated = |t: &Value, pick: &dyn Fn(&Value) -> bool| arr(t, "Associations").iter().any(|a| pick(a) && a.get("AssociationState").is_none_or(|s| text(s, "State") == "associated"));
+    let explicit = tables.iter().find(|t| associated(t, &|a| text(a, "SubnetId") == subnet));
+    let (table, how) = match explicit {
+        Some(t) => (t, "explicit"),
+        None => match tables.iter().find(|t| associated(t, &|a| a.get("Main").and_then(Value::as_bool) == Some(true))) {
+            Some(t) => (t, "the VPC's main table"),
+            None => return (Verdict::Drift, format!("no route table of the VPC applies to {subnet}")),
+        },
+    };
+    let id = text(table, "RouteTableId");
+    let routes = arr(table, "Routes");
+    let mut p: Vec<String> = routes.iter().filter(|r| !is_local_route(r, cidrs)).map(|r| format!("{id} ({how}) routes {} → {}", route_destination(r), route_target(r))).collect();
+    if !arr(table, "PropagatingVgws").is_empty() {
+        p.push(format!("{id} ({how}) propagates routes from a virtual private gateway"));
+    }
+    verdict(&p, format!("{id} ({how}): local only ({})", routes.iter().map(route_destination).collect::<Vec<_>>().join(", ")))
+}
+
+/// A security group's permissions, one string per (protocol, port, peer):
+/// `tcp 3128 sg:sg-…`, `udp 53 cidr:1.1.1.1/32`, `all all cidr6:::/0`.
+fn flat_rules(perms: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for perm in perms {
+        let proto = match text(perm, "IpProtocol") {
+            "-1" => "all",
+            p => p,
+        };
+        let port = match (perm.get("FromPort").and_then(Value::as_i64), perm.get("ToPort").and_then(Value::as_i64)) {
+            (Some(a), Some(b)) if a == b => a.to_string(),
+            (Some(a), Some(b)) if a >= 0 => format!("{a}-{b}"),
+            _ => "all".to_string(),
+        };
+        let mut peers: Vec<String> = Vec::new();
+        peers.extend(arr(perm, "IpRanges").iter().map(|r| format!("cidr:{}", text(r, "CidrIp"))));
+        peers.extend(arr(perm, "Ipv6Ranges").iter().map(|r| format!("cidr6:{}", text(r, "CidrIpv6"))));
+        peers.extend(arr(perm, "PrefixListIds").iter().map(|r| format!("pl:{}", text(r, "PrefixListId"))));
+        peers.extend(arr(perm, "UserIdGroupPairs").iter().map(|r| format!("sg:{}", text(r, "GroupId"))));
+        if peers.is_empty() {
+            peers.push("no-peer".into());
+        }
+        out.extend(peers.into_iter().map(|peer| format!("{proto} {port} {peer}")));
+    }
+    out.sort();
+    out
+}
+
+/// `direction: unexpected …; missing …` when `got` is not exactly `want`.
+fn rule_diff(direction: &str, got: &[String], want: &[String]) -> Option<String> {
+    let mut want = want.to_vec();
+    want.sort();
+    if got == want.as_slice() {
+        return None;
+    }
+    let extra: Vec<&str> = got.iter().filter(|g| !want.contains(g)).map(String::as_str).collect();
+    let missing: Vec<&str> = want.iter().filter(|w| !got.contains(w)).map(String::as_str).collect();
+    let mut parts = Vec::new();
+    if !extra.is_empty() {
+        parts.push(format!("unexpected {}", extra.join(", ")));
+    }
+    if !missing.is_empty() {
+        parts.push(format!("missing {}", missing.join(", ")));
+    }
+    if parts.is_empty() {
+        parts.push(format!("a rule twice ({})", got.join(", ")));
+    }
+    Some(format!("{direction}: {}", parts.join("; ")))
+}
+
+// ---- S13: the relay (plans/s13-contracts.md §I-infra.4.8) ----
+
+/// S13: the relay as `state/infra.toml` records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RelayRecorded<'a> {
+    pub instance: &'a str,
+    pub sg: &'a str,
+    pub public_ip: Option<&'a str>,
+}
+
+/// S13: what the relay rows expect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelayState<'a> {
+    /// No relay key at all: a stack before S13 (S12's VM rules; the relay rows skipped).
+    Absent,
+    Recorded(RelayRecorded<'a>),
+    /// A partial or malformed record, and why: the VM rules expect the relay (fail closed); the relay rows are unknown.
+    Malformed(String),
+}
+
+/// The relay rows' text on a state without the relay (skipped: shown unknown, so `egress check` cannot pass on it).
+const RELAY_ABSENT: &str = "no relay recorded in state/infra.toml (a stack before S13): not checked";
+
+impl<'a> RelayState<'a> {
+    /// I-R56: `Absent` when none of `relay_instance_id`, `relay_security_group_id` and `relay_private_ip` is set
+    /// (trimmed, non-empty); `Recorded` when all three are, the instance an `i-` id and the group an `sg-` id
+    /// ([`is_aws_id`]), the private address exactly [`RELAY_IP`], and `relay_public_ip` absent or a dotted-quad IPv4
+    /// address; anything else `Malformed`.
+    pub(crate) fn of(state: &'a InfraState) -> RelayState<'a> {
+        let set = |v: &'a Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let public_ip = set(&state.relay_public_ip);
+        match (set(&state.relay_instance_id), set(&state.relay_security_group_id), set(&state.relay_private_ip)) {
+            (None, None, None) => RelayState::Absent,
+            (Some(instance), Some(sg), Some(private))
+                if is_aws_id(instance, "i-") && is_aws_id(sg, "sg-") && private == RELAY_IP && public_ip.is_none_or(|p| p.parse::<std::net::Ipv4Addr>().is_ok()) =>
+            {
+                RelayState::Recorded(RelayRecorded { instance, sg, public_ip })
+            }
+            _ => RelayState::Malformed(format!(
+                "state/infra.toml records the relay partially or malformed (relay_instance_id, relay_security_group_id and relay_private_ip: all three or none, the last exactly {RELAY_IP}): {HINT}"
+            )),
+        }
+    }
+}
+
+/// S13: who answers on the relay's address (I-R59): no interface is `ok` (the
+/// relay instance is gone or being replaced: doctor's row is about
+/// availability, LD-I9); else exactly one, the relay instance's, holding
+/// exactly the relay's group, no IPv6 address, the source/destination check
+/// on, and the recorded public address (when both are known). A malformed
+/// answer is unknown.
+fn judge_relay_endpoint(doc: &Value, relay: &RelayRecorded<'_>) -> Judged {
+    let Some(enis) = doc.get("NetworkInterfaces").and_then(Value::as_array) else {
+        return unknown("the describe-network-interfaces answer has no NetworkInterfaces list");
+    };
+    let Some(first) = enis.first() else {
+        return ok(format!("nothing holds {RELAY_IP}: the VMs' relay port reaches no one (the relay instance is gone or being replaced: ai-env doctor)"));
+    };
+    fn instance_of(e: &Value) -> Option<&str> {
+        e.get("Attachment").map(|a| text(a, "InstanceId")).filter(|i| !i.is_empty())
+    }
+    fn public_of(e: &Value) -> Option<&str> {
+        e.get("Association").map(|a| text(a, "PublicIp")).filter(|p| !p.is_empty())
+    }
+    let mut p = Vec::new();
+    if enis.len() > 1 {
+        p.push(format!("{} interfaces hold {RELAY_IP}", enis.len()));
+    }
+    for e in enis {
+        let id = text(e, "NetworkInterfaceId");
+        if instance_of(e) != Some(relay.instance) {
+            p.push(format!("{id} holds {RELAY_IP} for {}, not the relay instance {}", instance_of(e).unwrap_or("no instance"), relay.instance));
+        }
+        let mut groups: Vec<String> = arr(e, "Groups").iter().map(|g| text(g, "GroupId").to_string()).collect();
+        groups.sort();
+        if groups != [relay.sg] {
+            p.push(format!("{id} has groups {}, not exactly [{}]", list(&groups), relay.sg));
+        }
+        if !arr(e, "Ipv6Addresses").is_empty() {
+            p.push(format!("{id} has IPv6 addresses"));
+        }
+        if e.get("SourceDestCheck").and_then(Value::as_bool) == Some(false) {
+            p.push(format!("{id} forwards traffic (source/destination check off)"));
+        }
+        if let (Some(got), Some(want)) = (public_of(e), relay.public_ip) {
+            if got != want {
+                p.push(format!("{id}'s public address is {got}, not the recorded {want} (workers dial {want}): {HINT}"));
+            }
+        }
+    }
+    let detail = format!("{} of {}: {RELAY_IP}, [{}], public {}", text(first, "NetworkInterfaceId"), instance_of(first).unwrap_or("no instance"), relay.sg, public_of(first).unwrap_or("none"));
+    verdict(&p, detail)
+}
+
+/// A network ACL's entries, one string per entry but the default deny
+/// (rule 32767): `egress allow tcp 3128 cidr:10.42.0.10/32`.
+fn flat_acl_entries(entries: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = entries
+        .iter()
+        .filter(|e| !(e.get("RuleNumber").and_then(Value::as_i64) == Some(32767) && text(e, "RuleAction") == "deny"))
+        .map(|e| {
+            let direction = if e.get("Egress").and_then(Value::as_bool) == Some(true) { "egress" } else { "ingress" };
+            let proto = match text(e, "Protocol") {
+                "6" | "tcp" => "tcp",
+                "17" | "udp" => "udp",
+                "-1" | "all" => "all",
+                other => other,
+            };
+            let port = match e.get("PortRange").map(|p| (p.get("From").and_then(Value::as_i64), p.get("To").and_then(Value::as_i64))) {
+                Some((Some(a), Some(b))) if a == b => a.to_string(),
+                Some((Some(a), Some(b))) => format!("{a}-{b}"),
+                _ => "all".to_string(),
+            };
+            let peer = match (text(e, "CidrBlock"), text(e, "Ipv6CidrBlock")) {
+                (c, _) if !c.is_empty() => format!("cidr:{c}"),
+                (_, c6) => format!("cidr6:{c6}"),
+            };
+            format!("{direction} {} {proto} {port} {peer}", text(e, "RuleAction"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The VM subnet's own network ACL (never the VPC's default one, which
+/// allows everything): TCP 3128 out to the proxy, the return traffic in
+/// from it, the default deny, nothing else; with the relay (S13, `relay`: a
+/// state that records it, even partially) also TCP [`RELAY_PORT`] out to
+/// [`RELAY_IP`] and its return traffic.
+fn judge_nacl(doc: &Value, subnet: &str, proxy_ip: &str, relay: bool) -> Judged {
+    let acls = arr(doc, "NetworkAcls");
+    let Some(acl) = acls.iter().find(|a| arr(a, "Associations").iter().any(|s| text(s, "SubnetId") == subnet)) else {
+        return (Verdict::Drift, format!("no network ACL is associated with {subnet}"));
+    };
+    let id = text(acl, "NetworkAclId");
+    if acl.get("IsDefault").and_then(Value::as_bool) != Some(false) {
+        return (Verdict::Drift, format!("{subnet} uses the VPC's default network ACL {id} (it allows everything), not its own"));
+    }
+    let mut want = vec![format!("egress allow tcp 3128 cidr:{proxy_ip}/32"), format!("ingress allow tcp 1024-65535 cidr:{proxy_ip}/32")];
+    if relay {
+        want.extend([format!("egress allow tcp {RELAY_PORT} cidr:{RELAY_IP}/32"), format!("ingress allow tcp 1024-65535 cidr:{RELAY_IP}/32")]);
+    }
+    let p: Vec<String> = rule_diff(id, &flat_acl_entries(arr(acl, "Entries")), &want).into_iter().collect();
+    if relay {
+        verdict(&p, format!("{id}: egress tcp 3128 to {proxy_ip}/32 and tcp {RELAY_PORT} to {RELAY_IP}/32, ingress tcp 1024-65535 from both, default deny"))
+    } else {
+        verdict(&p, format!("{id}: egress tcp 3128 to {proxy_ip}/32, ingress tcp 1024-65535 from {proxy_ip}/32, default deny"))
+    }
+}
+
+/// The proxy's egress: TCP 443 anywhere, UDP and TCP 53 to each resolver.
+fn proxy_egress_rules() -> Vec<String> {
+    let mut want = vec!["tcp 443 cidr:0.0.0.0/0".to_string()];
+    for r in RESOLVERS {
+        for proto in ["udp", "tcp"] {
+            want.push(format!("{proto} 53 cidr:{r}/32"));
+        }
+    }
+    want
+}
+
+/// The VM security group (no ingress; egress exactly TCP 3128 to the
+/// proxy's address — an address, not the proxy SG: any interface holding
+/// that group would be a second, unfiltered proxy — and, S13, TCP
+/// [`RELAY_PORT`] to [`RELAY_IP`] unless the state records no relay), the
+/// proxy's, the relay's (skipped without the relay, unknown on a partial
+/// record) and the VPC's default one, exactly as designed.
+fn judge_security_groups(doc: &Value, vm_sg: &str, proxy_sg: &str, proxy_ip: &str, relay: &RelayState<'_>) -> Vec<(&'static str, Judged)> {
+    let groups = arr(doc, "SecurityGroups");
+    let judge = |found: Option<&Value>, what: String, ingress: Vec<String>, egress: Vec<String>, detail: String| -> Judged {
+        let Some(g) = found else { return (Verdict::Drift, format!("{what} is not a security group of the VPC")) };
+        let p: Vec<String> = [rule_diff("ingress", &flat_rules(arr(g, "IpPermissions")), &ingress), rule_diff("egress", &flat_rules(arr(g, "IpPermissionsEgress")), &egress)].into_iter().flatten().collect();
+        verdict(&p, detail)
+    };
+    let by_id = |id: &str| groups.iter().find(|g| text(g, "GroupId") == id);
+    let vm = match relay {
+        RelayState::Absent => judge(by_id(vm_sg), vm_sg.to_string(), vec![], vec![format!("tcp 3128 cidr:{proxy_ip}/32")], format!("{vm_sg}: no ingress; egress tcp 3128 → {proxy_ip}/32 only")),
+        RelayState::Recorded(_) | RelayState::Malformed(_) => judge(
+            by_id(vm_sg),
+            vm_sg.to_string(),
+            vec![],
+            vec![format!("tcp 3128 cidr:{proxy_ip}/32"), format!("tcp {RELAY_PORT} cidr:{RELAY_IP}/32")],
+            format!("{vm_sg}: no ingress; egress tcp 3128 → {proxy_ip}/32 and tcp {RELAY_PORT} → {RELAY_IP}/32 only"),
+        ),
+    };
+    let relay_sg = match relay {
+        RelayState::Absent => (Verdict::Skipped, RELAY_ABSENT.to_string()),
+        RelayState::Malformed(why) => unknown(why.clone()),
+        RelayState::Recorded(r) => judge(
+            by_id(r.sg),
+            r.sg.to_string(),
+            vec!["tcp 443 cidr:0.0.0.0/0".to_string(), format!("tcp {RELAY_PORT} sg:{vm_sg}")],
+            proxy_egress_rules(),
+            format!("{}: ingress tcp 443 from 0.0.0.0/0, tcp {RELAY_PORT} from {vm_sg}; egress tcp 443 0.0.0.0/0, udp+tcp 53 to {}", r.sg, RESOLVERS.join(", ")),
+        ),
+    };
+    vec![
+        ("vm-sg", vm),
+        (
+            "proxy-sg",
+            judge(
+                by_id(proxy_sg),
+                proxy_sg.to_string(),
+                vec![format!("tcp 3128 sg:{vm_sg}")],
+                proxy_egress_rules(),
+                format!("{proxy_sg}: ingress tcp 3128 from {vm_sg}; egress tcp 443 0.0.0.0/0, udp+tcp 53 to {}", RESOLVERS.join(", ")),
+            ),
+        ),
+        ("relay-sg", relay_sg),
+        ("default-sg", judge(groups.iter().find(|g| text(g, "GroupName") == "default"), "the default group".into(), vec![], vec![], "no rules".into())),
+    ]
+}
+
+/// The VPC: no IPv6 block. Also its DHCP option set id (`Err`: the AWS
+/// default or none, which is drift of the DHCP row).
+fn judge_vpc(doc: &Value, vpc: &str) -> (Judged, std::result::Result<String, String>) {
+    let Some(v) = arr(doc, "Vpcs").iter().find(|v| text(v, "VpcId") == vpc) else {
+        return ((Verdict::Drift, format!("{vpc} not found")), Err(format!("{vpc} not found")));
+    };
+    let ipv6: Vec<&str> = arr(v, "Ipv6CidrBlockAssociationSet")
+        .iter()
+        .filter(|a| !matches!(a.get("Ipv6CidrBlockState").map(|s| text(s, "State")), Some("disassociated" | "failed")))
+        .map(|a| text(a, "Ipv6CidrBlock"))
+        .collect();
+    let p: Vec<String> = if ipv6.is_empty() { vec![] } else { vec![format!("IPv6 blocks {}", ipv6.join(", "))] };
+    let dhcp = match text(v, "DhcpOptionsId") {
+        "" | "default" => Err(format!("{vpc} uses the default DHCP options (AmazonProvidedDNS), not exactly {}", RESOLVERS.join(", "))),
+        id => Ok(id.to_string()),
+    };
+    (verdict(&p, format!("{vpc} {}, no IPv6", text(v, "CidrBlock"))), dhcp)
+}
+
+/// DNS attributes for `dns_mode`: `none` → DNS support off; `firewall` →
+/// on; hostnames always off.
+fn judge_dns(support: Option<bool>, hostnames: Option<bool>, mode: &str) -> Judged {
+    let want = match mode {
+        "none" => false,
+        "firewall" => true,
+        other => return (Verdict::Drift, format!("state/infra.toml dns_mode {other:?} is neither none nor firewall")),
+    };
+    let show = |b: Option<bool>| b.map_or_else(|| "unknown".to_string(), |b| b.to_string());
+    let mut p = Vec::new();
+    if support != Some(want) {
+        p.push(format!("enableDnsSupport {} (dnsMode {mode} wants {want})", show(support)));
+    }
+    if hostnames != Some(false) {
+        p.push(format!("enableDnsHostnames {} (wants false)", show(hostnames)));
+    }
+    verdict(&p, format!("enableDnsSupport {want}, enableDnsHostnames false (dnsMode {mode})"))
+}
+
+/// `dnsMode` firewall: the VPC's resolver must answer no name. Exactly one
+/// rule group is associated, COMPLETE; it holds exactly one rule — BLOCK
+/// (NXDOMAIN or NODATA) over a domain list that is exactly `*`, no query
+/// type restriction, no threat-protection rule — and the firewall fails
+/// closed (`FirewallFailOpen` DISABLED). `rules_of` and `domains_of` fetch
+/// a rule group's rules and a domain list's domains.
+fn judge_firewall(
+    assocs: &Value,
+    config: &Value,
+    rules_of: impl Fn(&str) -> std::result::Result<Value, String>,
+    domains_of: impl Fn(&str) -> std::result::Result<Value, String>,
+) -> std::result::Result<Judged, String> {
+    let mut p = Vec::new();
+    let fail_open = config.get("FirewallConfig").map(|c| text(c, "FirewallFailOpen")).unwrap_or("");
+    if fail_open != "DISABLED" {
+        p.push(format!("FirewallFailOpen {}, not DISABLED (an unreachable firewall would let every name resolve)", if fail_open.is_empty() { "unset" } else { fail_open }));
+    }
+    match arr(assocs, "FirewallRuleGroupAssociations") {
+        [] => p.push("no DNS Firewall rule group is associated with the VPC: its resolver answers every name".into()),
+        [a] => {
+            if text(a, "Status") != "COMPLETE" {
+                p.push(format!("the association {} is {}, not COMPLETE", text(a, "Id"), text(a, "Status")));
+            }
+            let rules_doc = rules_of(text(a, "FirewallRuleGroupId"))?;
+            match arr(&rules_doc, "FirewallRules") {
+                [rule] => {
+                    if text(rule, "Action") != "BLOCK" {
+                        p.push(format!("the rule's action is {:?}, not BLOCK", text(rule, "Action")));
+                    }
+                    if !matches!(text(rule, "BlockResponse"), "NXDOMAIN" | "NODATA") {
+                        p.push(format!("the rule answers {:?}, not NXDOMAIN or NODATA", text(rule, "BlockResponse")));
+                    }
+                    if !text(rule, "Qtype").is_empty() {
+                        p.push(format!("the rule blocks only query type {}", text(rule, "Qtype")));
+                    }
+                    if !text(rule, "FirewallThreatProtectionId").is_empty() {
+                        p.push("the rule is a threat-protection rule, not a domain list".into());
+                    }
+                    match text(rule, "FirewallDomainListId") {
+                        "" => p.push("the rule has no domain list".into()),
+                        list_id => {
+                            let domains = strs(domains_of(list_id)?.get("Domains"));
+                            if !(domains == ["*"] || domains == ["*."]) {
+                                p.push(format!("its domain list {list_id} holds {} domain(s), not exactly *", domains.len()));
+                            }
+                        }
+                    }
+                }
+                rules => p.push(format!("the rule group holds {} rules, not exactly one BLOCK rule (another may allow names first)", rules.len())),
+            }
+        }
+        many => p.push(format!(
+            "{} rule groups are associated ({}): another may allow names before the block",
+            many.len(),
+            many.iter().map(|a| text(a, "FirewallRuleGroupId")).collect::<Vec<_>>().join(", ")
+        )),
+    }
+    Ok(verdict(&p, "one rule group: BLOCK * (no query type), fail-open DISABLED"))
+}
+
+fn check_firewall(vpc: &str) -> std::result::Result<Judged, String> {
+    let assocs = ops::firewall_associations(vpc)?;
+    let config = ops::firewall_config(vpc)?;
+    judge_firewall(&assocs, &config, ops::firewall_rules, ops::firewall_domains)
+}
+
+/// The DHCP option set's `domain-name-servers` are exactly [`RESOLVERS`].
+fn judge_dhcp(doc: &Value, id: &str) -> Judged {
+    let Some(set) = arr(doc, "DhcpOptions").iter().find(|d| text(d, "DhcpOptionsId") == id) else {
+        return (Verdict::Drift, format!("{id} not found"));
+    };
+    let servers: Vec<String> = arr(set, "DhcpConfigurations").iter().filter(|c| text(c, "Key") == "domain-name-servers").flat_map(|c| arr(c, "Values")).map(|v| text(v, "Value").to_string()).collect();
+    let mut got = servers.clone();
+    got.sort();
+    let mut want: Vec<String> = RESOLVERS.iter().map(|r| (*r).to_string()).collect();
+    want.sort();
+    if got == want {
+        ok(format!("{id}: domain-name-servers {}", servers.join(", ")))
+    } else {
+        (Verdict::Drift, format!("{id}: domain-name-servers {}, not exactly {}", list(&servers), list(&want)))
+    }
+}
+
+/// None of `items` may exist (states in `gone` are history, not resources).
+fn judge_none(items: &[Value], describe: impl Fn(&Value) -> (String, String), gone: &[&str], what: &str) -> Judged {
+    let live: Vec<String> = items
+        .iter()
+        .map(&describe)
+        .filter(|(_, state)| !gone.contains(&state.to_ascii_lowercase().as_str()))
+        .map(|(name, state)| format!("{name} ({state})"))
+        .collect();
+    if live.is_empty() {
+        ok(format!("no {what}"))
+    } else {
+        (Verdict::Drift, format!("{what}: {}", live.join(", ")))
+    }
+}
+
+/// What `state/infra.toml` records of the S9 transcript store (plans/s9-contracts.md
+/// §7.6): the bucket, its owner (the stack's account), the S3 gateway
+/// endpoint, the proxy's route table and the two policies' canonical hashes.
+struct S9Store<'a> {
+    bucket: Option<&'a str>,
+    owner: Option<&'a str>,
+    endpoint_id: Option<&'a str>,
+    route_table: Option<&'a str>,
+    endpoint_policy: Option<&'a str>,
+    bucket_policy: Option<&'a str>,
+}
+
+impl S9Store<'_> {
+    /// The store `state` records; `None` for a state written before the S9
+    /// deploy (none of the five keys): its network keeps S8's rules (no VPC
+    /// endpoint at all, no bucket row), until `make infra-status WRITE=1`
+    /// records the deploy's outputs.
+    fn of(state: &InfraState) -> Option<S9Store<'_>> {
+        let s = S9Store {
+            bucket: state.transcripts_bucket.as_deref(),
+            owner: state.account_id.as_deref(),
+            endpoint_id: state.s3_endpoint_id.as_deref(),
+            route_table: state.proxy_route_table_id.as_deref(),
+            endpoint_policy: state.s3_endpoint_policy_sha256.as_deref(),
+            bucket_policy: state.transcripts_bucket_policy_sha256.as_deref(),
+        };
+        [s.bucket, s.endpoint_id, s.route_table, s.endpoint_policy, s.bucket_policy].iter().any(Option::is_some).then_some(s)
+    }
+}
+
+/// The S3 gateway endpoint's service (eu-central-1).
+const S3_SERVICE: &str = "com.amazonaws.eu-central-1.s3";
+/// The states of an endpoint that is history, not a resource.
+const ENDPOINT_GONE: [&str; 4] = ["deleted", "rejected", "failed", "expired"];
+
+/// The VPC's endpoints. Before the S9 deploy (`store` none: S8's rule) none
+/// may exist. With the S9 store recorded, exactly one: an available Gateway
+/// endpoint of `com.amazonaws.eu-central-1.s3` with the recorded id, on
+/// exactly the recorded proxy route table (never the VM table: squid stays
+/// the only way out), its policy's canonical hash the recorded one
+/// (`infra::canonical_policy_sha256`); any other endpoint, or none, is
+/// drift. A store recorded without the endpoint's id, table or hash is
+/// unknown (`make infra-status WRITE=1`).
+fn judge_endpoints(doc: &Value, store: Option<&S9Store<'_>>) -> Judged {
+    let describe = |e: &Value| (format!("{} {}", text(e, "VpcEndpointId"), text(e, "ServiceName")), text(e, "State").to_string());
+    let Some(store) = store else {
+        return judge_none(arr(doc, "VpcEndpoints"), describe, &ENDPOINT_GONE, "VPC endpoints");
+    };
+    let (Some(id), Some(table), Some(hash)) = (store.endpoint_id, store.route_table, store.endpoint_policy.filter(|h| is_sha256_hex(h))) else {
+        return unknown(format!("state/infra.toml records the transcript store without s3_endpoint_id, proxy_route_table_id or a 64-hex s3_endpoint_policy_sha256: {HINT}"));
+    };
+    let live: Vec<&Value> = arr(doc, "VpcEndpoints").iter().filter(|e| !ENDPOINT_GONE.contains(&text(e, "State").to_ascii_lowercase().as_str())).collect();
+    let mut p: Vec<String> = live.iter().filter(|e| text(e, "VpcEndpointId") != id).map(|e| format!("{} {} ({}) is not the stack's S3 endpoint {id}", text(e, "VpcEndpointId"), text(e, "ServiceName"), text(e, "State"))).collect();
+    let Some(e) = live.iter().find(|e| text(e, "VpcEndpointId") == id) else {
+        p.push(format!("the S3 gateway endpoint {id} does not exist"));
+        return verdict(&p, String::new());
+    };
+    if text(e, "VpcEndpointType") != "Gateway" || text(e, "ServiceName") != S3_SERVICE {
+        p.push(format!("{id} is a {} endpoint of {}, not a Gateway endpoint of {S3_SERVICE}", text(e, "VpcEndpointType"), text(e, "ServiceName")));
+    }
+    if !text(e, "State").eq_ignore_ascii_case("available") {
+        p.push(format!("{id} is {}, not available", text(e, "State")));
+    }
+    let tables = strs(e.get("RouteTableIds"));
+    if tables != [table] {
+        p.push(format!("{id} is on the route tables {}, not exactly the proxy's [{table}] (the VM table never)", list(&tables)));
+    }
+    match e.get("PolicyDocument").and_then(Value::as_str).map(crate::bridge::infra::canonical_policy_sha256) {
+        Some(Ok(got)) if got == hash => {}
+        Some(Ok(got)) => p.push(format!("{id}'s policy is not the stack's (canonical sha256 {}…, recorded {}…)", &got[..12], &hash[..12])),
+        Some(Err(why)) => p.push(format!("{id}'s policy: {why}")),
+        None => p.push(format!("{id} carries no policy document")),
+    }
+    verdict(&p, format!("{id}: the one S3 gateway endpoint, on {table} only, its policy the stack's"))
+}
+
+/// The transcripts bucket (S9), from its five reads (`ops::bucket_reads`:
+/// versioning, encryption, ownership controls, public access block,
+/// policy): versioning enabled, exactly one default encryption rule of
+/// SSE-S3 (`AES256`), object ownership `BucketOwnerEnforced` only, the four
+/// public access blocks on, the bucket policy's canonical hash the recorded
+/// `transcripts_bucket_policy_sha256`. A read that failed is unknown.
+fn judge_bucket(bucket: &str, reads: [std::result::Result<Value, String>; 5], policy_hash: Option<&str>) -> Judged {
+    let mut docs = Vec::with_capacity(5);
+    for r in reads {
+        match r {
+            Ok(v) => docs.push(v),
+            Err(e) => return unknown(e),
+        }
+    }
+    let Some(hash) = policy_hash.filter(|h| is_sha256_hex(h)) else {
+        return unknown(format!("state/infra.toml records no 64-hex transcripts_bucket_policy_sha256: {HINT}"));
+    };
+    let mut p = Vec::new();
+    if text(&docs[0], "Status") != "Enabled" {
+        p.push(format!("versioning {:?}, not Enabled", text(&docs[0], "Status")));
+    }
+    let rules = docs[1].get("ServerSideEncryptionConfiguration").map(|c| arr(c, "Rules")).unwrap_or_default();
+    let sse: Vec<&str> = rules.iter().map(|r| r.get("ApplyServerSideEncryptionByDefault").map_or("", |d| text(d, "SSEAlgorithm"))).collect();
+    if sse != ["AES256"] || rules.iter().any(|r| r.get("ApplyServerSideEncryptionByDefault").is_some_and(|d| d.get("KMSMasterKeyID").is_some())) {
+        p.push(format!("default encryption {}, not exactly one SSE-S3 (AES256) rule", list(&sse.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())));
+    }
+    let ownership: Vec<String> = docs[2].get("OwnershipControls").map(|c| arr(c, "Rules")).unwrap_or_default().iter().map(|r| text(r, "ObjectOwnership").to_string()).collect();
+    if ownership != ["BucketOwnerEnforced"] {
+        p.push(format!("object ownership {}, not exactly [BucketOwnerEnforced]", list(&ownership)));
+    }
+    let block = docs[3].get("PublicAccessBlockConfiguration");
+    let off: Vec<&str> = ["BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"].into_iter().filter(|k| block.and_then(|b| b.get(*k)).and_then(Value::as_bool) != Some(true)).collect();
+    if !off.is_empty() {
+        p.push(format!("the public access block leaves {} off", off.join(", ")));
+    }
+    match docs[4].get("Policy").and_then(Value::as_str).map(crate::bridge::infra::canonical_policy_sha256) {
+        Some(Ok(got)) if got == hash => {}
+        Some(Ok(got)) => p.push(format!("the bucket policy is not the stack's (canonical sha256 {}…, recorded {}…)", &got[..12], &hash[..12])),
+        Some(Err(why)) => p.push(format!("the bucket policy: {why}")),
+        None => p.push("no bucket policy".into()),
+    }
+    verdict(&p, format!("{bucket}: versioned, SSE-S3, owner-enforced, public access blocked, its policy the stack's"))
+}
+
+fn judge_nat(doc: &Value) -> Judged {
+    judge_none(arr(doc, "NatGateways"), |n| (text(n, "NatGatewayId").to_string(), text(n, "State").to_string()), &["deleted", "failed"], "NAT gateways")
+}
+
+fn judge_peering(doc: &Value, vpc: &str) -> Judged {
+    let mine: Vec<Value> = arr(doc, "VpcPeeringConnections")
+        .iter()
+        .filter(|c| ["RequesterVpcInfo", "AccepterVpcInfo"].iter().any(|side| c.get(side).is_some_and(|i| text(i, "VpcId") == vpc)))
+        .cloned()
+        .collect();
+    judge_none(&mine, |c| (text(c, "VpcPeeringConnectionId").to_string(), c.get("Status").map(|s| text(s, "Code")).unwrap_or("").to_string()), &["deleted", "rejected", "failed", "expired"], "peering connections")
+}
+
+/// The proxy instance: its state (stopped is a legitimate, closed state),
+/// exactly the proxy security group, the stack's proxy address (which a set
+/// `[aws].proxy_private_ip`, what the VMs are told, must equal). The state
+/// is returned.
+fn judge_instance(inst: &Value, proxy_sg: &str, proxy_ip: &str, configured_ip: Option<&str>) -> (Judged, String) {
+    let state = inst.get("State").map(|s| text(s, "Name")).unwrap_or("").to_string();
+    let mut groups: Vec<String> = arr(inst, "SecurityGroups").iter().map(|g| text(g, "GroupId").to_string()).collect();
+    groups.sort();
+    let mut p = Vec::new();
+    if groups != [proxy_sg] {
+        p.push(format!("security groups {}, not exactly [{proxy_sg}]", list(&groups)));
+    }
+    let ip = text(inst, "PrivateIpAddress");
+    if ip != proxy_ip {
+        p.push(format!("private address {ip:?}, not {proxy_ip}"));
+    }
+    if let Some(c) = configured_ip.map(str::trim).filter(|c| !c.is_empty() && *c != proxy_ip) {
+        p.push(format!("[aws].proxy_private_ip {c} is not the stack's {proxy_ip}: {HINT}"));
+    }
+    let judged = match state.as_str() {
+        "running" => verdict(&p, format!("running, {proxy_ip}, [{proxy_sg}]")),
+        "stopped" => verdict(&p, "stopped: vpc VMs have no egress until `ai-env proxy start`"),
+        "shutting-down" | "terminated" => (Verdict::Drift, format!("{state}: {}", proxy_gone(text(inst, "InstanceId")))),
+        other => unknown(format!("{other} (retry once it runs or has stopped)")),
+    };
+    (judged, state)
+}
+
+/// The `rpm -q squid` line and the `--status` line of the status command's output.
+fn split_status_output(out: &str) -> (Option<&str>, Option<&str>) {
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    (lines.iter().find(|l| !l.starts_with("squid=")).copied(), lines.iter().rev().find(|l| l.starts_with("squid=")).copied())
+}
+
+fn judge_rpm(rpm: Option<&str>) -> Judged {
+    match rpm {
+        Some(v) if v.starts_with("squid-") => ok(v),
+        Some(other) => (Verdict::Drift, format!("rpm -q squid: {other}")),
+        None => (Verdict::Drift, "rpm -q squid printed nothing".into()),
+    }
+}
+
+/// squid active, the current parameters parse, and they are what squid
+/// was last configured with (`applied=yes`).
+fn judge_proxy_config(st: &BTreeMap<String, String>) -> Judged {
+    let get = |k: &str| st.get(k).map(String::as_str);
+    let mut p = Vec::new();
+    if get("squid") != Some("active") {
+        p.push(format!("squid is {} on the proxy", get("squid").unwrap_or("unknown")));
+    }
+    if get("parse") != Some("ok") {
+        p.push("the current parameters fail `squid -k parse`: the next reload will be refused (correct them, then ai-env egress reload)".into());
+    }
+    match get("applied") {
+        Some("yes") => {}
+        Some("no") => p.push("the proxy serves an older config: ai-env egress reload".into()),
+        _ => p.push("the status line has no applied=yes|no (an ai-env-proxy-reload older than contract 4: make deploy)".into()),
+    }
+    let counts = ["allowed", "extras", "suspended"].iter().map(|k| format!("{k}={}", get(k).unwrap_or("?"))).collect::<Vec<_>>().join(" ");
+    verdict(&p, format!("squid active, parse ok, applied yes ({counts})"))
+}
+
+/// The four parameters exist and parse; with a status line, each
+/// `sha256_<param>` the proxy printed (64 hex digits) equals the hash of
+/// the value SSM holds. S7 D2: no AWS service host in `allow` or `extras`,
+/// but in `allow` exactly the recorded transcripts bucket's host
+/// (`wire::s3::bucket_host` of `bucket`, S9: the one AWS host squid serves,
+/// confined by the gateway endpoint's policy); that host in `extras`, or
+/// without a recorded bucket, stays drift.
+fn judge_parameters(st: Option<&BTreeMap<String, String>>, values: &BTreeMap<String, Param>, missing: &[String], bucket: Option<&str>) -> Judged {
+    let exempt = bucket.filter(|b| crate::wire::s3::is_bucket_name(b)).map(crate::wire::s3::bucket_host);
+    let mut p = Vec::new();
+    if !missing.is_empty() {
+        p.push(format!("missing {}", missing.join(", ")));
+    }
+    for param in PARAMS {
+        let Some(v) = values.get(&param_name(param)).map(|v| v.value.as_str()) else {
+            if missing.is_empty() {
+                p.push(format!("{} not in the answer", param_name(param)));
+            }
+            continue;
+        };
+        let grammar = match param {
+            "allow" | "suspended" => parse_hosts(v).err(),
+            "extras" => parse_extras(v).err(),
+            _ => None,
+        };
+        if let Some(e) = grammar {
+            p.push(format!("{param}: {e}"));
+        }
+        // S7 D2: `egress allow` refuses an AWS service host, so one in a list the proxy serves was put there another
+        // way (the shipped base allowlist, or SSM by hand). A suspended one is already denied, so it is no drift.
+        let aws: Vec<String> = match param {
+            "allow" => parse_hosts(v).unwrap_or_default().into_iter().filter(|h| is_aws_service_host(h) && exempt.as_deref() != Some(h.as_str())).collect(),
+            "extras" => parse_extras(v).unwrap_or_default().into_iter().map(|e| e.host).filter(|h| is_aws_service_host(h)).collect(),
+            _ => Vec::new(),
+        };
+        if !aws.is_empty() {
+            let fix = if param == "extras" { "ai-env egress allow <slug> <host> --remove" } else { "remove the line from infra/proxy/allow.txt and redeploy" };
+            p.push(format!("{param}: AWS service host(s) {}, where a VM's own IMDS credentials work ({fix})", aws.join(", ")));
+        }
+        if !fits_parameter(v) {
+            p.push(format!("{param}: {} bytes, over {PARAM_MAX_BYTES}", v.len()));
+        }
+        if let Some(st) = st {
+            let want = value_sha256(v);
+            match st.get(&format!("sha256_{param}")) {
+                Some(got) if !is_sha256_hex(got) => p.push(format!("{param}: the status line's sha256_{param} is not 64 hex digits")),
+                Some(got) if *got == want => {}
+                Some(got) => p.push(format!("{param}: the proxy reads sha256 {}…, SSM holds {}… (another prefix, or a write in between: retry)", &got[..12], &want[..12])),
+                None => p.push(format!("{param}: the status line has no sha256_{param}")),
+            }
+        }
+    }
+    let how = if st.is_some() { "hashes equal to the proxy's" } else { "hashes not compared: the proxy does not run" };
+    verdict(&p, format!("{} parameters under {PARAMETER_PREFIX}, valid, {how}", PARAMS.len()))
+}
+
+/// The `parameters` row against the proxy's status line `st`, and what squid
+/// serves: (allow ∪ extras) − suspended ([`effective_hosts`]) of the very
+/// values that row judged — only when it is ok (the proxy fetched exactly
+/// these values for its `--status`) and `st` says squid serves them
+/// ([`serving`]: active, they parse, `applied=yes` — squid runs exactly
+/// them); else `None`, and `egress check` judges every case strictly.
+fn judge_served_parameters(st: &BTreeMap<String, String>, values: &BTreeMap<String, Param>, missing: &[String], bucket: Option<&str>) -> (Judged, Option<BTreeSet<String>>) {
+    let judged = judge_parameters(Some(st), values, missing, bucket);
+    let served = (judged.0 == Verdict::Ok && serving(st)).then(|| effective_of(values)).flatten();
+    (judged, served)
+}
+
+/// [`effective_hosts`] of the `allow`, `extras` and `suspended` values of a
+/// `get-parameters` answer; `None` when one is missing or does not parse.
+fn effective_of(values: &BTreeMap<String, Param>) -> Option<BTreeSet<String>> {
+    let list = |p: &str| values.get(&param_name(p)).map(|v| v.value.as_str());
+    let allow = parse_hosts(list("allow")?).ok()?;
+    let extras = parse_extras(list("extras")?).ok()?;
+    let suspended: BTreeSet<String> = parse_hosts(list("suspended")?).ok()?.into_iter().collect();
+    Some(effective_hosts(&allow, &extras, &suspended))
+}
+
+/// `squid.conf` and `allow` as SSM holds them are what the stack rendered
+/// (`squid_conf_sha256`, `allow_sha256` of `state/infra.toml`); without
+/// those hashes the content cannot be verified.
+fn judge_stack_params(values: &BTreeMap<String, Param>, state: &InfraState) -> Judged {
+    let mut p = Vec::new();
+    let mut unverified = Vec::new();
+    for (param, field, want) in [("squid.conf", "squid_conf_sha256", state.squid_conf_sha256.as_deref()), ("allow", "allow_sha256", state.allow_sha256.as_deref())] {
+        let want = want.map(|w| w.trim().to_ascii_lowercase()).filter(|w| is_sha256_hex(w));
+        match (want, values.get(&param_name(param))) {
+            (None, _) => unverified.push(format!("state/infra.toml has no valid {field}")),
+            (Some(_), None) => unverified.push(format!("{} could not be read", param_name(param))),
+            (Some(w), Some(v)) if value_sha256(&v.value) == w => {}
+            (Some(_), Some(_)) => p.push(format!("{param} differs from what the stack rendered ({} was changed outside `make deploy`)", param_name(param))),
+        }
+    }
+    if !p.is_empty() {
+        return (Verdict::Drift, p.into_iter().chain(unverified).collect::<Vec<_>>().join("; "));
+    }
+    if !unverified.is_empty() {
+        return unknown(format!("{}: {HINT}", unverified.join("; ")));
+    }
+    ok("squid.conf and allow are what the stack rendered")
+}
+
+/// One row of the network verification, for `ai-env egress check`: the check, its status (`ok` | `DRIFT` | `unknown`; a stopped proxy's skipped checks are `unknown`) and the detail.
+pub(crate) struct NetworkRow {
+    pub check: &'static str,
+    pub status: &'static str,
+    pub detail: String,
+}
+
+/// What `ai-env egress check` takes from the network verification.
+pub(crate) struct NetworkVerification {
+    /// Every row; the check requires each `ok`.
+    pub rows: Vec<NetworkRow>,
+    /// The facts of the connector answer the `connector` row judged ok, which a pass is bound to (the configuration
+    /// verified, not a later read).
+    pub connector_facts: Option<super::ConnectorFacts>,
+    /// What squid serves, from the parameter values the `parameters` row proved against the proxy's status line
+    /// ([`judge_served_parameters`]) — whatever the other rows say; `None` unless that row was ok against a status line
+    /// saying squid serves them ([`serving`]: active, parse ok, `applied=yes`).
+    pub allowlist: Option<BTreeSet<String>>,
+}
+
+/// Every check of `ai-env egress status` (the operator-account check first, the same calls, no output), for `ai-env egress check`.
+pub(crate) fn network_verification() -> Result<NetworkVerification> {
+    let ctx = Ctx::load()?;
+    let (_, r) = verify(&ctx, "egress check")?;
+    let rows = r.rows.into_iter().map(|row| NetworkRow { check: row.check, status: row.verdict.label(), detail: row.detail }).collect();
+    Ok(NetworkVerification { rows, connector_facts: r.connector_facts, allowlist: r.allowlist })
+}
+
+fn status(json: bool) -> Result<()> {
+    let ctx = Ctx::load()?;
+    let (instance, r) = verify(&ctx, "egress status")?;
+    let instance = instance.as_str();
+    let drift = r.named(|v| v == Verdict::Drift);
+    let unverified = r.named(|v| v == Verdict::Unknown);
+    if json {
+        let rows: Vec<Value> = r.rows.iter().map(|row| serde_json::json!({ "check": row.check, "status": row.verdict.label().to_ascii_lowercase(), "detail": row.detail })).collect();
+        let doc = serde_json::json!({
+            "connector": ctx.connector, "proxy_instance": instance, "ok": drift.is_empty() && unverified.is_empty(), "drift": drift,
+            "unknown": r.named(|v| matches!(v, Verdict::Unknown | Verdict::Skipped)), "unverified": unverified, "rows": rows
+        });
+        say(&serde_json::to_string_pretty(&doc).map_err(|e| CliError::Msg(format!("cannot render JSON: {e}")))?);
+    } else {
+        for row in &r.rows {
+            say(&format!("{:<7}  {:<15} {}", row.verdict.label(), row.check, row.detail));
+        }
+    }
+    if !drift.is_empty() {
+        return Err(CliError::Msg(format!("egress status: drift in {}", drift.join(", "))));
+    }
+    if !unverified.is_empty() {
+        return Err(CliError::Aws(format!("egress status: {} could not be verified (see the rows)", unverified.join(", "))));
+    }
+    Ok(())
+}
+
+/// The checks of `egress status` (`what` names the command in the operator-account refusal): the proxy instance id and the rows.
+fn verify(ctx: &Ctx, what: &str) -> Result<(String, Report)> {
+    let vpc = ctx.need("egress_vpc_id", &ctx.state.egress_vpc_id, "vpc-")?;
+    let subnet = ctx.need("vm_subnet_id", &ctx.state.vm_subnet_id, "subnet-")?;
+    let vm_sg = ctx.need("vm_egress_security_group_id", &ctx.state.vm_egress_security_group_id, "sg-")?;
+    let proxy_sg = ctx.need("proxy_security_group_id", &ctx.state.proxy_security_group_id, "sg-")?;
+    let instance = ctx.instance()?;
+    let dns_mode = ctx.need("dns_mode", &ctx.state.dns_mode, "")?;
+    ctx.check_prefix()?;
+    ctx.check_documents()?;
+    // The stack's proxy address: the VM SG and the VM subnet's NACL name it.
+    let proxy_addr = ctx.need("proxy_private_ip", &ctx.state.proxy_private_ip, "")?;
+    if !is_rfc1918(proxy_addr) {
+        return Err(CliError::Msg(format!("{} proxy_private_ip = {proxy_addr:?} is not an RFC 1918 address: {HINT}", ctx.paths.infra_state().display())));
+    }
+    // S13: what the relay rows and the VM rules expect, from the state alone.
+    let relay = RelayState::of(&ctx.state);
+    ctx.operator(what)?;
+
+    let mut r = Report::default();
+    let connector = ops::get_connector(&ctx.connector);
+    let active = connector.as_ref().is_ok_and(|d| text(d, "State") == "ACTIVE");
+    match connector {
+        Ok(doc) => {
+            let judged = judge_connector(&doc, &ctx.connector, ctx.state.connector_arn.as_deref(), subnet, vm_sg);
+            if judged.0 == Verdict::Ok {
+                r.connector_facts = super::ConnectorFacts::from_get(&doc);
+            }
+            r.push("connector", judged);
+        }
+        Err(e) => r.push("connector", unknown(e)),
+    }
+    let live_vm = live_vpc_vm(&ctx.paths);
+    r.call("connector-enis", ops::subnet_enis(subnet), |doc| judge_enis(&doc, vm_sg, active, &live_vm));
+    let vpc_doc = ops::vpc(vpc);
+    let cidrs = vpc_doc.as_ref().ok().map(|d| vpc_cidrs(d, vpc)).filter(|c| !c.is_empty());
+    r.call("vm-route-table", ops::route_tables(vpc), |doc| match &cidrs {
+        Some(c) => judge_route_table(&doc, subnet, c),
+        None => unknown("the VPC's CIDRs could not be read"),
+    });
+    r.call("vm-nacl", ops::subnet_network_acls(subnet), |doc| judge_nacl(&doc, subnet, proxy_addr, relay != RelayState::Absent));
+    match ops::security_groups(vpc) {
+        Ok(doc) => {
+            for (check, judged) in judge_security_groups(&doc, vm_sg, proxy_sg, proxy_addr, &relay) {
+                r.push(check, judged);
+            }
+        }
+        Err(e) => {
+            for check in ["vm-sg", "proxy-sg", "relay-sg", "default-sg"] {
+                r.push(check, unknown(e.clone()));
+            }
+        }
+    }
+    let dhcp = match vpc_doc {
+        Ok(doc) => {
+            let (judged, dhcp) = judge_vpc(&doc, vpc);
+            r.push("vpc", judged);
+            Some(dhcp)
+        }
+        Err(e) => {
+            r.push("vpc", unknown(e));
+            None
+        }
+    };
+    match ops::vpc_attribute(vpc, "enableDnsSupport").and_then(|s| ops::vpc_attribute(vpc, "enableDnsHostnames").map(|h| (s, h))) {
+        Ok((support, hostnames)) => r.push("vpc-dns", judge_dns(support, hostnames, dns_mode)),
+        Err(e) => r.push("vpc-dns", unknown(e)),
+    }
+    if dns_mode == "firewall" {
+        r.call("dns-firewall", check_firewall(vpc), |judged| judged);
+    }
+    match dhcp {
+        Some(Ok(id)) => r.call("dhcp-options", ops::dhcp_options(&id), |doc| judge_dhcp(&doc, &id)),
+        Some(Err(why)) => r.push("dhcp-options", (Verdict::Drift, why)),
+        None => r.push("dhcp-options", unknown("the VPC could not be read")),
+    }
+    // S9: once state/infra.toml records the transcript store, its endpoint is expected and its bucket gets a row.
+    let store = S9Store::of(&ctx.state);
+    r.call("vpc-endpoints", ops::vpc_endpoints(vpc), |doc| judge_endpoints(&doc, store.as_ref()));
+    if let Some(s) = &store {
+        let judged = match (s.bucket.filter(|b| crate::wire::s3::is_bucket_name(b)), s.owner.filter(|o| crate::wire::s3::is_account_id(o))) {
+            (Some(bucket), Some(owner)) => judge_bucket(bucket, ops::bucket_reads(bucket, owner), s.bucket_policy),
+            _ => unknown(format!("state/infra.toml records the transcript store without a transcripts bucket (ai-env-transcripts-<acct>) or its account_id: {HINT}")),
+        };
+        r.push("transcripts-bucket", judged);
+    }
+    let bucket = store.as_ref().and_then(|s| s.bucket);
+    r.call("vpc-peering", ops::peering_connections(), |doc| judge_peering(&doc, vpc));
+    r.call("nat-gateways", ops::nat_gateways(vpc), |doc| judge_nat(&doc));
+    // S13: who answers on the relay's address (one call, for a recorded relay only).
+    match &relay {
+        RelayState::Absent => r.push("relay-endpoint", (Verdict::Skipped, RELAY_ABSENT.to_string())),
+        RelayState::Malformed(why) => r.push("relay-endpoint", unknown(why.clone())),
+        RelayState::Recorded(rec) => r.call("relay-endpoint", ops::enis_holding(vpc, RELAY_IP), |doc| judge_relay_endpoint(&doc, rec)),
+    }
+    let state = match ops::instance(instance) {
+        Ok(doc) => {
+            let (judged, state) = judge_instance(&doc, proxy_sg, proxy_addr, ctx.cfg.aws.proxy_private_ip.as_deref());
+            r.push("proxy-instance", judged);
+            Some(state)
+        }
+        Err(e) if e.contains("InvalidInstanceID.NotFound") => {
+            r.push("proxy-instance", (Verdict::Drift, proxy_gone(instance)));
+            Some("gone".to_string())
+        }
+        Err(e) => {
+            r.push("proxy-instance", unknown(e));
+            None
+        }
+    };
+    let names: Vec<String> = PARAMS.iter().map(|p| param_name(p)).collect();
+    let params = ops::get_parameters(&names);
+    if state.as_deref() == Some("running") {
+        let online = match ops::ssm_ping(instance) {
+            Ok(Some(p)) if p == "Online" => {
+                r.push("proxy-ssm", ok("Online"));
+                true
+            }
+            Ok(Some(p)) => {
+                r.push("proxy-ssm", (Verdict::Drift, format!("PingStatus {p}: SSM cannot reach the proxy (reload, patch and status need it)")));
+                false
+            }
+            Ok(None) => {
+                r.push("proxy-ssm", (Verdict::Drift, format!("{instance} is not registered with SSM")));
+                false
+            }
+            Err(e) => {
+                r.push("proxy-ssm", unknown(e));
+                false
+            }
+        };
+        if online {
+            match ops::run_document(instance, ProxyDoc::Status, "ai-env egress status", ctx.wait(Wait::STATUS)) {
+                Ok(inv) => {
+                    let (rpm, line) = split_status_output(&inv.stdout);
+                    r.push("squid-rpm", judge_rpm(rpm));
+                    match line.map(parse_reload_status) {
+                        Some(Ok(st)) => {
+                            r.push("proxy-config", judge_proxy_config(&st));
+                            match params.clone() {
+                                Ok((values, missing)) => {
+                                    let (judged, served) = judge_served_parameters(&st, &values, &missing, bucket);
+                                    r.allowlist = served;
+                                    r.push("parameters", judged);
+                                }
+                                Err(e) => r.push("parameters", unknown(e)),
+                            }
+                        }
+                        Some(Err(e)) => {
+                            r.push("proxy-config", unknown(e));
+                            r.push("parameters", unknown("no status line to compare with"));
+                        }
+                        None => {
+                            r.push("proxy-config", unknown(format!("`ai-env-proxy-reload --status` printed no status line (exit {}: {}): the proxy could not fetch its parameters", inv.code, inv.last_line())));
+                            r.push("parameters", unknown("no status line to compare with"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    for check in ["squid-rpm", "proxy-config", "parameters"] {
+                        r.push(check, unknown(e.clone()));
+                    }
+                }
+            }
+        } else {
+            for check in ["squid-rpm", "proxy-config", "parameters"] {
+                r.push(check, unknown("SSM cannot reach the proxy"));
+            }
+        }
+    } else {
+        // A stopped proxy serves nothing: its checks are skipped, not failed. Any other state is not verifiable now.
+        let (v, why) = match state.as_deref() {
+            Some("stopped") => (Verdict::Skipped, "the proxy is stopped: not checked".to_string()),
+            Some(s) => (Verdict::Unknown, format!("the proxy is {s}")),
+            None => (Verdict::Unknown, "the proxy's state is unknown".to_string()),
+        };
+        for check in ["proxy-ssm", "squid-rpm", "proxy-config"] {
+            r.push(check, (v, why.clone()));
+        }
+        r.call("parameters", params.clone(), |(values, missing)| judge_parameters(None, &values, &missing, bucket));
+    }
+    r.call("stack-params", params, |(values, _)| judge_stack_params(&values, &ctx.state));
+    Ok((instance.to_string(), r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::egress::PROXY_IP;
+    use serde_json::json;
+
+    const SUBNET: &str = "subnet-0aaa1111bbbb2222c";
+    const VM_SG: &str = "sg-0ddd3333eeee4444f";
+    const PROXY_SG: &str = "sg-0fff5555aaaa6666b";
+    const CONN: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
+    /// S13: the relay's instance, security group, interface and Elastic IP (documentation range) as the fixtures hold them.
+    const RELAY_INSTANCE: &str = "i-0123456789abcdef1";
+    const RELAY_SG: &str = "sg-0ccc9999dddd0000e";
+    const RELAY_ENI: &str = "eni-0bbb00000000000b1";
+    const RELAY_EIP: &str = "203.0.113.20";
+
+    fn golden() -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/egress/lambda-core.get-network-connector.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_connector_must_be_active_updated_and_exactly_the_stack_config() {
+        let doc = golden();
+        assert_eq!(judge_connector(&doc, CONN, Some(&format!("{CONN}:1")), SUBNET, VM_SG).0, Verdict::Ok);
+        let mut pending = doc.clone();
+        pending["State"] = json!("PENDING");
+        pending["StateReason"] = json!("creating ENIs");
+        let (v, d) = judge_connector(&pending, CONN, None, SUBNET, VM_SG);
+        assert_eq!(v, Verdict::Drift);
+        assert!(d.contains("State PENDING (creating ENIs)"), "{d}");
+        let mut updating = doc.clone();
+        updating["LastUpdateStatus"] = json!("InProgress");
+        assert!(judge_connector(&updating, CONN, None, SUBNET, VM_SG).1.contains("LastUpdateStatus InProgress"));
+        let mut no_update = doc.clone();
+        no_update.as_object_mut().unwrap().remove("LastUpdateStatus");
+        assert_eq!(judge_connector(&no_update, CONN, None, SUBNET, VM_SG).0, Verdict::Ok, "never updated");
+        let mut extra = doc.clone();
+        extra["Configuration"]["VpcEgressConfiguration"]["SecurityGroupIds"] = json!([VM_SG, "sg-0123456789abcdef0"]);
+        assert!(judge_connector(&extra, CONN, None, SUBNET, VM_SG).1.contains("SecurityGroupIds"));
+        assert!(judge_connector(&doc, CONN, None, "subnet-0123456789abcdef0", VM_SG).1.contains("SubnetIds"));
+        assert!(judge_connector(&doc, "arn:aws:lambda:eu-central-1:123456789012:network-connector:other", None, SUBNET, VM_SG).1.contains("is not [aws].egress_connector_arn"));
+        assert!(judge_connector(&doc, CONN, Some("arn:aws:lambda:eu-central-1:123456789012:network-connector:old"), SUBNET, VM_SG).1.contains("make infra-status WRITE=1"));
+        let mut v6 = doc;
+        v6["Configuration"]["VpcEgressConfiguration"]["NetworkProtocol"] = json!("DualStack");
+        assert!(judge_connector(&v6, CONN, None, SUBNET, VM_SG).1.contains("NetworkProtocol"));
+    }
+
+    #[test]
+    fn the_effective_route_table_must_be_local_only() {
+        let cidrs = vec!["10.42.0.0/16".to_string()];
+        let local = json!({"DestinationCidrBlock": "10.42.0.0/16", "GatewayId": "local", "Origin": "CreateRouteTable", "State": "active"});
+        let main_local = json!({"RouteTableId": "rtb-0000000000000000a", "Associations": [{"Main": true, "RouteTableId": "rtb-0000000000000000a"}], "Routes": [local], "PropagatingVgws": []});
+        let mut main = main_local.clone();
+        main["Routes"].as_array_mut().unwrap().push(json!({"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-0123"}));
+        let vms = json!({"RouteTableId": "rtb-0000000000000000b", "Associations": [{"Main": false, "SubnetId": SUBNET, "AssociationState": {"State": "associated"}}], "Routes": [local], "PropagatingVgws": []});
+        let (v, d) = judge_route_table(&json!({"RouteTables": [main.clone(), vms.clone()]}), SUBNET, &cidrs);
+        assert_eq!(v, Verdict::Ok, "{d}");
+        assert!(d.contains("rtb-0000000000000000b (explicit)"));
+        // Without its explicit association the subnet falls back to the main table: fine when local only, drift when it routes out.
+        let (v, d) = judge_route_table(&json!({"RouteTables": [main_local]}), SUBNET, &cidrs);
+        assert!(v == Verdict::Ok && d.contains("main table"), "{d}");
+        let (v, d) = judge_route_table(&json!({"RouteTables": [main]}), SUBNET, &cidrs);
+        assert_eq!(v, Verdict::Drift);
+        assert!(d.contains("main table") && d.contains("0.0.0.0/0 → igw-0123"), "{d}");
+        let with = |route: Value| {
+            let mut t = vms.clone();
+            t["Routes"].as_array_mut().unwrap().push(route);
+            judge_route_table(&json!({"RouteTables": [t]}), SUBNET, &cidrs)
+        };
+        assert!(with(json!({"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-0abc"})).1.contains("0.0.0.0/0 → nat-0abc"));
+        assert!(with(json!({"DestinationCidrBlock": "10.43.0.0/16", "GatewayId": "local"})).1.contains("10.43.0.0/16 → local"), "local, but not a VPC CIDR");
+        assert!(with(json!({"DestinationCidrBlock": "10.42.0.0/16", "GatewayId": "local", "NetworkInterfaceId": "eni-0abc"})).1.contains("local+eni-0abc"), "a local route sent to an ENI");
+        assert!(with(json!({"DestinationIpv6CidrBlock": "::/0", "GatewayId": "local"})).1.contains("::/0 → local"));
+        let mut vgw = vms;
+        vgw["PropagatingVgws"] = json!([{"GatewayId": "vgw-0123"}]);
+        let (v, d) = judge_route_table(&json!({"RouteTables": [vgw]}), SUBNET, &cidrs);
+        assert!(v == Verdict::Drift && d.contains("virtual private gateway"), "{d}");
+        assert_eq!(judge_route_table(&json!({"RouteTables": []}), SUBNET, &cidrs).0, Verdict::Drift);
+        let vpc = json!({"Vpcs": [{"VpcId": "vpc-1", "CidrBlock": "10.42.0.0/16", "CidrBlockAssociationSet": [{"CidrBlock": "10.42.0.0/16", "CidrBlockState": {"State": "associated"}}, {"CidrBlock": "10.99.0.0/16", "CidrBlockState": {"State": "disassociated"}}]}]});
+        assert_eq!(vpc_cidrs(&vpc, "vpc-1"), cidrs);
+    }
+
+    fn sg(id: &str, name: &str, ingress: Value, egress: Value) -> Value {
+        json!({"GroupId": id, "GroupName": name, "IpPermissions": ingress, "IpPermissionsEgress": egress})
+    }
+
+    fn green_sgs() -> Value {
+        let pair = |g: &str| json!([{"GroupId": g, "UserId": "123456789012"}]);
+        json!({"SecurityGroups": [
+            sg(VM_SG, "ai-env-vm-egress", json!([]), json!([{"IpProtocol": "tcp", "FromPort": 3128, "ToPort": 3128, "UserIdGroupPairs": [], "IpRanges": [{"CidrIp": "10.42.0.10/32"}], "Ipv6Ranges": [], "PrefixListIds": []}])),
+            sg(PROXY_SG, "ai-env-proxy", json!([{"IpProtocol": "tcp", "FromPort": 3128, "ToPort": 3128, "UserIdGroupPairs": pair(VM_SG), "IpRanges": []}]), json!([
+                {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+                {"IpProtocol": "udp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "1.1.1.1/32"}, {"CidrIp": "9.9.9.9/32"}]},
+                {"IpProtocol": "tcp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "9.9.9.9/32"}, {"CidrIp": "1.1.1.1/32"}]}
+            ])),
+            sg("sg-0bbb7777cccc8888d", "default", json!([]), json!([]))
+        ]})
+    }
+
+    /// S13: the answer once the relay is deployed: the VM group's second rule (TCP 7443 to the relay's address) and
+    /// the relay's group, before the default one.
+    fn green_s13_sgs() -> Value {
+        let mut d = green_sgs();
+        d["SecurityGroups"][0]["IpPermissionsEgress"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": 7443, "ToPort": 7443, "IpRanges": [{"CidrIp": "10.42.0.20/32"}]}));
+        let relay = sg(
+            RELAY_SG,
+            "ai-env-relay",
+            json!([
+                {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+                {"IpProtocol": "tcp", "FromPort": 7443, "ToPort": 7443, "UserIdGroupPairs": [{"GroupId": VM_SG, "UserId": "123456789012"}], "IpRanges": []}
+            ]),
+            json!([
+                {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+                {"IpProtocol": "udp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "1.1.1.1/32"}, {"CidrIp": "9.9.9.9/32"}]},
+                {"IpProtocol": "tcp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "1.1.1.1/32"}, {"CidrIp": "9.9.9.9/32"}]}
+            ]),
+        );
+        d["SecurityGroups"].as_array_mut().unwrap().insert(2, relay);
+        d
+    }
+
+    fn recorded() -> RelayState<'static> {
+        RelayState::Recorded(RelayRecorded { instance: RELAY_INSTANCE, sg: RELAY_SG, public_ip: Some(RELAY_EIP) })
+    }
+
+    #[test]
+    fn security_groups_are_exactly_as_designed() {
+        // S12's rows on a state without the relay (the relay row skipped): the S5 cases below.
+        let doc = green_sgs();
+        for (check, (v, d)) in judge_security_groups(&doc, VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent) {
+            assert!(v == Verdict::Ok || (check == "relay-sg" && v == Verdict::Skipped), "{check}: {d}");
+        }
+        let flip = |f: &dyn Fn(&mut Value)| {
+            let mut d = green_sgs();
+            f(&mut d);
+            judge_security_groups(&d, VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent).into_iter().filter(|(_, (v, _))| *v == Verdict::Drift).map(|(c, (_, d))| format!("{c}: {d}")).collect::<Vec<_>>()
+        };
+        let cidr = flip(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"][0]["IpRanges"] = json!([{"CidrIp": "10.42.0.10/32"}, {"CidrIp": "0.0.0.0/0"}]));
+        assert_eq!(cidr.len(), 1);
+        assert!(cidr[0].starts_with("vm-sg: egress: unexpected tcp 3128 cidr:0.0.0.0/0"), "{cidr:?}");
+        // The proxy SG as the target (the design before the W1 review): any interface holding it would be a second proxy.
+        let by_group = flip(&|d| {
+            d["SecurityGroups"][0]["IpPermissionsEgress"][0]["IpRanges"] = json!([]);
+            d["SecurityGroups"][0]["IpPermissionsEgress"][0]["UserIdGroupPairs"] = json!([{"GroupId": PROXY_SG}]);
+        });
+        assert!(by_group[0].contains(&format!("unexpected tcp 3128 sg:{PROXY_SG}; missing tcp 3128 cidr:10.42.0.10/32")), "{by_group:?}");
+        let pl = flip(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"][0]["PrefixListIds"] = json!([{"PrefixListId": "pl-6ea54007"}]));
+        assert!(pl[0].contains("unexpected tcp 3128 pl:pl-6ea54007"), "{pl:?}");
+        let extra = flip(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"].as_array_mut().unwrap().push(json!({"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]})));
+        assert!(extra[0].contains("unexpected all all cidr:0.0.0.0/0"), "{extra:?}");
+        let ingress = flip(&|d| d["SecurityGroups"][0]["IpPermissions"] = json!([{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]}]));
+        assert!(ingress[0].contains("ingress: unexpected tcp 22 cidr:10.0.0.0/8"), "{ingress:?}");
+        let v6 = flip(&|d| d["SecurityGroups"][1]["IpPermissionsEgress"][0]["Ipv6Ranges"] = json!([{"CidrIpv6": "::/0"}]));
+        assert!(v6[0].starts_with("proxy-sg: egress: unexpected tcp 443 cidr6:::/0"), "{v6:?}");
+        let resolver = flip(&|d| d["SecurityGroups"][1]["IpPermissionsEgress"][1]["IpRanges"] = json!([{"CidrIp": "1.1.1.1/32"}]));
+        assert!(resolver[0].contains("missing udp 53 cidr:9.9.9.9/32"), "{resolver:?}");
+        let default = flip(&|d| d["SecurityGroups"][2]["IpPermissions"] = json!([{"IpProtocol": "-1", "UserIdGroupPairs": [{"GroupId": "sg-0bbb7777cccc8888d"}]}]));
+        assert!(default[0].starts_with("default-sg: ingress: unexpected all all sg:sg-0bbb7777cccc8888d"), "{default:?}");
+        let gone = flip(&|d| d["SecurityGroups"].as_array_mut().unwrap().remove(1).as_object().map(|_| ()).unwrap());
+        assert!(gone[0].contains("is not a security group of the VPC"), "{gone:?}");
+
+        // S13 (I-T28): with a recorded relay the deployed answer is green on all four rows, in order.
+        let rows = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &recorded());
+        assert_eq!(rows.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ["vm-sg", "proxy-sg", "relay-sg", "default-sg"]);
+        for (check, (v, d)) in &rows {
+            assert_eq!(*v, Verdict::Ok, "{check}: {d}");
+        }
+        assert_eq!(rows[0].1 .1, format!("{VM_SG}: no ingress; egress tcp 3128 → 10.42.0.10/32 and tcp 7443 → 10.42.0.20/32 only"));
+        assert_eq!(rows[2].1 .1, format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0, tcp 7443 from {VM_SG}; egress tcp 443 0.0.0.0/0, udp+tcp 53 to 1.1.1.1, 9.9.9.9"));
+        let flip13 = |f: &dyn Fn(&mut Value)| {
+            let mut d = green_s13_sgs();
+            f(&mut d);
+            judge_security_groups(&d, VM_SG, PROXY_SG, PROXY_IP, &recorded()).into_iter().filter(|(_, (v, _))| *v == Verdict::Drift).map(|(c, (_, d))| format!("{c}: {d}")).collect::<Vec<_>>()
+        };
+        let wide = flip13(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"][1]["IpRanges"] = json!([{"CidrIp": "10.42.0.0/24"}]));
+        assert!(wide.len() == 1 && wide[0].starts_with("vm-sg: egress: unexpected tcp 7443 cidr:10.42.0.0/24; missing tcp 7443 cidr:10.42.0.20/32"), "{wide:?}");
+        let face = flip13(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "10.42.0.20/32"}]})));
+        assert!(face.len() == 1 && face[0].starts_with("vm-sg: egress: unexpected tcp 443 cidr:10.42.0.20/32"), "the relay's internet face from a VM: {face:?}");
+        let open = flip13(&|d| d["SecurityGroups"][2]["IpPermissions"][1] = json!({"IpProtocol": "tcp", "FromPort": 7443, "ToPort": 7443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}));
+        assert!(open.len() == 1 && open[0] == format!("relay-sg: ingress: unexpected tcp 7443 cidr:0.0.0.0/0; missing tcp 7443 sg:{VM_SG}"), "{open:?}");
+        let all = flip13(&|d| d["SecurityGroups"][2]["IpPermissionsEgress"].as_array_mut().unwrap().push(json!({"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]})));
+        assert!(all.len() == 1 && all[0] == "relay-sg: egress: unexpected all all cidr:0.0.0.0/0", "{all:?}");
+        let missing = flip13(&|d| {
+            d["SecurityGroups"].as_array_mut().unwrap().remove(2);
+        });
+        assert_eq!(missing, [format!("relay-sg: {RELAY_SG} is not a security group of the VPC")]);
+        // Absent (a stack before S13): S12's answer is green with S12's text and the relay row skipped; S13's answer
+        // is drift in vm-sg (its relay rule unexpected).
+        let absent = judge_security_groups(&green_sgs(), VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent);
+        assert_eq!(absent[0].1, (Verdict::Ok, format!("{VM_SG}: no ingress; egress tcp 3128 → 10.42.0.10/32 only")));
+        assert_eq!(absent[2], ("relay-sg", (Verdict::Skipped, RELAY_ABSENT.to_string())));
+        let early = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent);
+        assert!(early[0].1 .0 == Verdict::Drift && early[0].1 .1.contains("unexpected tcp 7443 cidr:10.42.0.20/32"), "{early:?}");
+        // Malformed: the relay row unknown, the VM group judged with the relay's rule (fail closed).
+        let partial = RelayState::Malformed("partial record".into());
+        let m = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &partial);
+        assert_eq!((m[0].1 .0, m[2].1.clone()), (Verdict::Ok, (Verdict::Unknown, "partial record".to_string())));
+        assert_eq!(judge_security_groups(&green_sgs(), VM_SG, PROXY_SG, PROXY_IP, &partial)[0].1 .0, Verdict::Drift, "a partial record still expects the VM group's relay rule");
+    }
+
+    /// S13 (I-T30): the relay's three keys are all recorded, or none.
+    #[test]
+    fn the_relay_record_is_all_three_keys_or_none() {
+        let state = |instance: Option<&str>, sg: Option<&str>, private: Option<&str>, public: Option<&str>| InfraState {
+            relay_instance_id: instance.map(str::to_string),
+            relay_security_group_id: sg.map(str::to_string),
+            relay_private_ip: private.map(str::to_string),
+            relay_public_ip: public.map(str::to_string),
+            ..InfraState::default()
+        };
+        assert_eq!(RelayState::of(&InfraState::default()), RelayState::Absent);
+        assert_eq!(RelayState::of(&state(Some(" "), Some(""), None, Some(RELAY_EIP))), RelayState::Absent, "blank keys are none; a public address alone records nothing");
+        let full = state(Some(RELAY_INSTANCE), Some(RELAY_SG), Some("10.42.0.20"), Some(RELAY_EIP));
+        assert_eq!(RelayState::of(&full), recorded());
+        let no_public = state(Some(RELAY_INSTANCE), Some(RELAY_SG), Some("10.42.0.20"), None);
+        assert_eq!(RelayState::of(&no_public), RelayState::Recorded(RelayRecorded { instance: RELAY_INSTANCE, sg: RELAY_SG, public_ip: None }));
+        let why = format!("state/infra.toml records the relay partially or malformed (relay_instance_id, relay_security_group_id and relay_private_ip: all three or none, the last exactly 10.42.0.20): {HINT}");
+        for bad in [
+            state(Some(RELAY_INSTANCE), None, None, None),
+            state(None, Some(RELAY_SG), Some("10.42.0.20"), None),
+            state(Some(RELAY_INSTANCE), Some(RELAY_SG), None, Some(RELAY_EIP)),
+            state(Some("vol-0123456789abcdef1"), Some(RELAY_SG), Some("10.42.0.20"), None),
+            state(Some(RELAY_INSTANCE), Some("vpc-0ccc9999dddd0000e"), Some("10.42.0.20"), None),
+            state(Some(RELAY_INSTANCE), Some(RELAY_SG), Some("10.42.0.21"), None),
+            state(Some(RELAY_INSTANCE), Some(RELAY_SG), Some("10.42.0.20"), Some("203.0.113")),
+            state(Some(RELAY_INSTANCE), Some(RELAY_SG), Some("10.42.0.20"), Some("--endpoint-url")),
+        ] {
+            assert_eq!(RelayState::of(&bad), RelayState::Malformed(why.clone()), "{bad:?}");
+        }
+    }
+
+    /// The relay's interface as `describe-network-interfaces` answers it (the fixture's shape).
+    fn relay_eni() -> Value {
+        json!({"NetworkInterfaceId": RELAY_ENI, "Attachment": {"InstanceId": RELAY_INSTANCE, "Status": "attached"}, "Groups": [{"GroupId": RELAY_SG, "GroupName": "ai-env-relay"}],
+            "PrivateIpAddress": "10.42.0.20", "Ipv6Addresses": [], "SourceDestCheck": true, "Association": {"PublicIp": RELAY_EIP}})
+    }
+
+    /// S13 (I-T31): who answers on the relay's address is the relay instance's interface alone, or nothing.
+    #[test]
+    fn the_relay_endpoint_is_the_relay_instance_alone() {
+        let rec = RelayRecorded { instance: RELAY_INSTANCE, sg: RELAY_SG, public_ip: Some(RELAY_EIP) };
+        let judge = |enis: Vec<Value>| judge_relay_endpoint(&json!({"NetworkInterfaces": enis}), &rec);
+        assert_eq!(judge(vec![relay_eni()]), (Verdict::Ok, format!("{RELAY_ENI} of {RELAY_INSTANCE}: 10.42.0.20, [{RELAY_SG}], public {RELAY_EIP}")));
+        let (v, d) = judge(vec![]);
+        assert!(v == Verdict::Ok && d.starts_with("nothing holds 10.42.0.20: "), "a relay being replaced is availability, not drift: {d}");
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut e = relay_eni();
+            f(&mut e);
+            judge(vec![e])
+        };
+        let drift = |j: Judged, what: &str| assert!(j.0 == Verdict::Drift && j.1.contains(what), "{what}: {j:?}");
+        drift(with(&|e| e["Attachment"]["InstanceId"] = json!("i-0123456789abcdef0")), &format!("{RELAY_ENI} holds 10.42.0.20 for i-0123456789abcdef0, not the relay instance {RELAY_INSTANCE}"));
+        drift(with(&|e| e.as_object_mut().unwrap().remove("Attachment").map(|_| ()).unwrap()), &format!("{RELAY_ENI} holds 10.42.0.20 for no instance, not the relay instance {RELAY_INSTANCE}"));
+        drift(with(&|e| e["Groups"] = json!([{"GroupId": VM_SG}, {"GroupId": RELAY_SG}])), &format!("{RELAY_ENI} has groups [{RELAY_SG}, {VM_SG}], not exactly [{RELAY_SG}]"));
+        drift(with(&|e| e["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8::20"}])), &format!("{RELAY_ENI} has IPv6 addresses"));
+        drift(with(&|e| e["SourceDestCheck"] = json!(false)), &format!("{RELAY_ENI} forwards traffic (source/destination check off)"));
+        drift(with(&|e| e["Association"]["PublicIp"] = json!("198.51.100.7")), &format!("{RELAY_ENI}'s public address is 198.51.100.7, not the recorded {RELAY_EIP} (workers dial {RELAY_EIP}): {HINT}"));
+        let mut other = relay_eni();
+        other["NetworkInterfaceId"] = json!("eni-0bbb00000000000b2");
+        drift(judge(vec![relay_eni(), other]), "2 interfaces hold 10.42.0.20");
+        // Without a recorded public address, the interface's is not compared; a malformed answer never passes.
+        let unrecorded = RelayRecorded { public_ip: None, ..rec };
+        let mut moved = relay_eni();
+        moved["Association"]["PublicIp"] = json!("198.51.100.7");
+        assert_eq!(judge_relay_endpoint(&json!({"NetworkInterfaces": [moved]}), &unrecorded).0, Verdict::Ok);
+        assert_eq!(judge_relay_endpoint(&json!({}), &rec).0, Verdict::Unknown);
+    }
+
+    #[test]
+    fn enis_vpc_dns_dhcp_and_absent_resources() {
+        let eni = |groups: Value| json!({"NetworkInterfaces": [{"NetworkInterfaceId": "eni-01", "Groups": groups, "PrivateIpAddresses": [{"PrivateIpAddress": "10.42.1.17", "Primary": true}], "Ipv6Addresses": []}]});
+        let (idle, running): (std::result::Result<Option<String>, String>, _) = (Ok(None), Ok(Some("microvm-1".to_string())));
+        let (v, d) = judge_enis(&eni(json!([{"GroupId": VM_SG}])), VM_SG, true, &idle);
+        assert_eq!(v, Verdict::Ok);
+        assert!(d.contains("10.42.1.17"), "{d}");
+        assert_eq!(judge_enis(&eni(json!([{"GroupId": VM_SG}, {"GroupId": PROXY_SG}])), VM_SG, true, &idle).0, Verdict::Drift, "groups are strict whenever ENIs exist");
+        let none = json!({"NetworkInterfaces": []});
+        let (v, d) = judge_enis(&none, VM_SG, true, &running);
+        assert!(v == Verdict::Drift && d.contains("the vpc VM microvm-1 runs"), "{d}");
+        let (v, d) = judge_enis(&none, VM_SG, true, &idle);
+        assert!(v == Verdict::Skipped && d.contains("T5.1"), "an idle stack is never drift: {d}");
+        assert_eq!(judge_enis(&none, VM_SG, true, &Err("state/vms: unreadable".into())).0, Verdict::Unknown);
+        assert_eq!(judge_enis(&json!({}), VM_SG, true, &running).0, Verdict::Drift);
+        assert_eq!(judge_enis(&json!({}), VM_SG, true, &idle).0, Verdict::Unknown, "a malformed answer never passes");
+        assert_eq!(judge_enis(&none, VM_SG, false, &running).0, Verdict::Unknown);
+        let vpc = json!({"Vpcs": [{"VpcId": "vpc-0123456789abcdef0", "CidrBlock": "10.42.0.0/16", "DhcpOptionsId": "dopt-0123456789abcdef0", "Ipv6CidrBlockAssociationSet": []}]});
+        let ((v, _), dhcp) = judge_vpc(&vpc, "vpc-0123456789abcdef0");
+        assert_eq!((v, dhcp), (Verdict::Ok, Ok("dopt-0123456789abcdef0".to_string())));
+        let mut v6 = vpc.clone();
+        v6["Vpcs"][0]["Ipv6CidrBlockAssociationSet"] = json!([{"Ipv6CidrBlock": "2a05:d014::/56", "Ipv6CidrBlockState": {"State": "associated"}}]);
+        v6["Vpcs"][0]["DhcpOptionsId"] = json!("default");
+        let ((v, d), dhcp) = judge_vpc(&v6, "vpc-0123456789abcdef0");
+        assert!(v == Verdict::Drift && d.contains("2a05:d014::/56") && dhcp.is_err(), "{d}");
+        assert_eq!(judge_dns(Some(false), Some(false), "none").0, Verdict::Ok);
+        assert!(judge_dns(Some(true), Some(false), "none").1.contains("enableDnsSupport true (dnsMode none wants false)"));
+        assert_eq!(judge_dns(Some(true), Some(false), "firewall").0, Verdict::Ok);
+        assert_eq!(judge_dns(Some(true), Some(true), "firewall").0, Verdict::Drift);
+        assert_eq!(judge_dns(None, Some(false), "none").0, Verdict::Drift);
+        assert_eq!(judge_dns(Some(false), Some(false), "both").0, Verdict::Drift);
+        let dhcp = |servers: Value| json!({"DhcpOptions": [{"DhcpOptionsId": "dopt-1", "DhcpConfigurations": [{"Key": "domain-name-servers", "Values": servers}]}]});
+        assert_eq!(judge_dhcp(&dhcp(json!([{"Value": "1.1.1.1"}, {"Value": "9.9.9.9"}])), "dopt-1").0, Verdict::Ok);
+        assert_eq!(judge_dhcp(&dhcp(json!([{"Value": "AmazonProvidedDNS"}])), "dopt-1").0, Verdict::Drift);
+        assert_eq!(judge_dhcp(&dhcp(json!([{"Value": "1.1.1.1"}, {"Value": "9.9.9.9"}, {"Value": "8.8.8.8"}])), "dopt-1").0, Verdict::Drift);
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [{"VpcEndpointId": "vpce-1", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "deleted"}]}), None).0, Verdict::Ok);
+        assert!(judge_endpoints(&json!({"VpcEndpoints": [{"VpcEndpointId": "vpce-1", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "available"}]}), None).1.contains("vpce-1 com.amazonaws.eu-central-1.s3 (available)"));
+        assert_eq!(judge_nat(&json!({"NatGateways": [{"NatGatewayId": "nat-1", "State": "available"}]})).0, Verdict::Drift);
+        let peer = json!({"VpcPeeringConnections": [{"VpcPeeringConnectionId": "pcx-1", "AccepterVpcInfo": {"VpcId": "vpc-0123456789abcdef0"}, "RequesterVpcInfo": {"VpcId": "vpc-9"}, "Status": {"Code": "active"}}, {"VpcPeeringConnectionId": "pcx-2", "AccepterVpcInfo": {"VpcId": "vpc-7"}, "RequesterVpcInfo": {"VpcId": "vpc-8"}, "Status": {"Code": "active"}}]});
+        let (v, d) = judge_peering(&peer, "vpc-0123456789abcdef0");
+        assert!(v == Verdict::Drift && d.contains("pcx-1 (active)") && !d.contains("pcx-2"), "{d}");
+        assert_eq!(judge_peering(&peer, "vpc-0000000000000000f").0, Verdict::Ok);
+    }
+
+    #[test]
+    fn the_instance_rows() {
+        let inst = |state: &str| json!({"InstanceId": "i-0123456789abcdef0", "State": {"Name": state}, "PrivateIpAddress": PROXY_IP, "SecurityGroups": [{"GroupId": PROXY_SG}]});
+        assert_eq!(judge_instance(&inst("running"), PROXY_SG, PROXY_IP, Some(PROXY_IP)).0 .0, Verdict::Ok);
+        let ((v, d), state) = judge_instance(&inst("stopped"), PROXY_SG, PROXY_IP, None);
+        assert!(v == Verdict::Ok && state == "stopped" && d.contains("ai-env proxy start"), "{d}");
+        let ((v, d), _) = judge_instance(&inst("terminated"), PROXY_SG, PROXY_IP, None);
+        assert!(v == Verdict::Drift && d.contains("names a proxy that no longer exists (i-0123456789abcdef0)") && d.contains("make infra-status WRITE=1") && !d.contains("make deploy"), "{d}");
+        assert_eq!(judge_instance(&inst("pending"), PROXY_SG, PROXY_IP, None).0 .0, Verdict::Unknown);
+        assert_eq!(judge_instance(&inst("stopping"), PROXY_SG, PROXY_IP, None).0 .0, Verdict::Unknown, "still serving");
+        let mut widened = inst("running");
+        widened["SecurityGroups"].as_array_mut().unwrap().push(json!({"GroupId": "sg-0123456789abcdef0"}));
+        assert_eq!(judge_instance(&widened, PROXY_SG, PROXY_IP, None).0 .0, Verdict::Drift);
+        assert_eq!(judge_instance(&inst("running"), PROXY_SG, "10.42.0.11", None).0 .0, Verdict::Drift);
+        assert!(judge_instance(&inst("running"), PROXY_SG, PROXY_IP, Some("10.42.0.99")).0 .1.contains("[aws].proxy_private_ip 10.42.0.99"));
+    }
+
+    fn green_nacl() -> Value {
+        let entry = |n: i64, egress: bool, proto: &str, action: &str, cidr: &str, ports: Option<(i64, i64)>| {
+            let mut e = json!({"RuleNumber": n, "Egress": egress, "Protocol": proto, "RuleAction": action, "CidrBlock": cidr});
+            if let Some((a, b)) = ports {
+                e["PortRange"] = json!({"From": a, "To": b});
+            }
+            e
+        };
+        json!({"NetworkAcls": [{"NetworkAclId": "acl-0123456789abcdef0", "IsDefault": false, "VpcId": "vpc-0123456789abcdef0",
+            "Associations": [{"NetworkAclAssociationId": "aclassoc-01", "NetworkAclId": "acl-0123456789abcdef0", "SubnetId": SUBNET}],
+            "Entries": [
+                entry(100, true, "6", "allow", "10.42.0.10/32", Some((3128, 3128))),
+                entry(32767, true, "-1", "deny", "0.0.0.0/0", None),
+                entry(100, false, "6", "allow", "10.42.0.10/32", Some((1024, 65535))),
+                entry(32767, false, "-1", "deny", "0.0.0.0/0", None)
+            ]}]})
+    }
+
+    /// S13: the NACL once the relay is deployed: its two entries (rule 110), put first to show the order never matters.
+    fn green_s13_nacl() -> Value {
+        let mut d = green_nacl();
+        let entries = d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap();
+        entries.insert(0, json!({"RuleNumber": 110, "Egress": false, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.42.0.20/32", "PortRange": {"From": 1024, "To": 65535}}));
+        entries.insert(0, json!({"RuleNumber": 110, "Egress": true, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.42.0.20/32", "PortRange": {"From": 7443, "To": 7443}}));
+        d
+    }
+
+    #[test]
+    fn the_vm_subnet_has_its_own_nacl_with_exactly_the_proxy_path() {
+        let (v, d) = judge_nacl(&green_nacl(), SUBNET, PROXY_IP, false);
+        assert_eq!(v, Verdict::Ok, "{d}");
+        let flip = |f: &dyn Fn(&mut Value)| {
+            let mut d = green_nacl();
+            f(&mut d);
+            judge_nacl(&d, SUBNET, PROXY_IP, false)
+        };
+        let (v, d) = flip(&|d| d["NetworkAcls"][0]["IsDefault"] = json!(true));
+        assert!(v == Verdict::Drift && d.contains("default network ACL"), "{d}");
+        let (v, d) = flip(&|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().push(json!({"RuleNumber": 90, "Egress": true, "Protocol": "-1", "RuleAction": "allow", "CidrBlock": "0.0.0.0/0"})));
+        assert!(v == Verdict::Drift && d.contains("unexpected egress allow all all cidr:0.0.0.0/0"), "{d}");
+        let (_, d) = flip(&|d| d["NetworkAcls"][0]["Entries"][2]["PortRange"] = json!({"From": 0, "To": 65535}));
+        assert!(d.contains("unexpected ingress allow tcp 0-65535") && d.contains("missing ingress allow tcp 1024-65535"), "{d}");
+        let (_, d) = flip(&|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().push(json!({"RuleNumber": 110, "Egress": true, "Protocol": "6", "RuleAction": "allow", "Ipv6CidrBlock": "::/0", "PortRange": {"From": 443, "To": 443}})));
+        assert!(d.contains("unexpected egress allow tcp 443 cidr6:::/0"), "{d}");
+        let (_, d) = flip(&|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().remove(0).as_object().map(|_| ()).unwrap());
+        assert!(d.contains("missing egress allow tcp 3128 cidr:10.42.0.10/32"), "{d}");
+        assert_eq!(judge_nacl(&json!({"NetworkAcls": []}), SUBNET, PROXY_IP, false).0, Verdict::Drift);
+
+        // S13 (I-T29): with the relay, the four entries in any order are ok; one missing, a wider relay CIDR or an extra
+        // entry is drift; without the relay S12's answer is ok and S13's is drift.
+        let (v, d) = judge_nacl(&green_s13_nacl(), SUBNET, PROXY_IP, true);
+        assert_eq!((v, d.as_str()), (Verdict::Ok, "acl-0123456789abcdef0: egress tcp 3128 to 10.42.0.10/32 and tcp 7443 to 10.42.0.20/32, ingress tcp 1024-65535 from both, default deny"));
+        let mut reversed = green_s13_nacl();
+        reversed["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().reverse();
+        assert_eq!(judge_nacl(&reversed, SUBNET, PROXY_IP, true).0, Verdict::Ok, "the order never matters");
+        let flip13 = |f: &dyn Fn(&mut Value)| {
+            let mut d = green_s13_nacl();
+            f(&mut d);
+            judge_nacl(&d, SUBNET, PROXY_IP, true)
+        };
+        let (v, d) = flip13(&|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().remove(1).as_object().map(|_| ()).unwrap());
+        assert!(v == Verdict::Drift && d.contains("missing ingress allow tcp 1024-65535 cidr:10.42.0.20/32"), "{d}");
+        let (v, d) = flip13(&|d| d["NetworkAcls"][0]["Entries"][0]["CidrBlock"] = json!("10.42.0.0/16"));
+        assert!(v == Verdict::Drift && d.contains("unexpected egress allow tcp 7443 cidr:10.42.0.0/16") && d.contains("missing egress allow tcp 7443 cidr:10.42.0.20/32"), "{d}");
+        let (v, d) = flip13(&|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().push(json!({"RuleNumber": 120, "Egress": true, "Protocol": "6", "RuleAction": "allow", "CidrBlock": "10.42.0.20/32", "PortRange": {"From": 443, "To": 443}})));
+        assert!(v == Verdict::Drift && d.contains("unexpected egress allow tcp 443 cidr:10.42.0.20/32"), "{d}");
+        assert_eq!(judge_nacl(&green_nacl(), SUBNET, PROXY_IP, true).0, Verdict::Drift, "a relay recorded but its entries missing");
+        let (v, d) = judge_nacl(&green_s13_nacl(), SUBNET, PROXY_IP, false);
+        assert!(v == Verdict::Drift && d.contains("unexpected egress allow tcp 7443 cidr:10.42.0.20/32"), "S13's entries on a state without the relay: {d}");
+    }
+
+    fn firewall(assocs: Value, config: Value, rules: Value, domains: Value) -> Judged {
+        judge_firewall(&assocs, &config, |g| if g == "rslvr-frg-1" { Ok(rules.clone()) } else { Err(format!("unexpected group {g}")) }, |l| if l == "rslvr-fdl-1" { Ok(domains.clone()) } else { Err(format!("unexpected list {l}")) })
+            .unwrap()
+    }
+
+    #[test]
+    fn the_dns_firewall_blocks_every_name_and_fails_closed() {
+        let assoc = json!({"FirewallRuleGroupAssociations": [{"Id": "rslvr-frgassoc-1", "FirewallRuleGroupId": "rslvr-frg-1", "VpcId": "vpc-1", "Priority": 101, "Status": "COMPLETE"}]});
+        let config = json!({"FirewallConfig": {"Id": "rslvr-fc-1", "ResourceId": "vpc-1", "FirewallFailOpen": "DISABLED"}});
+        let rule = json!({"FirewallRuleGroupId": "rslvr-frg-1", "FirewallDomainListId": "rslvr-fdl-1", "Name": "ai-env-egress-block-all", "Priority": 100, "Action": "BLOCK", "BlockResponse": "NXDOMAIN"});
+        let rules = json!({"FirewallRules": [rule.clone()]});
+        let all = json!({"Domains": ["*"]});
+        assert_eq!(firewall(assoc.clone(), config.clone(), rules.clone(), all.clone()).0, Verdict::Ok);
+        assert_eq!(firewall(assoc.clone(), config.clone(), rules.clone(), json!({"Domains": ["*."]})).0, Verdict::Ok);
+        let drift = |j: Judged, what: &str| assert!(j.0 == Verdict::Drift && j.1.contains(what), "{what}: {j:?}");
+        drift(firewall(assoc.clone(), json!({"FirewallConfig": {"FirewallFailOpen": "ENABLED"}}), rules.clone(), all.clone()), "FirewallFailOpen ENABLED");
+        drift(firewall(json!({"FirewallRuleGroupAssociations": []}), config.clone(), rules.clone(), all.clone()), "no DNS Firewall rule group");
+        let mut two = assoc.clone();
+        two["FirewallRuleGroupAssociations"].as_array_mut().unwrap().push(json!({"Id": "rslvr-frgassoc-2", "FirewallRuleGroupId": "rslvr-frg-2", "Status": "COMPLETE"}));
+        drift(firewall(two, config.clone(), rules.clone(), all.clone()), "2 rule groups are associated");
+        let mut updating = assoc.clone();
+        updating["FirewallRuleGroupAssociations"][0]["Status"] = json!("UPDATING");
+        drift(firewall(updating, config.clone(), rules.clone(), all.clone()), "UPDATING, not COMPLETE");
+        let with = |k: &str, v: Value| {
+            let mut r = rule.clone();
+            r[k] = v;
+            json!({"FirewallRules": [r]})
+        };
+        drift(firewall(assoc.clone(), config.clone(), with("Action", json!("ALLOW")), all.clone()), "not BLOCK");
+        drift(firewall(assoc.clone(), config.clone(), with("Qtype", json!("A")), all.clone()), "query type A");
+        drift(firewall(assoc.clone(), config.clone(), with("BlockResponse", json!("OVERRIDE")), all.clone()), "not NXDOMAIN or NODATA");
+        drift(firewall(assoc.clone(), config.clone(), json!({"FirewallRules": [with("Priority", json!(50))["FirewallRules"][0].clone(), rule.clone()]}), all.clone()), "holds 2 rules");
+        drift(firewall(assoc.clone(), config.clone(), rules.clone(), json!({"Domains": ["example.com."]})), "not exactly *");
+        drift(firewall(assoc.clone(), config, rules, json!({"Domains": ["*", "example.com."]})), "2 domain(s)");
+    }
+
+    fn param(v: &str) -> Param {
+        Param { value: v.to_string(), version: 1 }
+    }
+
+    fn values() -> BTreeMap<String, Param> {
+        [("squid.conf", "http_port 10.42.0.10:3128\n"), ("allow", "api.anthropic.com\n"), ("extras", super::super::EXTRAS_HEADER), ("suspended", super::super::SUSPENDED_HEADER)].iter().map(|(p, v)| (param_name(p), param(v))).collect()
+    }
+
+    fn status_of(values: &BTreeMap<String, Param>, applied: &str) -> String {
+        let sums: Vec<String> = PARAMS.iter().map(|p| format!("sha256_{p}={}", value_sha256(&values[&param_name(p)].value))).collect();
+        format!("squid=active allowed=1 extras=0 suspended=0 {} parse=ok{applied}", sums.join(" "))
+    }
+
+    #[test]
+    fn the_status_line_against_the_parameters() {
+        let vals = values();
+        let line = status_of(&vals, " applied=yes");
+        let out = format!("squid-6.13-1.amzn2023.0.1.aarch64\n{line}\n");
+        let (rpm, l) = split_status_output(&out);
+        assert_eq!((rpm, l), (Some("squid-6.13-1.amzn2023.0.1.aarch64"), Some(line.as_str())));
+        assert_eq!(judge_rpm(rpm).0, Verdict::Ok);
+        assert_eq!(judge_rpm(Some("package squid is not installed")).0, Verdict::Drift);
+        let st = parse_reload_status(&line).unwrap();
+        assert_eq!(judge_proxy_config(&st).0, Verdict::Ok);
+        assert!(serving(&st));
+        assert_eq!(judge_parameters(Some(&st), &vals, &[], None).0, Verdict::Ok);
+        let old = parse_reload_status(&status_of(&vals, " applied=no")).unwrap();
+        assert!(judge_proxy_config(&old).1.contains("the proxy serves an older config: ai-env egress reload"));
+        assert!(!serving(&old));
+        let none = parse_reload_status(&status_of(&vals, "")).unwrap();
+        assert_eq!(judge_proxy_config(&none).0, Verdict::Drift, "no applied= is not a pass");
+        let inactive = parse_reload_status(&status_of(&vals, " applied=yes").replace("squid=active", "squid=inactive").replace("parse=ok", "parse=failed")).unwrap();
+        let (_, d) = judge_proxy_config(&inactive);
+        assert!(d.contains("squid is inactive") && d.contains("squid -k parse"), "{d}");
+        let mut changed = vals.clone();
+        changed.insert(param_name("extras"), param(&format!("{}github.com\tai-env\n", super::super::EXTRAS_HEADER)));
+        let (v, d) = judge_parameters(Some(&st), &changed, &[], None);
+        assert!(v == Verdict::Drift && d.starts_with("extras: the proxy reads sha256"), "{d}");
+        // Odd bytes in a hash never panic: drift naming the key.
+        for odd in ["zz", "é", &"A".repeat(64), &"0".repeat(63)] {
+            let bad = parse_reload_status(&status_of(&vals, " applied=yes").replace(&format!("sha256_extras={}", value_sha256(super::super::EXTRAS_HEADER)), &format!("sha256_extras={odd}"))).unwrap();
+            let (v, d) = judge_parameters(Some(&bad), &vals, &[], None);
+            assert!(v == Verdict::Drift && d.contains("sha256_extras is not 64 hex digits"), "{odd}: {d}");
+        }
+        let mut bad = vals.clone();
+        bad.insert(param_name("allow"), param("1.2.3.4\n"));
+        assert!(judge_parameters(None, &bad, &[], None).1.contains("allow: line 1"));
+        assert!(judge_parameters(None, &vals, &[param_name("suspended")], None).1.contains("missing /ai-env/proxy/suspended"));
+        assert_eq!(judge_parameters(None, &vals, &[], None).0, Verdict::Ok);
+        // S7 D2: an AWS service host in a list the proxy serves is drift, with the remedy for the list it sits in. A
+        // suspended one is already denied, so it is none.
+        let mut base = vals.clone();
+        base.insert(param_name("allow"), param("api.anthropic.com\nsts.amazonaws.com\n"));
+        let (v, d) = judge_parameters(None, &base, &[], None);
+        assert!(v == Verdict::Drift && d.contains("allow: AWS service host(s) sts.amazonaws.com, where a VM's own IMDS credentials work (remove the line from infra/proxy/allow.txt and redeploy)"), "{d}");
+        let mut extra = vals.clone();
+        extra.insert(param_name("extras"), param(&format!("{}lambda.eu-central-1.amazonaws.com\tai-env\n", super::super::EXTRAS_HEADER)));
+        let (v, d) = judge_parameters(None, &extra, &[], None);
+        assert!(v == Verdict::Drift && d.contains("extras: AWS service host(s) lambda.eu-central-1.amazonaws.com, where a VM's own IMDS credentials work (ai-env egress allow <slug> <host> --remove)"), "{d}");
+        let mut only_suspended = vals.clone();
+        only_suspended.insert(param_name("suspended"), param(&format!("{}sts.amazonaws.com\n", super::super::SUSPENDED_HEADER)));
+        assert_eq!(judge_parameters(None, &only_suspended, &[], None).0, Verdict::Ok, "a suspended AWS host is already denied");
+    }
+
+    /// `egress check` judges `proxy-github` by what squid serves: (allow ∪ extras) − suspended of the very values the
+    /// `parameters` row proved against the proxy's status line — only when that row is ok and the line says squid serves
+    /// them (`serving`: active, parse ok, `applied=yes`); otherwise nothing is known, and every case is judged strictly.
+    #[test]
+    fn the_served_allowlist_needs_the_parameters_row_ok_and_squid_serving_them() {
+        let names = |l: Option<BTreeSet<String>>| l.map(|l| l.into_iter().collect::<Vec<_>>());
+        let served = |vals: &BTreeMap<String, Param>, line: &str, missing: &[String]| judge_served_parameters(&parse_reload_status(line).unwrap(), vals, missing, None);
+        let mut vals = values();
+        vals.insert(param_name("extras"), param(&format!("{}github.com\tsome-ws\n", super::super::EXTRAS_HEADER)));
+        let (judged, list) = served(&vals, &status_of(&vals, " applied=yes"), &[]);
+        assert_eq!((judged.0, names(list)), (Verdict::Ok, Some(vec!["api.anthropic.com".to_string(), "github.com".to_string()])));
+        assert_eq!(judged.1, judge_parameters(Some(&parse_reload_status(&status_of(&vals, " applied=yes")).unwrap()), &vals, &[], None).1, "the row itself is unchanged");
+        // A suspended host is not served, wherever it is listed.
+        let mut suspended = vals.clone();
+        suspended.insert(param_name("suspended"), param(&format!("{}github.com\napi.anthropic.com\n", super::super::SUSPENDED_HEADER)));
+        assert_eq!(names(served(&suspended, &status_of(&suspended, " applied=yes"), &[]).1), Some(vec![]));
+        // The proxy read other values (a hash differs), or a parameter is missing: the row is not ok, nothing is known.
+        let (judged, list) = served(&vals, &status_of(&values(), " applied=yes"), &[]);
+        assert!(judged.0 == Verdict::Drift && list.is_none(), "{judged:?}");
+        let (judged, list) = served(&vals, &status_of(&vals, " applied=yes"), &[param_name("suspended")]);
+        assert!(judged.0 == Verdict::Drift && list.is_none(), "{judged:?}");
+        // squid does not run them (applied=no, or no applied= at all): nothing is known either, equal hashes or not.
+        for applied in [" applied=no", ""] {
+            let (judged, list) = served(&vals, &status_of(&vals, applied), &[]);
+            assert!(judged.0 == Verdict::Ok && list.is_none(), "{applied:?}: {judged:?}");
+        }
+        // Nor while squid is not active, or the values fail `squid -k parse`, whatever `applied=` says (`--status` asks
+        // squid's state twice, for squid= and for applied=, so a race can print `squid=inactive … applied=yes`).
+        for (from, to) in [("squid=active", "squid=inactive"), ("parse=ok", "parse=failed")] {
+            let line = status_of(&vals, " applied=yes").replacen(from, to, 1);
+            assert!(line.contains(to) && line.ends_with(" applied=yes"), "{line}");
+            let (judged, list) = served(&vals, &line, &[]);
+            assert!(judged.0 == Verdict::Ok && list.is_none(), "{to}: {judged:?}");
+        }
+        assert_eq!(names(effective_of(&values())), Some(vec!["api.anthropic.com".to_string()]));
+        let mut broken = values();
+        broken.remove(&param_name("extras"));
+        assert_eq!(effective_of(&broken), None, "a list missing from the answer");
+    }
+
+    #[test]
+    fn squid_conf_and_allow_must_be_what_the_stack_rendered() {
+        let vals = values();
+        let state = InfraState { squid_conf_sha256: Some(value_sha256("http_port 10.42.0.10:3128\n")), allow_sha256: Some(value_sha256("api.anthropic.com\n").to_ascii_uppercase()), ..InfraState::default() };
+        assert_eq!(judge_stack_params(&vals, &state).0, Verdict::Ok);
+        let mut edited = vals.clone();
+        edited.insert(param_name("squid.conf"), param("http_port 10.42.0.10:3128\nhttp_access allow all\n"));
+        let (v, d) = judge_stack_params(&edited, &state);
+        assert!(v == Verdict::Drift && d.contains("squid.conf differs from what the stack rendered"), "{d}");
+        let (v, d) = judge_stack_params(&vals, &InfraState { allow_sha256: None, ..state.clone() });
+        assert!(v == Verdict::Unknown && d.contains("no valid allow_sha256") && d.contains("make infra-status WRITE=1"), "{d}");
+        assert_eq!(judge_stack_params(&vals, &InfraState { squid_conf_sha256: Some("abc".into()), ..state }).0, Verdict::Unknown);
+    }
+
+    #[test]
+    fn a_removal_is_proved_by_the_status_taken_with_the_reload() {
+        let value = format!("{}github.com\tother\n", super::super::EXTRAS_HEADER);
+        let st = |applied: &str, extras: &str| -> BTreeMap<String, String> { [("applied".to_string(), applied.to_string()), ("sha256_extras".to_string(), value_sha256(extras))].into() };
+        verify_applied(Some(&st("yes", &value)), "extras", &value).unwrap();
+        assert!(verify_applied(Some(&st("no", &value)), "extras", &value).unwrap_err().contains("applied=no"));
+        assert!(verify_applied(Some(&st("yes", "other")), "extras", &value).unwrap_err().contains("another extras"));
+        assert!(verify_applied(None, "extras", &value).unwrap_err().contains("no --status line"));
+        assert!(verify_applied(Some(&st("yes", &value)), "suspended", &value).unwrap_err().contains("no sha256_suspended"));
+    }
+
+    #[test]
+    fn the_effective_set_with_another_value() {
+        let l = Lists {
+            allow: vec!["api.anthropic.com".into()],
+            extras: parse_extras("github.com\tai-env\nexample.org\tai-env\n").unwrap(),
+            suspended: ["example.org".to_string()].into(),
+            raw: BTreeMap::new(),
+        };
+        let set = |v: BTreeSet<String>| v.into_iter().collect::<Vec<_>>();
+        assert_eq!(set(l.effective_with("extras", &format!("{}github.com\tai-env\n", super::super::EXTRAS_HEADER)).unwrap()), ["api.anthropic.com", "github.com"]);
+        assert_eq!(set(l.effective_with("suspended", super::super::SUSPENDED_HEADER).unwrap()), ["api.anthropic.com", "example.org", "github.com"]);
+        assert_eq!(set(l.effective_with("suspended", "github.com\napi.anthropic.com\n").unwrap()), ["example.org"]);
+        assert!(l.effective_with("extras", "github.com\n").is_err());
+    }
+
+    /// S8 operators: `proxy patch` sends the patch document, whose
+    /// `runCommand` is `PATCH_SCRIPT` (`the_proxy_documents_are_what_the_cli_sends`
+    /// holds infra/proxy/documents/patch.json to it), with no parameter. S10
+    /// (F6): dnf's output goes to [`PATCH_LOG`], its tail printed before the
+    /// after line; dnf's bound and the KILL's grace after it end 20 s or more
+    /// before the document's timeout (the before line's two rpm runs and the
+    /// tail fit in the rest), so even a hung dnf's tail is printed.
+    #[test]
+    fn the_patch_takes_the_newest_release_and_shows_before_and_after() {
+        let at = |s: &str| PATCH_SCRIPT.iter().position(|c| c.contains(s)).unwrap();
+        assert!(PATCH_SCRIPT[at("dnf -y")].starts_with(r#"timeout -k 30 1740 dnf -y upgrade --security --releasever=latest >"$log" 2>&1 || "#), "{}", PATCH_SCRIPT[at("dnf -y")]);
+        let (grace, bound): (u32, u32) = match PATCH_SCRIPT[at("dnf -y")].split_whitespace().collect::<Vec<_>>()[..] {
+            ["timeout", "-k", k, d, "dnf", ..] => (k.parse().unwrap(), d.parse().unwrap()),
+            _ => panic!("dnf runs under timeout -k: {}", PATCH_SCRIPT[at("dnf -y")]),
+        };
+        assert!(bound + grace + 20 <= ops::PATCH_EXEC_S, "dnf's {bound} s and the KILL's {grace} s against the document's {} s", ops::PATCH_EXEC_S);
+        assert!(PATCH_SCRIPT[0] == "set -e" && at("before:") < at("dnf -y") && at("dnf -y") < at("after:") && at("after:") < at("systemctl restart squid"));
+        assert!(PATCH_SCRIPT[at("before:")].contains("rpm -q system-release") && PATCH_SCRIPT[at("after:")].contains("rpm -q squid"));
+        assert_eq!(PATCH_SCRIPT[at("log=")], format!("log={PATCH_LOG}"));
+        assert!(at("log=") < at("dnf -y") && PATCH_SCRIPT[at("dnf -y") + 1] == r#"tail -n 20 "$log""# && at("dnf -y") + 2 == at("after:"), "the tail right before the after line: {PATCH_SCRIPT:#?}");
+        assert_eq!((ProxyDoc::Patch.name(), ProxyDoc::Patch.parameters(), ProxyDoc::Patch.exec_s()), (super::super::PATCH_DOCUMENT, None, ops::PATCH_EXEC_S));
+    }
+
+    /// What SSM's `get-command-invocation` keeps of a command's stdout
+    /// (`StandardOutputContent`): its first 24,000 characters.
+    const SSM_STDOUT_KEPT: usize = 24_000;
+
+    /// S10 (F6): the patch document is [`PATCH_SCRIPT`]; run here under
+    /// /bin/sh with stand-ins for dnf (5000 lines of output, far past what
+    /// SSM keeps), timeout, rpm and systemctl, and its log in a temp dir.
+    /// dnf's output lands in the log and only its last 20 lines are printed,
+    /// so the before and the after line both fit in what SSM keeps, and squid
+    /// restarts after the after line. A failed upgrade prints the tail on
+    /// stderr (dnf's error is then `proxy patch`'s last line), exits with
+    /// dnf's status, and prints no after line and restarts nothing; so does a
+    /// hung one that timeout ended (its exit 124). With dnf's output on
+    /// stdout (the document before S10) the after line is past the cut.
+    #[test]
+    fn the_patch_logs_dnf_and_prints_its_tail_so_both_lines_fit() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake(
+            "dnf",
+            r#"awk 'BEGIN { for (i = 0; i < 5000; i++) printf "  Upgrading        : pkg-%04d-1.0-1.amzn2023.aarch64      %d/5000\n", i, i + 1 }'
+if [ -n "$FAKE_DNF_FAIL" ]; then echo "Error: Failed to download metadata for repo 'amazonlinux'" >&2; exit 1; fi
+echo "Complete!""#,
+        );
+        // GNU timeout's stand-in (macOS has none): its arguments, then the command. FAKE_DNF_HANG plays a dnf that hung
+        // after two lines, which timeout ended (exit 124).
+        fake(
+            "timeout",
+            r#"if [ "$1" = -k ]; then shift 2; fi
+shift
+if [ -n "$FAKE_DNF_HANG" ]; then printf 'Dependencies resolved.\n  Running scriptlet: pkg-0042-1.0-1.amzn2023.aarch64\n'; exit 124; fi
+exec "$@""#,
+        );
+        fake("rpm", r#"case "$2" in system-release) echo system-release-2023.9.20251001-0.amzn2023.noarch ;; squid) echo squid-6.13-1.amzn2023.0.1.aarch64 ;; *) exit 1 ;; esac"#);
+        fake("systemctl", r#"echo "systemctl $*" >> "$FAKE_SYSTEMCTL_LOG""#);
+        let log = t.path().join("patch.log");
+        let systemctl = t.path().join("systemctl.log");
+        let on_the_proxy = format!("log={PATCH_LOG}");
+        let script = |lines: &[&str]| lines.iter().map(|l| if *l == on_the_proxy { format!("log={}", log.display()) } else { (*l).to_string() }).collect::<Vec<_>>().join("\n");
+        let run = |script: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(script).env_clear().env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("FAKE_SYSTEMCTL_LOG", &systemctl).envs(envs.iter().copied());
+            let out = cmd.output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let ours = script(&PATCH_SCRIPT);
+        assert!(ours.contains(&format!("log={}\n", log.display())), "the log line moved to the temp dir: {ours}");
+
+        let (code, stdout, stderr) = run(&ours, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1 + 20 + 1, "before, the tail, after: {stdout}");
+        assert_eq!(lines[0], "before: system-release-2023.9.20251001-0.amzn2023.noarch squid-6.13-1.amzn2023.0.1.aarch64");
+        assert_eq!((lines[1], lines[20]), ("  Upgrading        : pkg-4981-1.0-1.amzn2023.aarch64      4982/5000", "Complete!"), "dnf's last 20 lines");
+        assert!(lines[21].starts_with("after: system-release-") && lines[21].ends_with(" squid-6.13-1.amzn2023.0.1.aarch64"), "{stdout}");
+        assert!(stdout.len() < SSM_STDOUT_KEPT, "{} characters", stdout.len());
+        let kept: String = stdout.chars().take(SSM_STDOUT_KEPT).collect();
+        assert_eq!(patch_lines(&kept), (Some(lines[0]["before: ".len()..].to_string()), Some(lines[21]["after: ".len()..].to_string())), "both lines in what SSM keeps");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 5001, "the whole output in the log");
+        assert_eq!(std::fs::read_to_string(&systemctl).unwrap(), "systemctl restart squid\n");
+
+        std::fs::remove_file(&systemctl).unwrap();
+        let (code, stdout, stderr) = run(&ours, &[("FAKE_DNF_FAIL", "1")]);
+        assert_eq!(code, Some(1), "dnf's status: {stderr}");
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), [lines[0]], "the before line alone: {stdout}");
+        assert_eq!(stderr.lines().count(), 20, "dnf's tail on stderr: {stderr}");
+        let inv = Invocation { status: "Failed".into(), code: 1, stdout, stderr };
+        assert_eq!(inv.last_line(), "Error: Failed to download metadata for repo 'amazonlinux'", "proxy patch names dnf's error");
+        assert!(!systemctl.exists(), "squid restarted after a failed upgrade");
+
+        // A hung upgrade, ended by timeout inside the document's own timeout: its tail is still printed (no operator
+        // can read the log on the proxy), on stderr, with timeout's status.
+        let (code, stdout, stderr) = run(&ours, &[("FAKE_DNF_HANG", "1")]);
+        assert_eq!(code, Some(124), "timeout's status: {stderr}");
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), [lines[0]], "the before line alone: {stdout}");
+        assert_eq!(stderr, "Dependencies resolved.\n  Running scriptlet: pkg-0042-1.0-1.amzn2023.aarch64\n", "the hung dnf's last lines on stderr");
+        assert!(!systemctl.exists(), "squid restarted after a hung upgrade");
+        // What proxy patch says of it: the bound named (no operator can read the log), dnf's last line still last.
+        assert!(PATCH_SCRIPT[3].starts_with("timeout -k 30 1740 dnf "), "the bound proxy patch names: {}", PATCH_SCRIPT[3]);
+        let ended = |code: i64| {
+            let inv = Invocation { status: "Failed".into(), code, stdout: stdout.clone(), stderr: stderr.clone() };
+            let said = std::cell::RefCell::new(Vec::new());
+            let e = patch_report("i-0123456789abcdef0", &inv, || Err("never run".to_string()), |l: &str| said.borrow_mut().push(l.to_string())).unwrap_err().to_string();
+            assert_eq!(said.into_inner(), [lines[0]], "the before line alone");
+            assert!(e.ends_with(": Running scriptlet: pkg-0042-1.0-1.amzn2023.aarch64"), "{e}");
+            e
+        };
+        let timed_out = ended(124);
+        assert!(timed_out.contains("the patch ended Failed (exit 124) (dnf did not finish within the patch's 1740 s bound: timeout ended it)"), "{timed_out}");
+        let killed = ended(137);
+        assert!(killed.contains("(exit 137) (dnf was killed: timeout's KILL 30 s past the patch's 1740 s bound, or the kernel's, e.g. out of memory)"), "{killed}");
+        assert!(!ended(1).contains("1740"), "another exit names no bound");
+
+        // The document before S10: dnf printed it all, unbounded, and SSM's cut takes the after line.
+        let old = ours.replace("timeout -k 30 1740 ", "").replace(r#" >"$log" 2>&1 || { rc=$?; tail -n 20 "$log" >&2; exit "$rc"; }"#, "").replace("\ntail -n 20 \"$log\"\n", "\n");
+        assert!(!old.contains("tail") && !old.contains("timeout"), "{old}");
+        let (code, stdout, _) = run(&old, &[]);
+        assert!(code == Some(0) && stdout.len() > SSM_STDOUT_KEPT, "{} characters", stdout.len());
+        let kept: String = stdout.chars().take(SSM_STDOUT_KEPT).collect();
+        assert!(patch_lines(&kept).0.is_some() && patch_lines(&kept).1.is_none(), "the after line is past the cut");
+    }
+
+    /// S10 (F6): when SSM cut the patch's output before its after line (the
+    /// document before S10, or any output past 24,000 characters), `proxy
+    /// patch` takes squid's package from the status run that proves squid
+    /// serves after the restart, and says where it came from; with no such
+    /// line, the patch's last line, as before. [`patch_report`] says it once
+    /// that run is back (before a failed run's error too); a whole output's
+    /// after line comes before the run, and no other.
+    #[test]
+    fn a_cut_patch_output_takes_squid_from_the_status_run() {
+        let i = "i-0123456789abcdef0";
+        let before = "before: system-release-2023.6.20241010-0.amzn2023.noarch squid-6.10-1.amzn2023.0.1.aarch64";
+        let dnf: String = (0..2000).map(|n| format!("  Upgrading        : pkg-{n:04}-1.0-1.amzn2023.aarch64\n")).collect();
+        let cut: String = format!("{before}\n{dnf}Complete!\nafter: system-release-2023.9.20251001-0.amzn2023.noarch squid-6.13-1.amzn2023.0.1.aarch64\n").chars().take(SSM_STDOUT_KEPT).collect();
+        let (b, a) = patch_lines(&cut);
+        assert_eq!((b.as_deref(), a), (Some(&before["before: ".len()..]), None), "SSM kept the before line and cut the after line");
+        let status = "squid-6.13-1.amzn2023.0.1.aarch64\nsquid=active allowed=4 extras=0 suspended=0 parse=ok applied=yes\n";
+        let (rpm, line) = split_status_output(status);
+        assert!(line.is_some_and(|l| l.starts_with("squid=active ")), "{status}");
+        assert_eq!(cut_after_line(i, rpm, "Complete!"), "after:  squid-6.13-1.amzn2023.0.1.aarch64 (from the status run; SSM cut the patch's output)");
+        // No package line from the status run: the patch's last line, as before S10.
+        for rpm in [None, Some("package squid is not installed"), Some("  ")] {
+            assert_eq!(cut_after_line(i, rpm, "Complete!"), format!("patched {i} (no after line: Complete!)"), "{rpm:?}");
+        }
+        // A whole output keeps its own after line, compared with the before line.
+        let whole = "before: a squid-1\n  Upgrading : x\nafter: b squid-2\n";
+        assert_eq!(patch_lines(whole), (Some("a squid-1".to_string()), Some("b squid-2".to_string())));
+
+        // What proxy patch says (patch_report), the status run marked where it is made.
+        let report = |stdout: &str, run: std::result::Result<(Option<String>, Option<StatusLine>), String>| {
+            let said = std::cell::RefCell::new(Vec::new());
+            let inv = Invocation { status: "Success".into(), code: 0, stdout: stdout.into(), stderr: String::new() };
+            let r = patch_report(
+                i,
+                &inv,
+                || {
+                    said.borrow_mut().push("(the status run)".to_string());
+                    run
+                },
+                |l: &str| said.borrow_mut().push(l.to_string()),
+            );
+            (r.is_ok(), said.into_inner())
+        };
+        let serves = line.map(|l| (l.to_string(), parse_reload_status(l).unwrap()));
+        let (b, s, run) = (before.to_string(), line.unwrap().to_string(), "(the status run)".to_string());
+        let squid = "after:  squid-6.13-1.amzn2023.0.1.aarch64 (from the status run; SSM cut the patch's output)".to_string();
+        assert_eq!(report(&cut, Ok((rpm.map(str::to_string), serves.clone()))), (true, vec![b.clone(), run.clone(), squid, s.clone()]));
+        let short = format!("{before}\nComplete!\n");
+        let patched = format!("patched {i} (no after line: Complete!)");
+        assert_eq!(report(&short, Ok((None, serves.clone()))), (true, vec![b.clone(), run.clone(), patched.clone(), s.clone()]));
+        assert_eq!(report(&short, Err("throttled".into())), (false, vec![b, run.clone(), patched]), "said before the failed run's error");
+        assert_eq!(report(whole, Ok((rpm.map(str::to_string), serves))), (true, vec!["before: a squid-1".to_string(), "after:  b squid-2".to_string(), run, s]));
+    }
+
+    #[test]
+    fn extras_editing_keeps_a_host_while_any_slug_lists_it() {
+        let mut ex = parse_extras("github.com\tai-env,other\n").unwrap();
+        assert!(!edit_extras(&mut ex, "ai-env", "github.com", false), "already listed");
+        assert!(edit_extras(&mut ex, "third", "static.rust-lang.org", false));
+        assert!(edit_extras(&mut ex, "ai-env", "github.com", true));
+        assert_eq!(ex.iter().find(|e| e.host == "github.com").unwrap().slugs.iter().cloned().collect::<Vec<_>>(), ["other"]);
+        assert!(edit_extras(&mut ex, "other", "github.com", true));
+        assert!(ex.iter().all(|e| e.host != "github.com"), "the last slug takes the host");
+        assert!(!edit_extras(&mut ex, "other", "github.com", true));
+        assert_eq!(render_extras(&ex), format!("{}static.rust-lang.org\tthird\n", super::super::EXTRAS_HEADER));
+    }
+
+    #[test]
+    fn ids_and_the_proxy_address() {
+        assert!(is_aws_id("i-0123456789abcdef0", "i-") && is_aws_id("sg-0123abcd", "sg-"));
+        for bad in ["i-", "i-0123456789ABCDEF0", "--instance-ids", "i-0123456789abcdef0 x", "sg-0123456789abcdef0", "i-0123456789abcdef"] {
+            assert!(!is_aws_id(bad, "i-"), "{bad}");
+        }
+        let cfg = BridgeConfig::default();
+        assert_eq!(proxy_ip(&cfg, None), PROXY_IP);
+        let state = InfraState { proxy_private_ip: Some("10.42.0.11".into()), ..InfraState::default() };
+        assert_eq!(proxy_ip(&cfg, Some(&state)), "10.42.0.11");
+        let set = BridgeConfig::parse("[aws]\nproxy_private_ip = \"192.168.1.5\"\n").unwrap();
+        assert_eq!(proxy_ip(&set, Some(&state)), "192.168.1.5");
+        let public = InfraState { proxy_private_ip: Some("8.8.8.8".into()), ..InfraState::default() };
+        assert_eq!(proxy_ip(&cfg, Some(&public)), PROXY_IP, "never a public address");
+    }
+
+    /// S8 operators: the proxy documents the state names must be the three
+    /// this ai-env sends; an absent name passes (a reload right after a
+    /// deploy, before the state is refreshed) and shows as `-`.
+    #[test]
+    fn the_state_must_name_the_documents_this_ai_env_sends() {
+        let paths = Paths::from_root_and_env(PathBuf::from("/r"), None);
+        let named = |r: Option<&str>, s: Option<&str>, p: Option<&str>| InfraState {
+            proxy_reload_document: r.map(str::to_string),
+            proxy_status_document: s.map(str::to_string),
+            proxy_patch_document: p.map(str::to_string),
+            ..InfraState::default()
+        };
+        for ok in [named(None, None, None), named(Some(RELOAD_DOCUMENT), Some(STATUS_DOCUMENT), Some(PATCH_DOCUMENT)), named(Some(RELOAD_DOCUMENT), None, None), named(None, None, Some(PATCH_DOCUMENT))] {
+            check_documents_of(&paths, &ok).unwrap();
+        }
+        let e = check_documents_of(&paths, &named(Some("ai-env-proxy-reload-v2"), None, Some(PATCH_DOCUMENT))).unwrap_err();
+        assert_eq!(
+            (e.exit_code(), e.to_string()),
+            (1, "/r/state/infra.toml names the proxy documents ai-env-proxy-reload-v2, -, ai-env-proxy-patch; this ai-env sends ai-env-proxy-reload, ai-env-proxy-status, ai-env-proxy-patch: update ai-env, or make infra-status WRITE=1".to_string())
+        );
+        assert!(check_documents_of(&paths, &named(None, Some("AWS-RunShellScript"), None)).is_err());
+    }
+
+    /// S8 operators (O3): `egress allow` is refused to ai-env-ops (its marker,
+    /// or none: the resolver would unseal ops.env) before any unseal or call,
+    /// naming the exact command to run as the deployer; the deployer, root
+    /// and ambient pass, and a marker the resolver refuses keeps its own text.
+    #[test]
+    fn allow_is_refused_to_ai_env_ops_from_the_marker_alone() {
+        let runner = |role| Ok(Operator::Runner { role, tail: "9002".into() });
+        assert!(allow_refused(None), "no marker: the resolver would pick credentials/ops.env");
+        assert!(allow_refused(Some(&runner(Role::Ops))));
+        for passes in [runner(Role::Deployer), Ok(Operator::Ambient { root: true }), Ok(Operator::Ambient { root: false }), Err("AI_ENV_BRIDGE_AS=x is not one ai-env sets".to_string())] {
+            assert!(!allow_refused(Some(&passes)), "{passes:?}");
+        }
+        assert_eq!(
+            allow_refusal("ai-env", "github.com", false),
+            "egress allow: /ai-env/proxy/extras widens what every vpc VM may reach and only ai-env-deployer writes it: run ai-env as deployer -- ai-env egress allow ai-env github.com (ai-env egress suspend github.com stops serving a host as ai-env-ops)"
+        );
+        assert_eq!(
+            allow_refusal("ws.2", "example.com", true),
+            "egress allow --remove: /ai-env/proxy/extras widens what every vpc VM may reach and only ai-env-deployer writes it: run ai-env as deployer -- ai-env egress allow ws.2 example.com --remove (ai-env egress suspend example.com stops serving a host as ai-env-ops)"
+        );
+    }
+
+    // ---- S9: the S3 gateway endpoint, the transcripts bucket, the bucket host's exemption ----
+
+    const BUCKET: &str = "ai-env-transcripts-123456789012";
+    const VPCE: &str = "vpce-0123456789abcdef0";
+    const PROXY_RTB: &str = "rtb-0a1b2c3d4e5f60002";
+    const VM_RTB: &str = "rtb-0a1b2c3d4e5f60003";
+    /// plans/s9-contracts.md §7.3's endpoint policy for the example account (the stack's literal JSON).
+    const ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Sid":"TranscriptsOfTheRuntimeUser","Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:GetObjectVersion","s3:PutObject"],"Resource":["arn:aws:s3:::ai-env-transcripts-123456789012/v1/*"],"Condition":{"ArnEquals":{"aws:PrincipalArn":"arn:aws:iam::123456789012:user/ai-env-runtime"},"StringEquals":{"s3:ResourceAccount":"123456789012"}}},{"Sid":"Al2023Repos","Effect":"Allow","Principal":"*","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::al2023-repos-eu-central-1-de612dc2/*"]}]}"#;
+
+    fn hash(doc: &str) -> String {
+        crate::bridge::infra::canonical_policy_sha256(doc).unwrap()
+    }
+
+    /// The state of an S9 stack: every key of the store recorded.
+    fn s9_state(endpoint_hash: &str) -> InfraState {
+        InfraState {
+            account_id: Some("123456789012".into()),
+            transcripts_bucket: Some(BUCKET.into()),
+            s3_endpoint_id: Some(VPCE.into()),
+            proxy_route_table_id: Some(PROXY_RTB.into()),
+            s3_endpoint_policy_sha256: Some(endpoint_hash.into()),
+            transcripts_bucket_policy_sha256: Some("b".repeat(64)),
+            ..InfraState::default()
+        }
+    }
+
+    /// The gateway endpoint as `describe-vpc-endpoints` lists it, AWS's normalised policy text included.
+    fn endpoint() -> Value {
+        let aws_text = serde_json::to_string_pretty(&serde_json::from_str::<Value>(&ENDPOINT_POLICY.replace(r#"["s3:GetObject"]"#, r#""s3:GetObject""#)).unwrap()).unwrap();
+        json!({"VpcEndpointId": VPCE, "VpcEndpointType": "Gateway", "VpcId": "vpc-0123456789abcdef0", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "available", "PolicyDocument": aws_text, "RouteTableIds": [PROXY_RTB], "SubnetIds": [], "Groups": []})
+    }
+
+    /// `egress status`'s `vpc-endpoints` (S9): with the store recorded, exactly
+    /// one available Gateway S3 endpoint with the recorded id, on exactly the
+    /// proxy's route table, its policy's canonical hash the recorded one (AWS's
+    /// normalised text compares equal); a missing endpoint, a second one, the
+    /// VM table or another table beside the proxy's, a widened policy, an
+    /// Interface endpoint, another service and a pending state each drift; a
+    /// store recorded without the endpoint's id, table or hash is unknown. A
+    /// state written before the S9 deploy keeps S8's rule (no endpoint at all).
+    #[test]
+    fn judge_endpoints_holds_the_one_gateway_endpoint() {
+        let state = s9_state(&hash(ENDPOINT_POLICY));
+        let store = S9Store::of(&state);
+        let judge = |eps: Vec<Value>| judge_endpoints(&json!({"VpcEndpoints": eps}), store.as_ref());
+        let (v, d) = judge(vec![endpoint()]);
+        assert_eq!(v, Verdict::Ok, "{d}");
+        assert!(d.contains("the one S3 gateway endpoint"), "{d}");
+        let drift = |eps: Vec<Value>, want: &str| {
+            let (v, d) = judge(eps);
+            assert!(v == Verdict::Drift && d.contains(want), "{want}: {d}");
+        };
+        drift(vec![], "does not exist");
+        let mut gone = endpoint();
+        gone["State"] = json!("deleted");
+        drift(vec![gone], "does not exist");
+        let mut second = endpoint();
+        second["VpcEndpointId"] = json!("vpce-0fedcba9876543210");
+        drift(vec![endpoint(), second], "vpce-0fedcba9876543210 com.amazonaws.eu-central-1.s3 (available) is not the stack's S3 endpoint");
+        let mut vm_table = endpoint();
+        vm_table["RouteTableIds"] = json!([VM_RTB]);
+        drift(vec![vm_table], "not exactly the proxy's");
+        let mut both = endpoint();
+        both["RouteTableIds"] = json!([PROXY_RTB, VM_RTB]);
+        drift(vec![both], "not exactly the proxy's");
+        let mut widened = endpoint();
+        widened["PolicyDocument"] = json!(ENDPOINT_POLICY.replace("ai-env-transcripts-123456789012/v1/*", "*"));
+        drift(vec![widened], "policy is not the stack's");
+        let mut open = endpoint();
+        open["PolicyDocument"] = Value::Null;
+        drift(vec![open], "carries no policy document");
+        let mut interface = endpoint();
+        interface["VpcEndpointType"] = json!("Interface");
+        drift(vec![interface], "not a Gateway endpoint");
+        let mut other = endpoint();
+        other["ServiceName"] = json!("com.amazonaws.eu-central-1.dynamodb");
+        drift(vec![other], "not a Gateway endpoint of com.amazonaws.eu-central-1.s3");
+        let mut pending = endpoint();
+        pending["State"] = json!("pending");
+        drift(vec![pending], "is pending, not available");
+        // The recorded hash is the stack's; a state recording another one drifts on the very same endpoint.
+        let other_hash = s9_state(&"c".repeat(64));
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), S9Store::of(&other_hash).as_ref()).0, Verdict::Drift);
+        // The store half recorded: unknown, naming make infra-status WRITE=1.
+        let half = InfraState { s3_endpoint_id: None, ..s9_state(&hash(ENDPOINT_POLICY)) };
+        let (v, d) = judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), S9Store::of(&half).as_ref());
+        assert!(v == Verdict::Unknown && d.contains(HINT), "{d}");
+        // Before the S9 deploy: S8's rule.
+        assert!(S9Store::of(&InfraState::default()).is_none());
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": []}), None).0, Verdict::Ok);
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), None).0, Verdict::Drift);
+    }
+
+    /// The transcripts bucket's row: versioning enabled, one SSE-S3 rule,
+    /// `BucketOwnerEnforced`, the four public access blocks, the bucket
+    /// policy's canonical hash the recorded one; each departure drifts, a
+    /// failed read is unknown, a state without the policy's hash unknown.
+    #[test]
+    fn judge_bucket_holds_its_settings_and_policy() {
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Sid":"DenyWithoutTls","Effect":"Deny","Principal":"*","Action":["s3:*"],"Resource":["arn:aws:s3:::ai-env-transcripts-123456789012","arn:aws:s3:::ai-env-transcripts-123456789012/*"],"Condition":{"Bool":{"aws:SecureTransport":"false"}}}]}"#;
+        let reads = || -> [std::result::Result<Value, String>; 5] {
+            [
+                Ok(json!({"Status": "Enabled"})),
+                Ok(json!({"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}, "BucketKeyEnabled": false}]}})),
+                Ok(json!({"OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}})),
+                Ok(json!({"PublicAccessBlockConfiguration": {"BlockPublicAcls": true, "IgnorePublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true}})),
+                Ok(json!({"Policy": policy})),
+            ]
+        };
+        let h = hash(policy);
+        let (v, d) = judge_bucket(BUCKET, reads(), Some(&h));
+        assert_eq!(v, Verdict::Ok, "{d}");
+        let drift = |i: usize, doc: Value, want: &str| {
+            let mut r = reads();
+            r[i] = Ok(doc);
+            let (v, d) = judge_bucket(BUCKET, r, Some(&h));
+            assert!(v == Verdict::Drift && d.contains(want), "{want}: {d}");
+        };
+        drift(0, json!({"Status": "Suspended"}), "versioning \"Suspended\"");
+        drift(0, json!({}), "versioning \"\"");
+        drift(1, json!({"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": "k"}}]}}), "not exactly one SSE-S3");
+        drift(2, json!({"OwnershipControls": {"Rules": [{"ObjectOwnership": "ObjectWriter"}]}}), "not exactly [BucketOwnerEnforced]");
+        drift(3, json!({"PublicAccessBlockConfiguration": {"BlockPublicAcls": true, "IgnorePublicAcls": true, "BlockPublicPolicy": false, "RestrictPublicBuckets": true}}), "leaves BlockPublicPolicy off");
+        drift(4, json!({"Policy": policy.replace("\"Deny\"", "\"Allow\"")}), "the bucket policy is not the stack's");
+        drift(4, json!({}), "no bucket policy");
+        let mut failed = reads();
+        failed[4] = Err("aws s3api get-bucket-policy: An error occurred (AccessDenied)".into());
+        assert_eq!(judge_bucket(BUCKET, failed, Some(&h)).0, Verdict::Unknown);
+        assert_eq!(judge_bucket(BUCKET, reads(), None).0, Verdict::Unknown, "no recorded hash: not verifiable");
+    }
+
+    /// S7 D2 with S9's one exception: exactly the recorded bucket's host may be
+    /// in `allow`; `sts.amazonaws.com` beside it, the bucket's host in
+    /// `extras`, another account's bucket host, and the host without a
+    /// recorded bucket all stay drift.
+    #[test]
+    fn judge_parameters_exempts_only_the_recorded_buckets_host() {
+        let host = crate::wire::s3::bucket_host(BUCKET);
+        let mut vals = values();
+        vals.insert(param_name("allow"), param(&format!("api.anthropic.com\n{host}\n")));
+        assert_eq!(judge_parameters(None, &vals, &[], Some(BUCKET)).0, Verdict::Ok, "the recorded bucket's host");
+        let (v, d) = judge_parameters(None, &vals, &[], None);
+        assert!(v == Verdict::Drift && d.contains(&format!("allow: AWS service host(s) {host}")), "no recorded bucket: {d}");
+        let mut sts = vals.clone();
+        sts.insert(param_name("allow"), param(&format!("api.anthropic.com\n{host}\nsts.amazonaws.com\n")));
+        let (v, d) = judge_parameters(None, &sts, &[], Some(BUCKET));
+        assert!(v == Verdict::Drift && d.contains("allow: AWS service host(s) sts.amazonaws.com,") && !d.contains(&host), "{d}");
+        let mut extras = values();
+        extras.insert(param_name("extras"), param(&format!("{}{host}\tai-env\n", super::super::EXTRAS_HEADER)));
+        let (v, d) = judge_parameters(None, &extras, &[], Some(BUCKET));
+        assert!(v == Verdict::Drift && d.contains(&format!("extras: AWS service host(s) {host}")), "{d}");
+        let mut another = values();
+        another.insert(param_name("allow"), param(&format!("{}\n", crate::wire::s3::bucket_host("ai-env-transcripts-999999999999"))));
+        assert_eq!(judge_parameters(None, &another, &[], Some(BUCKET)).0, Verdict::Drift, "another account's bucket");
+        assert_eq!(judge_parameters(None, &vals, &[], Some("not-a-transcripts-bucket")).0, Verdict::Drift, "a recorded name that is no transcripts bucket exempts nothing");
+    }
+}

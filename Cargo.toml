@@ -1,0 +1,97 @@
+[workspace]
+# 3: cargo prefers crate versions that the members' rust-version can build. A preference: `make check-msrv` judges.
+resolver = "3"
+members = [
+    "crates/ai-env-age",
+    "crates/ai-env-cli",
+    "crates/ai-env-relay-proto",
+    "crates/ai-env-source",
+    "crates/ai-env-worker",
+    "crates/ai-env-relay",
+    "crates/ai-env-relay-client",
+]
+# Workspaces of their own: the codegen tool (needs protoc) and the private repos' starting point (W's).
+exclude = ["tools/relay-protogen", "templates/worker"]
+
+[workspace.package]
+version = "0.12.0"
+edition = "2021"
+rust-version = "1.88" # ai-env-age and ai-env-relay-client inherit it, the other relay crates name it; ai-env-cli names 1.94.1
+license = "Apache-2.0"
+repository = "https://github.com/dfstio/ai-env"
+
+# Minimums. Every build takes the exact versions the committed Cargo.lock holds; `make update` moves them.
+[workspace.dependencies]
+ai-env-age = { path = "crates/ai-env-age" }
+# --- classic ---
+hkdf = "0.12.4"
+sha2 = "0.10.9"
+base64 = "0.22.1"
+hex = "0.4.3"
+zeroize = "1.9.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+memsec = "0.7.0"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+thiserror = "2.0.20"
+clap = { version = "4.6.1", features = ["derive", "env"] }
+toml = "0.8.23"
+serde = { version = "1.0.229", features = ["derive"] }
+libc = "0.2.189"
+proptest = "1.9.0"
+tempfile = "3.27.0"
+# --- every feature set (wire + runtime) ---
+getrandom = "0.3.4"
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "fs", "net", "process", "signal"] } # io-std: the S2 pump's host stdio
+tokio-tungstenite = { version = "0.26.2", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", features = ["sink"] }
+http = "1.5.0"
+bytes = "1.12.1"
+serde_json = { version = "1.0.151", features = ["raw_value"] } # raw_value: the S2 mirror writer appends entries byte-for-byte
+uuid = { version = "1.26.0", features = ["v7"] }
+subtle = "2.6.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-normalization = "0.1.25"
+# --- shim (VM); axum also the bridge's panel (S11) ---
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "matched-path", "tracing"] } # never "ws"
+hyper = { version = "1.11.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+nix = { version = "0.30.1", features = ["process", "signal", "user", "fs"] }
+# --- bridge (Mac) only ---
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws-lc-rs"] }
+rustls-pki-types = "1.15.1"
+webpki-roots = "1.0.11" # H2: where tls.rs takes the four Amazon roots from, by their public keys' hashes
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream"] }
+aws-config = { version = "1.13.0", default-features = false, features = ["rt-tokio", "credentials-process", "default-https-client"] } # no `sso`: ai-env does not support SSO profiles (vm/client.rs `with_profile_hint`); before 1.8.15 it also pulled ring
+# no `rustls` feature: it selects the legacy hyper-0.14 client and duplicates hyper.
+aws-sdk-lambdamicrovms = { version = "1.19.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# The SDK's hyper-1 client, already in the graph through `default-https-client`; a direct
+# dependency so tls.rs can build it under the one TLS policy (Amazon roots, aws-lc-rs, no proxy).
+aws-smithy-http-client = { version = "1.5.2", default-features = false, features = ["default-client", "rustls-aws-lc"] }
+# Already in the graph (the SDK signs with it); a direct dependency for the one call no SDK
+# operation covers: GetNetworkConnector, signed by hand in vm/client.rs (S7 D5). `sign-http`
+# is the http_request module; `http1` the http 1.x types the crate already uses.
+aws-sigv4 = { version = "1.6.4", default-features = false, features = ["sign-http", "http1"] }
+# --- relay (S13): ai-env's own binaries (ai-env-relay, ai-env-relay-client). Every entry turns its defaults off
+# and adds no feature: each crate names its own. The library crates (ai-env-relay-proto, ai-env-source,
+# ai-env-worker) declare caret requirements themselves and never inherit these minimums (s13-plan.md:78) ---
+ai-env-relay-proto = { path = "crates/ai-env-relay-proto" }
+ai-env-source = { path = "crates/ai-env-source" }
+ai-env-worker = { path = "crates/ai-env-worker", default-features = false }
+# The joint tests' dev-dependencies only (I2: ai-env-cli's WM-J3 and WM-J4, ai-env-relay's WM-J2).
+ai-env-relay = { path = "crates/ai-env-relay" }
+ai-env-relay-client = { path = "crates/ai-env-relay-client" }
+# Also ai-env-cli's, under its bridge feature (H2: the SHA-1 of the release key's v4 fingerprint, on the aws-lc-rs
+# rustls already runs on), so this version is the Mac's too; and ai-env-age's tests' (their run-time keys).
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
+dashmap = "6.1.0"
+ipnet = "2.12.2"
+tonic = { version = "0.14.8", default-features = false }
+tokio-rustls = { version = "0.26.5", default-features = false }
+tokio-stream = { version = "0.1.19", default-features = false }
+tokio-util = "0.7.19"
+tower = { version = "0.5.3", default-features = false }
+
+[profile.release]
+lto = true
+strip = "debuginfo"

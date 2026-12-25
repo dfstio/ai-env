@@ -1,0 +1,142 @@
+# What make guard finds and lets stay. An entry is one rule's finding in one file, by the SHA-256 of its line without the
+# spaces around it (of all its lines, for a value cut over several), or of the whole file. When that changes, the entry
+# allows nothing any more and is itself a finding.
+# python3 -I scripts/ci/guard.py --suggest-allow prints an entry for everything that is found. Write its reason.
+
+[[allow]]
+path = "crates/ai-env-cli/src/bridge/agent/exec.rs"
+rule = "credential"
+line_sha256 = "3619e570143cb2ed6dde22644cbd386c2b660872a08ab470749becd0d54d194b"
+reason = "A made-up seal id, the word seal and digits in order. Such an id names a sealed file and tells nothing of the token in it."
+
+[[allow]]
+path = "crates/ai-env-cli/src/bridge/agent/session.rs"
+rule = "credential"
+line_sha256 = "0209ad62ef5d700ee27dabf16a69881c09c6d2b675ca63df6d151bd2b0444fa9"
+reason = "The word that the wire goldens (tests/fixtures/wire) carry, not a credential; the test replays their lines."
+
+[[allow]]
+path = "crates/ai-env-cli/src/bridge/creds.rs"
+rule = "credential"
+line_sha256 = "4ea76303032ad087cb8f75c3e6288b9b7e287a4dc29c1b9711d7893c3a30f62f"
+reason = "An access key id that is none: one letter and the start of a terminal colour code, which the message must not print."
+
+[[allow]]
+path = "crates/ai-env-cli/src/bridge/drift.rs"
+rule = "credential"
+line_sha256 = "e65c96657857422f750aa766527288ef4785f3617ab9d942c17ece15930f079f"
+reason = "The words value-not-shown behind a made-up flag: the test checks that the report names the flag and not what follows it."
+
+[[allow]]
+path = "crates/ai-env-cli/src/bridge/s3/mod.rs"
+rule = "credential"
+line_sha256 = "ac73f8f85db9cf99f0eea99469178719e0fae0550c570191aa947998084e22ac"
+reason = "LAB_SECRET, a word that the fake S3 server and its clients sign with; it opens nothing."
+
+[[allow]]
+path = "crates/ai-env-cli/src/wire/relay.rs"
+rule = "credential"
+line_sha256 = "14e69651dc15161e1a643b0a21b9f07b6cd96445f855085b1d60953dc8fbdee5"
+reason = "The characters that a token may hold, not a token."
+
+[[allow]]
+path = "crates/ai-env-cli/tests/fixtures/wire/claude-golden.jsonl"
+rule = "credential"
+line_sha256 = "77026e5522eda37160d14f726541a4eee7b2a37147f8c43edc29292805fca0a3"
+reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
+
+[[allow]]
+path = "crates/ai-env-cli/tests/fixtures/wire/cred-golden.jsonl"
+rule = "credential"
+line_sha256 = "77026e5522eda37160d14f726541a4eee7b2a37147f8c43edc29292805fca0a3"
+reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
+
+[[allow]]
+path = "crates/ai-env-cli/tests/fixtures/wire/cred-golden.jsonl"
+rule = "credential"
+line_sha256 = "61a2b8fadbaf72d86c6c1093d93d4c8149ab69f0b486a4ec45b502e5326d8286"
+reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
+
+[[allow]]
+path = "crates/ai-env-cli/tests/fixtures/wire/exec-golden.jsonl"
+rule = "credential"
+line_sha256 = "77026e5522eda37160d14f726541a4eee7b2a37147f8c43edc29292805fca0a3"
+reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
+
+[[allow]]
+path = "crates/ai-env-cli/tests/fixtures/wire/park-golden.jsonl"
+rule = "credential"
+line_sha256 = "77026e5522eda37160d14f726541a4eee7b2a37147f8c43edc29292805fca0a3"
+reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
+
+[[allow]]
+path = "crates/ai-env-cli/tests/fixtures/wire/park-golden.jsonl"
+rule = "credential"
+line_sha256 = "d8c1175b59e235d746d2fecb5df656b2667d255fd1f505995e289b72b2f38173"
+reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
+
+[[allow]]
+path = "crates/ai-env-relay-proto/src/gen/descriptor.bin"
+rule = "binary"
+file_sha256 = "b3a347b858acb5cfc8f328475c84507e4aa2d1de69b2a1432c039430a72398c6"
+reason = "relay.proto's descriptors, written by make relay-proto; make relay-proto-check compares them with new ones."
+
+[[allow]]
+path = "crates/ai-env-relay/src/handshake.rs"
+rule = "fixed-key"
+line_sha256 = "298e7e938c2715d0fb5538a6429ef0655feabb9f04e0809dc76921b951b7db46"
+reason = "THROWAWAY_SEED, public on purpose: a signature that its key verifies admits nobody."
+
+[[allow]]
+path = "crates/ai-env-source/src/wire.rs"
+rule = "hex"
+line_sha256 = "c628cc55a9464f3e79b1299db9a24bcc5bf0459a426fac95263fc642b65d0e5f"
+reason = "The pinned start of a transcript: lengths, the domain string and the test's own name, all of them public."
+
+[[allow]]
+path = "crates/ai-env-worker/src/certs.rs"
+rule = "pem-block"
+line_sha256 = "37fe350c87067595b9a7b2460feb8eb428151e9f9944f15a87528fc90f477afa"
+reason = "The first line that the PEM writer under test must write; no certificate follows it."
+
+[[allow]]
+path = "crates/ai-env-worker/src/session.rs"
+rule = "fixed-key"
+line_sha256 = "dcbd0bf588eeff69a09ba21c40b1b1d58d701ec0b75289ccb05c5a4a2f01647c"
+reason = "THROWAWAY_SEED, public on purpose: a signature that its key verifies admits nobody."
+
+[[allow]]
+path = "infra/relay/reload.py"
+rule = "split-literal"
+line_sha256 = "5f89f6e9838b71d2a00cccbb44388ea646c26c3967ae696b716ad236f44bb148"
+reason = "Part of a pattern for PEM blocks in a script that the relay runs; the relay is replaced when the script changes."
+
+[[allow]]
+path = "infra/relay/reload.py"
+rule = "split-literal"
+line_sha256 = "66f00e873dd254ddfe249b6ef159af6e6e41c0a38a9da9f54edaae46b6d5267f"
+reason = "Part of a pattern for PEM blocks in a script that the relay runs; the relay is replaced when the script changes."
+
+[[allow]]
+path = "infra/relay/reload.py"
+rule = "split-literal"
+line_sha256 = "2db69e2c6fc9491cf61e57c6cd73ff41847e70114ec312b5b569c67413acaf75"
+reason = "Part of a pattern for PEM blocks in a script that the relay runs; the relay is replaced when the script changes."
+
+[[allow]]
+path = "infra/relay/reload.py.gz"
+rule = "binary"
+file_sha256 = "ec015e00b7ca5388783067ba4fc4063c0df303c552820122a7fc03e53474dbee"
+reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in tests/infra/relay.rs compares the two."
+
+[[allow]]
+path = "infra/workers-spec.ts"
+rule = "pem-block"
+line_sha256 = "24dd1a5f05354eec18a012632597566c8601c00f90f890bd5f76dcbf99ab5c02"
+reason = "The pattern that RELAY_CA_PEM must match, not a certificate."
+
+[[allow]]
+path = "templates/worker/secrets/fetch-worker-env"
+rule = "split-literal"
+line_sha256 = "5f89f6e9838b71d2a00cccbb44388ea646c26c3967ae696b716ad236f44bb148"
+reason = "Part of a pattern for PEM blocks in a script that the workers' servers run."
