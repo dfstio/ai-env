@@ -1,0 +1,108 @@
+# Every day: is a crate or an npm package of dev's locks known to be vulnerable, or withdrawn, or has an exception ended?
+# The job audit looks and may write nothing; the job report keeps the repository's two issues (scripts/ci/audit.py says
+# which). The schedule runs main's copy of this file, because main is the default branch; the scripts and the locks are
+# dev's. After 60 days without activity in a public repository GitHub disables its schedules, without a word: look at
+# Actions, security-audit, once a month; "Enable workflow" turns this one on again.
+name: security-audit
+
+on:
+  schedule:
+    - cron: '13 4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the findings, and leave the issues as they are
+        type: boolean
+        default: false
+  push:
+    branches: [dev]
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '**/deny.toml'
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/.npmrc'
+      - 'scripts/ci/**'
+      - '.github/workflows/security-audit.yml'
+  pull_request:
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '**/deny.toml'
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/.npmrc'
+      - 'scripts/ci/**'
+      - '.github/workflows/security-audit.yml'
+
+permissions:
+  contents: read
+
+# One run waits at most, and a newer one takes its place: a dry run, which writes no issue, has a group of its own.
+concurrency:
+  group: security-audit-${{ github.event.pull_request.number || (inputs.dry_run && 'dry-run') || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # A pull request's own locks, otherwise dev's: with an empty ref the action takes the commit of the event.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name != 'pull_request' && 'dev' || '' }}
+          persist-credentials: false
+      # No cache: cargo-deny reads from cargo's copy of the index which versions were withdrawn, and a job that starts
+      # without one cannot read an old one.
+      - uses: ./.github/actions/setup-rust
+        with:
+          cargo-deny: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: infra/.nvmrc
+      # Its limit is below the job's: a step that reaches its own limit fails, and the next step runs.
+      - name: Check the locks
+        timeout-minutes: 20
+        run: python3 -I -B scripts/ci/audit.py scan "$RUNNER_TEMP/security-audit"
+      - name: Hand the result to the job report
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-audit
+          path: ${{ runner.temp }}/security-audit
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Never on a pull request: this job may write issues. It runs dev's script, not one that a pull request brings.
+  report:
+    needs: [audit]
+    if: ${{ always() && github.event_name != 'pull_request' && !inputs.dry_run }}
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      # Without a result the script opens audit-failed.
+      - name: Take the result of the job audit
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: security-audit
+          path: ${{ runner.temp }}/security-audit
+      - name: Update the two issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -I -B scripts/ci/audit.py report "$RUNNER_TEMP/security-audit" --repo "$GITHUB_REPOSITORY" --run "$RUN"

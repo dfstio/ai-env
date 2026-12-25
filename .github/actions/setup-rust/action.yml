@@ -1,0 +1,164 @@
+# Prepares a job after its checkout: Rust from rust-toolchain.toml through the runner's rustup and, by input, the tools
+# its make targets look for on PATH. Each tool is one release, its archive checked against a sha256 that stands here. A
+# version moves together with its sha256, which the release's page shows; `make check` reads the versions here. Its last
+# step refuses an environment that could change what cargo builds.
+name: setup-rust
+description: Rust from rust-toolchain.toml and, by input, the pinned tools that a job's make targets need.
+
+inputs:
+  toolchains:
+    description: Further Rust toolchains, separated by spaces, each with rustup's minimal profile.
+    default: ''
+  components:
+    description: Further components for the toolchain of rust-toolchain.toml, separated by spaces.
+    default: ''
+  targets:
+    description: Further targets for the toolchain of rust-toolchain.toml, separated by spaces.
+    default: ''
+  cargo-deny:
+    description: "'true' for cargo-deny (Linux x86_64)."
+    default: 'false'
+  cargo-machete:
+    description: "'true' for cargo-machete (Linux x86_64)."
+    default: 'false'
+  protoc:
+    description: "'true' for protoc (Linux x86_64)."
+    default: 'false'
+  cross-gcc:
+    description: "'true' for aarch64-linux-gnu-gcc, the C compiler of the Linux target (macOS)."
+    default: 'false'
+  openssl:
+    description: "'true' for an OpenSSL 3 or newer where the TLS tests look for one (macOS)."
+    default: 'false'
+  cache:
+    description: rust-cache workspaces, a "<directory> -> <target directory>" per line; empty for none. Only main saves it.
+    default: ''
+  cache-key:
+    description: Tells the rows of a matrix apart, which share a job's name and so its cache.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # Without a name rustup installs the toolchain that rust-toolchain.toml names, with its components. It becomes the
+    # default too, so that a cargo started outside the repository is the same one.
+    - name: Rust
+      shell: bash
+      env:
+        TOOLCHAINS: ${{ inputs.toolchains }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        rustup toolchain install --no-self-update
+        channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        rustup default "$channel"
+        for name in $TOOLCHAINS; do rustup toolchain install --no-self-update --profile minimal "$name"; done
+        for name in $COMPONENTS; do rustup component add "$name"; done
+        for name in $TARGETS; do rustup target add "$name"; done
+        rustup toolchain list
+        rustc -vV
+
+    - name: cargo-deny
+      if: inputs.cargo-deny == 'true'
+      shell: bash
+      env:
+        VERSION: 0.22.3
+        SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+      run: |
+        set -euo pipefail
+        name="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+        dir=$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXX")
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$name.tar.gz" \
+          "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+        echo "$SHA256  $dir/$name.tar.gz" | sha256sum --check --strict
+        tar -xzf "$dir/$name.tar.gz" -C "$dir" "$name/cargo-deny"
+        test "$("$dir/$name/cargo-deny" --version)" = "cargo-deny $VERSION"
+        echo "$dir/$name" >> "$GITHUB_PATH"
+
+    - name: cargo-machete
+      if: inputs.cargo-machete == 'true'
+      shell: bash
+      env:
+        VERSION: 0.8.0
+        SHA256: 020f6608f9be1562d1fb601e5808e541ccb8806e7e4dfde27d48bc22254a002c
+      run: |
+        set -euo pipefail
+        name="cargo-machete-v$VERSION-x86_64-unknown-linux-musl"
+        dir=$(mktemp -d "$RUNNER_TEMP/cargo-machete.XXXXXX")
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$name.tar.gz" \
+          "https://github.com/bnjbvr/cargo-machete/releases/download/v$VERSION/$name.tar.gz"
+        echo "$SHA256  $dir/$name.tar.gz" | sha256sum --check --strict
+        tar -xzf "$dir/$name.tar.gz" -C "$dir" "$name/cargo-machete"
+        test "$("$dir/$name/cargo-machete" --version)" = "$VERSION"
+        echo "$dir/$name" >> "$GITHUB_PATH"
+
+    # make relay-proto-check compares bytes: it has to pass with a new protoc before the version moves here.
+    - name: protoc
+      if: inputs.protoc == 'true'
+      shell: bash
+      env:
+        VERSION: '37.0'
+        SHA256: afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88
+      run: |
+        set -euo pipefail
+        name="protoc-$VERSION-linux-x86_64"
+        dir=$(mktemp -d "$RUNNER_TEMP/protoc.XXXXXX")
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$name.zip" \
+          "https://github.com/protocolbuffers/protobuf/releases/download/v$VERSION/$name.zip"
+        echo "$SHA256  $dir/$name.zip" | sha256sum --check --strict
+        unzip -q "$dir/$name.zip" -d "$dir/$name"
+        test "$("$dir/$name/bin/protoc" --version)" = "libprotoc $VERSION"
+        echo "$dir/$name/bin" >> "$GITHUB_PATH"
+
+    # brew reads the tap at this commit only: it is checked out before brew sees it, and its formula holds the sha256
+    # of the toolchain's archive.
+    - name: aarch64-linux-gnu-gcc
+      if: inputs.cross-gcc == 'true'
+      shell: bash
+      env:
+        TAP: https://github.com/messense/homebrew-macos-cross-toolchains
+        TAP_COMMIT: 473d950430a5149f71a82e8c546638f581bb7e0d
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      run: |
+        set -euo pipefail
+        dir="$(brew --repository)/Library/Taps/messense/homebrew-macos-cross-toolchains"
+        git init --quiet "$dir"
+        git -C "$dir" remote add origin "$TAP"
+        git -C "$dir" fetch --quiet --depth 1 origin "$TAP_COMMIT"
+        git -C "$dir" checkout --quiet --detach FETCH_HEAD
+        brew install messense/macos-cross-toolchains/aarch64-unknown-linux-gnu
+        aarch64-linux-gnu-gcc --version
+
+    # The TLS tests start Homebrew's openssl, else PATH's, and want 3 or newer; macOS's own is LibreSSL.
+    - name: OpenSSL
+      if: inputs.openssl == 'true'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      run: |
+        set -euo pipefail
+        openssl=/opt/homebrew/bin/openssl
+        if [ ! -f "$openssl" ]; then
+          brew install openssl@3
+          bin="$(brew --prefix openssl@3)/bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          openssl="$bin/openssl"
+        fi
+        "$openssl" version | tee /dev/stderr | grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.'
+
+    - name: The cargo cache
+      if: inputs.cache != ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: ${{ inputs.cache }}
+        key: ${{ inputs.cache-key }}
+        cache-bin: 'false'
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: make check-build-env
+      shell: bash
+      run: make check-build-env

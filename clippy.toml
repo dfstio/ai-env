@@ -24,6 +24,11 @@ await-holding-invalid-types = [
     { path = "dashmap::mapref::entry::VacantEntry", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
     { path = "dashmap::iter::Iter", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
     { path = "dashmap::iter::IterMut", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
+    { path = "dashmap::mapref::one::MappedRef", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
+    { path = "dashmap::mapref::one::MappedRefMut", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
+    { path = "dashmap::setref::one::Ref", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
+    { path = "dashmap::setref::multiple::RefMulti", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
+    { path = "dashmap::iter_set::Iter", reason = "clone out of the map and drop the guard before .await (S13 relay)", allow-invalid = true },
 ]
 
 # TLS/WS policy (plan §2.8 invariant 15): exactly one client configuration —

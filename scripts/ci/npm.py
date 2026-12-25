@@ -8,9 +8,11 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime as dt
+import http.client
 import http.server
 import json
 import os
+import posixpath
 import re
 import signal
 import subprocess
@@ -48,10 +50,11 @@ HEADER = f"""# npm package versions that infra/ may use although they are fresh 
 RULES = f"""rules:
   A package version is fresh until {MIN_AGE_DAYS} days after its publication on the npm registry, and
   vulnerable while npm audit reports an advisory for it. check stops (exit 1) on every fresh or
-  vulnerable version the allow file does not list, on any package that is not from the registry,
-  holds another package's place, brings others with it (a bundle, a shrinkwrap) or differs in
-  integrity from the registry's, and on a missing or invalid registry signature; it prints every
-  version it lets through. npm audit signatures reads installed packages only, and takes its keys
+  vulnerable version the allow file does not list, on any package that was withdrawn or is not from the registry,
+  holds another package's place, brings others with it (a bundle, a shrinkwrap), has other
+  dependencies or commands in the lock than in the registry, or differs in integrity from the
+  registry's, and on a missing or invalid registry signature; it prints every version it lets
+  through. npm audit signatures reads installed packages only, and takes its keys
   from tuf-repo-cdn.sigstore.dev: while node_modules is not what the lock says, check prints that it
   did not look at the signatures.
   An entry holds for its one version, until its day. A fresh entry never covers a vulnerability. A
@@ -64,6 +67,10 @@ exit status: 0 done; 1 stopped or refused; 2 cannot check."""
 
 class Cannot(Exception):
     pass
+
+
+class Gone(Cannot):
+    """The registry has the package no more."""
 
 
 class Refused(Exception):
@@ -232,6 +239,18 @@ class Locked:
     path: str
     integrity: str
     optional: bool
+    asks: str
+
+
+def asks(name: str, entry: dict) -> str:
+    """The packages that one needs and the commands that it brings: npm takes both from the lock, not from the package."""
+    needs = {**(entry.get("dependencies") or {}), **(entry.get("optionalDependencies") or {})}
+    brings = entry.get("bin") or {}
+    brings = {name: brings} if isinstance(brings, str) else dict(zip(brings, brings)) if isinstance(brings, list) else brings
+    # Tidied as npm does before it writes the lock; the registry has them as their owner wrote them.
+    commands = {posixpath.basename(re.sub(r"[\\:]", "/", command)): posixpath.normpath("/./" + path.replace("\\", "/"))[1:]
+                for command, path in brings.items() if isinstance(path, str)}
+    return json.dumps([needs, entry.get("peerDependencies") or {}, {c: path for c, path in commands.items() if c and path}], sort_keys=True)
 
 
 def lock_path(project: str) -> str:
@@ -272,7 +291,7 @@ def read_lock(project: str) -> list[Locked]:
             problems.append(f"{where} comes from {resolved or 'nowhere'}, not {expected}")
         if not integrity.startswith("sha512-"):
             problems.append(f"{where} has no sha512 integrity")
-        out.append(Locked(name, version, where, integrity, bool(entry.get("optional"))))
+        out.append(Locked(name, version, where, integrity, bool(entry.get("optional")), asks(name, entry)))
     if problems:
         raise Refused(f"{path}:\n  " + "\n  ".join(problems))
     return out
@@ -294,7 +313,8 @@ class Registry:
     def __init__(self, url: str, now: dt.datetime):
         self.url, self.now, self.docs = url.rstrip("/"), now, {}
 
-    def load(self, names) -> None:
+    def load(self, names, gone: set[str] | None = None) -> None:
+        """Asks for each package once. One that the registry has no more goes into `gone`; without that, it stops."""
         answers = {name: concurrent.futures.Future() for name in sorted(set(names) - set(self.docs))}
 
         def fetch(some: list[str]) -> None:
@@ -307,7 +327,12 @@ class Registry:
         for n in range(8):  # daemons, no ThreadPoolExecutor: Python would wait for its threads at the end, also at the one by a signal
             threading.Thread(target=fetch, args=(list(answers)[n::8],), daemon=True).start()
         for name, answer in answers.items():
-            self.docs[name] = answer.result()
+            try:
+                self.docs[name] = answer.result()
+            except Gone:
+                if gone is None:
+                    raise
+                gone.add(name)
 
     def _fetch(self, name: str) -> dict:
         quoted = urllib.parse.quote(name, safe="@")
@@ -317,10 +342,14 @@ class Registry:
                 with urllib.request.urlopen(request, timeout=60) as reply:
                     doc = json.load(reply)
                 break
-            except (OSError, ValueError, urllib.error.URLError) as exc:
-                if attempt == 3 or (isinstance(exc, urllib.error.HTTPError) and exc.code in (404, 410, 451)):
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (404, 410, 451):
+                    raise Gone(f"read {name} from {self.url}: {exc}") from exc
+                if attempt == 3:
                     raise Cannot(f"read {name} from {self.url}: {exc}") from exc
                 time.sleep(2**attempt)
+        if isinstance(doc.get("time"), dict) and doc["time"].get("unpublished"):
+            raise Gone(f"read {name} from {self.url}: it was unpublished")
         if not isinstance(doc.get("time"), dict) or not isinstance(doc.get("versions"), dict):
             raise Cannot(f"read {name} from {self.url}: no publication times")
         return doc
@@ -338,7 +367,8 @@ class Registry:
         return self.docs.get(name, {}).get("versions", {}).get(version, {}).get("dist", {}).get("integrity", "")
 
     def deprecated(self, name: str, version: str) -> str:
-        return self.docs.get(name, {}).get("versions", {}).get(version, {}).get("deprecated", "") or ""
+        """In one line, whatever its owner wrote: audit.py reads what is printed line by line."""
+        return " ".join(str(self.docs.get(name, {}).get("versions", {}).get(version, {}).get("deprecated") or "").split())
 
     def refuse_bundles(self, locked: list[Locked]) -> None:
         """npm installs what a package brings in its own tarball, and npm audit hears of that only while the lock names it."""
@@ -439,7 +469,7 @@ def audit(project: str, registry: str, locked: list[Locked]) -> list[Advisory]:
             continue
         ids = sorted({str(via.get("url", "")).rsplit("/", 1)[-1] or str(via.get("source", "")) for via in own})
         versions = {by_path[node] for node in finding.get("nodes", []) if node in by_path}
-        out.append(Advisory(name, ids, versions, "; ".join(sorted({str(via.get("title", "")) for via in own}))))
+        out.append(Advisory(name, ids, versions, "; ".join(sorted({" ".join(str(via.get("title", "")).split()) for via in own}))))
     return out
 
 
@@ -468,14 +498,24 @@ def cmd_list(args, today: dt.date) -> int:
     return 0
 
 
-def findings(args, folder: str, today: dt.date, registry: Registry) -> tuple[list[str], list[str], list[Allowed]]:
-    """What stops the check of this folder's lock, what it lets through, and the allowances that the lock does not need."""
+def findings(args, folder: str, today: dt.date, registry: Registry) -> tuple[list[str], list[str], list[Allowed], list[str]]:
+    """What stops the check of this folder's lock, what it lets through, the allowances that the lock does not need, and
+    what npm could not say."""
     allowed = {e.key: e for e in load_allowed(args.allow_file)}
     locked = read_lock(folder)
-    registry.load(item.package for item in locked)
-    registry.refuse_bundles(locked)
-    stops, through, needed = [], [], set()
-    for item in sorted(set((i.package, i.version, i.integrity) for i in locked)):
+    gone: set[str] = set()
+    registry.load((item.package for item in locked), gone)
+    if locked and gone.issuperset(i.package for i in locked):
+        raise Cannot(f"read any package of the lock from {registry.url}: it answers that it has none of them")
+    there = [i for i in locked if i.package not in gone and i.version in registry.versions(i.package)]
+    registry.refuse_bundles(there)
+    stops, through, failed, needed = [], [], [], set()
+    for package, version in sorted({(i.package, i.version) for i in locked} - {(i.package, i.version) for i in there}):
+        stops.append(f"{package} {version} was withdrawn: the registry has it no more")
+    for package, version, said in sorted({(i.package, i.version, i.asks) for i in there}):
+        if said != asks(package, registry.docs[package]["versions"][version]):
+            stops.append(f"{package} {version}: the lock gives it other dependencies or commands than the registry does")
+    for item in sorted(set((i.package, i.version, i.integrity) for i in there)):
         package, version, integrity = item
         if registry.integrity(package, version) != integrity:
             stops.append(f"{package} {version}: the lock's integrity is not the registry's")
@@ -490,7 +530,12 @@ def findings(args, folder: str, today: dt.date, registry: Registry) -> tuple[lis
         note = registry.deprecated(package, version)
         if note:
             through.append(f"deprecated: {package} {version}: {note}")
-    for advisory in audit(folder, args.registry, locked):
+    try:
+        reported = audit(folder, args.registry, locked)
+    except Cannot as exc:
+        reported, needed = [], set(allowed)  # which allowance is needed is not known either
+        failed.append(str(exc))
+    for advisory in reported:
         for version in sorted(advisory.versions) or ["?"]:
             entry = allowed.get(("vulnerable", advisory.package, version))
             if entry is not None and set(entry.advisories) & set(advisory.ids):
@@ -510,28 +555,41 @@ def findings(args, folder: str, today: dt.date, registry: Registry) -> tuple[lis
                 f"{advisory.package} {version} is vulnerable ({', '.join(advisory.ids)}: {advisory.title}): "
                 f"update it, or make npm-allow VULNERABLE={advisory.package}@{version} REASON=\"why\"{lapse}"
             )
-    if installed(args.project, locked):
-        stops += unsigned(args.project, args.registry)
+    if not installed(args.project, locked):
+        why = "node_modules is missing or not what the lock says"
+        if getattr(args, "signatures", False):
+            failed.append(f"check the signatures: {why}, though npm ci has just run: a package of the lock that nothing needs?")
+        else:
+            through.append(f"signatures not checked: {why} (make infra-install)")
+    elif len(there) < len(locked):
+        through.append("signatures not checked: npm asks the registry for every version, and one was withdrawn")
     else:
-        through.append("signatures not checked: node_modules is missing or not what the lock says (make infra-install)")
-    return stops, through, [e for key, e in allowed.items() if key not in needed]
+        try:
+            stops += unsigned(args.project, args.registry)
+        except Cannot as exc:
+            failed.append(str(exc))
+    return stops, through, [e for key, e in allowed.items() if key not in needed], failed
 
 
 def cmd_check(args, today: dt.date) -> int:
-    stops, through, unneeded = findings(args, args.project, today, Registry(args.registry, args.now))
+    stops, through, unneeded, failed = findings(args, args.project, today, Registry(args.registry, args.now))
     for e in unneeded:
         if e.kind == "vulnerable" or e.until < today:  # a fresh one may wait for npm-update
             through.append(f"no longer needed, make npm-update removes it: the allowance of {named(e)}")
-    return verdict(args, stops, through)
+    return verdict(args, stops, through, failed)
 
 
-def verdict(args, stops: list[str], through: list[str]) -> int:
+def verdict(args, stops: list[str], through: list[str], failed: list[str]) -> int:
     for line in through:
         say(line)
     for line in stops:
         say(f"STOP: {line}")
+    for line in failed:
+        say(f"cannot {line}")
     if stops and not args.report:
         return 1
+    if failed:
+        return 2
     say(f"{args.project}/package-lock.json: {len(stops)} finding(s)" if stops else f"{args.project}/package-lock.json: ok")
     return 0
 
@@ -639,7 +697,9 @@ def cmd_update(args, today: dt.date) -> int:
         registry.load(package for package, _ in taken)
         if early := sorted(f"{package} {version}" for package, version in taken if registry.fresh(package, version)):
             raise Refused(f"npm took versions younger than {MIN_AGE_DAYS} days that are not allowed: {', '.join(early)}")
-        stops, through, unneeded = findings(args, work, today, registry)
+        stops, through, unneeded, failed = findings(args, work, today, registry)
+        if failed:
+            raise Cannot(failed[0])
         for path, copy in copies.items():
             change(path, read_text(copy))
         if unneeded:
@@ -651,7 +711,7 @@ def cmd_update(args, today: dt.date) -> int:
     for e in unneeded:
         say(f"allowance removed, no longer needed: {named(e)}")
     say("node_modules is as it was: make infra-install brings it in step with the lock")
-    return verdict(args, stops, through)
+    return verdict(args, stops, through, failed)
 
 
 def main(argv=None) -> int:
@@ -672,6 +732,8 @@ def main(argv=None) -> int:
             p.add_argument("--quiet", action="store_true", help="print nothing when nothing is allowed")
         if name in ("check", "update"):
             p.add_argument("--report", action="store_true", help="print the findings, but do not stop")
+        if name == "check":
+            p.add_argument("--signatures", action="store_true", help="for right after npm ci: exit 2 when it cannot look at the signatures")
         if name == "update":
             p.add_argument("--hold", action="append", default=[], metavar="PACKAGE",
                            help="keep its version in package.json, and print the newer one that is out; may be repeated")

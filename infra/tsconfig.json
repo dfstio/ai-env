@@ -1,6 +1,8 @@
 {
   "compilerOptions": {
     "strict": true,
+    "noImplicitOverride": true,
+    "isolatedModules": true,
     "outDir": "bin",
     "target": "es2022",
     "module": "commonjs",

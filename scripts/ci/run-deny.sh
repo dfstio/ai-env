@@ -15,7 +15,8 @@
 # --locked never refreshes it.
 #
 # Exit status: 0 pass; 1 cargo-deny refused, or fell back to its default
-# policy; 2 the check could not run, or not with a fresh index.
+# policy; 2 the check could not run (it printed no summary: it could not fetch
+# the advisory database, or crashed, say), or not with a fresh index.
 
 set -u
 
@@ -35,7 +36,7 @@ command -v "$DENY" > /dev/null 2>&1 || die "cannot run $DENY; set CARGO_DENY"
 
 LOG=$(mktemp "${TMPDIR:-/tmp}/run-deny.XXXXXX") || die "cannot create a temporary file"
 trap 'rm -f "$LOG"' EXIT
-trap 'exit 2' HUP INT TERM
+trap 'cat "$LOG"; exit 2' HUP INT TERM
 
 # It also fails when a requirement names a withdrawn version alone; cargo-deny then says so below.
 cargo update --config net.offline=false --dry-run --quiet --manifest-path "$MANIFEST"
@@ -43,11 +44,17 @@ asked=$?
 
 "$DENY" --log-level info --color never --config "$CONFIG" --manifest-path "$MANIFEST" "$@" > "$LOG" 2>&1
 code=$?
+trap 'exit 2' HUP INT TERM
 cat "$LOG"
 
 if grep -q 'falling back to default config' "$LOG"; then
     echo "run-deny: cargo-deny used its default policy instead of $CONFIG"
     exit 1
+fi
+# A line for each check, `advisories ok: 0 errors, ...`, once it is made. An [ERROR] in the log says less: after a fetch
+# that failed, cargo-deny may go on with the crates that are here.
+if ! grep -Eq '^ *(advisories|bans|licenses|sources) (ok|FAILED)' "$LOG"; then
+    die "cargo-deny could not check $MANIFEST (exit $code, see above)"
 fi
 if ! grep -q 'using config from ' "$LOG"; then
     echo "run-deny: cargo-deny did not say which policy it used (expected $CONFIG)"
@@ -56,6 +63,10 @@ fi
 if [ "$code" -ne 0 ]; then
     echo "run-deny: cargo-deny refused $MANIFEST (exit $code)"
     exit 1
+fi
+# Then it passes without having looked at which versions were withdrawn.
+if grep -Eq '^(warning|error)\[index-(failure|cache-load-failure)\]' "$LOG"; then
+    die "cargo-deny could not read cargo's copy of the crates.io index (see above): a withdrawn version may be missed"
 fi
 [ "$asked" -eq 0 ] || die "cargo could not ask the crates.io index again (exit $asked, see above): a withdrawn version may be missed"
 echo "run-deny: ok: $MANIFEST with $CONFIG"

@@ -36,7 +36,7 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 AGE_FILTER = ["--config", f'registry.global-min-publish-age="{MIN_AGE_DAYS} days"', "--config", 'resolver.incompatible-publish-age="deny"']
 ENVIRONMENT = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 HEADER = f"""# The exact crate versions that the checks let through: vulnerable ones (make check-deny and make check-crates stop on any
-# other) and fresh ones, younger than {MIN_AGE_DAYS} days (make check-crates does, before a release: a relay-v tag).
+# other) and fresh ones, younger than {MIN_AGE_DAYS} days (make check-crates does, before a release's tag).
 # make allow and make update write this file.
 """
 RULES = f"""rules:

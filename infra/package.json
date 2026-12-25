@@ -6,7 +6,11 @@
   "main": "index.ts",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=20"
+    "node": ">=24.14.1",
+    "npm": ">=11.10.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@pulumi/aws": "7.10.0",

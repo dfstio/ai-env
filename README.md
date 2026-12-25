@@ -3692,14 +3692,15 @@ bindings' generator) are workspaces of their own. The bridge design and its stag
 ```sh
 make help                                         # every target, one line each
 make build test                                   # all four feature sets
+make check                                        # what CI runs, on this Mac (below)
 make doc-test                                     # the README's and SKILL.md's sh doc-test blocks, dry, in a planted HOME (also in make test)
 make clippy lint                                  # -D warnings in every cfg world + TLS/WS grep guards
 make check-bins check-features check-msrv         # packaging invariants
 make check-msrv-cli                               # ai-env-cli on its own rust-version, with the committed lock
 make check-advisories                             # RustSec advisories over the workspace's lock (cargo deny, deny.toml)
 make check-deny                                   # both locks under deny.toml and tools/deny.toml: advisories, yanked crates,
-                                                  #   sources, the ignores' reasons and ends, and the allowed versions
-make check-crates                                 # before a relay-v tag: stops on a crate younger than 7 days or vulnerable
+                                                  #   licences, sources, the ignores' reasons and ends, the allowed versions
+make check-crates                                 # before a release's tag: stops on a crate younger than 7 days or vulnerable
 make update                                       # every crate to its newest compatible version at least 7 days old (below)
 make allow FRESH=name@1.2.3 REASON='why'          # an exception for one crate version (VULNERABLE= for an advisory)
 make npm-check                                    # check-crates for infra/'s npm packages
@@ -3734,7 +3735,8 @@ hand (`cargo update --manifest-path tools/relay-protogen/Cargo.toml name@1.2.3 -
 leaves the three Pulumi packages alone, because a new version of them wants a `make preview` first; and an exception
 for a vulnerable version lasts its 30 days, also when a fix is out. `make npm-update` changes `infra/package.json`,
 `infra/package-lock.json` and the list, all of them or none, and removes the exceptions that the new lock does not
-need. `make npm-check` cannot look at the packages' signatures before `make infra-install` has run, and says so.
+need. `make npm-check` cannot look at the packages' signatures before `make infra-install` has run, and says so;
+`make npm-signatures`, which CI runs after it, then fails.
 
 Cross-building needs cargo-lambda ≥ 1.9.2 (older releases embed a cargo-zigbuild that cannot link
 aarch64 on rustc 1.9x) and the `aarch64-unknown-linux-gnu` target on the pinned toolchain
@@ -3743,3 +3745,67 @@ aarch64 on rustc 1.9x) and the `aarch64-unknown-linux-gnu` target on the pinned 
 `brew install aarch64-unknown-linux-gnu` (a formula of the `messense/macos-cross-toolchains` tap),
 which provides `aarch64-linux-gnu-gcc`. `rustfmt` is advisory: the house style is wider than
 rustfmt's defaults, so `make fmt` reports but never gates.
+
+### CI and `make check`
+
+GitHub runs `.github/workflows/ci.yml` on a push to `dev` or `main`, on a `relay-v*` or `v*` tag and on a pull request. On
+Linux it checks the toolchain and the tracked files and runs the guard, the dependency checks, the check of the generated
+bindings and the tests of the relay, worker, source and age crates (the shim's run on macOS alone); on macOS, the builds, each row of `make test` and
+the lints. The last job, `ci`, passes only when every other one succeeded, and it is the one check that the ruleset asks
+for: GitHub counts a skipped check as passed, so a list of the jobs would let one that never ran through.
+
+`make check` runs the same make targets on this Mac, in CI's environment. Of your shell's variables it takes out those of
+cargo, rustc and the C compiler that change a build or a test, and the keys of AWS, Pulumi, GitHub, npm, crates.io and
+Claude; others still reach the steps. It builds in `target/ci`, `target/matrix` and `target/relay-protogen`, and installs
+`infra/node_modules` anew. Every step runs, also after one that failed, but nothing is built or installed from a lock that
+did not pass its check (`make check-tracked`, `make npm-check`), in CI neither. A line for each step follows: `ok`,
+`FAILED`, or `skipped` with the reason, such as the command that installs a missing tool, or CI's version of `cargo-deny`
+or `cargo-machete`. Another version of node or protoc is only named. The script
+behind it, `scripts/ci/check-local.sh`, exits 0 when every step passed, 1 when one failed and 2 when none failed but one
+could not run. It fails, too, when `ci.yml` or the action `setup-rust` has changed since its steps were written, and says
+what to compare. It runs two tests of a program at a time, fewer than CI's machines do (3 on macOS, 4 on Linux);
+`THREADS=8` is faster and finds other faults. The tests on Linux run in CI only, and `make check-crates` runs for a
+release's tag only, here as in CI. None of the gates (`check`, `check-fast`, `check-contention`, `check-crates`) runs under
+`make -i` or `make -p`.
+
+`make check-fast` is for while you edit: the toolchain, the tracked files, the guard, the lints and, once `make
+infra-install` has run, the types of `infra/`. `make check-contention` runs the workspace's tests three times with eight at a time, to find those that fail only on a busy
+machine. `make check-build-env` refuses variables that add flags to the compiler or name another one, such as `RUSTFLAGS`
+and `RUSTC`, and a release other than `rust-toolchain.toml`'s; the action `setup-rust` ends with it. Lints belong in the Makefile's `CLIPPY_LINTS`:
+the five after `-F` guard against a lock held or a future lost across an `await`, and no `allow` in the code lifts them.
+
+Once a day `.github/workflows/security-audit.yml` checks the locks of `dev`, so that a new advisory is noticed on a day
+when nobody pushes; it also runs when a push or a pull request changes a lock or a policy. It keeps at most two open
+issues, labelled `security-audit`. `[security-audit] findings` says what is wrong now: a withdrawn or vulnerable crate or
+npm package, a source other than crates.io, an exception that has ended. Its text is written anew by every run that finds
+something, a comment follows only when the advisories change, and it closes when a run finds nothing.
+`[security-audit] audit-failed` says that a check could not run, which is not the same as "nothing found"; both can be
+open at once. A crate younger
+than 7 days is printed and opens nothing. `python3 -I -B scripts/ci/audit.py scan target/audit` does the same here and opens
+nothing. GitHub runs the schedule once the file is on `main`, and disables it after 60 days without activity: Actions,
+security-audit, "Enable workflow" turns it on again.
+
+Every Monday Dependabot (`.github/dependabot.yml`) opens one pull request to `dev` with newer commits of the pinned
+actions, and nothing else: crates and npm packages move with `make update` and `make npm-update`, which keep to the 7 days
+and the exceptions. After such a pull request is merged, `make check` says what to set in `check-local.sh`. The owner turns
+on the dependency graph and Dependabot alerts under Settings, Code security: they know advisories of crates that have no
+RUSTSEC number, which the audit does not see. Dependabot security updates stay off there, because their pull requests would pass by
+the 7 days and the exceptions.
+
+`infra/.npmrc` holds for every npm that runs in `infra/`: no install scripts, no package from a git address, no version
+younger than 7 days, exact versions. `npm install` and `npm ci` stop when node or npm is older than `infra/package.json`
+asks for (node 24.14.1, npm 11.10), because an older npm does not know all of these settings; `npm audit` does not look.
+CI takes the node of `infra/.nvmrc`.
+
+`make guard` refuses secret-looking values, private names, account ids and public IPv4 addresses in the files that git
+tracks; `make no-keys` runs its tests first. It reads the files as they are here and as they are staged, not the commits. Run it
+before every commit and, with nothing left to commit, before every push, which takes a few seconds: in CI it sees a value
+only after it is public. What may stay stands with its reason in `scripts/ci/guard-allowed.toml`. The names, one per line,
+are in `data/ci/private-names.txt` on this Mac (gitignored) and for CI in the secret `PRIVATE_NAMES`, the only one it
+needs. It is stored twice, under Settings, Secrets and variables, Actions and again under Dependabot, whose pull requests
+see only their own. Without it the job `hygiene` fails, as it does on a pull request from a fork, which gets no secrets.
+
+The rules of the repository are in `.github/rulesets/`: `default-branch.json` (`main` takes only a pull request whose `ci`
+passed, merged and not squashed, so that `dev` stays its ancestor), `release-tags.json` (a `relay-v*` or `v*` tag never
+moves and never goes) and, if you want it, `dev.json` (no commit of `dev` is replaced once it is pushed). The owner
+imports each file under Settings, Rules, Rulesets, New ruleset, Import a ruleset.

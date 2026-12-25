@@ -1,8 +1,10 @@
 # ai-env — build/test driver for the classic tool and the MicroVM bridge.
 # `make help` lists targets from `## comments`.
-.PHONY: help build check-bins test test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
+.PHONY: help build check-bins check test test-workspace test-worker-shared test-none test-shim test-bridge test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
-        relay-proto relay-proto-check check-advisories update allow check-crates check-deny check-msrv-cli start stop status
+        relay-proto relay-proto-check check-advisories update allow check-crates check-deny check-msrv-cli start stop status \
+        check-fast check-contention check-build-env check-tracked no-keys
+.DEFAULT_GOAL := help
 
 SHELL        := /bin/bash
 # The switches that delete, rotate, write, pick a version, skip a gate, widen a live run or pick an identity (YES, KEEP,
@@ -58,6 +60,9 @@ CARGO        := cargo +$(TOOLCHAIN)
 # metadata` (cargo_metadata reads CARGO first), and none is called that (vm-build: "failed to start `cargo metadata`:
 # No such file or directory", logs/test34.txt). Recipes use $(CARGO); their children find cargo on PATH.
 unexport CARGO
+# The Claude app sets this in the shells it starts. Node then reads macOS's keychain in a second thread and waits for it at
+# its exit, now and then without end, and npm ci has no limit of its own. CI does not set it.
+unexport NODE_USE_SYSTEM_CA
 # Where `make install` puts the two bins (cargo install --root); same default as cargo's own.
 INSTALL_ROOT ?= $(or $(CARGO_INSTALL_ROOT),$(CARGO_HOME),$(HOME)/.cargo)
 # Only these files may touch the TLS/WS dialing API (grep guard in `lint`).
@@ -154,12 +159,30 @@ TEST_NOFILE = n=$$(ulimit -n); { [ "$$n" = unlimited ] || [ "$$n" -ge 10240 ]; }
 AGE_FIXTURES ?= $(patsubst %/manifest.txt,%,$(wildcard $(CURDIR)/data/testdata/ai-env-age/manifest.txt))
 AGE_REAL      = $(if $(AGE_FIXTURES),AI_ENV_AGE_REQUIRED=1 AI_ENV_AGE_FIXTURES='$(AGE_FIXTURES)')
 
-test: test-templates ## Unit + integration tests in all four feature sets; S11: the audit is strict (AI_ENV_AUDIT_STRICT=1: an unregistered event or key fails its write); S13: the worker's shared half alone too; and test-templates first
-	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(AGE_REAL) $(CARGO) test --workspace
+# The rows of make test, each a target of its own: CI gives each its own job (.github/workflows/ci.yml, mac-test's matrix:
+# a row added here is added there). They share one target directory, where each row's build replaces the binaries that
+# another row's tests start, so make runs one target at a time, under -j too. --no-fail-fast: one run names every test
+# that fails, not only those of the first program with one.
+TEST_ROWS    := test-workspace test-worker-shared test-none test-shim test-bridge
+.NOTPARALLEL:
+
+test: test-templates test-scripts $(TEST_ROWS) ## Unit + integration tests in all four feature sets; S11: the audit is strict (AI_ENV_AUDIT_STRICT=1: an unregistered event or key fails its write); S13: the worker's shared half alone too; and the python3 unittests first
+
+WORKSPACE_TESTS = $(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(AGE_REAL) $(CARGO) test --workspace --no-fail-fast
+test-workspace: ## make test's row 1: the whole workspace, default features (both ends)
+	$(WORKSPACE_TESTS)
+
+test-worker-shared: ## make test's row 2: the worker's shared half alone, without its runtime
 	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p ai-env-worker --no-default-features --lib
-	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features
-	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features shim
-	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features bridge
+
+test-none: ## make test's row 3: ai-env-cli without features
+	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --no-fail-fast
+
+test-shim: ## make test's row 4: ai-env-cli with the shim feature alone
+	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features shim --no-fail-fast
+
+test-bridge: ## make test's row 5: ai-env-cli with the bridge feature alone
+	$(TEST_NOFILE) AI_ENV_AUDIT_STRICT=1 $(CARGO) test -p $(PKG) --no-default-features --features bridge --no-fail-fast
 
 # The worker template's server fetcher (templates/worker/secrets): its unittests, python3's standard library alone, with
 # no network and no AWS (HTTPS replaced or served on 127.0.0.1, the owner check and exec replaced, a fake
@@ -167,6 +190,43 @@ test: test-templates ## Unit + integration tests in all four feature sets; S11: 
 # reads every file of it as text.
 test-templates: ## The worker template's secrets fetcher (templates/worker/secrets/fetch-worker-env): its python3 unittests, no network, no AWS; also part of make test
 	python3 -I -B -m unittest discover -s templates/worker/secrets -p 'test_*.py'
+
+# A gate stops under make -i, which would ignore its failed step and exit 0, and under -p, as acceptance does. It has no
+# prerequisites: make would run those first.
+GATE  = $(if $(findstring i,$(MAKE_SWITCHES)),$(error $(1): not under make -i (a failed step would be ignored): run make $(1) without it))$(call NOT_UNDER_P,$(1))
+
+# The shell's variables that no build and no test of the gates may see: the keys of AWS, Pulumi and crates.io, and the
+# lab's switches. check-fast runs none of our code, so it takes the keys of a runner out alone (NO_KEY).
+UNKEY = unset $(filter-out env -u,$(DAILY_ENV)) PULUMI_ACCESS_TOKEN CARGO_REGISTRY_TOKEN
+
+check: ## CI's jobs (.github/workflows/ci.yml) on this Mac, in CI's environment, in target/ci, target/matrix and target/relay-protogen, with infra/node_modules installed anew: every step runs, then a line for each (ok, FAILED, or skipped with the reason); two tests of a program at a time, or THREADS=N; the Linux tests run in CI only
+	@$(call GATE,check)
+	@THREADS='$(call cmdline,THREADS)' $(DAILY_ENV) sh scripts/ci/check-local.sh
+
+check-fast: ## While you edit: the toolchain, the tracked files, no-keys, clippy and lint, the types of infra/ when its packages are installed, and the exceptions of the cargo-deny policies. Not all of CI: make check is
+	@$(call GATE,check-fast)
+	@$(NO_KEY) $(MAKE) --no-print-directory check-build-env check-tracked no-keys lint
+	@if test -x $(INFRA)/node_modules/.bin/tsc; then cd $(INFRA) && $(NO_KEY) ./node_modules/.bin/tsc --noEmit; \
+	  else echo "check-fast: the types of $(INFRA)/ not checked: make infra-install"; fi
+	python3 -I -B scripts/ci/deny-lint.py --max-days 30 deny.toml tools/deny.toml
+	@echo "check-fast: ok; make check runs the rest of CI, but for the tests on Linux"
+
+check-contention: ## make test-workspace 3 times (ROUNDS=N) with 8 tests of a program at a time (THREADS=N): finds the tests that fail only when the machine is busy
+	@$(call GATE,check-contention)
+	@rounds='$(or $(call cmdline,ROUNDS),3)'; case "$$rounds" in *[!0-9]*|0*) echo 'check-contention: ROUNDS is a number of 1 or more'; exit 1;; esac; \
+	  $(UNKEY); export RUST_TEST_THREADS='$(or $(call cmdline,THREADS),8)'; for round in $$(seq "$$rounds"); do echo "== round $$round of $$rounds"; \
+	  $(WORKSPACE_TESTS) || exit 1; done
+
+check-build-env: ## rustc, cargo and TOOLCHAIN are the release of rust-toolchain.toml, and no variable adds flags to the compiler, names another one or puts a program in front of it
+	@channel=$$(sed -n 's/^channel = "\(.*\)"$$/\1/p' rust-toolchain.toml); \
+	  test '$(TOOLCHAIN)' = "$$channel" || { echo "check-build-env: TOOLCHAIN is $(TOOLCHAIN), and rust-toolchain.toml says $$channel"; exit 1; }; \
+	  sh scripts/ci/check-build-env.sh "$$channel"
+
+check-tracked: ## Git tracks no file that .gitignore names, and cargo takes both locks as they are
+	@ignored=$$(git ls-files --cached --ignored --exclude-standard) || exit 1; \
+	  test -z "$$ignored" || { printf 'check-tracked: git tracks files that .gitignore names:\n%s\n' "$$ignored"; exit 1; }
+	@for manifest in Cargo.toml tools/relay-protogen/Cargo.toml; do $(CARGO) metadata --locked --format-version 1 --manifest-path "$$manifest" > /dev/null || exit 1; done
+	@echo "check-tracked: ok"
 
 # Live targets never run against a fake: every lab knob of the developer's shell is dropped (S5:
 # AI_ENV_BRIDGE_LAB_FAKE_SHELL, the scripted shell of `ai-env egress check` under the fake backend; S7: the
@@ -467,7 +527,7 @@ CRATES_ROOT    := deny.toml:Cargo.toml
 CRATES_TOOLS   := tools/deny.toml:tools/relay-protogen/Cargo.toml
 CRATES_ARGS    := --frozen-pair $(CRATES_TOOLS) $(CRATES_ALLOWED) $(CRATES_ROOT)
 CRATES_PY       = RUSTUP_TOOLCHAIN=$(TOOLCHAIN) python3 -I scripts/ci/crates.py
-DENY_CHECK     := --all-features --locked check -D advisory-ignore-allowed-dependent-missing -D advisory-withdrawn advisories bans sources
+DENY_CHECK     := --all-features --locked check -D advisory-ignore-allowed-dependent-missing -D advisory-withdrawn advisories bans licenses sources
 NEED_PYTHON     = python3 -I -c 'import tomllib' 2>/dev/null || { v=$$(python3 --version 2>/dev/null); echo "$(1): needs python3 3.11 or newer on PATH (found $${v:-none}): brew install python3"; exit 1; }
 NEED_CARGO_DENY = command -v "$${CARGO_DENY:-cargo-deny}" >/dev/null || { echo "$(1): needs cargo-deny: cargo install cargo-deny --version 0.22.3 --locked"; exit 1; }
 
@@ -485,12 +545,13 @@ allow: ## Record an exception for one exact crate version: FRESH=name@1.2.3 (unt
 	@$(call NEED_PYTHON,allow)
 	@$(CRATES_PY) allow --fresh="$$ALLOW_FRESH" --vulnerable="$$ALLOW_VULNERABLE" --reason="$$ALLOW_REASON" --edit-policies $(CRATES_ARGS)
 
-check-crates: ## The check before a relay-v tag: stops on every crate of the two locks that is younger than 7 days or vulnerable, unless scripts/ci/allowed-crates.toml allows it (reads crates.io and the RustSec database)
+check-crates: ## The check before a release's tag: stops on every crate of the two locks that is younger than 7 days or vulnerable, unless scripts/ci/allowed-crates.toml allows it (reads crates.io and the RustSec database)
+	@$(call GATE,check-crates)
 	@$(call NEED_PYTHON,check-crates)
 	@$(call NEED_CARGO_DENY,check-crates)
 	$(CRATES_PY) check $(CRATES_ARGS)
 
-check-deny: ## The dependency policies: deny.toml and tools/deny.toml agree, each ignore with a reason and an end within 30 days (deny-lint.py); cargo-deny passes on the two locks with every feature (advisories, yanked crates, sources other than crates.io); an ignored vulnerability passes only in the exact version that scripts/ci/allowed-crates.toml allows; prints what that file allows
+check-deny: ## The dependency policies: deny.toml and tools/deny.toml agree, each ignore with a reason and an end within 30 days (deny-lint.py); cargo-deny passes on the two locks with every feature (advisories, yanked crates, licences, sources other than crates.io); an ignored vulnerability passes only in the exact version that scripts/ci/allowed-crates.toml allows; prints what that file allows
 	@$(call NEED_PYTHON,check-deny)
 	@$(call NEED_CARGO_DENY,check-deny)
 	python3 -I scripts/ci/deny-lint.py --max-days 30 deny.toml tools/deny.toml
@@ -529,6 +590,18 @@ relay-proto-check: ## S13: the committed relay bindings are exactly what relay.p
 	@cmp -s crates/ai-env-relay-proto/src/gen/descriptor.bin target/relay-proto-check/descriptor.bin && cmp -s crates/ai-env-relay-proto/src/gen/ai_env.relay.v1.rs target/relay-proto-check/ai_env.relay.v1.rs || { echo "relay-proto-check: the committed bindings differ from relay.proto's (make relay-proto, review, commit)"; exit 1; }
 	@echo "relay-proto-check: ok"
 
+# What it refuses, and what to do instead: python3 -I scripts/ci/guard.py --explain. What may stay: guard-allowed.toml there.
+.PHONY: guard test-scripts
+no-keys: ## The guard's own tests, then make guard
+	python3 -I -B -m unittest discover -s scripts/ci -p test_guard.py
+	python3 -I -B scripts/ci/guard.py
+
+guard: ## No secret-looking value, private name, unpinned action or second Rust version in the files that git tracks or would add (scripts/ci/guard.py; the names are in AI_ENV_PRIVATE_NAMES or the gitignored data/ci/private-names.txt)
+	python3 -I -B scripts/ci/guard.py
+
+test-scripts: ## The python3 unittests of scripts/ci (test_*.py), no network
+	python3 -I -B -m unittest discover -s scripts/ci -p 'test_*.py'
+
 coverage: ## Line coverage of src/wire (S0 exit criterion: >= 90 % per file); needs cargo-llvm-cov
 	@command -v cargo-llvm-cov >/dev/null || { echo "cargo install cargo-llvm-cov --locked && rustup component add llvm-tools-preview --toolchain $(TOOLCHAIN)"; exit 1; }
 	$(CARGO) llvm-cov -p $(PKG) --features bridge,shim --summary-only --ignore-filename-regex 'src/(bridge|shim|cli|edit|bin|[^/]+\.rs$$)'
@@ -539,26 +612,31 @@ fmt: ## ADVISORY rustfmt check (house style is wider than rustfmt; see rustfmt.t
 fmt-diff: ## Show the advisory rustfmt diff
 	-$(CARGO) fmt --all -- --check
 
+# Forbidden (-F) on top of the warnings: no `allow` in the code can lift these. A lock guard held across an .await stops the
+# runtime's threads one by one, and a future that is dropped unread never runs. Never --all-features here: the feature
+# lint-negative is made to fail (below).
+CLIPPY_LINTS := -D warnings -F clippy::await_holding_invalid_type -F clippy::await_holding_lock -F clippy::await_holding_refcell_ref -F clippy::let_underscore_future -F unused_must_use
+
 clippy: ## clippy -D warnings in every cfg world (bridge+shim, shim-only, shim-only --target $(TARGET), bridge-only, no-feature) + ai-env-age; S13: the relay crates (the worker's shared half alone too, the relay for $(TARGET) too) + the relay client (host and $(TARGET))
-	$(CARGO) clippy -p $(PKG) --all-targets --features bridge,shim -- -D warnings
-	$(CARGO) clippy -p $(PKG) --all-targets --no-default-features --features shim -- -D warnings
+	$(CARGO) clippy -p $(PKG) --all-targets --features bridge,shim -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p $(PKG) --all-targets --no-default-features --features shim -- $(CLIPPY_LINTS)
 	@rustup +$(TOOLCHAIN) target list --installed | grep -qx '$(TARGET)' || { echo "missing target: rustup target add $(TARGET) --toolchain $(TOOLCHAIN)"; exit 1; }
-	$(CARGO) clippy -p $(PKG) --lib --bins --no-default-features --features shim --target $(TARGET) -- -D warnings
-	$(CARGO) clippy -p $(PKG) --all-targets --no-default-features --features bridge -- -D warnings
-	$(CARGO) clippy -p $(PKG) --all-targets --no-default-features -- -D warnings
-	$(CARGO) clippy -p ai-env-age --all-targets -- -D warnings
-	$(CARGO) clippy $(addprefix -p ,$(RELAY_CRATES)) --all-targets -- -D warnings
-	$(CARGO) clippy -p ai-env-worker --lib --no-default-features -- -D warnings
-	$(CARGO) clippy -p ai-env-source --lib -- -D warnings
+	$(CARGO) clippy -p $(PKG) --lib --bins --no-default-features --features shim --target $(TARGET) -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p $(PKG) --all-targets --no-default-features --features bridge -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p $(PKG) --all-targets --no-default-features -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p ai-env-age --all-targets -- $(CLIPPY_LINTS)
+	$(CARGO) clippy $(addprefix -p ,$(RELAY_CRATES)) --all-targets -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p ai-env-worker --lib --no-default-features -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p ai-env-source --lib -- $(CLIPPY_LINTS)
 	@command -v aarch64-linux-gnu-gcc >/dev/null || { echo "clippy: the relay's and the relay client's aws-lc-sys need a cross C compiler for $(TARGET): brew install aarch64-unknown-linux-gnu (it provides aarch64-linux-gnu-gcc)"; exit 1; }
-	$(CARGO) clippy -p ai-env-relay --lib --bins --target $(TARGET) -- -D warnings
-	$(CARGO) clippy -p $(RELAY_PKG) --all-targets -- -D warnings
-	$(CARGO) clippy -p $(RELAY_PKG) --lib --bins --target $(TARGET) -- -D warnings
+	$(CARGO) clippy -p ai-env-relay --lib --bins --target $(TARGET) -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p $(RELAY_PKG) --all-targets -- $(CLIPPY_LINTS)
+	$(CARGO) clippy -p $(RELAY_PKG) --lib --bins --target $(TARGET) -- $(CLIPPY_LINTS)
 
 lint: clippy lint-negative ## clippy + grep guards clippy cannot express (Connector::Plain; no raw `ai-env:` line on the remote path, which speaks through bridge::voice; TLS/WS dialing — every client_async form — confined to $(TLS_ALLOW); a listener only in src/shim and src/bridge/panel; every tests/*.rs declared); S13: a Unix listener only in src/bridge/relay/agent.rs; the relay's map-owning modules never await; Peered built only in its tls.rs; every relay test declared; the relay client's TLS config in its tls.rs, its dialing in its dial.rs, its listener in its serve.rs, no TCP listener and no dangerous TLS
 	@bad=$$(grep -rn 'Connector::Plain' crates/$(PKG)/src || true); test -z "$$bad" || { echo "$$bad"; echo "lint: Connector::Plain is forbidden"; exit 1; }
 	@bad=$$(grep -nE '(eprintln!|eprint!|say|writeln!|write!)\(.*"ai-env: ' crates/$(PKG)/src/bridge/vm/run.rs crates/$(PKG)/src/bridge/vm/lock.rs crates/$(PKG)/src/bridge/agent/credential.rs crates/$(PKG)/src/bridge/creds.rs crates/$(PKG)/src/bridge/remote/*.rs || true); test -z "$$bad" || { echo "$$bad"; echo "lint: the remote path speaks through bridge::voice (no raw ai-env: line in vm/run.rs, vm/lock.rs, agent/credential.rs, creds.rs, remote/)"; exit 1; }
-	@bad=$$(grep -rlE 'connect_async|client_async|Connector::Rustls|use_preconfigured_tls|ClientConfig::builder|aws_smithy_http_client' crates/$(PKG)/src | grep -vE '$(TLS_ALLOW)' || true); \
+	@bad=$$(grep -rlE 'connect_async|client_async|Connector::Rustls|use_preconfigured_tls|ClientConfig::builder|reqwest::(get|Client(Builder)?::(new|builder|default))\(|use reqwest::[^;]*(Client|get)|aws_smithy_http_client' crates/$(PKG)/src | grep -vE '$(TLS_ALLOW)' || true); \
 	  test -z "$$bad" || { echo "$$bad"; echo "lint: TLS/WS/SDK-HTTP dialing must live in $(TLS_ALLOW)"; exit 1; }
 	@bad=$$(for f in $$(grep -rlE 'TcpListener::bind|axum::serve' crates/$(PKG)/src | grep -vE '^crates/$(PKG)/src/(shim/|bridge/panel/)'); do \
 	  awk -v f="$$f" '/^#\[cfg\((all\()?test/{t=1} t&&/^}/{t=0;next} !t&&/TcpListener::bind|axum::serve/{print f":"FNR": "$$0}' "$$f"; done); \
@@ -594,7 +672,7 @@ lint-negative: ## T0.5: clippy must REJECT examples/tls_lint_negative.rs with on
 	  test $$rc -ne 0 || { echo "$$out"; echo "lint-negative: clippy accepted dashmap guards held across .await (R-74: clippy.toml paths are stale)"; exit 1; }; \
 	  n=$$(sed -n '/^await-holding-invalid-types/,/^\]/p' clippy.toml | grep -c 'path *= *"dashmap::'); \
 	  got=$$(grep -c 'holding a disallowed type across an await point' <<<"$$out"); \
-	  { test "$$n" -eq 9 && test "$$got" -eq "$$n"; } || { echo "$$out"; echo "lint-negative: $$got diagnostics for $$n dashmap entries (R-74: nine, one each)"; exit 1; }; \
+	  { test "$$n" -eq 14 && test "$$got" -eq "$$n"; } || { echo "$$out"; echo "lint-negative: $$got diagnostics for $$n dashmap entries (R-74: fourteen, one each)"; exit 1; }; \
 	  echo "lint-negative: ok (clippy rejected all $$n dashmap guards held across .await)"
 
 # ---- S3 image: pin, stage, scan, zip, local build, Docker tests ---------------------
@@ -727,7 +805,7 @@ s3-preflight: ## S3/S5 preconditions P1-P16 (PHASE=a: build + read-only checks; 
 	    *) row "[NO ]" "P3 docker $$v: the server is not arm64 (the image build would be emulated)";; \
 	    esac; \
 	  else row "[NO ]" "P3 docker is not running"; fi; \
-	  if node -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' 2>/dev/null && command -v npm >/dev/null && command -v zip >/dev/null; then row "[ok ]" "P4 node $$(node --version), npm, zip$$(test -f /opt/homebrew/bin/gpgv || test -f /usr/local/bin/gpgv && echo ', gpgv' || echo ' (no gpgv: make claude-pin and ai-env claude admit fail closed: brew install gnupg)')"; else row "[NO ]" "P4 node >= 20, npm and zip are required"; fi; \
+	  if node -e 'const {node, npm} = require("./infra/package.json").engines; const parts = (v) => v.replace(">=", "").split(".").map(Number); const ok = (has, least) => { const a = parts(has), b = parts(least), i = b.findIndex((x, j) => x !== a[j]); return i < 0 || a[i] > b[i]; }; process.exit(ok(process.versions.node, node) && ok(process.argv[1], npm) ? 0 : 1)' "$$(npm --version 2>/dev/null)" 2>/dev/null && command -v npm >/dev/null && command -v zip >/dev/null; then row "[ok ]" "P4 node $$(node --version), npm, zip$$(test -f /opt/homebrew/bin/gpgv || test -f /usr/local/bin/gpgv && echo ', gpgv' || echo ' (no gpgv: make claude-pin and ai-env claude admit fail closed: brew install gnupg)')"; else row "[NO ]" "P4 node >= 24.14.1, npm >= 11.10 (infra/package.json) and zip are required"; fi; \
 	  claude=$$(sed -n 's/^CLAUDE_VERSION=//p' image/claude.lock); \
 	  for u in "$(CLAUDE_RELEASES)/$$claude/manifest.json" https://public.ecr.aws/v2/ https://cdn.amazonlinux.com/al2023/core/mirrors/latest/aarch64/mirror.list; do \
 	    code=$$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$$u" 2>/dev/null || echo 000); \

@@ -118,12 +118,22 @@ fn the_makefile_guards_name_the_relay_crates() {
     }
 
     let clippy = recipe("clippy");
+    // No clippy run takes other lints than these; `-F` ones cannot be allowed again in the code.
+    let lints = [
+        "-D warnings -F clippy::await_holding_invalid_type -F clippy::await_holding_lock -F clippy::await_holding_refcell_ref",
+        "-F clippy::let_underscore_future -F unused_must_use",
+    ]
+    .join(" ");
+    assert!(logical_lines().contains(&format!("CLIPPY_LINTS := {lints}")), "the Makefile's CLIPPY_LINTS are {lints}");
+    for line in clippy.iter().filter(|l| l.contains("$(CARGO) clippy")) {
+        assert!(line.ends_with(" -- $(CLIPPY_LINTS)"), "another set of lints: {line}");
+    }
     let relay_lines: Vec<&String> = clippy.iter().filter(|l| l.contains("RELAY_CRATES") || l.contains("-p ai-env-")).filter(|l| !l.contains("-p ai-env-age")).collect();
-    assert_eq!(relay_lines.first().map(|l| l.as_str()), Some("$(CARGO) clippy $(addprefix -p ,$(RELAY_CRATES)) --all-targets -- -D warnings"));
+    assert_eq!(relay_lines.first().map(|l| l.as_str()), Some("$(CARGO) clippy $(addprefix -p ,$(RELAY_CRATES)) --all-targets -- $(CLIPPY_LINTS)"));
     for line in [
-        "$(CARGO) clippy -p ai-env-worker --lib --no-default-features -- -D warnings",
-        "$(CARGO) clippy -p ai-env-source --lib -- -D warnings",
-        "$(CARGO) clippy -p ai-env-relay --lib --bins --target $(TARGET) -- -D warnings",
+        "$(CARGO) clippy -p ai-env-worker --lib --no-default-features -- $(CLIPPY_LINTS)",
+        "$(CARGO) clippy -p ai-env-source --lib -- $(CLIPPY_LINTS)",
+        "$(CARGO) clippy -p ai-env-relay --lib --bins --target $(TARGET) -- $(CLIPPY_LINTS)",
     ] {
         assert!(clippy.iter().any(|l| l == line), "clippy runs {line}");
     }
@@ -132,8 +142,12 @@ fn the_makefile_guards_name_the_relay_crates() {
         assert!(!(line.contains("$(RELAY_CRATES)") && line.contains("--all-features")), "never --all-features over the relay crates (A-H3): {line}");
     }
 
-    let test = recipe("test");
-    line_with(&test, "test", &["$(CARGO) test -p ai-env-worker --no-default-features --lib"]);
+    // Each row of `make test` is a target of its own (TEST_ROWS): the shared half's row is one of them.
+    let rule = logical_lines().into_iter().find(|l| l.starts_with("test:")).expect("a test target");
+    assert!(rule.split("##").next().is_some_and(|r| r.contains("$(TEST_ROWS)")), "make test runs its rows: {rule}");
+    assert!(words("TEST_ROWS").iter().any(|w| w == "test-worker-shared"), "make test runs test-worker-shared");
+    let shared = recipe("test-worker-shared");
+    line_with(&shared, "test-worker-shared", &["$(CARGO) test -p ai-env-worker --no-default-features --lib"]);
 
     let lint = recipe("lint");
     line_with(&lint, "lint", &["UnixListener::bind", "lint: a Unix listener lives only in src/bridge/relay/agent.rs"]);
@@ -145,7 +159,7 @@ fn the_makefile_guards_name_the_relay_crates() {
     line_with(
         &negative,
         "lint-negative",
-        &["$(CARGO) clippy -p ai-env-relay --example dashmap_lint_negative --features lint-negative -- -D warnings", "holding a disallowed type across an await point", "\"$$n\" -eq 9"],
+        &["$(CARGO) clippy -p ai-env-relay --example dashmap_lint_negative --features lint-negative -- -D warnings", "holding a disallowed type across an await point", "\"$$n\" -eq 14"],
     );
 
     let phony = logical_lines().into_iter().find(|l| l.starts_with(".PHONY:")).expect("a .PHONY line");

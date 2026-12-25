@@ -197,7 +197,9 @@ settings policy, the dotenv rule, the Cargo.lock rules, the pre-push hook's own 
 so you may run it; exit 9 names each finding's file, line and rule, never the value. A checkout
 with the pre-push hook reviews every push itself. Never bypass it (`git push --no-verify`, a push
 from another clone, `core.hooksPath` pointed elsewhere), and never edit, remove, chain or commit
-the hook; on a finding, tell the user what the review found and let them decide.
+the hook; on a finding, tell the user what the review found and let them decide. In ai-env's own
+repository run `make guard` before every push too, with nothing left to commit (it reads the files here
+and what is staged, not the commits): in CI it sees a value only after it is public.
 `ai-env box hook-install` writes into the user's repository: it is the user's to run (`--dry-run`
 only shows the hook).
 
@@ -299,6 +301,12 @@ the VMs and sessions (`credentials/aws.env`, Touch ID).
   user's agent: give the user the command. `make status` (`ai-env relay status --local`: the agent's time left and log,
   the egress record's end) asks nothing of AWS and no Touch ID: you may run it. The detached agent writes ids and
   fingerprints only to the bridge's `logs/relay-agent.log`; a start that fails prints what it holds.
+- Checks (README, "CI and `make check`"): `make check` (what CI runs, on this Mac, but for the tests on Linux; it takes
+  long, builds in `target/ci`, `target/matrix` and `target/relay-protogen`, and installs `infra/node_modules` anew, so run
+  nothing beside it that uses these), `make check-fast` (its quick part, while you edit), `make check-contention` (the
+  workspace's tests three times, eight at a time) and `make guard` (no private name, public address or secret-looking
+  value in a file) ask nothing of AWS and no Touch ID: you may run them. So does `python3 -I -B scripts/ci/audit.py scan
+  target/audit`, what the daily audit of the locks sees.
 - The relay's public face reads like a network fault, by design. A host off `/ai-env/relay/peers` times
   out on 443: the kernel drops its SYN, and the relay's log holds no line for it. A connection closed
   before TLS is a ban (20 faults in 10 minutes ban a listed address for 15, unless it holds a tunnel or

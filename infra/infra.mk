@@ -23,7 +23,7 @@
 # switch), and nothing writes, prints or passes the dev stack's passphrase as an argument: the targets that need it
 # unseal its sealed file through `ai-env run -f` (A39, which amends D17; PASS_TARGETS below). The image lifecycle and
 # egress logic lives in infra/scripts/ops.sh (bash 3.2).
-.PHONY: infra-install infra-typecheck npm-check npm-allow npm-update check-policies preview-scratch preview deploy deploy-policies image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
+.PHONY: infra-install infra-typecheck npm-check npm-signatures npm-allow npm-update check-policies preview-scratch preview deploy deploy-policies image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
         connector-status connector-wait connector-probe connector-delete egress-logs allowlist-reload proxy-stop proxy-start proxy-patch claude-update \
         preview-run deploy-run deploy-policies-run image-wait-run image-status-run image-versions-run image-builds-run image-deactivate-run image-activate-run image-prune-run image-delete-run logs-run \
         runtime-key-run ops-key-run deployer-key-run operator-keys-run destroy-run connector-status-run connector-wait-run connector-probe-run connector-delete-run egress-logs-run \
@@ -207,9 +207,8 @@ DEPLOY_POLICIES     = $(or $(call cmdline,ONLY),$(STACK_POLICIES))
 
 # --ignore-scripts: @pulumi/aws and @pulumi/aws-native would otherwise run `pulumi plugin install` into ~/.pulumi
 # (errors hidden); the plugins are a precondition checked by s3-preflight P7.
-infra-install: ## S3: install the Pulumi program's exact npm pins (npm ci from infra/package-lock.json, no install scripts; node >= 20)
-	@command -v node >/dev/null && command -v npm >/dev/null || { echo "infra-install: node (>= 20) and npm are required"; exit 1; }
-	@v=$$(node -p 'process.versions.node.split(".")[0]'); test "$$v" -ge 20 || { echo "infra-install: node $$v < 20"; exit 1; }
+infra-install: ## S3: install the Pulumi program's exact npm pins (npm ci from infra/package-lock.json, no install scripts; node >= 24.14.1, npm >= 11.10)
+	@command -v node >/dev/null && command -v npm >/dev/null || { echo "infra-install: node (>= 24.14.1) and npm (>= 11.10) are required"; exit 1; }
 	cd $(INFRA) && npm ci --ignore-scripts --no-audit --no-fund
 
 infra-typecheck: ## S3: typecheck the Pulumi program and its scripts (tsc --noEmit)
@@ -223,11 +222,15 @@ infra-typecheck: ## S3: typecheck the Pulumi program and its scripts (tsc --noEm
 NPM_ALLOWED        := scripts/ci/allowed-npm.toml
 NPM_PY              = python3 -I scripts/ci/npm.py
 NPM_NEEDS           = python3 -I -c 'import tomllib' 2>/dev/null || { echo "$(1): python3 (>= 3.11) is required"; exit 1; }; \
-                        command -v npm >/dev/null || { echo "$(1): npm (node >= 20) is required"; exit 1; }
+                        command -v npm >/dev/null || { echo "$(1): npm (>= 11.10, with node >= 24.14.1) is required"; exit 1; }
 
 npm-check: ## Stop on every npm package of infra/ that is younger than 7 days or vulnerable (unless scripts/ci/allowed-npm.toml allows that version), that is not from the npm registry or not the package its folder names, or whose signature is missing or invalid (looked at once infra-install has run)
 	@$(call NPM_NEEDS,npm-check)
 	$(NPM_PY) check $(NPM_ALLOWED) $(INFRA)
+
+npm-signatures: ## npm-check right after infra-install, as CI does: it fails, too, when it cannot look at the signatures
+	@$(call NPM_NEEDS,npm-signatures)
+	$(NPM_PY) check --signatures $(NPM_ALLOWED) $(INFRA)
 
 npm-allow: export NPM_FRESH      := $(call typed,FRESH)
 npm-allow: export NPM_VULNERABLE := $(call typed,VULNERABLE)

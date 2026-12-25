@@ -1,7 +1,7 @@
 # The cargo-deny policy of tools/relay-protogen, which generates the relay's bindings from a lock of its own.
 # The same as ../deny.toml but for the ignores: make check-deny compares the two (scripts/ci/deny-lint.py).
 [graph]
-all-features = false
+all-features = true
 
 [advisories]
 version = 2
@@ -16,7 +16,9 @@ ignore-expiry = "P0D"
 ignore = []
 
 [licenses]
-# Not gated, as in ../deny.toml.
+version = 2
+confidence-threshold = 0.93
+# As in ../deny.toml. A licence that no crate here has is only a warning.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -34,11 +36,12 @@ allow = [
 ]
 
 [bans]
-multiple-versions = "allow"
+multiple-versions = "warn"
 wildcards = "allow"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []

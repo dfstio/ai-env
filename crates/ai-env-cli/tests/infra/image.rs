@@ -130,6 +130,18 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The oldest node and npm that infra/package.json admits (its engines).
+fn engines() -> (String, String) {
+    let package: Value = serde_json::from_str(&read(&Path::new(REPO).join("infra/package.json"))).unwrap();
+    let least = |of: &str| package["engines"][of].as_str().and_then(|v| v.strip_prefix(">=")).unwrap_or_else(|| panic!("engines.{of} is >= a version")).to_string();
+    (least("node"), least("npm"))
+}
+
+/// A stand-in npm that knows only its `--version`.
+fn fake_npm(bin: &Path, version: &str) {
+    script(&bin.join("npm"), &format!("case \"${{1:-}}\" in --version) echo '{version}' ;; esac"));
+}
+
 /// `make -s -C <repo> <args>`, isolated (common::isolate), PATH `<bin>:/usr/bin:/bin`.
 fn make(tmp: &Path, bin: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("make");
@@ -783,8 +795,8 @@ fn the_makefile_guards_the_shim_and_relay_client_graphs() {
         "\t  test -z \"$$out\" || { echo \"forbidden crates in the relay client graph:\"; echo \"$$out\"; exit 1; }",
         "\t  for c in rustls aws-lc-rs tonic tokio-rustls ai-env-relay-proto; do grep -qE \"^$$c v\" <<<\"$$out\" || { echo \"the relay client graph lacks $$c\"; exit 1; }; done",
         "\t@out=$$($(CARGO) tree -p $(RELAY_PKG) -e normal --target $(TARGET) -d --depth 0 | grep -E '^(hyper|h2|rustls|tokio|tonic|prost|tokio-rustls|aws-lc-rs) '); \\",
-        "\t$(CARGO) clippy -p $(RELAY_PKG) --all-targets -- -D warnings\n",
-        "\t$(CARGO) clippy -p $(RELAY_PKG) --lib --bins --target $(TARGET) -- -D warnings\n",
+        "\t$(CARGO) clippy -p $(RELAY_PKG) --all-targets -- $(CLIPPY_LINTS)\n",
+        "\t$(CARGO) clippy -p $(RELAY_PKG) --lib --bins --target $(TARGET) -- $(CLIPPY_LINTS)\n",
         "\t@bad=$$(grep -rlE 'ClientConfig::builder|builder_with_provider' crates/$(RELAY_PKG)/src | grep -vE 'src/tls\\.rs$$' || true); test -z \"$$bad\" || { echo \"$$bad\"; echo \"lint: the relay client's TLS config is built in src/tls.rs alone\"; exit 1; }",
         "\t@bad=$$(grep -rlE 'TcpStream::connect|connect_with_connector' crates/$(RELAY_PKG)/src | grep -vE 'src/dial\\.rs$$' || true); test -z \"$$bad\" || { echo \"$$bad\"; echo \"lint: the relay client dials in src/dial.rs alone\"; exit 1; }",
         "\t@bad=$$(grep -rlE 'UnixListener::(bind|from_)|UnixSocket::new_stream|(\\.|::)listen\\(' crates/$(RELAY_PKG)/src | grep -vE 'src/serve\\.rs$$' || true); test -z \"$$bad\" || { echo \"$$bad\"; echo \"lint: the relay client listens in src/serve.rs alone\"; exit 1; }",
@@ -917,6 +929,50 @@ fn p4_names_gpgv() {
     let want = if has { "[ok ] P4 node v22.0.0, npm, zip, gpgv".to_string() } else { "[ok ] P4 node v22.0.0, npm, zip (no gpgv: make claude-pin and ai-env claude admit fail closed: brew install gnupg)".to_string() };
     assert_eq!(row(&rows, "P4"), want, "{rows:?}");
     assert!(!row(&rows, "P4").contains(" gpg,") && !row(&rows, "P4").contains("gpg)"), "gpg is no longer named: {rows:?}");
+}
+
+/// P4 holds node and npm to infra/package.json's engines, part by part and as numbers, and its `[NO ]` names the same
+/// versions: an older one of either, or an npm that does not answer, is refused.
+#[test]
+fn p4_holds_node_and_npm_to_the_engines() {
+    let (node_least, npm_least) = engines();
+    let parts = |v: &str| -> Vec<u32> { v.split('.').map(|p| p.parse().unwrap()).collect() };
+    let version = |major: u32, minor: u32, patch: u32| format!("{major}.{minor}.{patch}");
+    let (n, m) = (parts(&node_least), parts(&npm_least));
+    assert!(n.len() == 3 && m.len() == 3 && n[1] > 9 && m[1] > 9, "the cases below need them: {node_least}, {npm_least}");
+    let cases = [
+        (node_least.clone(), npm_least.clone(), true),
+        (version(n[0], n[1] + 1, 0), version(m[0], m[1], m[2] + 1), true),
+        (version(n[0] + 1, 0, 0), version(m[0] + 1, 0, 0), true),
+        // One digit after two: older, though a text comparison calls it newer.
+        (version(n[0], 9, 9), npm_least.clone(), false),
+        (node_least.clone(), version(m[0], 9, 9), false),
+        (version(n[0] - 1, 99, 0), npm_least.clone(), false),
+        (node_least.clone(), version(m[0] - 1, 99, 0), false),
+        (node_least.clone(), String::new(), false),
+    ];
+    let real = node().expect("node is required");
+    for (node_has, npm_has, ok) in cases {
+        let t = tempfile::tempdir().unwrap();
+        let mut fakes = vec![("docker.sh", "docker"), ("curl.sh", "curl"), ("ai-env.sh", "ai-env-stand-in")];
+        fakes.extend(["pulumi", "aws", "zip", "gpg", "rustup", "cargo"].iter().map(|n| ("logged.sh", *n)));
+        let bin = bin_with(t.path(), &fakes);
+        std::fs::write(t.path().join("version.js"), format!("Object.defineProperty(process, 'versions', {{ value: {{ ...process.versions, node: '{node_has}' }} }});")).unwrap();
+        script(&bin.join("node"), &format!("exec '{}' -r '{}' \"$@\"", real.display(), t.path().join("version.js").display()));
+        fake_npm(&bin, &npm_has);
+        let out = make(t.path(), &bin, &["s3-preflight", "PHASE=a"])
+            .arg(format!("IMAGE_OUT={}", t.path().join("out").display()))
+            .arg(format!("AI_ENV={}", bin.join("ai-env-stand-in").display()))
+            .env("FAKE_LOG", t.path().join("tools.log"))
+            .bounded();
+        let rows: Vec<String> = stdout(&out).lines().filter(|l| l.starts_with('[')).map(str::to_string).collect();
+        let p4 = row(&rows, "P4");
+        assert!(p4.starts_with(if ok { "[ok ] P4 node " } else { "[NO ] P4 node " }), "node {node_has}, npm {npm_has:?}: {}", all(&out));
+        if !ok {
+            let named = format!("node >= {node_least}, npm >= {}.{} ", m[0], m[1]);
+            assert!(p4.contains(&named), "{named}: {p4}");
+        }
+    }
 }
 
 /// P10 (S11, A.7): `infra pin --check-bundle`'s exit 0 is `[ok ]`, its exit 3 (the lock is the image's fallback, VMs
@@ -1689,7 +1745,7 @@ fn ops5(t: &Path, bin: &Path, args: &[&str]) -> Command {
 /// passphrase's unseal) and image/Dockerfile.
 fn planted_repo(tmp: &Path, egress_config: bool) -> PathBuf {
     let w = tmp.join("w");
-    let mut files = vec!["Makefile", "infra/infra.mk", "infra/image-config.json", "infra/scripts/ops.sh", "infra/scripts/pass-exec.sh", "image/Dockerfile"];
+    let mut files = vec!["Makefile", "infra/infra.mk", "infra/package.json", "infra/image-config.json", "infra/scripts/ops.sh", "infra/scripts/pass-exec.sh", "image/Dockerfile"];
     if egress_config {
         files.push("infra/egress-config.json");
     }
@@ -3323,7 +3379,7 @@ impl DeployTree {
         let bin = s5_bin(t.path());
         bin_with(t.path(), &[("cargo-lambda.sh", "cargo-lambda"), ("docker.sh", "docker"), ("curl.sh", "curl"), ("logged.sh", "cargo")]);
         script(&bin.join("rustup"), "echo aarch64-unknown-linux-gnu");
-        script(&bin.join("npm"), "exit 0");
+        fake_npm(&bin, &engines().1);
         script(&t.path().join("llvm/llvm-nm"), "exit 0");
         script(&t.path().join("llvm/llvm-objdump"), "echo '0000000000000000      DF *UND*  0000000000000000 (GLIBC_2.17) memcpy'");
         std::fs::write(t.path().join("fresh"), arm64_elf("fresh bootstrap")).unwrap();

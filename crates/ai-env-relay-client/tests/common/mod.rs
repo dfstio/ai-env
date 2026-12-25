@@ -95,7 +95,7 @@ impl Pki {
         run_ok(Command::new(openssl()).args(["x509", "-req", "-in"]).arg(p("leaf.csr")).arg("-CA").arg(p("ca.pem")).arg("-CAkey").arg(p("ca.key")).args(["-set_serial", "7", "-days", "1", "-extfile"]).arg(p("leaf.cnf")).args(["-extensions", "leaf", "-out"]).arg(p("leaf.pem")));
         run_ok(Command::new(openssl()).args(["x509", "-in"]).arg(p("ca.pem")).args(["-outform", "DER", "-out"]).arg(p("ca.der")));
         run_ok(Command::new(openssl()).args(["x509", "-in"]).arg(p("leaf.pem")).args(["-outform", "DER", "-out"]).arg(p("leaf.der")));
-        run_ok(Command::new(openssl()).args(["pkey", "-in"]).arg(p("leaf.key")).args(["-outform", "DER", "-out"]).arg(p("leaf.key.der")));
+        run_ok(Command::new(openssl()).args(["pkcs8", "-topk8", "-nocrypt", "-in"]).arg(p("leaf.key")).args(["-outform", "DER", "-out"]).arg(p("leaf.key.der")));
         let read = |n: &str| std::fs::read(p(n)).unwrap();
         let (ca_der, leaf_der, leaf_key_der) = (read("ca.der"), read("leaf.der"), read("leaf.key.der"));
         Pki { ca_der, leaf_der, leaf_key_der, leaf_pem: p("leaf.pem"), leaf_key_pem: p("leaf.key"), dir }

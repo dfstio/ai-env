@@ -1,0 +1,252 @@
+# CI. A job is a few make targets, so what fails here is run there by its name; `make check` runs them all on one Mac
+# (scripts/ci/check-local.sh, which fails when this file has changed since it was written).
+name: ci
+
+on:
+  push:
+    branches: [dev, main]
+    tags: ['relay-v*', 'v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# A job that builds checks the locks first (make check-tracked, or cargo fetch --locked): with a lock that does not fit
+# Cargo.toml, cargo would take newer crates and run their build scripts before any check has seen them.
+#
+# `make check` sets the same. The debug information holds line tables only, so that a build fits a hosted Mac's 7 GB of
+# memory and 14 GB of disk. No CARGO_TERM_COLOR: the recipes read cargo's messages.
+env:
+  AWS_LC_SYS_USE_SYSTEM: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TARGET_DIR: target/ci
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The compiler is the one of rust-toolchain.toml, here and outside the repository, and nothing adds flags to it.
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: The same outside the repository
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          cd / && sh "$GITHUB_WORKSPACE/scripts/ci/check-build-env.sh" "$channel"
+
+  # The only job with a secret, in one step. A pull request from a fork gets none, and the guard fails without it. One of
+  # Dependabot's gets it from the repository's Dependabot secrets.
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: make check-tracked
+        run: make check-tracked
+      - name: make no-keys
+        if: ${{ !cancelled() }}
+        env:
+          AI_ENV_PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+        run: make no-keys
+      - name: make test-scripts
+        if: ${{ !cancelled() }}
+        run: make test-scripts
+
+  # No cache: cargo-deny reads from cargo's copy of the index which versions were withdrawn, and a job that starts
+  # without one cannot read an old one.
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cargo-deny: 'true'
+      - name: make check-deny
+        run: make check-deny
+      - name: make check-crates
+        if: startsWith(github.ref, 'refs/tags/')
+        run: make check-crates
+      - name: The locks are unchanged
+        run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
+
+  # The lock is checked before npm installs anything from it, and again after that: only then can npm look at the
+  # signatures of the packages.
+  npm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: infra/.nvmrc
+      - name: make npm-check
+        run: make npm-check
+      - name: make infra-install infra-typecheck npm-signatures
+        run: make infra-install infra-typecheck npm-signatures
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cargo-machete: 'true'
+          protoc: 'true'
+          cache: tools/relay-protogen -> ../../target/relay-protogen
+      - name: make check-tracked
+        run: make check-tracked
+      - name: make check-deps relay-proto-check
+        run: make check-deps relay-proto-check
+      - name: The locks are unchanged
+        run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
+
+  # The crates that run on Linux in production. One of their tests builds templates/worker offline: cargo fetch first.
+  linux-test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: .
+      - name: cargo fetch
+        run: cargo fetch --locked
+      - name: cargo test
+        run: |
+          cargo test --locked --no-fail-fast -p ai-env-relay-proto -p ai-env-source -p ai-env-worker -p ai-env-relay \
+            -p ai-env-relay-client -p ai-env-age
+      - name: The locks are unchanged
+        run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
+
+  mac-build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: .
+      - name: make check-tracked
+        run: make check-tracked
+      - name: make build check-bins
+        run: make build check-bins
+      - name: The locks are unchanged
+        run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
+
+  mac-test:
+    name: mac-test (${{ matrix.row }})
+    runs-on: macos-26
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Makefile's TEST_ROWS, and the documentation's tests. infra: its tests run infra/'s own tsc, and node.
+        # fetch: one of its tests builds templates/worker offline.
+        include:
+          - row: test-workspace
+            infra: true
+            fetch: true
+            minutes: 240
+          - row: test-worker-shared
+            minutes: 60
+          - row: test-none
+            minutes: 60
+          - row: test-shim
+            minutes: 90
+          - row: test-bridge
+            infra: true
+            minutes: 240
+          - row: docs
+            targets: doc-test test-templates
+            minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          openssl: 'true'
+          cache: .
+          cache-key: ${{ matrix.row }}
+      - name: make check-tracked
+        run: make check-tracked
+      - if: matrix.infra
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: infra/.nvmrc
+      # The npm job runs beside this one, so it would stop nothing here.
+      - name: make npm-check infra-install
+        if: matrix.infra
+        run: make npm-check infra-install
+      - name: cargo fetch
+        if: matrix.fetch
+        run: cargo fetch --locked
+      - name: make ${{ matrix.targets || matrix.row }}
+        env:
+          TARGETS: ${{ matrix.targets || matrix.row }}
+        run: make $TARGETS
+      - name: The locks are unchanged
+        run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
+
+  # toolchains: the Makefile's MSRV_OLD, and the rust-version of crates/ai-env-cli.
+  mac-lint:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchains: 1.88 1.94.1
+          targets: aarch64-unknown-linux-gnu
+          cross-gcc: 'true'
+          cache: .
+      - name: make check-tracked
+        run: make check-tracked
+      - name: make check-features lint check-msrv check-msrv-cli
+        run: make check-features lint check-msrv check-msrv-cli
+      - name: The locks are unchanged
+        run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
+
+  # The one check that the ruleset of the default branch asks for. It always runs, because GitHub takes a skipped check
+  # for a passed one, and only `success` passes: a job that was skipped or cancelled fails it.
+  ci:
+    if: always()
+    needs: [toolchain, hygiene, deny, npm, linux, linux-test, mac-build, mac-test, mac-lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null

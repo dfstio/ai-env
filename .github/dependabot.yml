@@ -1,0 +1,21 @@
+# Weekly pull requests to dev that move the pinned actions of .github to newer commits; the comments keep their versions.
+# Only these: a pull request for a crate or an npm package would pass by the 7 days and the exceptions that make update
+# and make npm-update keep to. After one is merged, make check says what to set in scripts/ci/check-local.sh.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/setup-rust
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - '*'
+    commit-message:
+      prefix: ci

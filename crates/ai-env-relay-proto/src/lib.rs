@@ -17,7 +17,7 @@ pub const PROTOCOL: u32 = 1;
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("gen/descriptor.bin");
 
 /// The generated messages, clients and servers of `ai_env.relay.v1`.
-#[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs, unreachable_pub)]
+#[allow(missing_docs, unreachable_pub)]
 pub mod v1 {
     include!("gen/ai_env.relay.v1.rs");
 }

@@ -45,7 +45,10 @@ class Registry(http.server.BaseHTTPRequestHandler):
     log_message = unittest.mock.Mock()
 
     def do_GET(self):
-        self.send_response(200)
+        self.send_response(self.server.status)
+        if self.server.cut:
+            self.server.cut -= 1
+            self.send_header("Content-Length", "5000")
         self.end_headers()
         self.wfile.write(json.dumps(self.server.docs.get(self.path[1:].replace("%2F", "/"), {})).encode())
 
@@ -60,6 +63,7 @@ class NpmPy(unittest.TestCase):
         self.server = self.enterContext(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Registry))
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.server.shutdown)
+        self.server.status, self.server.cut = 200, 0
         self.server.docs, self.registry = {}, f"http://127.0.0.1:{self.server.server_address[1]}"
         env = {"PATH": f"{self.dir}/bin:/usr/bin:/bin", "FAKE": self.dir, "no_proxy": "*", "npm_config_dry_run": "true", "NPM_CONFIG_SAVE_DEV": "1"}
         self.enterContext(unittest.mock.patch.dict(os.environ, env, clear=True))
@@ -282,6 +286,16 @@ class NpmPy(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.lock({"tool": "1.1.0"}, integrity=integrity("tool", "1.0.0"))
         self.assertIn("STOP: tool 1.1.0: the lock's integrity is not the registry's\n", self.run_it(1, "check"))
+        # npm takes what a package needs, and the commands it brings, from the lock.
+        for change in ({"dependencies": {"deep": "1.0.0"}}, {"optionalDependencies": {"deep": "1.0.0"}}, {"peerDependencies": {"deep": "1.0.0"}}, {"bin": {"tsc": "x"}}):
+            with self.subTest(change):
+                self.lock({"tool": "1.1.0"}, **change)
+                self.assertIn("STOP: tool 1.1.0: the lock gives it other dependencies or commands than the registry does\n", self.run_it(1, "check"))
+        # The registry has a command as its owner wrote it, the lock as npm tidied it.
+        for wrote, tidied in (({"@made/tool": "/x//y"}, {"tool": "x/y"}), ("./x", {"tool": "x"}), ({"tool": ""}, None)):
+            self.server.docs["tool"]["versions"]["1.1.0"]["bin"] = wrote
+            self.lock({"tool": "1.1.0"}, bin=tidied)
+            self.run_it(0, "check")
         self.write("project/npm-shrinkwrap.json", {})
         for command in ("check", "update"):
             self.assertIn("package-lock.json: npm 11 reads the npm-shrinkwrap.json beside it instead\n", self.run_it(1, command))
@@ -298,6 +312,44 @@ class NpmPy(unittest.TestCase):
             self.assertEqual("signatures not checked: " in self.run_it(int(looked), "check"), not looked)
         os.remove(f"{self.project}/node_modules/.package-lock.json")
         self.assertIn("npm: signatures not checked: node_modules is missing ", self.run_it(0, "check"))
+        # Right after npm ci that is no answer. npm ci leaves out what nothing needs.
+        self.assertIn("npm: cannot check the signatures: node_modules is missing ", self.run_it(2, "check", "--signatures"))
+        self.lock(both)
+        self.assertNotIn("npm: cannot ", self.run_it(1, "check", "--signatures"))
+
+    def test_a_withdrawn_package_stops_and_the_rest_is_looked_at(self):
+        """One version is gone, or the whole package: by its status, or by a document that says so."""
+        self.npm_says("audit", audited(**{"@made/cloud": [A]}))
+        withdrawn = "npm: STOP: tool 1.0.0 was withdrawn: the registry has it no more"
+        self.publish("tool", {"1.1.0": OLD})
+        for doc in (self.server.docs["tool"], {"time": {"unpublished": {"time": OLD}}}):
+            self.server.docs["tool"] = doc
+            said = self.run_it(1, "check")
+            self.assertIn(withdrawn, said)
+            self.assertIn(f"@made/cloud 1.0.0 is vulnerable ({A}", said)
+        # What npm cannot say after that takes nothing back. npm would ask for the signature of a version that is gone.
+        self.npm_says("signatures", {"error": {"code": "ETARGET", "summary": "No matching version found for tool@1.0.0."}}, code=1)
+        both = {"@made/cloud": "1.0.0", "tool": "1.0.0"}
+        self.lock(both, both)
+        said = self.run_it(1, "check")
+        self.assertIn(withdrawn, said)
+        self.assertIn("npm: signatures not checked: npm asks the registry for every version, and one was withdrawn\n", said)
+        self.assertNotIn("npm: cannot ", said)
+        self.npm_says("audit", {"message": "no answer", "error": {"summary": "", "detail": ""}}, code=1)
+        self.assertRegex(self.run_it(1, "check"), rf"(?s){withdrawn}\n.*npm: cannot run npm audit --package-lock-only: no answer\n")
+        # A registry that knows none of them is one that does not answer.
+        self.server.status = 404
+        self.assertIn(f"npm: cannot read any package of the lock from {self.registry}: ", self.run_it(2, "check"))
+
+    def test_words_of_a_package_stay_in_their_line(self):
+        self.server.docs["tool"]["versions"]["1.0.0"]["deprecated"] = f"Out.\nSee {A}\r\n::error::hi"
+        self.assertIn(f"npm: deprecated: tool 1.0.0: Out. See {A} ::error::hi\n", self.run_it(0, "check"))
+
+    def test_an_answer_that_is_cut_off_is_asked_for_again(self):
+        self.server.cut = 1
+        self.run_it(0, "check")
+        self.server.cut = 99
+        self.assertRegex(self.run_it(2, "check"), "npm: cannot read .*: IncompleteRead")
 
     def test_what_could_not_look_exits_2(self):
         failed = "request to http://127.0.0.1:9/-/npm/v1/made-up failed, reason: connect ECONNREFUSED"
