@@ -16,7 +16,7 @@
 // Why it looks like this: the MicroVM API exists in one region only, so both providers are explicit objects with
 // the region from a constant and the program refuses a stack whose aws:region or aws-native:region says otherwise
 // (a default provider would follow the CLI's default region). No secret exists in config, outputs or state (D17,
-// D23); per-stack settings come from config/<stack>.env as in DFST/monitoring. Outputs feed `ai-env infra status`
+// D23); per-stack settings come from config/<stack>.env. Outputs feed `ai-env infra status`
 // (bridge.toml [aws] and state/infra.toml).
 import * as path from "path";
 import * as pulumi from "@pulumi/pulumi";

@@ -25,6 +25,7 @@ pub(crate) struct Slot(Arc<Shared>);
 impl Slot {
     /// A place, unless [`SSE_MAX`] streams are open.
     pub(crate) fn take(shared: &Arc<Shared>) -> Option<Slot> {
+        #[allow(deprecated)] // its new name, `try_update`, needs Rust 1.95; this crate builds on 1.94.1
         shared.streams.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < SSE_MAX).then_some(n + 1)).ok()?;
         Some(Slot(Arc::clone(shared)))
     }

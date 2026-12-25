@@ -2893,8 +2893,8 @@ exit 2
 "#;
 
 /// I-T62 (R-140, §RS.4.3): deny.toml holds `[advisories]` with the RustSec database, `yanked = "deny"` and no ignored
-/// advisory, over the graph without all features (and a license `allow` list, for a manual `cargo deny check
-/// licenses`); the Makefile's check-advisories is §RS.4.3's text, and takes its three branches as they read: the
+/// advisory, neither an id nor a table, over the graph without all features (and a license `allow` list, for a manual
+/// `cargo deny check licenses`); the Makefile's check-advisories is §RS.4.3's text, and takes its three branches as they read: the
 /// database fetched, the check; not fetched but a copy cached, a note and the check offline; neither, a note and exit 0.
 /// A failed check fails the target, and without cargo-deny it is exit 1 naming its install. Its cargo is
 /// [`FAKE_CARGO`], its HOME the test's: nothing is fetched.
@@ -2904,7 +2904,7 @@ fn the_advisory_gate_reads_deny_toml() {
     let strings = |v: &toml::Value| v.as_array().map(|a| a.iter().filter_map(toml::Value::as_str).map(str::to_string).collect::<Vec<_>>());
     assert_eq!(strings(&deny["advisories"]["db-urls"]), Some(vec!["https://github.com/rustsec/advisory-db".to_string()]));
     assert_eq!(deny["advisories"]["yanked"].as_str(), Some("deny"));
-    assert_eq!(strings(&deny["advisories"]["ignore"]), Some(vec![]), "no advisory ignored");
+    assert_eq!(deny["advisories"]["ignore"].as_array().map(Vec::len), Some(0), "no advisory ignored: an ignore in deny.toml changes this number in the same commit");
     assert_eq!(deny["graph"]["all-features"].as_bool(), Some(false));
     assert!(strings(&deny["licenses"]["allow"]).is_some_and(|a| a.iter().any(|l| l == "Apache-2.0")), "the workspace's own license allowed");
     let makefile = text(&Path::new(REPO).join("Makefile"));
@@ -2953,6 +2953,134 @@ fn the_advisory_gate_reads_deny_toml() {
     let (o, calls) = gate(&[]);
     assert!(!o.status.success() && stdout(&o) == "cargo install cargo-deny --locked\n", "no cargo-deny: {}", all(&o));
     assert!(calls.is_empty(), "{calls:?}");
+}
+
+// ---- the crates of the lock files: make update, allow, check-crates and check-deny (C2a) ----
+
+/// The python3, the cargo and the cargo-deny those targets run, faked: each adds its name, its `RUSTUP_TOOLCHAIN` and its
+/// arguments to `FAKE_LOG`, one a line. python3 answers the look for 3.11 unlogged (exit `FAKE_TOMLLIB_RC`, default 0),
+/// and exits `FAKE_LINT_RC` as deny-lint.py and `FAKE_CRATES_RC` as crates.py (default 0); cargo exits `FAKE_CARGO_RC`
+/// (default 0); cargo-deny says that it read a policy, which run-deny.sh wants, and exits `FAKE_DENY_RC` (default 0).
+const FAKE_PYTHON: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "-I -c") exit "${FAKE_TOMLLIB_RC:-0}" ;;
+  "--version ") echo "Python 3.9.6"; exit 0 ;;
+esac
+printf '%s\n' python3 "${RUSTUP_TOOLCHAIN:-none}" "$@" >> "$FAKE_LOG"
+case "$2" in
+  */deny-lint.py) exit "${FAKE_LINT_RC:-0}" ;;
+  */crates.py) exit "${FAKE_CRATES_RC:-0}" ;;
+esac
+"#;
+const FAKE_CARGO_UPDATE: &str = r#"#!/bin/sh
+printf '%s\n' cargo "${RUSTUP_TOOLCHAIN:-none}" "$@" >> "$FAKE_LOG"
+exit "${FAKE_CARGO_RC:-0}"
+"#;
+const FAKE_CARGO_DENY: &str = r#"#!/bin/sh
+printf '%s\n' cargo-deny "${RUSTUP_TOOLCHAIN:-none}" "$@" >> "$FAKE_LOG"
+echo "using config from the fake"
+exit "${FAKE_DENY_RC:-0}"
+"#;
+
+/// C2a: the four targets run scripts/ci's scripts over the workspace's lock and the generator's, each beside its policy,
+/// with `$(TOOLCHAIN)`'s cargo, and never over templates/worker, which has no lock. `allow` hands over the FRESH,
+/// VULNERABLE and REASON of the make command line as they were typed and runs nothing in them; the same names exported,
+/// and the names they travel under, count for nothing. check-deny lets cargo ask the index for each lock's crates, set
+/// offline or not, before cargo-deny reads it, then lets crates.py hold what is vulnerable against the allowances, and
+/// stops at a refusal, the lint's, cargo-deny's or crates.py's, or when cargo could not ask. Without python3 3.11 or
+/// cargo-deny a target fails and names the install. The tree is planted; the Makefile is the repo's.
+#[test]
+fn the_crate_targets_name_both_locks_and_hand_over_the_switches_as_typed() {
+    let t = tempfile::tempdir().unwrap();
+    let (bin, w, log, ran) = (t.path().join("bin"), t.path().join("w"), t.path().join("calls.log"), t.path().join("ran"));
+    std::fs::create_dir_all(&bin).unwrap();
+    executable(&bin.join("python3"), FAKE_PYTHON);
+    executable(&bin.join("cargo"), FAKE_CARGO_UPDATE);
+    executable(&bin.join("cargo-deny"), FAKE_CARGO_DENY);
+    for rel in [
+        "infra/infra.mk",
+        "infra/image-config.json",
+        "image/Dockerfile",
+        "scripts/ci/run-deny.sh",
+        "deny.toml",
+        "Cargo.toml",
+        "tools/deny.toml",
+        "tools/relay-protogen/Cargo.toml",
+        "templates/worker/Cargo.toml",
+    ] {
+        std::fs::create_dir_all(w.join(rel).parent().unwrap()).unwrap();
+        std::fs::copy(Path::new(REPO).join(rel), w.join(rel)).unwrap();
+    }
+    let make = |args: &[&str], envs: &[(&str, &str)]| -> (Output, Vec<String>) {
+        let before = text(&log).lines().count();
+        let mut cmd = Command::new("make");
+        isolate(&mut cmd, t.path()).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env_remove("RUSTUP_TOOLCHAIN").env_remove("CARGO_DENY");
+        cmd.env("FAKE_LOG", &log).envs(envs.iter().copied());
+        cmd.args(["-s", "--no-print-directory", "-f", &format!("{REPO}/Makefile"), "-C"]).arg(&w).arg("TOOLCHAIN=9.9.9").args(args);
+        let o = bounded(&mut cmd, &format!("make {args:?}"));
+        (o, text(&log).lines().skip(before).map(str::to_string).collect())
+    };
+    let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    const ALLOWED: &str = "scripts/ci/allowed-crates.toml";
+    const ROOT: &str = "deny.toml:Cargo.toml";
+    const TOOLS: &str = "tools/deny.toml:tools/relay-protogen/Cargo.toml";
+    let locks = format!("--frozen-pair {TOOLS} {ALLOWED} {ROOT}");
+
+    let typed = |name: &str| format!(r#"{name}: it's "quoted" $HOME $(HOME) $$ 5$ `touch {0}` $(touch {0}) $(shell touch {0}) \ # ;"#, ran.display());
+    let allow = |fresh: &str, vulnerable: &str, reason: &str| -> Vec<String> {
+        let mut call = words("python3 9.9.9 -I scripts/ci/crates.py allow");
+        call.extend([format!("--fresh={fresh}"), format!("--vulnerable={vulnerable}"), format!("--reason={reason}")]);
+        call.extend(words(&format!("--edit-policies {locks}")));
+        call
+    };
+    let [fresh, vulnerable, reason] = ["fresh", "vulnerable", "reason"].map(typed);
+    let (o, calls) = make(&["allow", &format!("FRESH={fresh}"), &format!("VULNERABLE={vulnerable}"), &format!("REASON={reason}")], &[]);
+    assert!(o.status.success(), "allow: {}", all(&o));
+    assert_eq!(calls, allow(&fresh, &vulnerable, &reason), "as typed");
+    assert!(!ran.exists(), "a switch ran");
+    let exported = ["FRESH", "VULNERABLE", "REASON", "ALLOW_FRESH", "ALLOW_VULNERABLE", "ALLOW_REASON"].map(|n| (n, "a-crate@1.2.3"));
+    let (o, calls) = make(&["allow"], &exported);
+    assert!(o.status.success(), "allow: {}", all(&o));
+    assert_eq!(calls, allow("", "", ""), "exported: no switch");
+
+    for (target, call) in [("update", format!("update --edit-policies {locks}")), ("check-crates", format!("check {locks}"))] {
+        let (o, calls) = make(&[target], &[]);
+        assert!(o.status.success(), "{target}: {}", all(&o));
+        assert_eq!(calls, words(&format!("python3 9.9.9 -I scripts/ci/crates.py {call}")), "{target}");
+    }
+
+    let deny = |pair: &str| {
+        let (policy, manifest) = pair.split_once(':').unwrap();
+        format!("cargo 9.9.9 update --config net.offline=false --dry-run --quiet --manifest-path {manifest} cargo-deny 9.9.9 --log-level info --color never --config {policy} --manifest-path {manifest} --all-features --locked check -D advisory-ignore-allowed-dependent-missing -D advisory-withdrawn advisories bans sources")
+    };
+    let lint = "python3 none -I scripts/ci/deny-lint.py --max-days 30 deny.toml tools/deny.toml".to_string();
+    let check = format!("python3 9.9.9 -I scripts/ci/crates.py check --no-age {locks}");
+    let (o, calls) = make(&["check-deny"], &[]);
+    assert!(o.status.success(), "check-deny: {}", all(&o));
+    assert_eq!(calls, words(&[lint.clone(), deny(ROOT), deny(TOOLS), check.clone()].join(" ")));
+    for (refuses, until, said) in [
+        ("FAKE_LINT_RC", vec![lint.clone()], ""),
+        ("FAKE_DENY_RC", vec![lint.clone(), deny(ROOT)], "run-deny: cargo-deny refused Cargo.toml (exit 1)"),
+        ("FAKE_CARGO_RC", vec![lint.clone(), deny(ROOT)], "run-deny: cargo could not ask the crates.io index again (exit 1, see above)"),
+        ("FAKE_CRATES_RC", vec![lint, deny(ROOT), deny(TOOLS), check], ""),
+    ] {
+        let (o, calls) = make(&["check-deny"], &[(refuses, "1")]);
+        assert!(!o.status.success() && all(&o).contains(said), "{refuses}: {}", all(&o));
+        assert_eq!(calls, words(&until.join(" ")), "{refuses}: nothing runs after the refusal");
+    }
+    assert!(!text(&log).contains("templates/worker"), "{}", text(&log));
+
+    for target in ["update", "allow", "check-crates", "check-deny"] {
+        let (o, calls) = make(&[target], &[("FAKE_TOMLLIB_RC", "1")]);
+        assert!(!o.status.success() && calls.is_empty(), "{target}: {calls:?} {}", all(&o));
+        assert_eq!(stdout(&o), format!("{target}: needs python3 3.11 or newer on PATH (found Python 3.9.6): brew install python3\n"));
+    }
+    std::fs::remove_file(bin.join("cargo-deny")).unwrap();
+    for target in ["update", "check-crates", "check-deny"] {
+        let (o, calls) = make(&[target], &[]);
+        assert!(!o.status.success() && calls.is_empty(), "{target}: {calls:?} {}", all(&o));
+        assert_eq!(stdout(&o), format!("{target}: needs cargo-deny: cargo install cargo-deny --version 0.22.3 --locked\n"));
+    }
 }
 
 // ---- microvm61b: the workers on servers of your own (infra/workers-spec.ts, workers.ts, policies.ts) ----

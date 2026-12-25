@@ -1501,11 +1501,11 @@ mod creds_cmd_tests {
         let AccountCmd::Add { stdin: false, from_env: true, activate: false, force: true, .. } = account(&["add", "spare", "--from-env", "--force"]) else { panic!("add --from-env --force") };
         let AccountCmd::Add { note: Some(note), .. } = account(&["add", "spare", "--note", "second seat"]) else { panic!("add --note") };
         assert_eq!(note, "second seat");
-        let AccountCmd::Rename { old, new } = account(&["rename", "default", "dfst"]) else { panic!("rename") };
-        assert_eq!((old.as_str(), new.as_str()), ("default", "dfst"));
-        let AccountCmd::Note { name, text: Some(text) } = account(&["note", "dfst", "mk's seat"]) else { panic!("note NAME TEXT") };
-        assert_eq!((name.as_str(), text.as_str()), ("dfst", "mk's seat"));
-        let AccountCmd::Note { text: None, .. } = account(&["note", "dfst"]) else { panic!("note NAME") };
+        let AccountCmd::Rename { old, new } = account(&["rename", "default", "team"]) else { panic!("rename") };
+        assert_eq!((old.as_str(), new.as_str()), ("default", "team"));
+        let AccountCmd::Note { name, text: Some(text) } = account(&["note", "team", "a seat"]) else { panic!("note NAME TEXT") };
+        assert_eq!((name.as_str(), text.as_str()), ("team", "a seat"));
+        let AccountCmd::Note { text: None, .. } = account(&["note", "team"]) else { panic!("note NAME") };
         assert!(parse(&["account", "rename", "default"]).is_err(), "rename needs NEW");
         let AccountCmd::Use { name } = account(&["use", "spare"]) else { panic!("use") };
         assert_eq!(name, "spare");

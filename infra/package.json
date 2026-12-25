@@ -14,7 +14,7 @@
     "@pulumi/pulumi": "3.265.0"
   },
   "devDependencies": {
-    "@types/node": "24.19.0",
+    "@types/node": "24.19.5",
     "typescript": "5.9.3"
   }
 }

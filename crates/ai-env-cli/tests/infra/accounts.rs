@@ -229,48 +229,48 @@ fn rename_and_note_take_no_touch_id_and_keep_the_seal() {
     let installed = (bytes(&p.setup_token_env()), bytes(&p.combined_env()));
     let seal = tag(&p.account_env("default"));
 
-    let out = account(&env, &["note", "default", "mk's Max seat"]);
+    let out = account(&env, &["note", "default", "the first seat"]);
     ok(&out);
     assert_eq!(stdout(&out), "Claude account default's note: set\n");
-    let out2 = account(&env, &["note", "default", "mk's Max seat"]);
+    let out2 = account(&env, &["note", "default", "the first seat"]);
     ok(&out2);
     assert_eq!(stdout(&out2), "Claude account default's note: unchanged\n");
     outs.extend([out, out2]);
 
-    let out = account(&env, &["rename", "default", "dfst"]);
+    let out = account(&env, &["rename", "default", "team"]);
     ok(&out);
-    assert_eq!(stdout(&out), format!("renamed Claude account default (the active one) to dfst (seal {seal}): its installed copies, refusals and the VMs' caches are unchanged\n"));
+    assert_eq!(stdout(&out), format!("renamed Claude account default (the active one) to team (seal {seal}): its installed copies, refusals and the VMs' caches are unchanged\n"));
     assert!(!p.account_env("default").exists() && !p.account_combined_env("default").exists(), "default's files moved");
-    assert_eq!(tag(&p.account_env("dfst")), seal, "the same sealed bytes");
+    assert_eq!(tag(&p.account_env("team")), seal, "the same sealed bytes");
     assert_eq!((bytes(&p.setup_token_env()), bytes(&p.combined_env())), installed, "the installed pair untouched");
     let renamed = rows(&env, "creds_account_rename");
-    assert_eq!((renamed[0]["detail"]["from"].as_str(), renamed[0]["detail"]["to"].as_str(), renamed[0]["detail"]["tag"].as_str()), (Some("default"), Some("dfst"), Some(seal.as_str())));
+    assert_eq!((renamed[0]["detail"]["from"].as_str(), renamed[0]["detail"]["to"].as_str(), renamed[0]["detail"]["tag"].as_str()), (Some("default"), Some("team"), Some(seal.as_str())));
     outs.push(out);
 
     let out = account(&env, &["list"]);
     ok(&out);
     let text = stdout(&out);
-    assert!(text.contains("[ok ] dfst (active) [mk's Max seat]: ") && text.contains("[ok ] spare [second seat]: "), "{}", shown(&text));
+    assert!(text.contains("[ok ] team (active) [the first seat]: ") && text.contains("[ok ] spare [second seat]: "), "{}", shown(&text));
     outs.push(out);
     let out = account(&env, &["list", "--json"]);
     ok(&out);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!((v["active"].as_str(), v["accounts"][0]["name"].as_str(), v["accounts"][0]["note"].as_str()), (Some("dfst"), Some("dfst"), Some("mk's Max seat")));
+    assert_eq!((v["active"].as_str(), v["accounts"][1]["name"].as_str(), v["accounts"][1]["note"].as_str()), (Some("team"), Some("team"), Some("the first seat")));
     outs.push(out);
 
     // The text lives in the store alone; the audit says that it changed.
     let store = fs::read_to_string(p.accounts_state()).unwrap();
-    assert!(store.contains("mk's Max seat") && store.contains("second seat"), "{store}");
+    assert!(store.contains("the first seat") && store.contains("second seat"), "{store}");
     let audit = fs::read_to_string(p.audit()).unwrap();
-    assert!(!audit.contains("Max seat") && !audit.contains("second seat"), "no note text in the audit");
+    assert!(!audit.contains("first seat") && !audit.contains("second seat"), "no note text in the audit");
     let noted = rows(&env, "creds_account_note");
     assert!(noted.iter().all(|r| r["detail"]["set"] == "set" || r["detail"]["set"] == "cleared"), "{noted:?}");
 
-    let out = account(&env, &["note", "dfst"]);
+    let out = account(&env, &["note", "team"]);
     ok(&out);
-    assert_eq!(stdout(&out), "Claude account dfst's note: cleared\n");
-    assert!(!fs::read_to_string(p.accounts_state()).unwrap().contains("Max seat"), "cleared");
-    let bad = account(&env, &["rename", "dfst", "spare"]);
+    assert_eq!(stdout(&out), "Claude account team's note: cleared\n");
+    assert!(!fs::read_to_string(p.accounts_state()).unwrap().contains("first seat"), "cleared");
+    let bad = account(&env, &["rename", "team", "spare"]);
     assert_eq!(bad.status.code(), Some(1), "an existing name: {}", shown(&stderr(&bad)));
     let bad2 = account(&env, &["note", "spare", &"x".repeat(121)]);
     assert_eq!(bad2.status.code(), Some(2), "a note over 120 characters");

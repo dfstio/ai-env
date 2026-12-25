@@ -1,14 +1,24 @@
-# ai-env (plans/relay-security-plan.md E.2): make check-advisories runs `cargo deny --workspace check advisories`.
+# ai-env's cargo-deny policy (plans/relay-security-plan.md E.2). Its readers: make check-advisories (`cargo deny
+# --workspace check advisories`), make check-deny (advisories, bans and sources, every feature on), and make
+# check-crates, update and allow, whose scripts/ci/crates.py finds the vulnerable crates with it; the last two write
+# its ignores. tools/deny.toml is its copy for the generator's lock.
 [graph]
 all-features = false
 
 [advisories]
+version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+unmaintained = "workspace"
+unsound = "workspace"
+patched = "deny"
+unused-ignored-advisory = "deny"
+# An ignore needs an `expiry` of its own: without one it ends the day after its advisory came out.
+ignore-expiry = "P0D"
 ignore = []
 
 [licenses]
-# Not gated: only `check advisories` runs. Slice I fills `allow` from `cargo deny list` so a manual
+# Not gated: no target checks licenses. Slice I fills `allow` from `cargo deny list` so a manual
 # `cargo deny check licenses` passes (31 Oct 2026; LGPL-2.1-or-later, which r-efi offers beside MIT and Apache-2.0,
 # is left out).
 allow = [
@@ -30,3 +40,9 @@ allow = [
 [bans]
 multiple-versions = "allow"
 wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

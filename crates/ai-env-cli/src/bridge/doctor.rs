@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const EXPECTED_TOOLCHAIN: &str = "1.98.1";
+/// rust-toolchain.toml's channel (a test ties the two); gate G1 checks it too.
+pub const EXPECTED_TOOLCHAIN: &str = "1.100.1";
 /// cargo-lambda below this embeds a cargo-zigbuild that cannot link aarch64
 /// on rustc ≥ 1.9x (`--fix-cortex-a53-843419`), measured 19 Sep 2026.
 pub const MIN_CARGO_LAMBDA: (u32, u32, u32) = (1, 9, 2);
@@ -3247,8 +3248,14 @@ mod tests {
     }
 
     #[test]
+    fn the_expected_toolchain_is_rust_toolchain_tomls_channel() {
+        let file: toml::Table = include_str!("../../../../rust-toolchain.toml").parse().unwrap();
+        assert_eq!(file["toolchain"]["channel"].as_str(), Some(EXPECTED_TOOLCHAIN));
+    }
+
+    #[test]
     fn toolchain_and_cross_tools() {
-        assert_eq!(text(&row_toolchain(Some("rustc 1.98.1 (x)"))).0, Tag::Ok);
+        assert_eq!(text(&row_toolchain(Some(&format!("rustc {EXPECTED_TOOLCHAIN} (x)")))).0, Tag::Ok);
         assert_eq!(text(&row_toolchain(Some("rustc 1.90.0 (x)"))).0, Tag::Warn);
         assert_eq!(text(&row_toolchain(None)).0, Tag::Skip);
         let good = (PathBuf::from("/Users/mike/.cargo/bin/cargo-lambda"), Some("cargo-lambda 1.9.2 (d)".to_string()));

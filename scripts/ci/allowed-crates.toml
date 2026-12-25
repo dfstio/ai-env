@@ -1,0 +1,3 @@
+# The exact crate versions that the checks let through: vulnerable ones (make check-deny and make check-crates stop on any
+# other) and fresh ones, younger than 7 days (make check-crates does, before a release: a relay-v tag).
+# make allow and make update write this file.

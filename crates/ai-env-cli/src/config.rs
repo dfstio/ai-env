@@ -4,11 +4,11 @@
 //! gitignored by default, safe to commit for teams.
 //!
 //! ```toml
-//! default_key = "silvana-devnet"
+//! default_key = "myapp-devnet"
 //!
 //! [[rules]]
 //! paths = ["*.mainnet.env", "deploy/prod/*"]
-//! key   = "silvana-mainnet"
+//! key   = "myapp-mainnet"
 //! ```
 use crate::errors::{CliError, Result};
 use serde::Deserialize;

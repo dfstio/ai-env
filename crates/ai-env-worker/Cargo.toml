@@ -9,7 +9,7 @@ description = "The ai-env relay worker: dial the relay over pinned TLS 1.3, prov
 publish = false
 
 # Caret requirements on purpose, and no `workspace = true` (as crates/ai-env-relay-proto/Cargo.toml):
-# private repos depend on this crate by git tag, and ai-env's `=` pins would become their constraints.
+# private repos depend on this crate by git tag, and ai-env's minimums would become their constraints.
 [features]
 default = ["runtime"]
 # The worker runtime. Without it: globs, keys, session tokens, the relay lists, the agent protocol, the

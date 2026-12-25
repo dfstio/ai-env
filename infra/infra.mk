@@ -3,7 +3,8 @@
 # IMAGE_OUT, IMAGE_JSON, IMAGE_CONFIG, IMAGE_NAME), its cmdline function and its MAKE_DRY.
 #
 # Part A (the agent; read-only against AWS, this shell's own credentials, the agent's own account): infra-install,
-# infra-typecheck, check-policies, preview-scratch; S13's relay-artifact and relay-reload-gz build locally, keyless.
+# infra-typecheck, check-policies, preview-scratch; S13's relay-artifact and relay-reload-gz build locally, keyless;
+# npm-check, npm-allow and npm-update need no AWS at all.
 # Part B (Mike; creates or changes AWS resources), each target as one of the stack's AWS identities
 # (plans/s8-operators-plan.md §7; TIER below asks once per top-level make):
 #   the deployer (ai-env-deployer, its key pasted from Strongbox): deploy, preview, deploy-policies, runtime-key, ops-key,
@@ -22,7 +23,7 @@
 # switch), and nothing writes, prints or passes the dev stack's passphrase as an argument: the targets that need it
 # unseal its sealed file through `ai-env run -f` (A39, which amends D17; PASS_TARGETS below). The image lifecycle and
 # egress logic lives in infra/scripts/ops.sh (bash 3.2).
-.PHONY: infra-install infra-typecheck check-policies preview-scratch preview deploy deploy-policies image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
+.PHONY: infra-install infra-typecheck npm-check npm-allow npm-update check-policies preview-scratch preview deploy deploy-policies image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
         connector-status connector-wait connector-probe connector-delete egress-logs allowlist-reload proxy-stop proxy-start proxy-patch claude-update \
         preview-run deploy-run deploy-policies-run image-wait-run image-status-run image-versions-run image-builds-run image-deactivate-run image-activate-run image-prune-run image-delete-run logs-run \
         runtime-key-run ops-key-run deployer-key-run operator-keys-run destroy-run connector-status-run connector-wait-run connector-probe-run connector-delete-run egress-logs-run \
@@ -215,6 +216,32 @@ infra-typecheck: ## S3: typecheck the Pulumi program and its scripts (tsc --noEm
 	@test -x $(INFRA)/node_modules/.bin/tsc || { echo "infra-typecheck: $(INFRA)/node_modules missing: make infra-install"; exit 1; }
 	cd $(INFRA) && npx tsc --noEmit
 	@echo "infra-typecheck: ok"
+
+# The npm packages of infra/, by scripts/ci/npm.py (its --help holds the rules). npm-allow's switches count only on the
+# make command line, and reach the script through the environment as they were typed ($(call typed,NAME), the Makefile):
+# a quote, a $ or a backquote in a REASON stays text.
+NPM_ALLOWED        := scripts/ci/allowed-npm.toml
+NPM_PY              = python3 -I scripts/ci/npm.py
+NPM_NEEDS           = python3 -I -c 'import tomllib' 2>/dev/null || { echo "$(1): python3 (>= 3.11) is required"; exit 1; }; \
+                        command -v npm >/dev/null || { echo "$(1): npm (node >= 20) is required"; exit 1; }
+
+npm-check: ## Stop on every npm package of infra/ that is younger than 7 days or vulnerable (unless scripts/ci/allowed-npm.toml allows that version), that is not from the npm registry or not the package its folder names, or whose signature is missing or invalid (looked at once infra-install has run)
+	@$(call NPM_NEEDS,npm-check)
+	$(NPM_PY) check $(NPM_ALLOWED) $(INFRA)
+
+npm-allow: export NPM_FRESH      := $(call typed,FRESH)
+npm-allow: export NPM_VULNERABLE := $(call typed,VULNERABLE)
+npm-allow: export NPM_REASON     := $(call typed,REASON)
+npm-allow: ## Allow one exact version of an npm package of infra/: FRESH=name@1.2.3 (until it is 7 days old) or VULNERABLE=name@1.2.3 (for 30 days), with REASON='why' (command line only); changes scripts/ci/allowed-npm.toml; without a switch, print what is allowed
+	@$(call NPM_NEEDS,npm-allow)
+	@$(NPM_PY) allow --fresh="$$NPM_FRESH" --vulnerable="$$NPM_VULNERABLE" --reason="$$NPM_REASON" $(NPM_ALLOWED) $(INFRA)
+
+# The three Pulumi packages are held: the Makefile (s3-preflight P7), gates.rs, tests/fakes/pulumi.sh, preview-scratch.sh
+# and transcripts.ts name the two providers' versions too, so all of it moves together, with a live preview by the
+# repo's owner.
+npm-update: ## Move every npm package of infra/ to its newest version in its major that is at least 7 days old or allowed by npm-allow (the three Pulumi packages stay; what they need may move), remove the allowances no longer needed, then npm-check; changes infra/package.json, infra/package-lock.json and scripts/ci/allowed-npm.toml, all or none, not node_modules: infra-install does
+	@$(call NPM_NEEDS,npm-update)
+	$(NPM_PY) update --hold @pulumi/aws --hold @pulumi/aws-native --hold @pulumi/pulumi $(NPM_ALLOWED) $(INFRA)
 
 check-policies: ## S3 T3.6, S5: Access Analyzer on every IAM document; simulate-custom-policy of the runtime policy (§9), the proxy role and the operator role (its Deny with the AWS managed policy); the operator policy's (action, resource) pin and the Deny's shape; read-only
 	AI_ENV_REPO_ROOT="$(CURDIR)" REGION=$(REGION) POLICIES_OUT="$(CURDIR)/target/infra-policies" $(SHELL) $(INFRA)/scripts/check-policies.sh

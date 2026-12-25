@@ -1925,7 +1925,7 @@ async fn too_many_tunnels_is_refused_and_no_fault() {
 }
 
 /// TLS 21 (paused, through `admit`; R-5): refused streams count toward `http2_max_local_error_reset_streams` (64), as
-/// h2 0.4.20 counts them. With the face's one stream held by an `Open`, a raw client's further HEADERS are refused
+/// h2 counts them. With the face's one stream held by an `Open`, a raw client's further HEADERS are refused
 /// REFUSED_STREAM, 64 of them; the 65th brings GOAWAY(ENHANCE_YOUR_CALM), and the connection ends. The `Open`'s
 /// handshake reads that as a stream error: one tunnel line `refused`, `malformed`, and one fault.
 #[tokio::test(start_paused = true)]

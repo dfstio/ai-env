@@ -283,7 +283,7 @@ fn secret_fault(secret: &str) -> Option<String> {
 /// Profile files that hold nothing and live in memory: with them the loader
 /// never opens `~/.aws/config`, `~/.aws/credentials`, `AWS_CONFIG_FILE` or
 /// `AWS_SHARED_CREDENTIALS_FILE` (container mode has no use for any of them).
-#[allow(deprecated)] // aws-config 1.13 re-exports these under deprecated aliases (plan D21)
+#[allow(deprecated)] // aws-config re-exports these under deprecated aliases (plan D21)
 fn empty_profile_files() -> aws_config::profile::profile_file::ProfileFiles {
     use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
     ProfileFiles::builder().with_contents(ProfileFileKind::Config, "").with_contents(ProfileFileKind::Credentials, "").build()
@@ -307,8 +307,11 @@ fn empty_profile_files() -> aws_config::profile::profile_file::ProfileFiles {
 pub async fn sdk_config_for(creds: &RuntimeCreds) -> aws_config::SdkConfig {
     use aws_config::retry::RetryConfig;
     use aws_config::timeout::TimeoutConfig;
+    use aws_sdk_lambdamicrovms::config::retry::ReconnectMode;
     let timeouts = TimeoutConfig::builder().connect_timeout(SDK_CONNECT_TIMEOUT).operation_attempt_timeout(SDK_ATTEMPT_TIMEOUT).operation_timeout(SDK_OPERATION_TIMEOUT).build();
-    let retries = RetryConfig::standard().with_max_attempts(SDK_MAX_ATTEMPTS);
+    // A connection on which an attempt failed is not used again (the SDK's own default keeps it): after the Mac's sleep
+    // it may be dead.
+    let retries = RetryConfig::standard().with_max_attempts(SDK_MAX_ATTEMPTS).with_reconnect_mode(ReconnectMode::ReconnectOnTransientError);
     let loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(Region::new(REGION))
         .endpoint_url(CONTROL_PLANE_URL)
@@ -342,7 +345,7 @@ pub async fn sdk_config_for(creds: &RuntimeCreds) -> aws_config::SdkConfig {
 /// Environment variables that move the STS call of an assume-role (or
 /// web-identity) profile. aws-config builds that STS client from its
 /// `ProviderConfig` with `ignore_configured_endpoint_urls: false` hard-coded
-/// and the real process environment (aws-config 1.13 `client_config()`; no
+/// and the real process environment (its `client_config()`; no
 /// public setter overrides either), so `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`
 /// does not help, and `tls::sdk_http_client()` dials `http://` as readily as
 /// `https://`: the SigV4-signed source key would travel in clear text and the
@@ -473,7 +476,7 @@ impl Intercept for RefuseProfile {
 /// (`ErrorKind::ClientError`) for RunMicrovm, ResumeMicrovm, SuspendMicrovm,
 /// TerminateMicrovm and both token operations (the image operations too,
 /// which the bridge never calls), so the standard strategy would send a
-/// conflicting call [`SDK_MAX_ATTEMPTS`] times, with up to 1 + 2 s of
+/// conflicting call [`SDK_MAX_ATTEMPTS`] times, with up to 50 + 100 ms of
 /// jittered backoff between them. The bridge reads a conflict as the VM's
 /// state (`BridgeError::Conflict`): a resume already under way, or a VM no
 /// longer RUNNING when the closing suspend asks inside its 1500 ms budget
@@ -1429,48 +1432,69 @@ mod tests {
         }
     }
 
-    /// A loopback control plane for the retry test: every request, read whole,
+    /// A loopback control plane for the retry tests: every request, read whole,
     /// is answered with `status` and the error `code` in `x-amzn-errortype`
-    /// (how the service names a modelled error), one request per connection.
-    /// The counter holds the requests that arrived.
-    async fn control_plane_answering(status: u16, code: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    /// (how the service names a modelled error); a connection stays open as
+    /// long as the client keeps it. The counters hold the connections and the
+    /// requests that arrived.
+    async fn control_plane_answering(status: u16, code: &'static str) -> (String, [std::sync::Arc<std::sync::atomic::AtomicUsize>; 2]) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = std::sync::Arc::new(AtomicUsize::new(0));
-        let seen = requests.clone();
+        let counters = [std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0))];
+        let [dialed, seen] = counters.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
+                dialed.fetch_add(1, Ordering::SeqCst);
                 let seen = seen.clone();
                 tokio::spawn(async move {
                     let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
-                    let head = loop {
-                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break at + 4;
+                    loop {
+                        let head = loop {
+                            if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let lower = String::from_utf8_lossy(&buf[..head]).to_ascii_lowercase();
+                        let length: usize = lower.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        while buf.len() < head + length {
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
                         }
-                        match s.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    };
-                    let lower = String::from_utf8_lossy(&buf[..head]).to_ascii_lowercase();
-                    let length: usize = lower.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-                    while buf.len() < head + length {
-                        match s.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        buf.drain(..head + length);
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let body = "{\"message\":\"the loopback control plane says no\"}";
+                        let reply = format!("HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\nx-amzn-errortype: {code}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                        if s.write_all(reply.as_bytes()).await.is_err() {
+                            return;
                         }
                     }
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    let body = "{\"message\":\"the loopback control plane says no\"}";
-                    let reply = format!("HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\nx-amzn-errortype: {code}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
-                    let _ = s.write_all(reply.as_bytes()).await;
-                    let _ = s.shutdown().await;
                 });
             }
         });
-        (url, requests)
+        (url, counters)
+    }
+
+    /// Each attempt after a failed one dials anew, as [`sdk_config_for`] asks,
+    /// although the service would keep the connection. The code is one that
+    /// the service does not model: the status alone makes it transient.
+    #[tokio::test]
+    async fn a_connection_that_failed_an_attempt_is_not_used_again() {
+        use aws_sdk_lambdamicrovms::config::retry::RetryPartition;
+        use std::sync::atomic::Ordering;
+        let api = connect(&static_creds()).await;
+        let (url, [connections, requests]) = control_plane_answering(503, "NotModelled").await;
+        let conf = api.client().config().to_builder().endpoint_url(url).retry_partition(RetryPartition::new("ai-env-reconnect-test")).build();
+        let sdk = SdkMicrovmApi { client: Client::from_conf(conf), credentials: api.credentials.clone(), profile: None, refusal: None };
+        sdk.get("microvm-0199a1b2-0000-7000-8000-0000000012a3").await.map(drop).unwrap_err();
+        assert_eq!([&requests, &connections].map(|n| n.load(Ordering::SeqCst)), [SDK_MAX_ATTEMPTS as usize; 2], "requests, connections");
     }
 
     /// aws-sdk-lambdamicrovms 1.19 models `ConflictException` as retryable for
@@ -1479,7 +1503,7 @@ mod tests {
     /// answers a conflict after one request, as `BridgeError::Conflict`, on
     /// every operation of the trait; throttling and server errors keep their
     /// [`SDK_MAX_ATTEMPTS`], and every other error stays one request. Offline:
-    /// a loopback control plane, static keys, the backoff cut to 1 ms.
+    /// a loopback control plane, static keys, throttling's backoff cut to 1 ms.
     #[tokio::test]
     async fn a_conflict_is_answered_at_once_and_only_throttling_and_server_errors_are_retried() {
         use crate::bridge::api::{APP_PORT, FAKE_IMAGE_ARN};
@@ -1512,7 +1536,7 @@ mod tests {
         let api = connect(&static_creds()).await;
         let mut wrong = Vec::new();
         for (status, code, attempts) in answers {
-            let (url, requests) = control_plane_answering(status, code).await;
+            let (url, [_, requests]) = control_plane_answering(status, code).await;
             let conf = api
                 .client()
                 .config()

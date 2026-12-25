@@ -1931,7 +1931,7 @@ async fn unsolicited_ping_acks_write_no_log_lines() {
 }
 
 /// A VM's client that never reads (relays 39 and 44): its streams' window is 0, so the relay can send them nothing.
-/// hyper 1.11 takes one frame of a response body before it waits for send capacity, and tonic packs a frame with the
+/// hyper takes one frame of a response body before it waits for send capacity, and tonic packs a frame with the
 /// chunks at hand up to 32 KiB: such a stream takes its first frame's chunks out of the call's buffer, and the chunks
 /// after them stay there.
 async fn deaf_client(rig: &Rig) -> (ai_env_relay_proto::v1::relay_client::RelayClient<tonic::transport::Channel>, Link) {

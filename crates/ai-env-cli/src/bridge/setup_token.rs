@@ -1546,7 +1546,7 @@ impl AccountShown {
         }
     }
 
-    /// `work (active)`, then its note in brackets: `work (active) [mk's Max seat]`.
+    /// `work (active)`, then its note in brackets: `work (active) [the first seat]`.
     pub(crate) fn title(&self) -> String {
         let note = self.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
         format!("{}{}{note}", self.name, if self.active { " (active)" } else { "" })

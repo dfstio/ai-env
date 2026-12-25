@@ -766,7 +766,7 @@ instead): the command reminds you.
   `ai-env creds account note NAME TEXT` (or `add NAME --note TEXT`) keeps a note with it, free text of
   1-120 characters that must never hold a credential (one that looks like a token or key is refused);
   `note NAME` alone clears it. Only `state/accounts.toml` keeps the text, and only `creds account list`
-  and `creds status` show it (`work (active) [mk's Max seat]`): the audit row
+  and `creds status` show it (`work (active) [the first seat]`): the audit row
   `creds_account_note` says only that it was set or cleared.
 - **Usage and the live check.** A setup-token cannot read its account's limits, so ai-env learns an
   account's usage from the turns it carries, and `ai-env creds account check [NAME…]` measures it: one
@@ -2984,7 +2984,12 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
   chat's access id, the entry's end, the version, how many lapsed entries a write pruned), on this Mac alone;
 - `make check-advisories` checks the workspace's lock against the RustSec advisories (`cargo deny`,
   `deny.toml`). An unreachable database falls back to the cached copy, else the check is skipped with a note.
-  It needs `cargo install cargo-deny --locked`, and neither `make test`, `make gates` nor `make deploy` runs it;
+  It needs `cargo install cargo-deny --locked`, and neither `make test`, `make gates` nor `make deploy` runs it.
+  `make check-deny`, which none of them runs either, adds the generator's lock (`tools/relay-protogen`, under
+  `tools/deny.toml`), every feature, the sources (crates.io alone) and the ignored advisories (each with a reason,
+  an end within 30 days and the crates that may depend on it). An ignored vulnerability passes only in the exact
+  version that `scripts/ci/allowed-crates.toml` allows, and the check fails when the database or the crates.io
+  index cannot be reached;
 - the relay's unit closes `/run/dbus` and systemd-resolved's socket to it, so its user resolves no name past
   the guard.
 
@@ -3670,7 +3675,7 @@ the diffs annoy you.
 | crate | role |
 |---|---|
 | `crates/ai-env-age` | pure-Rust age *header* parser + tag matcher (`#![forbid(unsafe_code)]`, no crypto beyond SHA-256/HKDF-Extract, fuzz-tested, held to known answers and, where the tests find age 1.4.0 or later, to its real output; MSRV 1.88) |
-| `crates/ai-env-cli` | one library (`ai_env_cli`) and two binaries: `ai-env` (the classic commands, the MicroVM-bridge operator commands behind the `bridge` feature, and the `shim` VM mode behind the `shim` feature) and `ai-env-claude` (the Cursor wrapper; `required-features = ["bridge"]`). Rust 1.94.1+ (the AWS SDK's MSRV); toolchain pinned to 1.98.1 |
+| `crates/ai-env-cli` | one library (`ai_env_cli`) and two binaries: `ai-env` (the classic commands, the MicroVM-bridge operator commands behind the `bridge` feature, and the `shim` VM mode behind the `shim` feature) and `ai-env-claude` (the Cursor wrapper; `required-features = ["bridge"]`). Rust 1.94.1+ (the AWS SDK's MSRV); toolchain pinned to 1.100.1 |
 | `crates/ai-env-relay-proto` | S13: the relay's gRPC protocol (`relay.proto`) and its generated bindings, committed, so no protoc is needed to build (`make relay-proto` regenerates them); MSRV 1.88 |
 | `crates/ai-env-source` | S13: the `DataSource` trait and its types, generic, with no gRPC, HTTP or TLS crate; `testkit`: `EchoSource`, `ScriptedSource`, the conformance checks and random values shaped like credentials (`temp`); MSRV 1.88 |
 | `crates/ai-env-worker` | S13: the worker runtime (feature `runtime`), and the shared formats ai-env-cli and the relay take without it (keys, session tokens, the relay's lists, the agent protocol, the signers, the certificates); MSRV 1.88 |
@@ -3690,7 +3695,16 @@ make build test                                   # all four feature sets
 make doc-test                                     # the README's and SKILL.md's sh doc-test blocks, dry, in a planted HOME (also in make test)
 make clippy lint                                  # -D warnings in every cfg world + TLS/WS grep guards
 make check-bins check-features check-msrv         # packaging invariants
+make check-msrv-cli                               # ai-env-cli on its own rust-version, with the committed lock
 make check-advisories                             # RustSec advisories over the workspace's lock (cargo deny, deny.toml)
+make check-deny                                   # both locks under deny.toml and tools/deny.toml: advisories, yanked crates,
+                                                  #   sources, the ignores' reasons and ends, and the allowed versions
+make check-crates                                 # before a relay-v tag: stops on a crate younger than 7 days or vulnerable
+make update                                       # every crate to its newest compatible version at least 7 days old (below)
+make allow FRESH=name@1.2.3 REASON='why'          # an exception for one crate version (VULNERABLE= for an advisory)
+make npm-check                                    # check-crates for infra/'s npm packages
+make npm-update                                   # update for infra/'s npm packages; the three Pulumi ones stay as they are
+make npm-allow FRESH=name@1.2.3 REASON='why'      # allow for one npm package version
 make vm-build                                     # cargo lambda build --arm64 (shim only) → image/ai-env, and (S13) the
                                                   #   relay client and MCP server → image/ai-env-relay-client, image/ai-env-relay-mcp
 make image-zip test-docker                        # the S3 image: stage + scan + zip, then the opt-in Docker tests
@@ -3701,9 +3715,30 @@ cargo test                                        # everything except hardware
 AI_ENV_SE_TESTS=1 cargo test -- --ignored         # real enclave round-trips (this Mac only)
 ```
 
+`make update` moves every crate of `Cargo.lock` to its newest compatible version that is at least 7 days
+old, a security fix at once; it names the new major versions and takes none. A version that was withdrawn from
+crates.io moves too, unless nothing that old takes its place or another crate would go back to a vulnerable
+version for it; `make update` then names it and prints what to run. `make allow` records an exception for one
+exact version, with its reason and its end: `FRESH=` until that version is 7 days old, `VULNERABLE=` for 30 days
+(`check-deny` refuses it as soon as a compatible fix is out). Both change committed files, all of them or none,
+for you to test, review and commit: `scripts/ci/allowed-crates.toml`, the ignored advisories of `deny.toml` and
+`tools/deny.toml`, and, `make update` alone, `Cargo.lock`. The test `the_advisory_gate_reads_deny_toml` counts
+`deny.toml`'s ignores, so its number changes in the same commit.
+The generator's lock is checked, never moved, because its crates decide the committed bindings: move one by
+hand (`cargo update --manifest-path tools/relay-protogen/Cargo.toml name@1.2.3 --precise 1.2.4`), then run
+`make relay-proto-check`.
+
+`make npm-update`, `make npm-allow` and `make npm-check` do the same for the npm packages of `infra/`, with
+`scripts/ci/allowed-npm.toml` as their list. Three things differ: `make npm-update` takes no version younger than
+7 days, not even a security fix, until `make npm-allow FRESH=name@1.2.3 REASON='why'` lets in that one version; it
+leaves the three Pulumi packages alone, because a new version of them wants a `make preview` first; and an exception
+for a vulnerable version lasts its 30 days, also when a fix is out. `make npm-update` changes `infra/package.json`,
+`infra/package-lock.json` and the list, all of them or none, and removes the exceptions that the new lock does not
+need. `make npm-check` cannot look at the packages' signatures before `make infra-install` has run, and says so.
+
 Cross-building needs cargo-lambda ≥ 1.9.2 (older releases embed a cargo-zigbuild that cannot link
 aarch64 on rustc 1.9x) and the `aarch64-unknown-linux-gnu` target on the pinned toolchain
-(`rustup target add aarch64-unknown-linux-gnu --toolchain 1.98.1`). `make clippy`, and so
+(`rustup target add aarch64-unknown-linux-gnu --toolchain 1.100.1`). `make clippy`, and so
 `make lint`, also needs a cross C compiler for the relay's and the relay client's aws-lc-sys (S13):
 `brew install aarch64-unknown-linux-gnu` (a formula of the `messense/macos-cross-toolchains` tap),
 which provides `aarch64-linux-gnu-gcc`. `rustfmt` is advisory: the house style is wider than

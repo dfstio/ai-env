@@ -286,8 +286,10 @@ the VMs and sessions (`credentials/aws.env`, Touch ID).
   signer's `--grants` (`relay allow` refuses one other than `<worker_id>-sole` that reaches a restricted grant) are
   the user's decisions.
   `ai-env relay status --local`, `ai-env relay pubkey` (without `--verify`, `--sole` too) and `ai-env relay ca` ask
-  nothing of AWS and no Touch ID: you may run them, and `make check-advisories` too (RustSec advisories
-  over the lock). ai-env is public: never write a private source, host, address,
+  nothing of AWS and no Touch ID: you may run them, and `make check-advisories`, `make check-deny`,
+  `make check-crates` and `make npm-check` too (the dependencies: they read crates.io, the RustSec database, the
+  npm registry and Sigstore's public keys). `make update`, `make allow`, `make npm-update` and `make npm-allow`
+  change committed files: the user's call. ai-env is public: never write a private source, host, address,
   worker id or grant into it; grants live in SSM only, and workers in private repositories.
 - Daily (README, "Daily: make start, make stop, make status"): `make start` is the user's, once a day, from a terminal
   in the Mac's own session (Touch ID needs its GUI, so never over ssh): it runs the installed

@@ -16,7 +16,7 @@
 //! its verdict does not depend on who runs it.
 use crate::bridge::awscli::{arn_account, operator_capture};
 use crate::bridge::config::REGION;
-use crate::bridge::doctor::{capture, run_capture};
+use crate::bridge::doctor::{capture, run_capture, EXPECTED_TOOLCHAIN};
 use crate::bridge::egress::PARAMETER_PREFIX;
 use crate::bridge::infra::{read_infra_state, InfraState};
 use crate::commands::json_string;
@@ -178,10 +178,11 @@ pub fn stale_inputs(repo_root: &Path, bin_mtime: SystemTime) -> Vec<String> {
 
 fn g1(repo_root: &Path) -> GateResult {
     let t = Duration::from_secs(20);
+    let plus = format!("+{EXPECTED_TOOLCHAIN}");
     let mut obs = Vec::new();
     let mut ok = true;
-    match run_capture("rustup", &["run", "1.98.1", "rustc", "--version"], t) {
-        Ok(v) if v.contains("1.98.1") => obs.push(v),
+    match run_capture("rustup", &["run", EXPECTED_TOOLCHAIN, "rustc", "--version"], t) {
+        Ok(v) if v.contains(EXPECTED_TOOLCHAIN) => obs.push(v),
         Ok(v) => {
             ok = false;
             obs.push(format!("unexpected rustc: {v}"));
@@ -191,11 +192,11 @@ fn g1(repo_root: &Path) -> GateResult {
             obs.push(e);
         }
     }
-    match run_capture("rustup", &["+1.98.1", "target", "list", "--installed"], t) {
+    match run_capture("rustup", &[&plus, "target", "list", "--installed"], t) {
         Ok(list) if list.lines().any(|l| l.trim() == "aarch64-unknown-linux-gnu") => obs.push("aarch64-unknown-linux-gnu installed".into()),
         Ok(_) => {
             ok = false;
-            obs.push("aarch64-unknown-linux-gnu NOT installed (rustup target add aarch64-unknown-linux-gnu --toolchain 1.98.1)".into());
+            obs.push(format!("aarch64-unknown-linux-gnu NOT installed (rustup target add aarch64-unknown-linux-gnu --toolchain {EXPECTED_TOOLCHAIN})"));
         }
         Err(e) => {
             ok = false;
@@ -204,7 +205,7 @@ fn g1(repo_root: &Path) -> GateResult {
     }
     // cargo's own exit status decides — never a shell pipeline's.
     let manifest = repo_root.join("Cargo.toml");
-    match run_capture("cargo", &["+1.98.1", "fetch", "--locked", "--quiet", "--manifest-path", &manifest.to_string_lossy()], Duration::from_secs(600)) {
+    match run_capture("cargo", &[&plus, "fetch", "--locked", "--quiet", "--manifest-path", &manifest.to_string_lossy()], Duration::from_secs(600)) {
         Ok(_) => obs.push("cargo fetch --locked ok".into()),
         Err(e) => {
             ok = false;
@@ -214,8 +215,8 @@ fn g1(repo_root: &Path) -> GateResult {
     gate(
         "G1",
         "toolchain + SDK fetch",
-        "rustup run 1.98.1 rustc --version; rustup +1.98.1 target list --installed; cargo +1.98.1 fetch --locked --quiet --manifest-path <repo>/Cargo.toml",
-        "rustc 1.98.1; aarch64-unknown-linux-gnu; fetch ok",
+        &format!("rustup run {EXPECTED_TOOLCHAIN} rustc --version; rustup {plus} target list --installed; cargo {plus} fetch --locked --quiet --manifest-path <repo>/Cargo.toml"),
+        &format!("rustc {EXPECTED_TOOLCHAIN}; aarch64-unknown-linux-gnu; fetch ok"),
         obs.join("; "),
         if ok { GateStatus::Pass } else { GateStatus::Fail },
     )

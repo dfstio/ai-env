@@ -1,8 +1,8 @@
 # ai-env — build/test driver for the classic tool and the MicroVM bridge.
-# Style: DFST/monitoring/Makefile (`make help` lists targets from `## comments`).
+# `make help` lists targets from `## comments`.
 .PHONY: help build check-bins test test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
-        relay-proto relay-proto-check check-advisories start stop status
+        relay-proto relay-proto-check check-advisories update allow check-crates check-deny check-msrv-cli start stop status
 
 SHELL        := /bin/bash
 # The switches that delete, rotate, write, pick a version, skip a gate, widen a live run or pick an identity (YES, KEEP,
@@ -11,6 +11,12 @@ SHELL        := /bin/bash
 # inherits them, one under `ai-env as` too): the same name exported in the environment is ignored. $(call cmdline,NAME)
 # is the value, or empty.
 cmdline       = $(if $(filter command line,$(origin $(1))),$($(1)))
+# So do FRESH, VULNERABLE and REASON, the switches of an allowance, taken with $(call typed,NAME): the value as it was
+# typed, no $ in it expanded. $(call cmdline,REASON) on a := line would run a $(shell ...) in it, whichever target is
+# asked for. So would an export, because make expands what it exports: these are not exported, from here on, before the
+# first $(shell) below (make 4.4 exports to that one too).
+typed         = $(if $(filter command line,$(origin $(1))),$(value $(1)))
+unexport FRESH VULNERABLE REASON
 # The single-letter switches of this make run: MAKEFLAGS' first word and its -x words, as GNU make 3.81 and 4.x write
 # them (a variable assignment, a long option, and an option with an argument (-j -l -O -I) hold none). acceptance, and
 # every tiered target and its X-run (NOT_UNDER_I_OR_P, infra/infra.mk), refuse -i and -p on them; TIER leaves its
@@ -18,7 +24,7 @@ cmdline       = $(if $(filter command line,$(origin $(1))),$($(1)))
 MAKE_SWITCHES = $(foreach w,$(firstword $(MAKEFLAGS)),$(if $(or $(findstring =,$(w)),$(filter --% -j% -l% -O% -I%,$(w))),,$(w))) $(filter-out --% -j% -l% -O% -I%,$(filter -%,$(MAKEFLAGS)))
 MAKE_DRY      = $(strip $(findstring n,$(MAKE_SWITCHES))$(findstring q,$(MAKE_SWITCHES))$(findstring t,$(MAKE_SWITCHES)))
 STACK        ?= dev
-TOOLCHAIN    ?= 1.98.1
+TOOLCHAIN    ?= 1.100.1
 # ai-env-age declares rust-version = "1.88"; keep in sync with crates/ai-env-age/Cargo.toml.
 MSRV_OLD     ?= 1.88
 PKG          := ai-env-cli
@@ -48,7 +54,7 @@ CARGO        := cargo +$(TOOLCHAIN)
 # A make started under `cargo run` (S11: `ai-env claude admit` run through $(AI_ENV), `cargo run` by default, starts make
 # claude-admit-docker) inherits
 # CARGO, the path cargo gives its children, and make exports a variable that came from the environment with this
-# file's value: every recipe would get CARGO=`cargo +1.98.1`, which cargo-lambda runs as a program for its `cargo
+# file's value: every recipe would get CARGO=`cargo +1.100.1`, which cargo-lambda runs as a program for its `cargo
 # metadata` (cargo_metadata reads CARGO first), and none is called that (vm-build: "failed to start `cargo metadata`:
 # No such file or directory", logs/test34.txt). Recipes use $(CARGO); their children find cargo on PATH.
 unexport CARGO
@@ -452,6 +458,46 @@ check-advisories: ## E.2: RustSec advisories over the workspace's lock (cargo de
 	elif ls -d "$$HOME"/.cargo/advisory-dbs/advisory-db-* >/dev/null 2>&1; then echo "check-advisories: the RustSec database could not be fetched: checking against the cached copy"; cargo deny --offline --workspace check advisories; \
 	else echo "check-advisories: skipped: the RustSec database could not be fetched and none is cached"; fi
 
+# The crates of the two lock files, through scripts/ci/crates.py (its --help holds the rules), whose `cargo update` is
+# $(TOOLCHAIN)'s: the age filter needs cargo 1.100. Each lock goes with its cargo-deny policy: the workspace's, which
+# update moves, and the generator's, which is only checked, because its crates decide the committed relay bindings
+# (relay-proto-check). Never templates/worker: it ships no lock, and crates.py would take the workspace's for it.
+CRATES_ALLOWED := scripts/ci/allowed-crates.toml
+CRATES_ROOT    := deny.toml:Cargo.toml
+CRATES_TOOLS   := tools/deny.toml:tools/relay-protogen/Cargo.toml
+CRATES_ARGS    := --frozen-pair $(CRATES_TOOLS) $(CRATES_ALLOWED) $(CRATES_ROOT)
+CRATES_PY       = RUSTUP_TOOLCHAIN=$(TOOLCHAIN) python3 -I scripts/ci/crates.py
+DENY_CHECK     := --all-features --locked check -D advisory-ignore-allowed-dependent-missing -D advisory-withdrawn advisories bans sources
+NEED_PYTHON     = python3 -I -c 'import tomllib' 2>/dev/null || { v=$$(python3 --version 2>/dev/null); echo "$(1): needs python3 3.11 or newer on PATH (found $${v:-none}): brew install python3"; exit 1; }
+NEED_CARGO_DENY = command -v "$${CARGO_DENY:-cargo-deny}" >/dev/null || { echo "$(1): needs cargo-deny: cargo install cargo-deny --version 0.22.3 --locked"; exit 1; }
+
+update: ## Move every crate of the workspace to its newest compatible version that is at least 7 days old, a security fix at once; the generator's lock is checked, never moved. Changes Cargo.lock, scripts/ci/allowed-crates.toml and the ignores of the two deny.toml, all or none: test, review, commit
+	@$(call NEED_PYTHON,update)
+	@$(call NEED_CARGO_DENY,update)
+	$(CRATES_PY) update --edit-policies $(CRATES_ARGS)
+
+# The switches reach crates.py through the environment, under other names (above: their own are not exported), so a
+# quote, a $ or a backquote in a REASON stays text.
+allow: export ALLOW_FRESH      := $(call typed,FRESH)
+allow: export ALLOW_VULNERABLE := $(call typed,VULNERABLE)
+allow: export ALLOW_REASON     := $(call typed,REASON)
+allow: ## Record an exception for one exact crate version: FRESH=name@1.2.3 (until it is 7 days old) or VULNERABLE=name@1.2.3 (30 days, its advisory ignored in the policy as long), with REASON='why'. Changes scripts/ci/allowed-crates.toml and the policies; without a switch it prints what is allowed
+	@$(call NEED_PYTHON,allow)
+	@$(CRATES_PY) allow --fresh="$$ALLOW_FRESH" --vulnerable="$$ALLOW_VULNERABLE" --reason="$$ALLOW_REASON" --edit-policies $(CRATES_ARGS)
+
+check-crates: ## The check before a relay-v tag: stops on every crate of the two locks that is younger than 7 days or vulnerable, unless scripts/ci/allowed-crates.toml allows it (reads crates.io and the RustSec database)
+	@$(call NEED_PYTHON,check-crates)
+	@$(call NEED_CARGO_DENY,check-crates)
+	$(CRATES_PY) check $(CRATES_ARGS)
+
+check-deny: ## The dependency policies: deny.toml and tools/deny.toml agree, each ignore with a reason and an end within 30 days (deny-lint.py); cargo-deny passes on the two locks with every feature (advisories, yanked crates, sources other than crates.io); an ignored vulnerability passes only in the exact version that scripts/ci/allowed-crates.toml allows; prints what that file allows
+	@$(call NEED_PYTHON,check-deny)
+	@$(call NEED_CARGO_DENY,check-deny)
+	python3 -I scripts/ci/deny-lint.py --max-days 30 deny.toml tools/deny.toml
+	RUSTUP_TOOLCHAIN=$(TOOLCHAIN) sh scripts/ci/run-deny.sh $(subst :, ,$(CRATES_ROOT)) $(DENY_CHECK)
+	RUSTUP_TOOLCHAIN=$(TOOLCHAIN) sh scripts/ci/run-deny.sh $(subst :, ,$(CRATES_TOOLS)) $(DENY_CHECK)
+	$(CRATES_PY) check --no-age $(CRATES_ARGS)
+
 check-msrv: ## T0.2: ai-env-age builds on $(MSRV_OLD); ai-env-cli refuses (requires rustc 1.94.1); everything builds on $(TOOLCHAIN); S13: the relay crates and the relay client build on $(MSRV_OLD) too
 	@rustup run $(MSRV_OLD) rustc --version >/dev/null 2>&1 || { echo "toolchain $(MSRV_OLD) not installed: rustup toolchain install $(MSRV_OLD)"; exit 1; }
 	cargo +$(MSRV_OLD) build -p ai-env-age
@@ -466,6 +512,11 @@ check-msrv: ## T0.2: ai-env-age builds on $(MSRV_OLD); ai-env-cli refuses (requi
 	  echo "check-msrv: ai-env-cli correctly refused on $(MSRV_OLD)"
 	$(CARGO) build --workspace --all-targets
 	@head -3 Cargo.lock | grep -q '^version = 4$$' || { echo "Cargo.lock version changed; cargo $(MSRV_OLD) may not read it"; exit 1; }
+
+check-msrv-cli: ## ai-env-cli checks on the rust-version its Cargo.toml declares, with the committed lock
+	@v=$$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' crates/$(PKG)/Cargo.toml); test -n "$$v" || { echo "check-msrv-cli: no rust-version in crates/$(PKG)/Cargo.toml"; exit 1; }; \
+	  rustup run "$$v" rustc --version >/dev/null 2>&1 || { echo "toolchain $$v not installed: rustup toolchain install $$v"; exit 1; }; \
+	  echo "cargo +$$v check -p $(PKG) --locked"; cargo "+$$v" check -p $(PKG) --locked
 
 relay-proto: ## S13: regenerate crates/ai-env-relay-proto/src/gen from relay.proto (needs protoc on PATH); review the diff before committing
 	@command -v protoc >/dev/null || { echo "relay-proto: protoc not on PATH"; exit 1; }

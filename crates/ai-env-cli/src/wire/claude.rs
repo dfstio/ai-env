@@ -320,6 +320,18 @@ fn peek(line: &[u8]) -> Option<Peek<'_>> {
     serde_json::from_slice(line).ok()
 }
 
+/// The `type` alone: all [`peek`] leaves of a line whose raw values serde_json refuses (one holding an object that
+/// starts with serde_json's own marker key).
+#[derive(Deserialize)]
+struct TypeOnly<'a> {
+    #[serde(rename = "type", borrow, default)]
+    ty: Option<Text<'a>>,
+}
+
+fn is_mirror(line: &[u8]) -> bool {
+    serde_json::from_slice::<TypeOnly<'_>>(line).is_ok_and(|t| t.ty.is_some_and(|t| t.0 == "transcript_mirror"))
+}
+
 fn text(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
     serde_json::from_str::<Text<'_>>(raw?.get()).ok().map(|t| t.0)
 }
@@ -344,7 +356,7 @@ fn inner(raw: Option<&RawValue>) -> Option<Inner<'_>> {
 #[must_use]
 pub fn classify_child(line: &[u8]) -> ChildFrame<'_> {
     let Some(p) = peek(line) else {
-        return ChildFrame::Other;
+        return if is_mirror(line) { ChildFrame::Mirror { file_path: None, entries: Vec::new() } } else { ChildFrame::Other };
     };
     let Some(ty) = text(p.ty) else {
         return ChildFrame::Other;
@@ -807,6 +819,12 @@ mod tests {
         // Malformed mirror frames are still mirror frames (never forwarded).
         assert_eq!(classify_child(br#"{"type":"transcript_mirror"}"#), ChildFrame::Mirror { file_path: None, entries: vec![] });
         assert_eq!(classify_child(br#"{"type":"transcript_mirror","filePath":3,"entries":"x"}"#), ChildFrame::Mirror { file_path: None, entries: vec![] });
+        // So is one with an entry serde_json refuses to hold raw; any other type with one is the host's, as it is.
+        let marked = r#"{"input":{"$serde_json::private::RawValue":"1"}}"#;
+        let mirror = format!(r#"{{"type":"transcript_mirror","filePath":"/r/p/s.jsonl","entries":[{marked}]}}"#);
+        assert_eq!(classify_child(mirror.as_bytes()), ChildFrame::Mirror { file_path: None, entries: vec![] });
+        let request = format!(r#"{{"type":"control_request","request_id":"r1","request":{marked}}}"#);
+        assert_eq!(classify_child(request.as_bytes()), ChildFrame::Other);
     }
 
     #[test]

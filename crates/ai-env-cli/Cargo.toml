@@ -3,7 +3,7 @@ name = "ai-env-cli"
 description = "ai-env: encrypted .env files that stay .env, unlocked by Touch ID"
 version.workspace = true
 edition.workspace = true
-# Literal on purpose: aws-sdk-lambdamicrovms 1.19.0 needs 1.94.1; ai-env-age
+# Literal on purpose: aws-sdk-lambdamicrovms needs 1.94.1; ai-env-age
 # keeps the workspace 1.88.
 rust-version = "1.94.1"
 license.workspace = true
@@ -256,7 +256,7 @@ required-features = ["lint-negative"]
 default = ["bridge", "shim"]
 # Mac side: AWS control plane, TLS client stack, WebSocket client.
 bridge = [
-    # S11 B.5: the loopback panel (ai-env panel serve), on the shim's pinned axum (no new crate)
+    # S11 B.5: the loopback panel (ai-env panel serve), on the shim's axum (no new crate)
     "dep:axum",
     "dep:aws-config",
     "dep:aws-sdk-lambdamicrovms",
@@ -273,7 +273,7 @@ bridge = [
     "dep:ai-env-worker",
     "tokio-tungstenite/connect",
     # This feature is the only public way to obtain `Connector::Rustls`; it pulls
-    # webpki-roots 0.26 (a re-export of the pinned 1.0.11) which tls.rs never uses —
+    # webpki-roots 0.26 (a re-export of 1.x) which tls.rs never uses —
     # the WS client installs its own root store.
     "tokio-tungstenite/rustls-tls-webpki-roots",
 ]

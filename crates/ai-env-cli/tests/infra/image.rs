@@ -154,6 +154,17 @@ fn make_path() -> String {
     .clone()
 }
 
+/// rust-toolchain.toml's channel. The Makefile holds the same literal (a planted tree has no rust-toolchain.toml),
+/// which every recipe line compared with [`cargo`] ties to this file.
+fn toolchain() -> &'static str {
+    include_str!("../../../../rust-toolchain.toml").lines().find_map(|l| l.strip_prefix("channel = \"")?.strip_suffix('"')).expect("rust-toolchain.toml names a channel")
+}
+
+/// `$(CARGO) <args>` as the recipes run it.
+fn cargo(args: &str) -> String {
+    format!("cargo +{} {args}", toolchain())
+}
+
 fn all(o: &Output) -> String {
     format!("{}{}", stdout(o), stderr(o))
 }
@@ -492,10 +503,10 @@ fn test_docker_runs_both_docker_suites_before_the_stamp_and_stamps_nothing_after
     // One line per command: a continuation joined to its line.
     let text = stdout(&out).replace("\\\n", " ");
     let at = |want: &str| text.find(want).unwrap_or_else(|| panic!("{want} missing from the dry run: {text}"));
-    let suites = ["cargo +1.98.1 test -p ai-env-cli --no-default-features --features shim --test shim_docker -- --ignored --test-threads=1", "cargo +1.98.1 test -p ai-env-cli --test docker_exec -- --ignored --test-threads=1"];
-    let order = [at("docker build --platform linux/arm64 -t ai-env-agent:local"), at(suites[0]), at(suites[1]), at("test-docker: ok, stamped")];
+    let suites = [cargo("test -p ai-env-cli --no-default-features --features shim --test shim_docker -- --ignored --test-threads=1"), cargo("test -p ai-env-cli --test docker_exec -- --ignored --test-threads=1")];
+    let order = [at("docker build --platform linux/arm64 -t ai-env-agent:local"), at(&suites[0]), at(&suites[1]), at("test-docker: ok, stamped")];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "the image, shim_docker, docker_exec, then the stamp: {text}");
-    let env: Vec<&str> = suites.iter().map(|s| text.lines().find(|l| l.contains(s)).unwrap().split("cargo +1.98.1").next().unwrap().trim()).collect();
+    let env: Vec<&str> = suites.iter().map(|s| text.lines().find_map(|l| Some(l.split_once(s.as_str())?.0)).unwrap().trim()).collect();
     // Without an operator key or the runner's marker (D18): test-docker needs no AWS, and runs first under a runner too.
     assert!(env[0].starts_with(&format!("{NO_KEY} AI_ENV_DOCKER_TESTS=1 ")) && env[0].contains(" AI_ENV_DOCKER_IMAGE='ai-env-agent:local' "), "{env:?}");
     assert_eq!(env[0], env[1], "both suites see the same Docker variables");
@@ -714,8 +725,8 @@ fn claude_admit_docker_refuses_on_three_tests_and_records_the_relay_check() {
     let out = make(t.path(), &bin, &args).arg(&sha_arg).env("CARGO_LOG", &log).env("FAKE_DOCKER_IMAGE_ID", "sha256:0123").env("AWS_SECRET_ACCESS_KEY", "x").env("AI_ENV_BRIDGE_AS", "ops:9002").bounded();
     assert!(out.status.success(), "{}", all(&out));
     let calls = lines_of(&log);
-    let refusing = "+1.98.1 test -p ai-env-cli --features bridge --test docker_exec --test shim_docker -- --ignored --exact --test-threads=1 l2_wrapper_remote_session_initializes_the_pinned_claude l2_claude_auth_status_json_is_logged_out_with_no_network l2_claude_version_matches_the_lock";
-    let recorded = "+1.98.1 test -p ai-env-cli --features bridge --test shim_docker -- --ignored --exact --test-threads=1 l2_the_pinned_claude_starts_the_relay_mcp_server";
+    let refusing = format!("+{} test -p ai-env-cli --features bridge --test docker_exec --test shim_docker -- --ignored --exact --test-threads=1 l2_wrapper_remote_session_initializes_the_pinned_claude l2_claude_auth_status_json_is_logged_out_with_no_network l2_claude_version_matches_the_lock", toolchain());
+    let recorded = format!("+{} test -p ai-env-cli --features bridge --test shim_docker -- --ignored --exact --test-threads=1 l2_the_pinned_claude_starts_the_relay_mcp_server", toolchain());
     let want = [
         format!("CARGO_TARGET_DIR={}/target/claude-admit", std::fs::canonicalize(REPO).unwrap().display()),
         "AI_ENV_DOCKER_TESTS=1".to_string(),
@@ -1456,7 +1467,7 @@ fn vm_build_in(t: &Path, objdump: &str) -> Output {
         .arg(format!("LLVM_BIN={}", t.join("llvm").display()))
         .env("CARGO_TARGET_DIR", t.join("elsewhere"))
         // A make under `cargo run` (S10's claude-update passes, logs/test34.txt; retired in S11): cargo hands its child CARGO, a program's
-        // path; make must not export its own CARGO (`cargo +1.98.1`) under that name to cargo-lambda.
+        // path; make must not export its own CARGO (`cargo +<toolchain>`) under that name to cargo-lambda.
         .env("CARGO", "/usr/bin/true")
         .env("FAKE_CL_BOOTSTRAP", t.join("fresh"))
         .env("FAKE_CL_LOG", t.join("cl.log"))
@@ -1524,13 +1535,13 @@ fn ai_env_from_the_environment_never_reaches_a_recipe() {
     // A shell that sourced an encrypted .env exports its marker line, AI_ENV=1.
     let t = tempfile::tempdir().unwrap();
     let bin = bin_with(t.path(), &[("ai-env.sh", "ai-env-stand-in"), ("logged.sh", "cargo")]);
-    let default = "cargo +1.98.1 run -q -p ai-env-cli --bin ai-env -- infra scan";
+    let default = cargo("run -q -p ai-env-cli --bin ai-env -- infra scan");
     let tools = t.path().join("tools.log");
     let dry = |args: &[&str]| stdout(&make(t.path(), &bin, &["-n"]).args(args).env("AI_ENV", "1").env("FAKE_LOG", &tools).bounded());
     let scan = dry(&["image-stage-scan"]);
-    assert!(scan.contains(default) && !scan.contains("1 infra scan"), "{scan}");
+    assert!(scan.contains(&default) && !scan.contains("1 infra scan"), "{scan}");
     let zip = dry(&["image-zip"]);
-    assert!(zip.contains(default), "the sub-make too: {zip}");
+    assert!(zip.contains(&default), "the sub-make too: {zip}");
     let zip = dry(&["image-zip", "AI_ENV=/opt/x/ai-env"]);
     assert!(zip.contains("/opt/x/ai-env infra scan"), "a command-line value reaches the sub-make: {zip}");
     // The recipes' children never see the variable, not even a command-line value.
@@ -1823,7 +1834,7 @@ fn make_n_of_the_s5_targets_names_their_commands_and_runs_nothing() {
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let ai_env = "cargo +1.98.1 run -q -p ai-env-cli --bin ai-env --";
+    let ai_env = cargo("run -q -p ai-env-cli --bin ai-env --");
     let lab_unset = LAB_UNSET;
     let probe_cli = format!("{lab_unset} AI_ENV_CLI='{ai_env}'");
     let cases: Vec<(&str, Vec<String>)> = vec![
@@ -1858,17 +1869,17 @@ fn make_n_of_the_s5_targets_names_their_commands_and_runs_nothing() {
                 ">> target/s7/smoke.jsonl".into(),
             ],
         ),
-        ("test-claude", vec![format!("{lab_unset} AI_ENV_CLAUDE_TESTS=1 cargo +1.98.1 test -p ai-env-cli --features bridge --test claude_live -- --ignored --test-threads=1 --nocapture")]),
-        ("test-aws", vec![format!("{lab_unset} AI_ENV_AWS_TESTS=1 "), "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws -- --ignored --test-threads=1 --nocapture".into()]),
+        ("test-claude", vec![format!("{lab_unset} AI_ENV_CLAUDE_TESTS=1 {}", cargo("test -p ai-env-cli --features bridge --test claude_live -- --ignored --test-threads=1 --nocapture"))]),
+        ("test-aws", vec![format!("{lab_unset} AI_ENV_AWS_TESTS=1 "), cargo("test -p ai-env-cli --features bridge --test aws -- --ignored --test-threads=1 --nocapture")]),
         (
             "test-egress",
             vec![
-                format!("{lab_unset} AI_ENV_AWS_TESTS=1 AI_ENV_EGRESS_TESTS=1 cargo +1.98.1 test -p ai-env-cli --features bridge --test aws -- --ignored live_egress_ --test-threads=1 --nocapture"),
+                format!("{lab_unset} AI_ENV_AWS_TESTS=1 AI_ENV_EGRESS_TESTS=1 {}", cargo("test -p ai-env-cli --features bridge --test aws -- --ignored live_egress_ --test-threads=1 --nocapture")),
                 format!("{ai_env} egress allow ai-env-test github.com --remove"),
                 "' EXIT;".into(),
             ],
         ),
-        ("test-proxy", vec!["AI_ENV_PROXY_TESTS=1 AI_ENV_PROXY_SYSTEMD=1 cargo +1.98.1 test -p ai-env-cli --features bridge --test proxy_docker -- --include-ignored --test-threads=1".into()]),
+        ("test-proxy", vec![format!("AI_ENV_PROXY_TESTS=1 AI_ENV_PROXY_SYSTEMD=1 {}", cargo("test -p ai-env-cli --features bridge --test proxy_docker -- --include-ignored --test-threads=1"))]),
         // S11: retired; its one line names what replaced it, and no ops.sh step runs.
         ("claude-update", vec!["claude-update: retired (S11): VMs follow Cursor's Claude Code with no deploy: ai-env claude update".into()]),
     ];
@@ -1897,11 +1908,11 @@ fn make_n_of_the_s5_targets_names_their_commands_and_runs_nothing() {
     assert!(dry(&["egress-logs", "FOLLOW=1", "SINCE=15m"], &[]).contains("--since 15m --format short --follow --region eu-central-1"));
     assert!(!dry(&["egress-logs"], &[("FOLLOW", "1")]).contains("--follow"));
     let no_systemd = dry(&["test-proxy", "SYSTEMD=0"], &[]);
-    assert!(no_systemd.contains("AI_ENV_PROXY_TESTS=1 cargo +1.98.1 test") && !no_systemd.contains("AI_ENV_PROXY_SYSTEMD"), "{no_systemd}");
+    assert!(no_systemd.contains(&format!("AI_ENV_PROXY_TESTS=1 {}", cargo("test"))) && !no_systemd.contains("AI_ENV_PROXY_SYSTEMD"), "{no_systemd}");
     assert!(dry(&["test-proxy"], &[("SYSTEMD", "0")]).contains("AI_ENV_PROXY_SYSTEMD=1"), "SYSTEMD=0 in the environment is ignored");
     // CRED=1 (S7) adds the live credential tests, whose Touch IDs and model requests a stray export must never start.
     assert!(!dry(&["test-aws"], &[]).contains("AI_ENV_CREDENTIAL_TESTS"));
-    assert!(dry(&["test-aws", "CRED=1"], &[]).contains("AI_ENV_CREDENTIAL_TESTS=1 cargo +1.98.1 test -p ai-env-cli --features bridge --test aws -- --ignored"));
+    assert!(dry(&["test-aws", "CRED=1"], &[]).contains(&format!("AI_ENV_CREDENTIAL_TESTS=1 {}", cargo("test -p ai-env-cli --features bridge --test aws -- --ignored"))));
     assert!(!dry(&["test-aws"], &[("CRED", "1")]).contains("AI_ENV_CREDENTIAL_TESTS"), "CRED=1 in the environment is ignored");
 
     // deploy: check-policies, one preview, the gate, then everything that was there, then the S5 steps.
@@ -3087,11 +3098,11 @@ fn test_egress_removes_the_test_entry_on_every_exit() {
         assert!(text.contains("test-egress: identity user/ai-env-deployer (the deployer of stack dev)"), "{text}");
         let c = ours(t.path());
         assert_eq!(c.len(), 6, "{c:#?}");
-        let compile = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws --no-run [AI_ENV_AWS_TESTS= AI_ENV_EGRESS_TESTS=]";
+        let compile = cargo("test -p ai-env-cli --features bridge --test aws --no-run [AI_ENV_AWS_TESTS= AI_ENV_EGRESS_TESTS=]");
         assert_eq!(c[0], compile, "compiled first, with no key and no marker");
         assert_eq!(c[1..3], ["as --check deployer [AI_ENV=unset]".to_string(), format!("as deployer -- {} --no-print-directory test-egress-run [AI_ENV=unset]", make_path())]);
         assert_eq!(c[3], compile, "test-egress-run checks the build again under the runner, still with no key and no marker (D18)");
-        assert_eq!(c[4], "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws -- --ignored live_egress_ --test-threads=1 --nocapture [AI_ENV_AWS_TESTS=1 AI_ENV_EGRESS_TESTS=1] [AS=deployer:9001] [KEY]", "run as the deployer");
+        assert_eq!(c[4], cargo("test -p ai-env-cli --features bridge --test aws -- --ignored live_egress_ --test-threads=1 --nocapture [AI_ENV_AWS_TESTS=1 AI_ENV_EGRESS_TESTS=1] [AS=deployer:9001] [KEY]"), "run as the deployer");
         assert_eq!(c[5], removal);
     }
     // A live test that skipped its proof (github.com allowlisted outside it) is no pass, though cargo exits 0; the
@@ -3128,7 +3139,7 @@ fn test_egress_removes_the_test_entry_on_every_exit() {
     script(&bin.join("cargo"), "printf 'cargo %s\\n' \"$*\" >> \"$FAKE_AIENV_LOG\"\ncase \" $* \" in *\" --no-run \"*) exit 101 ;; esac\nexit 0");
     let out = test_egress(t.path(), &bin).bounded();
     assert!(!out.status.success(), "{}", all(&out));
-    assert_eq!(ours(t.path()), vec!["cargo +1.98.1 test -p ai-env-cli --features bridge --test aws --no-run".to_string()], "nothing after a failed compile: {}", all(&out));
+    assert_eq!(ours(t.path()), vec![cargo("test -p ai-env-cli --features bridge --test aws --no-run")], "nothing after a failed compile: {}", all(&out));
 }
 
 #[test]
@@ -3778,7 +3789,7 @@ fn every_tiered_target_runs_exactly_one_runner_line() {
         let run = format!("make --no-print-directory {target}-run [AS={}]{key}{pass}", marker_of(tier));
         let built: Vec<String> = match *target {
             "deploy" | "preview" | "deploy-policies" => vec!["make --no-print-directory image-zip relay-artifact".to_string()],
-            "test-egress" => vec!["cargo +1.98.1 test -p ai-env-cli --features bridge --test aws --no-run".to_string()],
+            "test-egress" => vec![cargo("test -p ai-env-cli --features bridge --test aws --no-run")],
             _ => vec![],
         };
         assert_eq!(makes, built.iter().chain([&run]).collect::<Vec<_>>(), "{what}: the build first, keyless; then X-run alone, as the tier: {c:#?}");
@@ -4556,15 +4567,15 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
     let ops = [super::aws_keys::identity_env("ops", super::aws_keys::OPS_TAIL), vec![token]].concat();
     // Break-glass: the account root's own access key in the shell (here a key the fakes answer as the root).
     let root = vec![(s("AWS_ACCESS_KEY_ID"), super::aws_keys::key_id("9009")), (s("AWS_SECRET_ACCESS_KEY"), aws_secret()), (s("FAKE_AWS_KEY_USERS"), s("9009:root"))];
-    let cli = |args: &str| format!("cargo +1.98.1 run -q -p ai-env-cli --bin ai-env -- {args}");
+    let cli = |args: &str| cargo(&format!("run -q -p ai-env-cli --bin ai-env -- {args}"));
     let build = cli("--version");
     let (d, o) = (" [AS=deployer:9001] [KEY]", " [AS=ops:9002] [KEY]");
     // test-docker's steps as the logging MAKE and cargo record them: the image's two sub-makes, then its two suites.
     let docker = vec![
         s("make image-zip"),
         s("make image-build-local"),
-        s("cargo +1.98.1 test -p ai-env-cli --no-default-features --features shim --test shim_docker -- --ignored --test-threads=1"),
-        s("cargo +1.98.1 test -p ai-env-cli --test docker_exec -- --ignored --test-threads=1"),
+        cargo("test -p ai-env-cli --no-default-features --features shim --test shim_docker -- --ignored --test-threads=1"),
+        cargo("test -p ai-env-cli --test docker_exec -- --ignored --test-threads=1"),
     ];
     // (the make arguments, the environment, a logging MAKE, the `cargo` and `make` calls in order; <bin> the fakes)
     type Case = (Vec<&'static str>, Vec<(String, String)>, bool, Vec<String>);
@@ -4582,14 +4593,14 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
     let passed_deploy = vec![s("make --no-print-directory image-zip relay-artifact"), build.clone(), cli("as --check deployer") + d + " [PASS]", format!("make --no-print-directory deploy-run{d} [PASS]")];
     cases.push((vec!["deploy"], under_pass.clone(), true, passed_deploy.clone()));
     cases.extend([
-        (vec!["test-egress"], deployer.clone(), true, vec![s("cargo +1.98.1 test -p ai-env-cli --features bridge --test aws --no-run"), build.clone(), cli("as --check deployer") + d, format!("make --no-print-directory test-egress-run{d}")]),
+        (vec!["test-egress"], deployer.clone(), true, vec![cargo("test -p ai-env-cli --features bridge --test aws --no-run"), build.clone(), cli("as --check deployer") + d, format!("make --no-print-directory test-egress-run{d}")]),
         (vec!["runtime-key"], deployer.clone(), true, vec![build.clone(), cli("as --check deployer") + d, format!("make --no-print-directory runtime-key-run{d}")]),
         (vec!["image-status"], ops.clone(), true, vec![build.clone(), cli("as --check ops") + o, format!("make --no-print-directory image-status-run{o}")]),
         (vec!["allowlist-reload"], ops.clone(), false, vec![build.clone(), cli("egress reload") + o]),
         (vec!["proxy-start"], ops.clone(), false, vec![build.clone(), cli("proxy start") + o]),
         (vec!["infra-status", "WRITE=1"], ops.clone(), false, vec![build.clone(), cli("infra status --stack dev --write") + o]),
         (vec!["check-base-image"], ops.clone(), false, vec![build.clone(), cli("infra base-image --name al2023-1 --version 1") + o]),
-        (vec!["gates"], ops.clone(), false, vec![s("cargo +1.98.1 build -q -p ai-env-cli --bin ai-env"), cli("gates") + o]),
+        (vec!["gates"], ops.clone(), false, vec![cargo("build -q -p ai-env-cli --bin ai-env"), cli("gates") + o]),
         (vec!["s3-preflight", "PHASE=b"], deployer.clone(), false, vec![build.clone(), cli("creds aws-set --check") + d, cli("infra pin --check-bundle --lock image/claude.lock") + d, cli("infra base-image --name al2023-1 --version 1") + d]),
         // An X-run typed under the runner (here the deployer's key alone: a session token would fail its identity's sts
         // check), for real: it builds before it calls the CLI, and so does key-issue.
@@ -4613,7 +4624,7 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
             deployer.clone(),
             false,
             [
-                vec![s("cargo +1.98.1 test -p ai-env-cli --features bridge --test aws --no-run"), s("cargo +1.98.1 test -p ai-env-cli --features bridge --test aws -- --ignored --test-threads=1 --nocapture") + d, build.clone()],
+                vec![cargo("test -p ai-env-cli --features bridge --test aws --no-run"), cargo("test -p ai-env-cli --features bridge --test aws -- --ignored --test-threads=1 --nocapture") + d, build.clone()],
                 ["payload-size", "no-traffic-before-run", "snapshot-uniqueness", "idle-policy-limits"].iter().map(|p| cli(&format!("lab run {p}")) + d).collect(),
             ]
             .concat(),
@@ -4622,7 +4633,7 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
             vec!["test-aws-readonly"],
             ops.clone(),
             false,
-            vec![s("cargo +1.98.1 test -p ai-env-cli --features bridge --test aws --no-run"), s("cargo +1.98.1 test -p ai-env-cli --features bridge --test aws -- --ignored readonly_ --test-threads=1 --nocapture") + o],
+            vec![cargo("test -p ai-env-cli --features bridge --test aws --no-run"), cargo("test -p ai-env-cli --features bridge --test aws -- --ignored readonly_ --test-threads=1 --nocapture") + o],
         ),
         // test-docker needs no AWS: nothing of it sees the key, alone or as the first goal of `ai-env as deployer --
         // make test-docker deploy` (plan §7's several goals under one ask; B0.3 in the root's terminal alike).
@@ -4676,7 +4687,7 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
     // built without the key first.
     let (t, bin) = rk_tree(0);
     script(&bin.join("cargo"), CARGO_RUN);
-    let ai_env = format!("{} +1.98.1 run -q -p ai-env-cli --bin ai-env --", bin.join("cargo").display());
+    let ai_env = format!("{} +{} run -q -p ai-env-cli --bin ai-env --", bin.join("cargo").display(), toolchain());
     let mut envs = pairs(&deployer);
     envs.push(("AI_ENV_CLI", ai_env.as_str()));
     let out = runtime_key(t.path(), &bin, &envs);
@@ -5331,7 +5342,7 @@ fn make_n_of_the_s8_targets_names_their_commands_and_runs_nothing() {
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge";
+    let cargo = cargo("test -p ai-env-cli --features bridge");
 
     let smoke = dry(&["s8-smoke"], &[]);
     assert_eq!(smoke, format!("{LAB_UNSET} AI_ENV_AWS_TESTS=1 AI_ENV_CREDENTIAL_TESTS=1 {cargo} --test aws -- --ignored --exact live_wrapper_smoke --nocapture --test-threads=1\n"));
@@ -5362,7 +5373,7 @@ fn make_n_of_the_s8_targets_names_their_commands_and_runs_nothing() {
     let text = dry(&["acceptance", &format!("ACCEPT_BIN={}", pair.display())], &[]).replace("\\\n", " ");
     // The runner first (S8 operators: the steps run as ai-env-ops), only shown in a dry run; then acceptance-run.
     let (runner, text) = text.split_once('\n').unwrap();
-    assert_eq!(runner, format!(": cargo +1.98.1 run -q -p ai-env-cli --bin ai-env -- as ops --; {} --no-print-directory acceptance-run", make_path()));
+    assert_eq!(runner, format!(": cargo +{} run -q -p ai-env-cli --bin ai-env -- as ops --; {} --no-print-directory acceptance-run", toolchain(), make_path()));
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), ACCEPT_STEPS.len() + 1, "one line per step, then the verdict: {text}");
     let shell = format!("set -uo pipefail; unset {} AI_ENV_BRIDGE_LOCAL AI_ENV_BRIDGE_MODE AI_ENV_BRIDGE_VM AI_ENV_BRIDGE_MIRROR_ROOT; a=\"{}/target/s8/acceptance/", LAB_UNSET.replace("env -u ", "").replace(" -u ", " "), w.canonicalize().unwrap().display());
@@ -5436,7 +5447,7 @@ fn test_cursor_refuses_a_missing_or_unknown_step_before_cargo() {
         assert!(all(&out).contains(&want), "{what}: {}", all(&out));
         assert_eq!(calls, Vec::<String>::new(), "{what}: cargo ran");
     }
-    let checks = "cargo +1.98.1 test -p ai-env-cli --features bridge --test cursor_live -- --ignored --nocapture --test-threads=1";
+    let checks = cargo("test -p ai-env-cli --features bridge --test cursor_live -- --ignored --nocapture --test-threads=1");
     let (out, calls) = run(&["test-cursor", "STEP=t8_6", "SINCE=2026-10-14T09:00:00Z", "WORKSPACE=/tmp/a b"], &[("AI_ENV_BRIDGE_LAB_TRANSCRIPT", "skip"), ("AI_ENV_BRIDGE_LAB_FAKE_API", "/f.json")]);
     assert!(out.status.success(), "{}", all(&out));
     assert_eq!(calls, vec![format!("{checks} [TESTS=1 STEP=t8_6 SINCE=2026-10-14T09:00:00Z WORKSPACE=/tmp/a b] [LAB=]")]);
@@ -5989,7 +6000,7 @@ fn make_n_perf_wrapper_adds_the_prewarm_run_only_with_prewarm_1_on_the_command_l
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let release = "AI_ENV_PERF_TESTS=1 cargo +1.98.1 test --release -p ai-env-cli --features bridge";
+    let release = format!("AI_ENV_PERF_TESTS=1 {}", cargo("test --release -p ai-env-cli --features bridge"));
     let t1_2 = format!("{release} --test wrapper -- --ignored overhead --nocapture --test-threads=1\n");
     let t8_6 = format!("{release} --test prewarm -- --ignored overhead --nocapture --test-threads=1\n");
     assert_eq!(dry(&["perf-wrapper"], &[]), t1_2);
@@ -6065,7 +6076,7 @@ fn make_n_test_aws_slow_1_sets_the_code_token_minutes_again_after_lab_unset() {
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws";
+    let cargo = cargo("test -p ai-env-cli --features bridge --test aws");
     let compile = format!("{NO_KEY} {LAB_UNSET} {cargo} --no-run");
     let tail = format!("{cargo} -- --ignored --test-threads=1 --nocapture");
     let run_line = |text: &str| text.lines().find(|l| l.ends_with(&tail)).unwrap_or_else(|| panic!("no test run in the dry run: {text}")).to_string();
@@ -6107,7 +6118,7 @@ fn make_n_test_aws_s10_1_runs_the_s10_tests_and_slow_1_adds_the_slow_switch_alon
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws";
+    let cargo = cargo("test -p ai-env-cli --features bridge --test aws");
     let compile = format!("{NO_KEY} {LAB_UNSET} {cargo} --no-run");
     let tail = format!("{cargo} -- --ignored --test-threads=1 --nocapture");
     // The run's line: the one that starts with the lab knobs' removal (the compile's starts with the key's).
@@ -6150,7 +6161,7 @@ fn test_aws_chat_dev_runs_the_gib_test_alone_on_the_dev_shape_or_refuses_before_
     let log = t.path().join("tools.log");
     let shape = "main=215,subtree=1650,files=40";
     let shape_arg = format!("S3_CHAT_DEV={shape}");
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws";
+    let cargo = cargo("test -p ai-env-cli --features bridge --test aws");
     let tail = format!("{cargo} -- --ignored --test-threads=1 --nocapture");
     let dry = |args: &[&str], envs: &[(&str, &str)]| {
         let out = make(t.path(), &bin, &["-n", "test-aws"]).args(args).env("FAKE_LOG", &log).envs(envs.iter().copied()).bounded();
@@ -6225,7 +6236,7 @@ fn make_n_test_aws_s11_1_runs_the_s11_tests_alone() {
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws";
+    let cargo = cargo("test -p ai-env-cli --features bridge --test aws");
     let compile = format!("{NO_KEY} {LAB_UNSET} {cargo} --no-run");
     let tail = format!("{cargo} -- --ignored --test-threads=1 --nocapture");
     let run_line = |text: &str| text.lines().find(|l| l.starts_with(LAB_UNSET)).unwrap_or_else(|| panic!("no test run in the dry run: {text}")).to_string();
@@ -6259,7 +6270,7 @@ fn make_n_test_aws_s12_1_runs_the_s12_tests_alone() {
         assert!(out.status.success(), "{args:?}: {}", all(&out));
         stdout(&out)
     };
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws";
+    let cargo = cargo("test -p ai-env-cli --features bridge --test aws");
     let compile = format!("{NO_KEY} {LAB_UNSET} {cargo} --no-run");
     let tail = format!("{cargo} -- --ignored --test-threads=1 --nocapture");
     let run_line = |text: &str| text.lines().find(|l| l.starts_with(LAB_UNSET)).unwrap_or_else(|| panic!("no test run in the dry run: {text}")).to_string();
@@ -6290,7 +6301,7 @@ fn test_aws_wall_1_runs_the_three_wall_tests_or_refuses_before_them() {
     let bin = bin_with(t.path(), &fakes);
     let log = t.path().join("tools.log");
     let walls = "live_s10_wall_migration live_s10_reopen_near_wall live_s10_reopen_after_wall";
-    let cargo = "cargo +1.98.1 test -p ai-env-cli --features bridge --test aws";
+    let cargo = cargo("test -p ai-env-cli --features bridge --test aws");
     let tail = format!("{cargo} -- --ignored --test-threads=1 --nocapture");
     let out = make(t.path(), &bin, &["-n", "test-aws", "S10=1", "WALL=1"]).env("FAKE_LOG", &log).bounded();
     assert!(out.status.success(), "{}", all(&out));
