@@ -2587,7 +2587,8 @@ instead.
 the spawn's credential delivery to its own VM only, behind the credential gate. The shim hands it on
 fd 3 to `ai-env-relay-client`, started as ai-env-net (uid 999), one per spawn: it serves
 `/run/ai-env/relay/<pid>.sock` to that spawn's processes alone (the agent's uid, under that claude),
-dials 10.42.0.20:7443 over TLS 1.3 with the relay CA as its one trust anchor, and ends with its
+dials 10.42.0.20:7443 over TLS 1.3 with a hybrid key exchange (the relay's TLS, below) and the relay CA
+as its one trust anchor, and ends with its
 claude. The shim adds `--mcp-config=/etc/ai-env/relay-mcp.json` to such a spawn's claude, which starts
 `ai-env-relay-mcp`, a stdio MCP server that finds its chat's socket and holds no token: no process of
 the agent, and no file, argv, environment, log or audit row, holds the token. The image gains these
@@ -2614,7 +2615,10 @@ binary when it changed, going back to the previous one if it does not start. The
 (`ai-env-relay-patch`, Sundays from 03:30 UTC) runs `dnf upgrade --security`, then restarts the relay,
 or reboots when dnf says so. The relay fails closed while a list or its certificate is missing or
 stale, never calls AWS, and logs ids and hashes (one request line per call, never a parameter or
-a result), with the peer's address on its peer and tunnel lines alone: `make relay-logs` tails its log
+a result), with the peer's address on its peer and tunnel lines alone. A tunnel line's `kx` is the key
+exchange of the worker's connection: `secp384r1mlkem1024` or `x25519mlkem768`, which are hybrid, or `x25519`,
+`secp384r1` or `other`, which count as classical. The status line, every 5 minutes, counts the TLS handshakes
+completed on both faces since the relay started, `kx_hybrid` and `kx_classic`. `make relay-logs` tails its log
 group `/ai-env/relay` (ops: one Touch ID; `SINCE=1h`, `FOLLOW=1`), whose streams are `reload`, `relay`
 and `requests`, and `patch` after its first weekly run. The CloudWatch agent runs as `cwagent`, never
 root, and logrotate every 5 minutes, so a log past its 20 MB waits at most that long. The reload's line
@@ -2766,7 +2770,8 @@ speak of the allowlist, the bans, the certificates and the chats:
   relay itself refused this Mac (a ban, or no fresh list); `[warn] probe: …:443 did not accept a TCP connection
   within 3 s (…); …`, this Mac's address is off the list, or its network blocks it.
 - The status line's row ends `peers … (… s old)`, or `peers -` when the relay is older than the list or holds
-  none, then `; client certificates required` on a relay that requires them, which also parses a signer's grants.
+  none, then `; client certificates required` on a relay that requires them, which also parses a signer's grants,
+  then `; key exchange N hybrid, M classical since its start` on a relay that counts them (the relay's TLS, below).
   `[warn] relay: its peers list is not loaded: it admits no worker` says so whatever SSM holds, and
   `[warn] relay: it holds no TLS config: it serves nobody (…)` when both faces refuse `no_tls`.
 - The refused hour counts the request log's last hour: `refused in the last hour: N handshake(s) from M
@@ -2833,6 +2838,19 @@ Both run only as ai-env-deployer, and hand the value to aws on its stdin, never 
 `ai-env as root` or `ambient` they are refused (exit 9), since that aws CLI reads your own aws config, whose
 `cli_history` would record the relay's private key. `ai-env relay ca` prints the CA's certificate for a worker
 (no AWS, no Touch ID).
+
+The key exchange, on both faces, is hybrid with every client that offers SECP384R1MLKEM1024 or X25519MLKEM768: ML-KEM
+joined with an elliptic curve, so a recorded connection stays secret while either of the two holds. A VM and the relay
+agree on SECP384R1MLKEM1024, a worker and the relay on X25519MLKEM768. A client that sends no key share for the group
+the relay takes is asked for one, a round trip more. A client that offers neither hybrid group is served with P-384 or
+X25519, and refused when it offers neither of these. The certificates and their signatures are classical.
+
+The classical groups can go once every worker has connected, and a chat on each image version in use has called a
+relay tool (a VM dials at its first call), since the relay last started, and `ai-env relay status` says `0 classical`
+some 5 minutes after the last of them. The status line comes every 5 minutes, and each start of the relay, the weekly
+patch's too, sets both counts to 0: in `--json`, `instance.status_line` has the line's time (`ts`) and the relay's
+uptime then (`uptime_s`). Until then, the tunnel lines whose `kx` is `x25519` or `secp384r1` name the workers that
+need them (a VM's connection has no such line).
 
 ```toml
 [relay]                 # bridge.toml
@@ -2959,7 +2977,8 @@ takes the VM subnet alone, through one accept bucket for the whole face: a conne
 within 5 s of its accept, and is cut at 8 refused tokens on it and after 10 minutes idle. One VM process can
 still deny the other VMs their relay, which stays accepted, the VMs being the developer's own. Both faces
 speak TLS 1.3
-only, under the relay CA, which workers and VM clients pin as their one trust anchor (beside the
+only, with a hybrid key exchange for every client that offers one of the relay's two hybrid groups, under
+the relay CA, which workers and VM clients pin as their one trust anchor (beside the
 MicroVM endpoint's Amazon roots, ai-env's second sanctioned TLS setup). No source credential is on the
 relay or in a VM, and a VM holds only its chat's session token (one VM, one grant, at most 8 h), out
 of the agent's reach. A worker sends up only descriptors and redacted output. The logs hold ids and hashes,

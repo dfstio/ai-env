@@ -33,7 +33,7 @@ use crate::lists::{WorkerEntry, Workers};
 use crate::private::PrivateSvc;
 use crate::registry::{holds_key, Registry, TunnelHandle};
 use crate::reqlog::{RequestLog, StatusLine};
-use crate::tls::{meter_unauthenticated, unmeter, ConnUse, Conns, Face, PeerInfo, Peered, PrivateBudget, PrivateConn, PrivateConns};
+use crate::tls::{meter_unauthenticated, unmeter, ConnUse, Conns, Face, KxCounts, PeerInfo, Peered, PrivateBudget, PrivateConn, PrivateConns};
 use crate::tunnel::{close, TunnelSvc};
 use crate::{files, notify, reqlog};
 
@@ -129,6 +129,8 @@ pub(crate) struct RelayState {
     pub(crate) unknown_frames: AtomicU64,
     /// Chunks no call of their tunnel held (R-37).
     pub(crate) dropped_chunks: AtomicU64,
+    /// The completed TLS handshakes of both faces, by key exchange.
+    pub(crate) kx: Mutex<KxCounts>,
     /// Token faults to `relay.log`, at the request log's refusal rate (R-53, R-66).
     pub(crate) fault_log: Mutex<TokenBucket>,
     /// The private face's connections, each watched from its accept to its close (R-103, R-105).
@@ -189,6 +191,7 @@ impl RelayApp {
             shutdown: CancellationToken::new(),
             unknown_frames: AtomicU64::new(0),
             dropped_chunks: AtomicU64::new(0),
+            kx: Mutex::default(),
             fault_log: Mutex::new(TokenBucket::new(l.log_refusals_per_min, l.log_refusals_per_min, Instant::now())),
             private_conns: PrivateConns::default(),
             catalog_installs: AtomicU64::new(0),
@@ -320,7 +323,10 @@ impl RelayApp {
             Face::Private => Arc::clone(&tls.value.private),
         };
         match crate::tls::accept(config, io, ip, slot, ms(st.cfg.limits.tls_handshake_timeout_ms)).await {
-            Ok(peered) => Some(peered),
+            Ok(peered) => {
+                st.kx.lock().unwrap_or_else(PoisonError::into_inner).add(&peered.info());
+                Some(peered)
+            }
             Err(refused) => {
                 // R-102: on the public face a TLS timeout is a fault, and a failed handshake once the client sent a
                 // byte; a client that closed before sending any (a bare TCP probe) is none.
@@ -585,6 +591,7 @@ impl RelayApp {
         let (grants_version, _, grants_age_s) = described(st, &st.live.grants.loaded());
         let (peers_version, _, peers_age_s) = described(st, &st.live.peers.loaded());
         let (access_version, _, access_age_s) = described(st, &st.live.access.loaded());
+        let kx = *st.kx.lock().unwrap_or_else(PoisonError::into_inner);
         StatusLine {
             relay_version: crate::RELAY_VERSION.to_string(),
             protocol: ai_env_relay_proto::PROTOCOL,
@@ -608,6 +615,8 @@ impl RelayApp {
             tls_loaded: st.live.tls.loaded().is_some(),
             // R-132: every config `tls::server_config` builds requires client certificates on the public face.
             client_certs: st.live.tls.loaded().is_some(),
+            kx_hybrid: kx.hybrid,
+            kx_classic: kx.classic,
             unknown_frames: st.unknown_frames.load(Ordering::SeqCst),
             log_dropped: reqlog::dropped(),
             log_suppressed: reqlog::log_suppressed(),

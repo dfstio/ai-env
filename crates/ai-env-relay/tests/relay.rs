@@ -58,6 +58,7 @@ async fn a_worker_authenticates_and_its_catalog_is_listed() {
     assert_eq!(auth[0]["outcome"], "ok");
     assert_eq!(auth[0]["worker"], "worker-a");
     assert_eq!(auth[0]["tunnel"], ok.tunnel_id.as_str());
+    assert_eq!(auth[0]["kx"], "", "no TLS in this rig");
 }
 
 /// Relay 2.

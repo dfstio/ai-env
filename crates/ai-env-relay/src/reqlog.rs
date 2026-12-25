@@ -87,18 +87,18 @@ pub const CALL_KEYS: [&str; 20] = [
 ];
 /// A list line's keys (R-61).
 pub const LIST_KEYS: [&str; 12] = ["ts", "ev", "request_id", "caller", "session", "vm", "grant", "sources", "duration_ms", "outcome", "code", "suppressed"];
-/// A tunnel line's keys (R-65).
-pub const TUNNEL_KEYS: [&str; 12] = ["ts", "ev", "tunnel", "worker", "peer", "sdk", "phase", "outcome", "reason", "sources", "duration_ms", "suppressed"];
+/// A tunnel line's keys (R-65; `kx`, the connection's key exchange group).
+pub const TUNNEL_KEYS: [&str; 13] = ["ts", "ev", "tunnel", "worker", "peer", "sdk", "kx", "phase", "outcome", "reason", "sources", "duration_ms", "suppressed"];
 /// A reload line's keys.
 pub const RELOAD_KEYS: [&str; 7] = ["ts", "ev", "file", "outcome", "version", "entries", "age_s"];
 /// A peer line's keys.
 pub const PEER_KEYS: [&str; 6] = ["ts", "ev", "face", "peer", "reason", "suppressed"];
 /// The status line's keys (R-67; `log_suppressed`, F23; `peers_version`, `peers_age_s` and `client_certs`, §RS.3.1;
-/// `access_version` and `access_age_s`, R-146).
-pub const STATUS_KEYS: [&str; 25] = [
+/// `access_version` and `access_age_s`, R-146; `kx_hybrid` and `kx_classic`, the handshakes of each key exchange).
+pub const STATUS_KEYS: [&str; 27] = [
     "ts", "ev", "relay_version", "protocol", "uptime_s", "tunnels", "sources_live", "sources_offline", "calls_in_flight", "sessions", "workers_version",
     "workers_age_s", "signers_version", "signers_age_s", "grants_version", "grants_age_s", "peers_version", "peers_age_s", "access_version", "access_age_s",
-    "tls_loaded", "client_certs", "unknown_frames", "log_dropped", "log_suppressed",
+    "tls_loaded", "client_certs", "kx_hybrid", "kx_classic", "unknown_frames", "log_dropped", "log_suppressed",
 ];
 
 /// R-63: the first 16 hex characters of HMAC-SHA256(key, params).
@@ -151,6 +151,10 @@ pub struct StatusLine {
     pub tls_loaded: bool,
     /// Whether a TLS config is loaded and its public face requires client certificates (R-132).
     pub client_certs: bool,
+    /// TLS handshakes completed on both faces since the relay started, their key exchange hybrid.
+    pub kx_hybrid: u64,
+    /// The others: X25519, P-384, or a group this relay has no word for.
+    pub kx_classic: u64,
     /// WorkerFrames with no known variant (P-R17).
     pub unknown_frames: u64,
     /// Lines a sink failed to write (R-68).
@@ -341,6 +345,7 @@ pub(crate) struct TunnelFields {
     pub(crate) worker: String,
     pub(crate) peer: String,
     pub(crate) sdk: String,
+    pub(crate) kx: &'static str,
     pub(crate) phase: &'static str,
     pub(crate) outcome: &'static str,
     pub(crate) reason: &'static str,
@@ -429,6 +434,7 @@ impl RequestLog {
             .str("worker", &f.worker)
             .str("peer", &f.peer)
             .str("sdk", &f.sdk)
+            .str("kx", f.kx)
             .str("phase", f.phase)
             .str("outcome", f.outcome)
             .str("reason", f.reason)
@@ -481,6 +487,8 @@ impl RequestLog {
             .num("access_age_s", s.access_age_s)
             .bool("tls_loaded", s.tls_loaded)
             .bool("client_certs", s.client_certs)
+            .num("kx_hybrid", s.kx_hybrid)
+            .num("kx_classic", s.kx_classic)
             .num("unknown_frames", s.unknown_frames)
             .num("log_dropped", s.log_dropped)
             .num("log_suppressed", s.log_suppressed)
@@ -662,7 +670,7 @@ mod tests {
         let ts = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_123);
         log.call(ts, &CallFields::default(), "ok", 0, 1, 1, false, 5);
         log.list(ts, &ListFields::default(), "ok", 0, 1);
-        log.tunnel(ts, &TunnelFields { phase: "auth", outcome: "ok", ..TunnelFields::default() });
+        log.tunnel(ts, &TunnelFields { sdk: "0.1.0".into(), kx: "x25519", phase: "auth", outcome: "ok", ..TunnelFields::default() });
         log.reload(ts, "workers", "loaded", "0123456789abcdef", 1, 0);
         log.peer(ts, "public", "198.51.100.7", "rate_limited");
         log.status(ts, &StatusLine {
@@ -686,22 +694,25 @@ mod tests {
             access_age_s: 9,
             tls_loaded: false,
             client_certs: true,
+            kx_hybrid: 3,
+            kx_classic: 4,
             unknown_frames: 0,
             log_dropped: 0,
             log_suppressed: 0,
         });
         let lines = sink.lines();
         assert_eq!(lines.len(), 6);
-        assert_eq!(STATUS_KEYS.len(), 25, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s");
+        assert_eq!(STATUS_KEYS.len(), 27, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic");
         assert_eq!(STATUS_KEYS[16..20], ["peers_version", "peers_age_s", "access_version", "access_age_s"], "R-146: right after peers_age_s");
-        // The peers, access and client_certs keys in their place, each with its own value.
+        // The peers, access, client_certs and kx keys in their place, each with its own value.
         assert!(
             lines[5].contains(
-                r#""grants_age_s":0,"peers_version":"0123456789abcdef","peers_age_s":7,"access_version":"fedcba9876543210","access_age_s":9,"tls_loaded":false,"client_certs":true,"unknown_frames":0"#
+                r#""grants_age_s":0,"peers_version":"0123456789abcdef","peers_age_s":7,"access_version":"fedcba9876543210","access_age_s":9,"tls_loaded":false,"client_certs":true,"kx_hybrid":3,"kx_classic":4,"unknown_frames":0"#
             ),
             "{}",
             lines[5]
         );
+        assert!(lines[2].contains(r#""sdk":"0.1.0","kx":"x25519","phase":"auth""#), "kx right after sdk: {}", lines[2]);
         let sets: [&[&str]; 6] = [&CALL_KEYS, &LIST_KEYS, &TUNNEL_KEYS, &RELOAD_KEYS, &PEER_KEYS, &STATUS_KEYS];
         for (line, set) in lines.iter().zip(sets) {
             assert_eq!(keys(line), sorted(set), "{line}");

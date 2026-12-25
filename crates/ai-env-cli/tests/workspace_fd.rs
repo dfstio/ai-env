@@ -5,6 +5,8 @@
 //! close-on-exec: beside `workspace`'s other tests it failed once under
 //! load. Here it is the only test, so no other thread makes a pipe while it
 //! spawns; every wait is bounded (`common::bounded`, S8 phase 4's F9).
+//! Descriptors this program itself was started with stay out of the list
+//! ([`keep_inherited_descriptors`]).
 mod common;
 
 use common::bounded::run_within;
@@ -61,12 +63,22 @@ impl FakeGit {
     }
 }
 
+/// Marks what this program was started with, from descriptor 3 up, close-on-exec: a CI runner may leave files of its
+/// own open for all it starts (GitHub's macOS one: 131, 140, 143 and 146), and the fake would list them.
+fn keep_inherited_descriptors() {
+    for fd in 3..=254 {
+        // SAFETY: fcntl(2) F_SETFD only sets a flag of this process's descriptor; a number that is not open gives EBADF.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
 /// Each call is one log line: the `GIT_*` names it started with (never a
 /// value; the knobs file's are read after), the descriptors from 3 up it
 /// started with, every argument as given (a tab, a newline and a `%` in one
 /// survive); then the real git runs it.
 #[test]
 fn the_fake_git_logs_each_call_then_runs_the_real_git() {
+    keep_inherited_descriptors();
     let f = FakeGit::new();
     let o = f.run(&["init", "-q", "-b", "main"], &[("GIT_FAKE_PROBE", "a value")], true);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

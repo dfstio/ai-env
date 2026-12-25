@@ -1796,6 +1796,14 @@ fn relay_status_shows_the_peers_the_certificates_and_the_refused_hour() {
     s.logs(status_of(None, false), &[], &[]);
     let (_, out) = s.status();
     assert!(out.contains("grants 2123456789abcdef (32 s old), peers -\n") && !out.contains(not_loaded), "{out}");
+    // A line with the key exchange's counts ends its row with them; every other line here is an older relay's, with none.
+    let mut counted = status_of(Some(true), true);
+    counted["kx_hybrid"] = serde_json::json!(12);
+    counted["kx_classic"] = serde_json::json!(0);
+    s.logs(counted, &[], &[]);
+    let (rc, out) = s.status();
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("peers 3123456789abcdef (33 s old); client certificates required; key exchange 12 hybrid, 0 classical since its start\n"), "{out}");
     let mut unloaded = status_of(None, true);
     unloaded["peers_version"] = serde_json::json!("");
     s.logs(unloaded, &[], &[]);
@@ -2525,7 +2533,7 @@ fn relay_allow_grants_binds_a_signer() {
     assert!(w.param(SIGNERS).unwrap().0.contains(r#","grants":["g-a","g-b"]}"#), "{:?}", w.param(SIGNERS));
     assert_eq!(stdout(&o), format!("allowed token signer mac-b (key fp {}) for grants g-a,g-b until {day} ({SIGNERS} v{}, 2 token signer(s)); the relay takes its tokens within 60 s\n", fp(8), start + 1));
     // RO-6 on stderr: a hard guard is not worth it, as for `--tls-key` (LD-R65), and `relay status` then says `[NO ]`.
-    let before_part_h = "note: a relay before part H refuses this list whole and every token then fails (RO-6): ai-env relay status's relay row must end client certificates required first\n";
+    let before_part_h = "note: a relay before part H refuses this list whole and every token then fails (RO-6): ai-env relay status's relay row must say client certificates required first\n";
     assert!(stderr(&o).contains(before_part_h), "{}", stderr(&o));
     let row = audit_row(w);
     assert_eq!((row["detail"]["outcome"].as_str(), row["detail"]["grants"].as_str()), (Some("added"), Some("2")), "{row}");

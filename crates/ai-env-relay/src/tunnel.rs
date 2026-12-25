@@ -87,7 +87,7 @@ impl WorkerTunnel for TunnelSvc {
         // R-126: the connection's one use is taken; its certificate must be an in-force worker's before any Challenge,
         // so an ex-worker reaches no gRPC byte past here, whatever state the lists are in.
         if let Err(fault) = certificate_in_force(st, &peer) {
-            let line = TunnelFields { peer: peer.ip.to_string(), phase: "auth", outcome: "refused", reason: fault.word(), ..TunnelFields::default() };
+            let line = TunnelFields { peer: peer.ip.to_string(), kx: peer.kx_word(), phase: "auth", outcome: "refused", reason: fault.word(), ..TunnelFields::default() };
             st.log.tunnel(st.now(), &line);
             if fault.is_fault() {
                 st.slots.fault(peer.ip, Instant::now());
@@ -244,7 +244,7 @@ async fn next_before(inbound: &mut tonic::Streaming<WorkerFrame>, budget: Instan
 impl Tunnel {
     async fn run(self, mut inbound: tonic::Streaming<WorkerFrame>) {
         let st = Arc::clone(&self.st);
-        let mut line = TunnelFields { peer: self.peer.ip.to_string(), phase: "auth", ..TunnelFields::default() };
+        let mut line = TunnelFields { peer: self.peer.ip.to_string(), kx: self.peer.kx_word(), phase: "auth", ..TunnelFields::default() };
         // `verify_proof` checked the key's length; a frame's bytes never reach a panic (R-73).
         let checked = self.handshake(&mut inbound, &mut line).await.and_then(|a| match <[u8; 32]>::try_from(a.hello.public_key.as_slice()) {
             Ok(key) => Ok((a, key)),

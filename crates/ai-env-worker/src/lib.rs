@@ -4,6 +4,7 @@
 //! Without the `runtime` feature (as ai-env-cli and the relay take it) the crate holds the shared formats
 //! only: ids and globs, keys, session tokens, the five relay lists, the signing agent's protocol, the signers,
 //! the relay's certificates (`certs`) and the mapping of ai-env-source's types to the wire (`map`, review A-M13).
+//! The relay adds the `tls` feature, which `runtime` includes: the key exchange of its links (`tls`).
 //!
 //! The runtime: `Worker::builder().worker_id(…).relay(…).signer(…).source(…).build()?.run_until(shutdown)`.
 //! Each tunnel is one new TLS 1.3 connection under the pinned relay CA (WM-R11, LD-WM18), one
@@ -25,6 +26,8 @@ pub mod map;
 pub mod policy;
 pub mod session;
 pub mod signer;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 pub use ai_env_source;
 

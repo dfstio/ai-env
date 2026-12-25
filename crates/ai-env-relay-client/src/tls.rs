@@ -1,16 +1,23 @@
-//! The one TLS configuration of the VM side (V-R20): TLS 1.3 only, the aws-lc-rs provider, the session's relay CA
-//! the one trust anchor (no public root store, no `dangerous` verifier: the second configuration invariant 15's
-//! amendment sanctions, WM-R11a), no client certificate, ALPN `h2`. Built here alone (`make lint`).
+//! The one TLS configuration of the VM side (V-R20): TLS 1.3 only, the aws-lc-rs provider, a hybrid key exchange
+//! before a classical one, the session's relay CA the one trust anchor (no public root store, no `dangerous` verifier:
+//! the second configuration invariant 15's amendment sanctions, WM-R11a), no client certificate, ALPN `h2`. Built here
+//! alone (`make lint`).
+use rustls::crypto::aws_lc_rs::kx_group;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-/// TLS 1.3 only, the aws-lc-rs provider, `ca_der` the one anchor, no client auth, ALPN `h2`. `Err` when `ca_der` is
-/// no certificate a root store takes.
+/// The groups the relay takes, in its order (`ai_env_worker::tls::transition_provider`): the two hybrid ones, then
+/// X25519 and P-384. A list of its own, since this crate's graph has no ai-env-worker; the relay's tests compare them.
+static KX_GROUPS: [&dyn SupportedKxGroup; 4] = [kx_group::SECP384R1MLKEM1024, kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP384R1];
+
+/// TLS 1.3 only, the aws-lc-rs provider with `KX_GROUPS`, `ca_der` the one anchor, no client auth, ALPN `h2`. `Err`
+/// when `ca_der` is no certificate a root store takes.
 pub fn client_config(ca_der: &[u8]) -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der.to_vec())).map_err(|e| format!("the relay CA is not a certificate: {e}"))?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(CryptoProvider { kx_groups: KX_GROUPS.to_vec(), ..rustls::crypto::aws_lc_rs::default_provider() });
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS 1.3 with aws-lc-rs: {e}"))?

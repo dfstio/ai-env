@@ -6,6 +6,11 @@
 //! face asks for none. The relay's own graph has no rustls `tls12`, so its release binary cannot speak TLS 1.2 at all
 //! (`make check-features`).
 //!
+//! Both faces agree on a hybrid key exchange with every client that offers one of `ai_env_worker::tls::RELAY_KX`, on
+//! P-384 or X25519 with one that offers neither, and refuse a client with none of the four (`transition_provider`
+//! there). `PeerInfo` carries each connection's group, and `KxCounts` counts both kinds: they tell when no client needs
+//! the classical groups any more.
+//!
 //! A public connection's use (R-2a, R-6) is kept here too: `ConnUse` is its state from the accept to the close,
 //! `Conns` finds it by `conn_seq` for `open()`, and the cut it carries ends the connection under hyper's feet.
 
@@ -18,6 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use rustls::NamedGroup;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -58,6 +64,44 @@ pub struct PeerInfo {
     /// The SHA-256 of the client's leaf certificate (R-125): the public face requires one, the private face asks for
     /// none, so there it is `None`.
     pub cert_fp: Option<[u8; 32]>,
+    /// The group of its TLS key exchange; `None` without TLS (`Peered::new`).
+    pub kx: Option<NamedGroup>,
+}
+
+impl PeerInfo {
+    /// The tunnel line's `kx`: its group's word, empty without TLS.
+    pub(crate) fn kx_word(&self) -> &'static str {
+        self.kx.map_or("", |group| kx_kind(group).0)
+    }
+}
+
+/// A group's word, and whether it is hybrid: ML-KEM joined with an elliptic curve. The match is this file's own because
+/// rustls' `post_quantum_secure` leaves out secp384r1MLKEM1024.
+fn kx_kind(group: NamedGroup) -> (&'static str, bool) {
+    match group {
+        NamedGroup::secp384r1MLKEM1024 => ("secp384r1mlkem1024", true),
+        NamedGroup::X25519MLKEM768 => ("x25519mlkem768", true),
+        NamedGroup::X25519 => ("x25519", false),
+        NamedGroup::secp384r1 => ("secp384r1", false),
+        _ => ("other", false),
+    }
+}
+
+/// The TLS handshakes completed on both faces since the relay started, by their key exchange: the status line's
+/// `kx_hybrid` and `kx_classic`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KxCounts {
+    pub(crate) hybrid: u64,
+    pub(crate) classic: u64,
+}
+
+impl KxCounts {
+    /// Counts `peer`'s handshake; a full count stays full. What is not known to be hybrid is classical.
+    pub(crate) fn add(&mut self, peer: &PeerInfo) {
+        let hybrid = peer.kx.is_some_and(|group| kx_kind(group).1);
+        let count = if hybrid { &mut self.hybrid } else { &mut self.classic };
+        *count = count.saturating_add(1);
+    }
 }
 
 /// A byte stream with its peer and its connection slot.
@@ -79,7 +123,7 @@ impl<IO> Peered<IO> {
     /// integration test, which serve plaintext duplex streams in-process, so there a fingerprint is only a label;
     /// production goes through `admit`).
     pub fn new(io: IO, ip: std::net::IpAddr, cert_fp: Option<[u8; 32]>) -> Peered<IO> {
-        Peered { io, info: PeerInfo { ip, conn_seq: CONN_SEQ.fetch_add(1, Ordering::SeqCst), cert_fp }, slot: None, accepted: Instant::now(), cut: None }
+        Peered { io, info: PeerInfo { ip, conn_seq: CONN_SEQ.fetch_add(1, Ordering::SeqCst), cert_fp, kx: None }, slot: None, accepted: Instant::now(), cut: None }
     }
 
     /// Its peer.
@@ -699,7 +743,7 @@ pub(crate) struct TlsRefused {
 }
 
 /// R-2's last step: TLS on an admitted connection within `within`, its slot kept for the connection's life, and the
-/// fingerprint of the client's leaf in its `PeerInfo` (R-125).
+/// fingerprint of the client's leaf (R-125) and the group of the key exchange in its `PeerInfo`.
 pub(crate) async fn accept<IO>(
     config: Arc<rustls::ServerConfig>,
     io: IO,
@@ -716,7 +760,8 @@ where
         Ok(Ok(stream)) => {
             let conn_seq = CONN_SEQ.fetch_add(1, Ordering::SeqCst);
             let cert_fp = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|leaf| sha256(leaf));
-            Ok(Peered { io: stream, info: PeerInfo { ip, conn_seq, cert_fp }, slot: Some(slot), accepted: Instant::now(), cut: None })
+            let kx = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
+            Ok(Peered { io: stream, info: PeerInfo { ip, conn_seq, cert_fp, kx }, slot: Some(slot), accepted: Instant::now(), cut: None })
         }
     }
 }
@@ -821,13 +866,18 @@ pub struct TlsConfigs {
 /// none. A second is refused: webpki takes any certificate it is given as an anchor, so one more in the parameter would
 /// be a CA of its writer's own, and a refused file keeps the loaded config (`keeping_on_refusal`).
 pub fn server_config(pem: &[u8]) -> Result<TlsConfigs, String> {
+    server_config_on(ai_env_worker::tls::transition_provider(), pem)
+}
+
+/// `server_config` on `provider`, which both faces and the client verifier share.
+fn server_config_on(provider: rustls::crypto::CryptoProvider, pem: &[u8]) -> Result<TlsConfigs, String> {
     let chain: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>().map_err(|e| format!("tls.pem: a certificate does not parse ({e})"))?;
     if chain.is_empty() {
         return Err("tls.pem: no certificate".into());
     }
     let key = PrivateKeyDer::from_pem_slice(pem).map_err(|_| "tls.pem: no private key".to_string())?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(provider);
     let mut roots = rustls::RootCertStore::empty();
     for ca in chain.iter().skip(1) {
         roots.add(ca.clone()).map_err(|e| format!("tls.pem: a CA certificate rustls refuses ({e})"))?;
@@ -977,37 +1027,131 @@ mod tests {
         assert!(conn.gone.is_cancelled(), "the drop ends the watch");
     }
 
-    /// One handshake in memory between a client presenting `identity` (a leaf and its key, or none) and `server`; the
-    /// server's error, if it refused, and the fingerprint of what the client presented.
-    fn handshake_with(server: Arc<rustls::ServerConfig>, ca: &crate::test_certs::Ca, identity: Option<&crate::test_certs::Leaf>) -> Result<Option<[u8; 32]>, rustls::Error> {
+    /// A client on `provider` presenting `identity` (a leaf and its key, or none).
+    fn client_on(provider: rustls::crypto::CryptoProvider, ca: &crate::test_certs::Ca, identity: Option<&crate::test_certs::Leaf>) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots);
-        let client = match identity {
+        match identity {
             Some(leaf) => {
                 let key = rustls_pki_types::PrivatePkcs8KeyDer::from(leaf.key_pkcs8.clone());
                 builder.with_client_auth_cert(vec![CertificateDer::from(leaf.cert_der.clone())], key.into()).unwrap()
             }
             None => builder.with_no_client_auth(),
-        };
+        }
+    }
+
+    /// One handshake in memory between `client` and `server`: both ends of it, or the server's error, if it refused.
+    fn handshaken(server: &Arc<rustls::ServerConfig>, client: rustls::ClientConfig) -> Result<(rustls::ClientConnection, rustls::ServerConnection), rustls::Error> {
         let name = rustls_pki_types::ServerName::try_from("ai-env-relay").unwrap();
         let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
-        let mut server = rustls::ServerConnection::new(server).unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::clone(server)).unwrap();
         for _ in 0..8 {
             let mut flight = Vec::new();
             client.write_tls(&mut flight).unwrap();
-            server.read_tls(&mut flight.as_slice()).unwrap();
-            server.process_new_packets()?;
+            // One `read_tls` takes 4 KiB at most, and hybrid key shares bring a flight near that.
+            let mut rest = flight.as_slice();
+            while !rest.is_empty() {
+                server.read_tls(&mut rest).unwrap();
+                server.process_new_packets()?;
+            }
             let mut flight = Vec::new();
             server.write_tls(&mut flight).unwrap();
-            client.read_tls(&mut flight.as_slice()).unwrap();
-            client.process_new_packets().unwrap();
+            let mut rest = flight.as_slice();
+            while !rest.is_empty() {
+                client.read_tls(&mut rest).unwrap();
+                client.process_new_packets().unwrap();
+            }
         }
         assert!(!server.is_handshaking(), "the handshake ended");
+        Ok((client, server))
+    }
+
+    /// One handshake between a client presenting `identity` (a leaf and its key, or none) and `server`; the server's
+    /// error, if it refused, and the fingerprint of what the client presented.
+    fn handshake_with(server: Arc<rustls::ServerConfig>, ca: &crate::test_certs::Ca, identity: Option<&crate::test_certs::Leaf>) -> Result<Option<[u8; 32]>, rustls::Error> {
+        let (_, server) = handshaken(&server, client_on(rustls::crypto::aws_lc_rs::default_provider(), ca, identity))?;
         Ok(server.peer_certificates().and_then(<[_]>::first).map(|leaf| sha256(leaf)))
+    }
+
+    /// 32 bytes made at run time, a test key's seed.
+    fn seed() -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut seed).unwrap();
+        seed
+    }
+
+    /// Each group's word and count, as a tunnel line and the status line have them: a group with no word is `other` and
+    /// classical, a connection without TLS has none; a full count stays full. Every group the relay takes has a word of
+    /// its own, and `RELAY_KX`'s alone are hybrid.
+    #[test]
+    fn a_groups_word_and_count_follow_its_kind() {
+        let cases = [
+            (Some(NamedGroup::secp384r1MLKEM1024), "secp384r1mlkem1024", true),
+            (Some(NamedGroup::X25519MLKEM768), "x25519mlkem768", true),
+            (Some(NamedGroup::X25519), "x25519", false),
+            (Some(NamedGroup::secp384r1), "secp384r1", false),
+            (Some(NamedGroup::secp256r1), "other", false),
+            (Some(NamedGroup::Unknown(0x4242)), "other", false),
+            (None, "", false),
+        ];
+        for (kx, word, hybrid) in cases {
+            let peer = PeerInfo { ip: "198.51.100.7".parse().unwrap(), conn_seq: 1, cert_fp: None, kx };
+            assert_eq!(peer.kx_word(), word, "{kx:?}");
+            let mut counts = KxCounts::default();
+            counts.add(&peer);
+            assert_eq!(counts, KxCounts { hybrid: u64::from(hybrid), classic: u64::from(!hybrid) }, "{kx:?}");
+            let full = KxCounts { hybrid: u64::MAX, classic: u64::MAX };
+            let mut counts = full;
+            counts.add(&peer);
+            assert_eq!(counts, full, "{kx:?}");
+        }
+        let hybrid: Vec<NamedGroup> = ai_env_worker::tls::RELAY_KX.iter().map(|g| g.name()).collect();
+        for group in ai_env_worker::tls::transition_provider().kx_groups.iter().map(|g| g.name()) {
+            let (word, kind) = kx_kind(group);
+            assert!(word != "other" && kind == hybrid.contains(&group), "{group:?}: {word}, {kind}");
+        }
+    }
+
+    /// The clients of this release, the VM's (its own config) on the private face and one like the worker's (rustls'
+    /// default groups, with a certificate; the endpoint itself meets `relay_provider` in ai-env-worker's tests) on the
+    /// public one, against the relays of other releases: one that takes the hybrid groups alone (`relay_provider`)
+    /// serves both in one round trip, and so does one of rustls 0.23.46's list, where both get X25519MLKEM768. A client
+    /// that has X25519 alone is refused by the first and served by this release's.
+    #[test]
+    fn this_releases_clients_reach_the_relays_before_and_after_it() {
+        use crate::test_certs::{tls_pem, Ca};
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+        use rustls::HandshakeKind::Full;
+        let ca = Ca::new("test relay CA", seed());
+        let pem = tls_pem(&ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], seed()), &ca);
+        let certificate = ca.client_leaf(2, "worker-a", seed());
+        let provider_of = |kx_groups: &[&'static dyn SupportedKxGroup]| CryptoProvider { kx_groups: kx_groups.to_vec(), ..default_provider() };
+        let vm = || ai_env_relay_client::tls::client_config(&ca.cert_der).unwrap();
+        let worker = || client_on(default_provider(), &ca, Some(&certificate));
+        let agreed = |server: &Arc<rustls::ServerConfig>, client: rustls::ClientConfig| {
+            handshaken(server, client).map(|(client, _)| (client.negotiated_key_exchange_group().unwrap().name(), client.handshake_kind().unwrap()))
+        };
+
+        let after = server_config_on(ai_env_worker::tls::relay_provider(), pem.as_bytes()).unwrap();
+        assert_eq!(agreed(&after.private, vm()), Ok((NamedGroup::secp384r1MLKEM1024, Full)));
+        assert_eq!(agreed(&after.public, worker()), Ok((NamedGroup::X25519MLKEM768, Full)));
+
+        let older = [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1, kx_group::X25519MLKEM768];
+        let before = server_config_on(provider_of(&older), pem.as_bytes()).unwrap();
+        assert_eq!(agreed(&before.private, vm()), Ok((NamedGroup::X25519MLKEM768, Full)));
+        assert_eq!(agreed(&before.public, worker()), Ok((NamedGroup::X25519MLKEM768, Full)));
+
+        let this = server_config(pem.as_bytes()).unwrap();
+        let classical = || client_on(provider_of(&[kx_group::X25519]), &ca, Some(&certificate));
+        for (this, after) in [(&this.public, &after.public), (&this.private, &after.private)] {
+            assert_eq!(agreed(this, classical()), Ok((NamedGroup::X25519, Full)));
+            assert_eq!(agreed(after, classical()), Err(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)));
+        }
     }
 
     /// Unit 45 (R-124): each face has its own config, from one `tls.pem`. A client with no certificate is refused by

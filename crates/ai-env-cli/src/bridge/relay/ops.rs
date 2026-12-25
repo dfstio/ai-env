@@ -454,10 +454,16 @@ fn status_line(instance: &str, report: &mut Report) -> Option<Value> {
     };
     // R-132: the row that tells part D's relay from the first deploy's, whose `relay_version` can be the same.
     let required = if line.get("client_certs").and_then(Value::as_bool) == Some(true) { "; client certificates required" } else { "" };
+    // An older relay's line has no such counts.
+    let count = |k: &str| line.get(k).and_then(Value::as_u64);
+    let key_exchange = match (count("kx_hybrid"), count("kx_classic")) {
+        (Some(hybrid), Some(classical)) => format!("; key exchange {hybrid} hybrid, {classical} classical since its start"),
+        _ => String::new(),
+    };
     report.row(
         Mark::Ok,
         format!(
-            "relay {}: {} tunnel(s), {} source(s) live; workers {} ({} s old), token-signers {} ({} s old), grants {} ({} s old), peers {peers}{required}",
+            "relay {}: {} tunnel(s), {} source(s) live; workers {} ({} s old), token-signers {} ({} s old), grants {} ({} s old), peers {peers}{required}{key_exchange}",
             field("relay_version"),
             field("tunnels"),
             field("sources_live"),

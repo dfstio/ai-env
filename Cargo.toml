@@ -58,7 +58,7 @@ hyper = { version = "1.11.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 nix = { version = "0.30.1", features = ["process", "signal", "user", "fs"] }
 # --- bridge (Mac) only ---
-rustls = { version = "0.23.46", default-features = false, features = ["std", "aws-lc-rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws-lc-rs"] }
 rustls-pki-types = "1.15.1"
 webpki-roots = "1.0.11" # H2: where tls.rs takes the four Amazon roots from, by their public keys' hashes
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream"] }

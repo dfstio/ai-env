@@ -935,7 +935,7 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
             }
             cert_note();
             if !grant_set.is_empty() {
-                side_note("a relay before part H refuses this list whole and every token then fails (RO-6): ai-env relay status's relay row must end client certificates required first");
+                side_note("a relay before part H refuses this list whole and every token then fails (RO-6): ai-env relay status's relay row must say client certificates required first");
             }
         }
         Ok(())

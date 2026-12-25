@@ -455,9 +455,10 @@ mod tests {
         (certs::pem("CERTIFICATE", &der), certs::pem(KEY_LABEL, &key), der)
     }
 
-    /// A test relay: a TLS 1.3 server of rustls over a duplex, with the relay's leaf under `ca`, requiring a
-    /// client certificate under `ca` or asking for none. Each connection answers `ping` with `pong` and says
-    /// which client certificate it was shown; a failed handshake keeps its connection until the client leaves, so
+    /// A test relay: a TLS 1.3 server of rustls over a duplex, on `crate::tls::relay_provider()` (the hybrid groups and
+    /// AES-256-GCM alone: this endpoint reaches a relay that takes nothing else), with the relay's leaf under `ca`,
+    /// requiring a client certificate under `ca` or asking for none. Each connection answers `ping` with `pong` and
+    /// says which client certificate it was shown; a failed handshake keeps its connection until the client leaves, so
     /// the client reads the alert (tokio-rustls writes it before the failure returns). The relay itself closes at
     /// once: `Closes` below has that case's writes, and WM-J4 the real thing over TCP.
     struct TestRelay {
@@ -468,7 +469,7 @@ mod tests {
     impl TestRelay {
         fn start(ca: &certs::Issued, now: u64, require: bool) -> (Arc<TestRelay>, tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>) {
             let leaf = certs::relay_leaf(ca, Ipv4Addr::new(192, 0, 2, 20), now).expect("the relay's leaf");
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let provider = Arc::new(crate::tls::relay_provider());
             let builder = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(&[&rustls::version::TLS13]).expect("TLS 1.3");
             let builder = if require {
                 let mut roots = RootCertStore::empty();

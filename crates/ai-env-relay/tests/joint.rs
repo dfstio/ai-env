@@ -430,6 +430,9 @@ async fn a_worker_behind_the_real_relay() {
     authed.sort_unstable();
     assert_eq!(authed, ["worker-a", "worker-b"], "W's handshake, each worker once");
     assert!(auth.iter().all(|l| l["sdk"] == ai_env_worker::SDK_VERSION), "W's Hello: {auth:?}");
+    let status = relay.app.snapshot();
+    assert_eq!((status.kx_hybrid, status.kx_classic), (2, 0), "W's endpoint has a hybrid key exchange");
+    assert!(auth.iter().all(|l| l["kx"] == "x25519mlkem768"), "rustls' default: {auth:?}");
     // R-124: a worker with no client certificate fails TLS on this relay, and W says so (R-121).
     let bare = build_worker(&relay, "worker-d", 6, IP_BARE, &["example.delta"]).worker.check().await;
     assert!(matches!(&bare, Err(WorkerError::Tls(text)) if text == "the relay requires a client certificate"), "a worker without a certificate: {bare:?}");

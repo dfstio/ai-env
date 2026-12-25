@@ -37,6 +37,10 @@ def made(n: int, alphabet: str = UPPER + LOWER + DIGITS, label: str = "") -> str
     return value
 
 
+def joined(sign: str, *parts: str) -> str:
+    return sign.join(parts)
+
+
 def uuid(label: str) -> str:
     digits = made(32, HEX, label)
     return "-".join([digits[:8], digits[8:12], "4" + digits[13:16], "a" + digits[17:20], digits[20:]])
@@ -105,15 +109,15 @@ LINES = {
          "redis://:[redacted:dsn]@db.example.com/0"]),
     "password": (
         ['password = "%s"' % made(12), "MYSQL_PWD%s%s" % (EQUALS, made(8)), "db_password: %s" % made(12), "db_password: %s" % made(9),
-         "DB_PASS=%s" % made(12), 'options.password("%s")' % made(12), "DB_PASSWORD=%s-%s" % (made(6, LOWER), made(7, LOWER)),
+         "DB_PASS=%s" % made(12), 'options.password("%s")' % made(12), "DB_PASSWORD=%s" % joined("-", made(6, LOWER), made(7, LOWER)),
          *(line % made(12) for line in ('{ user: "app", pass: "%s" }', 'const dbPass = "%s"', 'PGPASS = "%s"', 'passcode: "%s"',
                                        "PASS='%s'", 'pass_phrase = "%s"', 'DB_PASS2 = "%s"', 'db_pw = "%s"', 'pw = "%s"')),
          '.basic_auth("app", Some("%s"))' % made(12), 'auth=("app", "%s")' % made(12), "CREATE USER app IDENTIFIED BY '%s';" % made(12),
-         'Password::parse("%s")' % made(12), "db_password: %s!%s" % (made(6, LOWER), made(5, LOWER, "end")),
+         'Password::parse("%s")' % made(12), "db_password: %s" % joined("!", made(6, LOWER), made(5, LOWER, "end")),
          "db_password: %s" % made(16, UPPER + LOWER), *('password = "%s"' % value for value in (
              "/" + made(12), f"${made(7, LOWER)}9", f"${made(6, LOWER)}${made(5, LOWER, 'end')}9",
              made(12, "абвгдежзиклмнопр"))),
-         "//registry.example.com/:_password=%s" % BASIC, *('password = "%s%s%s"' % (made(7), sign, made(5)) for sign in "$<>{}"), *forms("db_password", made(6) + "!" + made(9))],
+         "//registry.example.com/:_password=%s" % BASIC, *('password = "%s"' % joined(sign, made(7), made(5)) for sign in "$<>{}"), *forms("db_password", made(6) + "!" + made(9))],
         ['password = "<password>"', 'password: "***"', 'password: "…"', 'password = "$db_password"', 'password: "[masked:24]"',
          'pass: "all checks"', 'pass = "second-pass"', "a chat is identified by its 'name'", 'auth=("app", password)',
          'pwd = "%s"' % "PASSWORD_FILE", "password = random_word()",
@@ -170,7 +174,7 @@ LINES = {
              'concat!("%s", /* and */ "%s")')),
          *(cut % (AWS_SECRET[:17], AWS_SECRET[17:]) for cut in (
              'id = "/".join(["%s", "%s"])', "id = '/'.join(('%s', '%s'))", 'id = ["%s", "%s"].join("/")')),
-         'password = "%s%s" % ("WORD", "WORD")'.replace("WORD", made(7))],
+         'password = "%s" %% ("%s", "%s")' % (2 * "%s", made(7), made(7))],
         ['id.starts_with("%s")' % "AKIA", 'format!("{name}: it starts with \\"%s")' % "AKIA",
          '["%s", "%s"].contains(&start)' % ("AKIA", "ASIA"), 'url.split_once("%s")' % "://",
          '["%s", "%s"]' % (KEY_ID[:9], KEY_ID[9:]), 'concat!("crates/", "ai-env-cli")',

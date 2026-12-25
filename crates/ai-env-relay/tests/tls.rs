@@ -1,4 +1,4 @@
-//! The relay's TLS and process (§R-relay.7, tls 1 to 24): real loopback sockets through `run`, or
+//! The relay's TLS and process (§R-relay.7, tls 1 to 27): real loopback sockets through `run`, or
 //! `tokio::io::duplex` through `admit`; certificates from `tests/common/certs.rs`, built at run time.
 
 mod common;
@@ -24,6 +24,9 @@ use common::clock::ManualClock;
 use common::keys::key_seed;
 use common::rig::{catalog_a, default_grants, default_workers, mac_signer, mint, with_token, NOT_AFTER, T0};
 use common::worker::{hello, proof, Script, TestWorker};
+use rustls::crypto::aws_lc_rs::kx_group;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use rustls::{HandshakeKind, NamedGroup};
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -1478,6 +1481,7 @@ async fn refused_at_open(b: &Box_, face: &PublicFace, cfg: Arc<rustls::ClientCon
     let line: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!((line["phase"].as_str(), line["outcome"].as_str(), line["reason"].as_str()), (Some("auth"), Some("refused"), Some(reason)), "{line}");
     assert_eq!((line["peer"].as_str(), line["worker"].as_str(), line["sdk"].as_str()), (Some(ip), Some(""), Some("")), "{line}");
+    assert_eq!(line["kx"], "x25519mlkem768", "rustls' default groups: {line}");
     assert_eq!(closed_at(&closed).await - refused, Duration::from_secs(1), "{ip}: {reason}: closed 1 s after the refusal");
     drop(channel);
 }
@@ -2136,4 +2140,133 @@ async fn a_read_budget_short_at_the_auth_ok_stays_short() {
     assert!(!is_metered(seq), "no entry outlives its connection");
     let lines = tunnel_lines(&b, ip);
     assert!(lines.len() == 2 && lines[0]["outcome"] == "ok" && lines[1]["outcome"] == "closed" && lines[1]["reason"] == "rate", "{lines:?}");
+}
+
+/// The default groups of rustls 0.23.46, in its order: those of a worker or a VM older than this release.
+static OLDER_GROUPS: [&dyn SupportedKxGroup; 4] = [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1, kx_group::X25519MLKEM768];
+
+/// The one key share such a client sends: of the group its last handshake took, else of its list's first. This version
+/// sends two by default.
+#[derive(Debug)]
+struct OneShare;
+
+impl rustls::client::KeyShareSelector for OneShare {
+    fn select_key_shares(&self, hint: Option<usize>, _supported: &[&'static dyn SupportedKxGroup]) -> rustls::client::KeyShareSelection {
+        rustls::client::KeyShareSelection::new().with(hint.unwrap_or(0))
+    }
+}
+
+/// `cfg` with `worker-a`'s certificate under `ca`, for the public face; the private one never asks for it.
+fn with_certificate(mut cfg: rustls::ClientConfig, ca: &Ca) -> Arc<rustls::ClientConfig> {
+    cfg.client_auth_cert_resolver = Arc::clone(&client_config(&[ca], &[&rustls::version::TLS13]).client_auth_cert_resolver);
+    h2_client(cfg)
+}
+
+/// The VM client's own config.
+fn vm_client(ca: &Ca) -> Arc<rustls::ClientConfig> {
+    with_certificate(ai_env_relay_client::tls::client_config(&ca.cert_der).unwrap(), ca)
+}
+
+/// A client of these groups alone, with `OneShare`.
+fn client_of(kx_groups: &[&'static dyn SupportedKxGroup], ca: &Ca) -> Arc<rustls::ClientConfig> {
+    let provider = CryptoProvider { kx_groups: kx_groups.to_vec(), ..rustls::crypto::aws_lc_rs::default_provider() };
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_protocol_versions(&[&rustls::version::TLS13]).unwrap();
+    let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
+    cfg.kx_selector = &OneShare;
+    with_certificate(cfg, ca)
+}
+
+/// The group a new client of `cfg` agrees on through `admit`, and how its handshake went, the same on both faces. The
+/// relay's `PeerInfo` holds the group the client's end names.
+async fn agreed(b: &Box_, cfg: impl Fn() -> Arc<rustls::ClientConfig>) -> (NamedGroup, HandshakeKind) {
+    let public = admitted(&b.app, cfg(), "198.51.100.7".parse().unwrap()).await.expect("the public face");
+    let private = admitted_private(&b.app, cfg(), "127.0.0.1".parse().unwrap()).await.expect("the private face");
+    let [public, private] = [public, private].map(|(served, client)| {
+        let client = client.get_ref().1;
+        let group = client.negotiated_key_exchange_group().expect("a group").name();
+        assert_eq!(served.info().kx, Some(group));
+        (group, client.handshake_kind().expect("a handshake"))
+    });
+    assert_eq!(public, private);
+    public
+}
+
+/// TLS 25 (through `admit`, on both faces): the key exchange each client gets. The VM's of this release has
+/// secp384r1MLKEM1024 in one round trip, and one of rustls' default groups, as the worker's endpoint is, X25519MLKEM768.
+/// One of rustls 0.23.46 lists that group last and sends no key share for it: it has it too, after a HelloRetryRequest.
+/// One with no hybrid group is served with X25519.
+#[tokio::test]
+async fn each_client_gets_a_hybrid_key_exchange_when_it_has_one() {
+    let _serial = SERIAL.lock().await;
+    let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
+    b.app.poll_files();
+    assert_eq!(agreed(&b, || vm_client(&b.ca)).await, (NamedGroup::secp384r1MLKEM1024, HandshakeKind::Full));
+    assert_eq!(agreed(&b, || client_config(&[&b.ca], &[&rustls::version::TLS13])).await, (NamedGroup::X25519MLKEM768, HandshakeKind::Full));
+    assert_eq!(agreed(&b, || client_of(&OLDER_GROUPS, &b.ca)).await, (NamedGroup::X25519MLKEM768, HandshakeKind::FullWithHelloRetryRequest));
+    assert_eq!(agreed(&b, || client_of(&[kx_group::X25519], &b.ca)).await, (NamedGroup::X25519, HandshakeKind::Full));
+}
+
+/// TLS 26 (paused, through `admit`): what the log says of the key exchange comes from the handshakes. Every line of a
+/// worker's tunnel names its connection's group: its auth, its close, a refused proof (and `refused_at_open`'s). The
+/// status line counts the completed handshakes of both faces, hybrid and classical: a refused proof's is one, a failed
+/// handshake is none, and a reloaded `tls.pem` resets neither count.
+#[tokio::test(start_paused = true)]
+async fn the_log_names_and_counts_each_key_exchange() {
+    let _serial = SERIAL.lock().await;
+    let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
+    b.app.poll_files();
+    let face = public_face(&b.app);
+    let tls13: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let counts = || {
+        let s = b.app.snapshot();
+        (s.kx_hybrid, s.kx_classic)
+    };
+    assert_eq!(counts(), (0, 0));
+    let workers = [
+        ("198.51.100.7", vm_client(&b.ca), "secp384r1mlkem1024", (2, 0)),
+        ("198.51.100.8", client_config(&[&b.ca], tls13), "x25519mlkem768", (4, 0)),
+        ("198.51.100.9", client_of(&OLDER_GROUPS, &b.ca), "x25519mlkem768", (6, 0)),
+        ("198.51.100.10", client_of(&[kx_group::X25519], &b.ca), "x25519", (6, 2)),
+        ("198.51.100.11", client_of(&[kx_group::SECP384R1], &b.ca), "secp384r1", (6, 4)),
+    ];
+    for (ip, cfg, word, total) in workers {
+        drop(handshake(&b.app, &face, Arc::clone(&cfg), ip, false).await.expect("authenticated"));
+        settled("its tunnel's close line", || tunnel_lines(&b, ip).len() == 2).await;
+        assert_eq!(handshake(&b.app, &face, cfg, ip, true).await.err(), Some(Code::Unauthenticated));
+        let lines = tunnel_lines(&b, ip);
+        let said: Vec<_> = lines.iter().map(|l| (l["phase"].as_str().unwrap(), l["outcome"].as_str().unwrap(), l["kx"].as_str().unwrap())).collect();
+        assert_eq!(said, [("auth", "ok", word), ("close", "closed", word), ("auth", "refused", word)], "{ip}");
+        assert_eq!(counts(), total, "{ip}");
+    }
+
+    let vm: IpAddr = "127.0.0.1".parse().unwrap();
+    for (cfg, total) in [(vm_client(&b.ca), (7, 4)), (client_of(&[kx_group::X25519], &b.ca), (7, 5))] {
+        admitted_private(&b.app, cfg, vm).await.expect("the private face");
+        assert_eq!(counts(), total, "the private face's");
+    }
+    assert_eq!(refused_by_tls(&b.app, client_bare(&[&b.ca], tls13), "198.51.100.12").await, rustls::AlertDescription::CertificateRequired);
+    let mut pem = std::fs::read(b.dir.path().join(TLS_FILE)).unwrap();
+    pem.push(b'\n');
+    write(b.dir.path(), TLS_FILE, &pem);
+    assert!(matches!(b.app.poll_files()[3].1, ai_env_relay::files::Poll::Loaded { .. }));
+    tokio::time::sleep(Duration::from_secs(u64::from(limits().status_log_s) + 1)).await;
+    let lines = b.sink.lines();
+    let status: serde_json::Value = serde_json::from_str(lines.iter().rfind(|l| l.contains("\"ev\":\"status\"")).expect("a status line")).unwrap();
+    assert_eq!((status["kx_hybrid"].as_u64(), status["kx_classic"].as_u64()), (Some(7), Some(5)), "{status}");
+}
+
+/// TLS 27: the VM client's own list of groups is the relay's, in its order, and both faces take that list.
+#[tokio::test]
+async fn the_vm_client_lists_the_relays_groups() {
+    let _serial = SERIAL.lock().await;
+    let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
+    let groups = |p: &CryptoProvider| p.kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>();
+    let relays = groups(&ai_env_worker::tls::transition_provider());
+    assert_eq!(groups(vm_client(&b.ca).crypto_provider()), relays);
+    let configs = ai_env_relay::tls::server_config(&std::fs::read(b.dir.path().join(TLS_FILE)).unwrap()).unwrap();
+    for config in [&configs.public, &configs.private] {
+        assert_eq!(groups(config.crypto_provider()), relays);
+    }
 }
