@@ -29,7 +29,7 @@ use ai_env_cli::bridge::vm::registry::VmRow;
 use ai_env_cli::shim::health::{ProbeSpec, ShimOpts, ShimState};
 use ai_env_cli::shim::peer::Peer;
 use ai_env_cli::shim::sys::RealSys;
-use ai_env_cli::wire::frame::RunHookPayload;
+use ai_env_cli::wire::frame::{RunHookPayload, GROUP_KILL_AFTER};
 use ai_env_cli::wire::redact::Secret;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -213,6 +213,15 @@ use std::time::Instant;
 /// many ms (dead after 4.5 s, a ping every 2 s, reconnects from 100 ms, one
 /// second of `Retry-After` = 100 ms).
 const KNOB_MS: u64 = 100;
+
+/// `DETACH_WAIT` of `vm exec`'s pump: a stop its session does not answer
+/// lasts at least this long.
+const DETACH_WAIT: Duration = Duration::from_secs(3);
+
+/// How soon after the third retry 401 a refused command's stop is over: its
+/// KILL comes 3 s after that line, and any wait it must not make after the
+/// KILL is 3 s or more.
+const REFUSAL_OVER: Duration = Duration::from_millis(5500);
 
 /// One process-level world: a temp root (`bridge/` with its bridge.toml,
 /// `keys/`, `home/` the agent's HOME, `ws/`), the file-backed fake
@@ -927,13 +936,13 @@ fn a_second_sigint_within_3_s_kills_the_remote() {
 }
 
 /// Ctrl-C before the command started (the endpoint throttles the dial with
-/// `Retry-After: 20`, 2 s each at the knob): `vm exec` gives up at once with
-/// 130 and nothing ever starts on the VM — the interrupt is not queued for a
-/// command that would start once a socket comes up.
+/// `Retry-After: 100`, 10 s each at the knob): `vm exec` gives up at once
+/// with 130 and nothing ever starts on the VM — the interrupt is not queued
+/// for a command that would start once a socket comes up.
 #[test]
 fn sigint_before_the_command_started_starts_nothing_and_exits_130() {
     let w = World::new(&[]);
-    let throttled = || Action::status(429, &[("Retry-After", "20")]);
+    let throttled = || Action::status(429, &[("Retry-After", "100")]);
     w.endpoint.script([throttled(), throttled(), throttled()]);
     let live = Live::start(w.exec(&["--", "sh", "-c", "echo started"]));
     wait_for("the first 429", || !w.endpoint.attempts().is_empty());
@@ -942,7 +951,7 @@ fn sigint_before_the_command_started_starts_nothing_and_exits_130() {
     let (status, rest, err) = live.finish();
     let took = t.elapsed();
     assert_eq!(status.code(), Some(130), "{err}");
-    assert!(took < Duration::from_millis(1500), "gave up in {took:?}, not after the 429's wait");
+    assert!(took < DETACH_WAIT, "gave up in {took:?}: neither the 429's wait nor the pump's detach wait ended it");
     assert!(rest.is_empty() && err.contains("ai-env: interrupted before the command started on"), "{rest:?} {err}");
     assert_eq!(w.endpoint.attempts().iter().map(|a| a.status).collect::<Vec<_>>(), vec![429], "no dial after the interrupt");
     assert!(w.spawn_ids().is_empty(), "nothing started");
@@ -988,7 +997,7 @@ fn sigint_while_the_upgrade_is_held_gives_up_at_once() {
     let took = t.elapsed();
     w.endpoint.release();
     assert_eq!(status.code(), Some(130), "{err}");
-    assert!(took < Duration::from_millis(1500), "gave up in {took:?}: the session sat in the held dial until the pump's detach wait");
+    assert!(took < DETACH_WAIT, "gave up in {took:?}: the session sat in the held dial until the pump's detach wait");
     assert!(rest.is_empty() && err.contains("ai-env: interrupted before the command started on"), "{rest:?} {err}");
     assert!(w.spawn_ids().is_empty(), "nothing was spawned ({:?})", w.spawn_ids());
 }
@@ -1005,7 +1014,7 @@ fn sigint_before_an_attach_completed_leaves_the_spawn_alone() {
     let _ = live.finish();
     let ids = w.spawn_ids();
     assert_eq!(ids.len(), 1);
-    let throttled = || Action::status(429, &[("Retry-After", "20")]);
+    let throttled = || Action::status(429, &[("Retry-After", "100")]);
     w.endpoint.script([throttled(), throttled()]);
     let before = w.endpoint.attempts().len();
     let attach = Live::start(w.cmd(&["vm", "attach", &w.id, "--spawn", &ids[0]]));
@@ -1015,7 +1024,7 @@ fn sigint_before_an_attach_completed_leaves_the_spawn_alone() {
     let (status, _, err) = attach.finish();
     let took = t.elapsed();
     assert_eq!(status.code(), Some(130), "{err}");
-    assert!(took < Duration::from_millis(1500), "gave up in {took:?}");
+    assert!(took < DETACH_WAIT, "gave up in {took:?}");
     assert!(err.contains(&format!("ai-env: interrupted before spawn {} was reattached", ids[0])), "{err}");
     assert!(running(&format!("^sleep {m}$")), "no INT reached the spawn");
     assert_eq!(w.spawn_ids(), ids);
@@ -1286,7 +1295,7 @@ fn throttled_without_retry_after_backs_off_exponentially() {
     let w = World::new(&[]);
     let before = w.mints();
     w.endpoint.script([Action::status(429, &[]), Action::status(429, &[]), Action::status(429, &[])]);
-    // Steps of 200 ms (not the world's 100): the doubling check below keeps 100 ms of slack for a loaded gate.
+    // Steps of 200 ms (not the world's 100): a wait kept much longer than it was drawn stands out below.
     let mut cmd = w.exec(&["--", "true"]);
     cmd.env("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "200");
     let o = run(cmd, None);
@@ -1294,11 +1303,16 @@ fn throttled_without_retry_after_backs_off_exponentially() {
     let a = w.endpoint.attempts();
     assert_eq!(a.iter().map(|x| x.status).collect::<Vec<_>>(), vec![429, 429, 429, 101]);
     let gaps: Vec<Duration> = a.windows(2).map(|p| p[1].at - p[0].at).collect();
-    // Backoff 200, 400, 800 ms, each ±25 %: the third wait is at least twice the first (its floor 600 ms, the first's ceiling 250 ms), which no constant step is, jittered or not.
-    assert!(gaps[0] >= Duration::from_millis(150) && gaps[0] < Duration::from_millis(600) && gaps[1] >= Duration::from_millis(300) && gaps[2] >= Duration::from_millis(600) && gaps[2] >= gaps[0] * 2, "{gaps:?}");
     assert_eq!(w.mints() - before, 1, "a 429 never re-mints");
     let rows = w.audit("endpoint_429");
     assert!(rows.len() == 3 && rows.iter().all(|r| r["detail"]["retry_after"] == "none"), "{rows:?}");
+    // The waits as drawn: 200, 400, 800 ms, each ±25 %, so the third is at least twice the first, which no constant step is, jittered or not.
+    let waits: Vec<Duration> = rows.iter().map(|r| Duration::from_millis(r["detail"]["waited_ms"].as_str().unwrap().parse().unwrap())).collect();
+    assert!(waits.iter().zip([200, 400, 800]).all(|(wait, step)| *wait >= Duration::from_millis(step * 3 / 4) && *wait <= Duration::from_millis(step * 5 / 4)), "{waits:?}");
+    // And as kept: each redial came no sooner, and what the quickest of them took on top is its dial, not a longer wait.
+    assert!(gaps.iter().zip(&waits).all(|(gap, wait)| gap >= wait), "{gaps:?}, drawn {waits:?}");
+    let over = gaps.iter().zip(&waits).map(|(gap, wait)| *gap - *wait).min().unwrap();
+    assert!(over < Duration::from_millis(400), "{gaps:?}, drawn {waits:?}");
 }
 
 /// T6.6: 403 twice: one re-mint, then exit 7 naming the proxy's refusal.
@@ -1721,16 +1735,16 @@ fn a_refused_token_stops_claude_with_exit_5_and_blocks_its_seal() {
     let live = Live::start(w.cred_exec(&["--with-credential", "--", "claude", "gated", "-p", "hi", "--output-format", "stream-json"]));
     let mut out: Vec<String> = (0..2).map(|_| live.line()).collect();
     let reads = detail_reads(&w);
+    let go = Instant::now();
     std::fs::write(w.root.join("home").join("go"), "").unwrap();
     out.push(live.line());
-    let t3 = Instant::now();
     let (status, rest, err) = live.finish();
-    let took = t3.elapsed();
+    let took = go.elapsed();
     out.extend(rest);
     assert_token_nowhere(&w, &Output { status, stdout: out.join("\n").into_bytes(), stderr: err.clone().into_bytes() }, &token);
     assert_eq!(status.code(), Some(5), "{err}");
     assert_eq!(out.iter().filter(|l| l.contains("\"subtype\":\"api_retry\"")).count(), 3, "the output passed through up to the stop: {out:?}");
-    assert!(took < Duration::from_millis(2500), "TERM ended it, not the KILL due 3 s after the third line: {took:?}");
+    assert!(took < Duration::from_secs(3), "TERM ended it, not the KILL due 3 s after the third line, which came after the go-ahead: {took:?}");
     assert!(gone(&format!("^sleep {m}$")), "TERM reached its group");
     assert!(err.contains("ai-env: Anthropic refused the delivered setup-token (HTTP 401): the command was stopped and is not started again; seal a fresh one with `claude setup-token`, then `ai-env creds setup-token`"), "{err}");
     assert!(detail_reads(&w) > reads && !err.contains("was not seen gone"), "the child-gone check read /health/detail after the stop: {err}");
@@ -2253,13 +2267,20 @@ fn a_refused_token_that_ignores_term_is_killed_3_s_later() {
     let t3 = Instant::now();
     let pattern = format!("^sleep {m}$");
     assert!(running(&pattern), "the stubborn claude's marker runs");
+    // claude's death as the shim records it: a look with `pgrep` adds its own time, which a busy machine stretches.
     let died = loop {
-        if !running(&pattern) {
+        if !w.shim.spawns.status(None).iter().any(|s| s.alive) {
             break t3.elapsed();
         }
-        assert!(t3.elapsed() < Duration::from_secs(10), "the marker outlived the stop");
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(t3.elapsed() < Duration::from_secs(10), "claude outlived the stop");
+        std::thread::sleep(Duration::from_millis(10));
     };
+    // The KILL was its group's: one for claude alone leaves the marker to the shim's own, GROUP_KILL_AFTER later.
+    let since = Instant::now();
+    while running(&pattern) {
+        assert!(since.elapsed() < GROUP_KILL_AFTER * 3 / 4, "the KILL did not reach the marker");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let (status, rest, err) = live.finish();
     out.extend(rest);
     assert_token_nowhere(&w, &Output { status, stdout: out.join("\n").into_bytes(), stderr: err.clone().into_bytes() }, &token);
@@ -2519,7 +2540,7 @@ fn a_refused_tokens_stop_detaches_for_good_without_waiting_for_its_exit() {
     assert_token_nowhere(&w, &Output { status, stdout: out.join("\n").into_bytes(), stderr: err.clone().into_bytes() }, &token);
     assert_eq!(status.code(), Some(5), "{err}");
     assert!(detached.is_some_and(|t| t >= Duration::from_millis(2500)), "the shim saw the final detach, sent with the KILL: {detached:?}");
-    assert!(took < Duration::from_millis(4500), "vm exec did not wait for the exit the escaper held up (2 s after the KILL): {took:?}");
+    assert!(took < REFUSAL_OVER && !err.contains("the remote's stdout was cut short"), "vm exec did not wait for the exit the escaper held up (it would come 2 s after the KILL, its stdout cut short): {took:?} {err}");
     assert!(gone(&format!("^sleep {m}$")), "the KILL reached the group");
     assert!(err.contains("Anthropic refused the delivered setup-token (HTTP 401): the command was stopped and is not started again"), "{err}");
     assert_eq!(starts(&w), 1, "claude started once");
@@ -2550,7 +2571,7 @@ fn a_signal_that_ends_the_child_gone_check_is_named_in_its_hint() {
     let vm = &w.id;
     assert!(err.contains(&format!(" was not seen gone from {vm} before a signal ended the check (it holds the refused token): `ai-env vm terminate {vm}` ends it")) && !err.contains("within 5 s"), "{err}");
     assert!(err.contains("Anthropic refused the delivered setup-token (HTTP 401): the stop was sent, but the command was not seen to end (see above); it is not started again") && !err.contains("was stopped"), "the check was cut short, and no exit came back: {err}");
-    assert!(took < Duration::from_millis(4500), "the KILL at 3 s, then no wait for the check: {took:?}");
+    assert!(took < REFUSAL_OVER, "the KILL at 3 s, then no wait for the check: {took:?}");
     assert!(gone(&format!("^sleep {m}$")), "the KILL reached the group");
     assert_eq!(starts(&w), 1, "claude started once");
     let rows = w.audit("credential_rejected");
@@ -5236,7 +5257,7 @@ fn sigterm_and_sighup_during_a_refusals_stop_keep_exit_5_and_its_line() {
     let vm = &w.id;
     assert!(err.contains(&format!(" was not seen gone from {vm} before a signal ended the check (it holds the refused token)")), "{err}");
     assert!(err.contains("ai-env: Anthropic refused the delivered setup-token (HTTP 401): the stop was sent, but the command was not seen to end (see above); it is not started again") && !err.contains("was stopped"), "{err}");
-    assert!(took < Duration::from_millis(4500), "the KILL at 3 s, then no wait for the check: {took:?}");
+    assert!(took < REFUSAL_OVER, "the KILL at 3 s, then no wait for the check: {took:?}");
     assert!(gone(&format!("^sleep {m}$")), "the KILL reached the group");
     assert_eq!(starts(&w), 1, "claude started once");
     let rows = w.audit("credential_rejected");
@@ -5345,7 +5366,7 @@ fn a_child_gone_check_that_cannot_mint_says_it_made_no_read() {
     assert!(w.mints() > mints && detail_reads(&w) == reads, "the check tried to mint, and read nothing");
     let vm = &w.id;
     assert!(err.contains(&format!(" was not seen gone from {vm}: the check made no read (its token could not be minted: ")) && !err.contains("within 5 s"), "{err}");
-    assert!(took < Duration::from_millis(4500), "the KILL at 3 s, then no 5 s wait: {took:?}");
+    assert!(took < REFUSAL_OVER, "the KILL at 3 s, then no 5 s wait: {took:?}");
     let rows = w.audit("credential_rejected");
     assert_eq!((rows.len(), rows[0]["detail"]["how"].as_str()), (1, Some("retries")));
 }

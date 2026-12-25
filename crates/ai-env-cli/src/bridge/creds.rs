@@ -1212,7 +1212,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(aws_env_state(&q));
         });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("aws_env_state blocked on a FIFO"), not("is not a regular file"));
+        assert_eq!(rx.recv_timeout(crate::bridge::MUST_HAPPEN).expect("aws_env_state blocked on a FIFO"), not("is not a regular file"));
     }
 
     #[test]

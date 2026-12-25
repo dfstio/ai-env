@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// Every wait of these tests (a dial, a listener coming up, the child).
-const LIMIT: Duration = Duration::from_secs(30);
+/// Every wait of these tests (a dial, a listener coming up, the child): no proof of a time.
+const LIMIT: Duration = Duration::from_secs(120);
 
 /// Set (to the mode) only in the child process this binary re-executes.
 const CHILD: &str = "AI_ENV_TLS_POLICY_CHILD";

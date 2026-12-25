@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_env_worker::certs::{self, CertError};
 use ai_env_worker::{CheckReport, RelayEndpoint, Worker, WorkerError};
-use common::certs::{openssl, pki, Pair};
+use common::certs::{openssl, pki, Pair, LIMIT};
 use common::fake_relay::{ping, FakeRelay, WAIT};
 use common::{quick, signer, sources};
 
@@ -87,7 +87,7 @@ impl TlsTwelve {
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("s_server runs");
-            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let until = std::time::Instant::now() + LIMIT;
             while std::time::Instant::now() < until {
                 if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
                     return TlsTwelve { child, port, _dir: dir };

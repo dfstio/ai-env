@@ -850,6 +850,7 @@ fn remove_if_ours(socket: &Path, bound: (u64, u64)) {
 mod tests {
     use super::*;
     use crate::bridge::vm::registry::{write_row, VmRow};
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::key_seed;
     use ai_env_worker::agent::request;
     use ai_env_worker::keys::{PublicKey, SigningKey};
@@ -860,12 +861,23 @@ mod tests {
     const VM: &str = "microvm-0199a1b2-0000-7000-8000-000000000001";
     const SPAWN: &str = "0199a1b2-0000-7000-8000-000000000002";
 
-    /// The tests' wall clock, moved by hand.
-    struct TestClock(AtomicU64);
+    /// The tests' wall clock, moved by hand, and how often it was read.
+    struct TestClock {
+        now: AtomicU64,
+        reads: AtomicU64,
+    }
+
+    impl TestClock {
+        fn at(now: u64) -> TestClock {
+            TestClock { now: AtomicU64::new(now), reads: AtomicU64::new(0) }
+        }
+    }
 
     impl Clock for TestClock {
         fn now_unix(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
+            let now = self.now.load(Ordering::SeqCst);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            now
         }
     }
 
@@ -915,17 +927,25 @@ mod tests {
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let (std_listener, bound) = bind(&socket).unwrap();
         let listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
-        let clock = Arc::new(TestClock(AtomicU64::new(now)));
+        let clock = Arc::new(TestClock::at(now));
         let state = AgentState { keys, until, paths: paths.clone(), socket: socket.clone(), bound, clock: Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>, euid: uid };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(serve(state, listener, async move {
             let _ = rx.await;
         }));
+        // The agent looks at the clock as it starts and then every `EXPIRY_CHECK`: a clock moved before that first look
+        // would end it before a request came.
+        let looked = async {
+            while clock.reads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(MUST_HAPPEN, looked).await.expect("the agent looked at the clock");
         (task, clock, socket, tx)
     }
 
     async fn ask(socket: &Path, req: Request) -> Response {
-        request(socket, &req, Duration::from_secs(5)).await.unwrap()
+        request(socket, &req, MUST_HAPPEN).await.unwrap()
     }
 
     fn mint_req(vm: &str, grant: &str, exp: u64) -> Request {
@@ -1192,42 +1212,46 @@ mod tests {
             let mut s = tokio::net::UnixStream::connect(&socket2).await.unwrap();
             let _ = s.write_all(&ai_env_worker::agent::encode_request(&req)).await;
             let mut answer = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut answer)).await.expect("closed at once");
+            let _ = tokio::time::timeout(MUST_HAPPEN, s.read_to_end(&mut answer)).await.expect("closed");
             assert!(answer.is_empty(), "{req:?}: no answer to another uid: {}", String::from_utf8_lossy(&answer));
         }
         stop2.send(()).unwrap();
         assert_eq!(stranger.await.unwrap(), Outcome { end: End::Stopped, signed: 0, minted: 0 }, "nothing minted for another uid");
-        let shared = |uid: u32| Shared { keys: keys(), until: now + 3600, paths: paths.clone(), clock: Arc::new(TestClock(AtomicU64::new(now))), euid: uid, signed: AtomicU64::new(0), minted: AtomicU64::new(0), active: AtomicUsize::new(0) };
+        let shared = |uid: u32| Shared { keys: keys(), until: now + 3600, paths: paths.clone(), clock: Arc::new(TestClock::at(now)), euid: uid, signed: AtomicU64::new(0), minted: AtomicU64::new(0), active: AtomicUsize::new(0) };
         for (uid, answered) in [(euid(), true), (euid().wrapping_add(1), false)] {
             let (ours, mut theirs) = tokio::net::UnixStream::pair().unwrap();
             shared(uid).busy(ours).await;
             let mut answer = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_secs(3), theirs.read_to_end(&mut answer)).await.expect("closed");
+            let _ = tokio::time::timeout(MUST_HAPPEN, theirs.read_to_end(&mut answer)).await.expect("closed");
             if answered {
                 assert_eq!(refused(&ai_env_worker::agent::decode_response(&answer).unwrap()), "busy");
             } else {
                 assert!(answer.is_empty(), "busy answers another uid nothing: {}", String::from_utf8_lossy(&answer));
             }
         }
-        // 16 connections at once; the 17th is busy.
+        // 16 connections at once; the 17th is busy (they are accepted, and counted, in the order they connected).
         let mut held_open = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
             held_open.push(tokio::net::UnixStream::connect(&socket).await.unwrap());
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let mut seventeenth = tokio::net::UnixStream::connect(&socket).await.unwrap();
         let mut answer = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), seventeenth.read_to_end(&mut answer)).await.unwrap().unwrap();
+        tokio::time::timeout(MUST_HAPPEN, seventeenth.read_to_end(&mut answer)).await.unwrap().unwrap();
         assert_eq!(refused(&ai_env_worker::agent::decode_response(&answer).unwrap()), "busy");
-        drop(held_open);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        // A request over 4096 bytes.
+        // The 16 were served, not `busy`: each is closed unanswered as its client ends, and its place is free then.
+        for mut open in held_open {
+            let _ = open.shutdown().await;
+            let mut answer = Vec::new();
+            let _ = tokio::time::timeout(MUST_HAPPEN, open.read_to_end(&mut answer)).await.expect("closed");
+            assert!(answer.is_empty(), "one of the 16: {}", String::from_utf8_lossy(&answer));
+        }
+        // A request over 4096 bytes. The agent answers and closes at the 4096th, so the write of the rest may fail.
         let mut long = tokio::net::UnixStream::connect(&socket).await.unwrap();
         let mut line = vec![b' '; REQUEST_MAX];
         line.push(b'\n');
-        long.write_all(&line).await.unwrap();
+        let _ = long.write_all(&line).await;
         let mut answer = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), long.read_to_end(&mut answer)).await.unwrap().unwrap();
+        let _ = tokio::time::timeout(MUST_HAPPEN, long.read_to_end(&mut answer)).await.expect("closed");
         assert_eq!(refused(&ai_env_worker::agent::decode_response(&answer).unwrap()), "bad_request");
         stop.send(()).unwrap();
         task.await.unwrap();
@@ -1253,9 +1277,10 @@ mod tests {
         let now = unix_now();
         let (task, clock, socket, _stop) = start(&paths, now, now + 3600).await;
         assert!(matches!(ask(&socket, Request::Status).await, Response::Status(_)));
-        clock.0.store(now + 3601, Ordering::SeqCst);
+        clock.now.store(now + 3601, Ordering::SeqCst);
         assert_eq!(refused(&ask(&socket, Request::Status).await), "expired");
-        let out = tokio::time::timeout(Duration::from_secs(5), task).await.expect("serve ends").unwrap();
+        // Ended by that request: the agent's own next look at the clock is `EXPIRY_CHECK` after its first.
+        let out = tokio::time::timeout(EXPIRY_CHECK / 2, task).await.expect("the request ends serve").unwrap();
         assert_eq!(out.end, End::Expired);
         assert!(!socket.exists(), "the socket is gone");
         // The path replaced by another file meanwhile: left alone when the agent ends.
@@ -1264,7 +1289,7 @@ mod tests {
         std::fs::write(&socket, "someone else's").unwrap();
         assert!(tokio::net::UnixStream::connect(&socket).await.is_err(), "nothing listens at a regular file");
         stop.send(()).unwrap();
-        let out = tokio::time::timeout(Duration::from_secs(5), task).await.expect("serve ends").unwrap();
+        let out = tokio::time::timeout(MUST_HAPPEN, task).await.expect("serve ends").unwrap();
         assert_eq!(out.end, End::Stopped);
         assert_eq!(std::fs::read_to_string(&socket).unwrap(), "someone else's", "left alone");
     }

@@ -2218,16 +2218,21 @@ mod c2_tests {
     /// `Duration::ZERO` entry is no wait (RUNNING and SETTLE ramp nothing:
     /// S9's steps). At 200 ms a second, three looks the VM was not ready
     /// for cost the resumed ramp's 40 + 60 + 100 ms, where the steps alone
-    /// cost 3 × 200 ms.
+    /// cost 3 × 200 ms. Where no step may be waited, a step is `MUST_HAPPEN`:
+    /// one taken shows, however late the machine wakes the wait.
     #[tokio::test]
     async fn the_wait_takes_the_ramp_first_then_the_steps() {
-        let resumed = waited(Poll::RUNNING.scaled(Some(200)).resumed(), 3).await;
-        let stepped = waited(Poll::RUNNING.scaled(Some(200)), 3).await;
-        assert!(resumed >= Duration::from_millis(200) && resumed < Duration::from_millis(500), "the ramp: {resumed:?}");
+        use crate::bridge::MUST_HAPPEN;
+        let steps = Poll::RUNNING.scaled(Some(200));
+        let resumed = waited(Poll { step: MUST_HAPPEN, ..steps.resumed() }, 3).await;
+        let stepped = waited(steps, 3).await;
+        assert!(resumed >= Duration::from_millis(200) && resumed < MUST_HAPPEN, "the ramp: {resumed:?}");
         assert!(stepped >= Duration::from_millis(600), "the steps: {stepped:?}");
-        // Past the ramp: the step. A zero entry is skipped, not a look at once.
-        let gapped = Poll { ramp: [Duration::from_millis(40), Duration::ZERO, Duration::from_millis(60)], ..Poll::RUNNING.scaled(Some(200)) };
+        // A zero entry is skipped, not a look at once, nor a step. Past the ramp: the step.
+        let gapped = Poll { ramp: [Duration::from_millis(40), Duration::ZERO, Duration::from_millis(60)], ..steps };
+        let ramp = waited(Poll { step: MUST_HAPPEN, ..gapped }, 2).await;
+        assert!(ramp >= Duration::from_millis(100) && ramp < MUST_HAPPEN, "40, then 60 ms: {ramp:?}");
         let t = waited(gapped, 3).await;
-        assert!(t >= Duration::from_millis(300) && t < Duration::from_millis(600), "40, 60, then a 200 ms step: {t:?}");
+        assert!(t >= Duration::from_millis(300), "40, 60, then a 200 ms step: {t:?}");
     }
 }

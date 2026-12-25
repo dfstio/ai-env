@@ -20,7 +20,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// Every wait here: the fake's record, a wrapper run.
-const LIMIT: Duration = Duration::from_secs(30);
+const LIMIT: Duration = common::bounded::MUST_HAPPEN;
 /// A run that pays a new executable's first exec, macOS's assessment
 /// queued behind every other process's (up to 25 s seen under load).
 const FIRST_EXEC_LIMIT: Duration = Duration::from_secs(120);
@@ -28,15 +28,14 @@ const FIRST_EXEC_LIMIT: Duration = Duration::from_secs(120);
 /// The sibling: what it was started with, read back from its record.
 const FAKE_AI_ENV: &str = r#"#!/bin/sh
 # The prewarm test's sibling `ai-env`: records how it was started, holding
-# what it inherited (fd 3, the warm lock) for PREWARM_SLEEP seconds first,
-# then for as long as "$PREWARM_LOG.hold" exists (600 looks at most).
+# what it inherited (fd 3, the warm lock) first for as long as
+# "$PREWARM_LOG.hold" exists (1200 looks at most: two minutes or more).
 log="${PREWARM_LOG:?}"
 /usr/sbin/lsof -nP -a -p $$ -d 0-255 -F fn > "$log.lsof" 2>/dev/null
 ps -o pid=,pgid=,tty= -p $$ > "$log.ps" 2>/dev/null
 env | cut -d= -f1 > "$log.env"
-sleep "${PREWARM_SLEEP:-0}"
 n=0
-while [ -e "$log.hold" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+while [ -e "$log.hold" ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n + 1)); done
 {
   printf 'argv0=%s\n' "$0"
   for a in "$@"; do printf 'arg=%s\n' "$a"; done
@@ -183,7 +182,6 @@ impl World {
             .env("PATH", format!("{}:/usr/bin:/bin", self.root.join("decoy").display()))
             .env("AI_ENV_BRIDGE_MODE", "remote")
             .env("PREWARM_LOG", self.log())
-            .env("PREWARM_SLEEP", "0")
             .env("FAKE_STDOUT", r#"{"loggedIn":true}"#)
             .env("CLAUDE_CODE_OAUTH_TOKEN", common::temp_values::anthropic_token("oat01", 40))
             .env("MY_SERVICE_API_KEY", common::temp_values::temp_secret("service"));
@@ -356,9 +354,9 @@ fn prewarm_spawns_the_sibling_detached_with_null_stdio_and_no_inherited_fds() {
 }
 
 /// `auth status` is never delayed: the wrapper waits for two forks, never
-/// for the sibling (here sleeping 6 s before it records anything), so it
-/// answers long before the sibling is done (the bound leaves room for a
-/// loaded Mac: the tests run in parallel). The bound times the prewarm, not
+/// for the sibling (held here until `auth status` has answered, before it
+/// records anything): a wrapper that waited for it would take the hold's two
+/// minutes, twice the bound. The bound times the prewarm, not
 /// macOS: it assesses each new executable at its first exec, one at a time
 /// for the whole system (seconds under load), and `cargo test` gives the
 /// wrapper a new inode at every run, the target's tempdir the fakes on a
@@ -372,13 +370,16 @@ fn prewarm_never_delays_auth_status() {
     let first = common::bounded::run_within(w.wrapper(&AUTH_STATUS, &work, &[("AI_ENV_BRIDGE_LOCAL", "1")]), None, FIRST_EXEC_LIMIT, "the wrapper's first exec");
     assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
     let mut sibling = Command::new(w.root.join("bin").join("ai-env"));
-    sibling.env("PREWARM_LOG", w.root.join("first-exec.log")).env("PREWARM_SLEEP", "0");
+    sibling.env("PREWARM_LOG", w.root.join("first-exec.log"));
     let first = common::bounded::run_within(sibling, None, FIRST_EXEC_LIMIT, "the sibling's first exec");
     assert!(first.status.success(), "{}", text(&first.stderr));
-    let (o, took) = w.run(&AUTH_STATUS, &work, &[("PREWARM_SLEEP", "6")]);
+    let hold = w.log().with_extension("log.hold");
+    std::fs::write(&hold, "").unwrap();
+    let (o, took) = w.run(&AUTH_STATUS, &work, &[]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert!(took < Duration::from_secs(4), "auth status took {took:?}");
+    assert!(took < LIMIT / 2, "auth status took {took:?}");
     assert!(!w.log().exists(), "the sibling had not finished when auth status answered");
+    std::fs::remove_file(&hold).unwrap();
     w.record();
 }
 
@@ -622,8 +623,13 @@ fn the_cool_down_holds_prewarm_after_prewarm() {
         let t = Instant::now();
         let record = loop {
             let mut bytes = Vec::new();
-            // SAFETY: flock(2) on a descriptor this test owns, without waiting; its close releases it.
-            let free = std::fs::File::open(&lock).is_ok_and(|mut f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 && f.read_to_end(&mut bytes).is_ok());
+            let flock = |f: &std::fs::File, how: libc::c_int| {
+                // SAFETY: flock(2) on a descriptor this test owns, without waiting.
+                unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) == 0 }
+            };
+            // Unlocked, not only closed: a child another test starts meanwhile holds a copy of the descriptor
+            // until its exec, and the next run would find the lock taken (`warming`).
+            let free = std::fs::File::open(&lock).is_ok_and(|mut f| flock(&f, libc::LOCK_EX) && f.read_to_end(&mut bytes).is_ok() && flock(&f, libc::LOCK_UN));
             if free && text(&bytes).contains("finished_at=") {
                 break bytes;
             }
@@ -782,7 +788,9 @@ fn a_hung_child_or_a_held_pipe_fails_at_its_bound() {
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the hung child was killed and reaped");
     let tmp = tempfile::tempdir().unwrap();
     let left = tmp.path().join("left.pid");
-    let held = Command::new("/bin/sh").args(["-c", "/bin/sleep 30 & echo $! > \"$1\"; exit 0", "sh"]).arg(&left).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut held = Command::new("/bin/sh").args(["-c", "/bin/sleep 30 & echo $! > \"$1\"; exit 0", "sh"]).arg(&left).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // The shell has ended before its bound starts: a slow one would be killed as a hung child is.
+    held.wait().unwrap();
     let said = caught(held, Duration::from_millis(300), "sh");
     let orphan: libc::pid_t = std::fs::read_to_string(&left).unwrap().trim().parse().unwrap();
     // SAFETY: kill(2) of the sleep this test's shell left behind.

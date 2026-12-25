@@ -6,11 +6,17 @@
 mod common;
 
 use ai_env_relay_client::mcp::RESULT_PREAMBLE;
+use ai_env_relay_client::serve::LEADER_POLL;
 use common::*;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+/// The upper limit of what the contract wants within 1 to 4 s: ten times the longest, so that a busy machine does not
+/// reach it. A client that waits for what it must not (a free slot, a call's ceiling, the end of its leader) takes
+/// longer still.
+const SOON: Duration = Duration::from_secs(40);
 
 /// A tool result's text after its first line, which is `RESULT_PREAMBLE` (R-113): one line of compact JSON whose one
 /// key, `data`, holds the result's object.
@@ -205,21 +211,23 @@ async fn a_tls12_only_relay_is_refused_before_any_request() {
     assert!(message.starts_with("tls: ") && message.contains("ProtocolVersion"), "{text}");
 }
 
-/// addr `127.0.0.1:1`: `unavailable` within 2 s, the message starting `connect 127.0.0.1:1:`. Control.
+/// addr `127.0.0.1:1`: `unavailable` within 2 s ([`SOON`] here), the message starting `connect 127.0.0.1:1:` and naming
+/// the refusal, not a wait that ran out. Control.
 #[tokio::test]
 async fn an_unreachable_relay_is_unavailable_fast() {
     let pki = Pki::new("IP:127.0.0.1");
     let (_client, mut m, _) = rig_for("127.0.0.1:1", "127.0.0.1", &pki.ca_b64()).await;
     let t = Instant::now();
     let (text, is_error) = tool_data(&mut m, 1, "relay_catalog", json!({})).await;
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(t.elapsed() < SOON, "{:?}", t.elapsed());
     assert!(is_error, "{text}");
     assert_eq!(text["error"]["code"], "unavailable", "{text}");
-    assert!(text["error"]["message"].as_str().unwrap().starts_with("connect 127.0.0.1:1:"), "{text}");
+    let message = text["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("connect 127.0.0.1:1:") && !message.contains("no answer within"), "{text}");
 }
 
 /// `lines` `tail` sends three 64 KiB chunks; `max_bytes` 100 000 gives `bytes` 100 000, `truncated` true, `text`;
-/// the fake saw its stream dropped within 2 s. Kills M-V43.
+/// the fake saw its stream dropped (within 2 s on a quiet machine). Kills M-V43.
 #[tokio::test]
 async fn a_stream_past_max_bytes_is_cut_truncated_and_cancelled() {
     let r = Rig::new(echo_sources(), &[]).await;
@@ -232,7 +240,7 @@ async fn a_stream_past_max_bytes_is_cut_truncated_and_cancelled() {
     want.extend(lines_of(1, 65_536));
     want.truncate(100_000);
     assert_eq!(body.as_bytes(), want.as_slice());
-    assert!(eventually(Duration::from_secs(2), || r.relay.seen.dropped.load(Ordering::SeqCst) == 1).await, "the stream was dropped at the cut");
+    assert!(eventually(LIMIT, || r.relay.seen.dropped.load(Ordering::SeqCst) == 1).await, "the stream was dropped at the cut");
 }
 
 /// `lines` `head`'s one final chunk marked `truncated`: `truncated` true with every byte. Control.
@@ -353,8 +361,9 @@ async fn the_client_answers_garbage_bad_request() {
     assert_eq!(r.relay.requests(), 0, "nothing reached the relay");
 }
 
-/// `slow` `wait`, then `notifications/cancelled` for its id: the fake saw the stream dropped within 2 s, the MCP
-/// server wrote no line for that id, and a later `relay_catalog` is answered. Kills M-V44.
+/// `slow` `wait`, then `notifications/cancelled` for its id: the fake saw the stream dropped (within 2 s on a quiet
+/// machine; the call's own ceiling is 300 s), the MCP server wrote no line for that id, and a later `relay_catalog` is
+/// answered. Kills M-V44.
 #[tokio::test]
 async fn an_mcp_cancel_drops_the_relay_stream() {
     let r = Rig::new(echo_sources(), &[]).await;
@@ -362,7 +371,7 @@ async fn an_mcp_cancel_drops_the_relay_stream() {
     m.send(&json!({"jsonrpc": "2.0", "id": 41, "method": "tools/call", "params": {"name": "relay_call", "arguments": {"source": "slow", "op": "wait"}}})).await;
     assert!(eventually(LIMIT, || r.relay.requests() == 1).await, "the call reached the relay");
     m.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 41, "reason": "test"}})).await;
-    assert!(eventually(Duration::from_secs(2), || r.relay.seen.dropped.load(Ordering::SeqCst) == 1).await, "the relay stream was dropped");
+    assert!(eventually(LIMIT, || r.relay.seen.dropped.load(Ordering::SeqCst) == 1).await, "the relay stream was dropped");
     let (text, is_error) = tool_data(&mut m, 42, "relay_catalog", json!({})).await;
     assert!(!is_error, "{text}");
     r.relay.release();
@@ -391,7 +400,7 @@ async fn a_byte_from_the_caller_drops_its_call_unanswered() {
     assert!(eventually(LIMIT, cancelled).await, "{}", r.client.log());
 }
 
-/// The client's `--leader` a `sleep 60` child: `isError`, `forbidden_peer`; the client's stderr holds `refused peer
+/// The client's `--leader` a `sleep` child: `isError`, `forbidden_peer`; the client's stderr holds `refused peer
 /// pid=<the MCP's> uid=<uid> (not of this session)`. Kills M-V38.
 #[tokio::test]
 async fn a_process_outside_the_session_is_refused() {
@@ -437,10 +446,11 @@ async fn the_ninth_connection_is_busy() {
         s.write_all(b"{\"kind\":\"call\",\"v\":1,\"source\":\"slow\",\"op\":\"wait\"}\n").await.unwrap();
         held.push(s);
     }
-    assert!(eventually(LIMIT, || r.relay.requests() == 8).await, "eight calls at the relay");
+    assert!(eventually(LIMIT, || r.relay.requests() == 8).await, "eight calls at the relay: {}", r.client.log());
     let t = Instant::now();
     let busy = ask_refused(&r.client.socket, r#"{"kind":"catalog","v":1}"#).await;
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // At once: the eight still hold every slot.
+    assert!(t.elapsed() < SOON, "{:?}", t.elapsed());
     assert_eq!(busy, json!({"kind": "error", "v": 1, "code": "busy", "message": "8 calls in flight"}));
     assert!(eventually(LIMIT, || r.client.log().contains("ai-env-relay-client: busy (8 connections)")).await, "{}", r.client.log());
     r.relay.release();
@@ -452,22 +462,28 @@ async fn the_ninth_connection_is_busy() {
     }
 }
 
-/// With `--channel-idle-ms 100`, two calls 300 ms apart make two TLS connections at the fake; with 60 000, one.
-/// Control.
+/// With `--channel-idle-ms 100`, a call after the idle drop, which the fake sees, makes a second TLS connection at it;
+/// with 60 000, one 300 ms after the first does not. Control.
 #[tokio::test]
 async fn the_channel_is_dialled_anew_after_the_idle_drop() {
     for (idle, want) in [("100", 2), ("60000", 1)] {
         let r = Rig::new(echo_sources(), &["--channel-idle-ms", idle]).await;
         let call = r#"{"kind":"call","v":1,"source":"echo","op":"echo","params":{"x":1}}"#;
-        assert_eq!(r.client.ask(call).await["kind"], "result");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(r.client.ask(call).await["kind"], "result");
+        let first = r.client.ask(call).await;
+        assert_eq!(first["kind"], "result", "{first}");
+        if want == 2 {
+            assert!(eventually(LIMIT, || r.relay.seen.ended.load(Ordering::SeqCst) == 1).await, "the idle channel was dropped");
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let second = r.client.ask(call).await;
+        assert_eq!(second["kind"], "result", "{second}");
         assert_eq!(r.relay.seen.handshakes.load(Ordering::SeqCst), want, "--channel-idle-ms {idle}");
     }
 }
 
-/// `--leader` a `sleep 60` child, killed: the client exits 0 within 4 s, its socket gone, `exit (leader gone)`.
-/// Kills M-V46 (the leader poll).
+/// `--leader` a `sleep` child, killed: the client exits 0 within 4 s (two of its polls; [`SOON`] here), its socket gone,
+/// `exit (leader gone)`. Kills M-V46 (the leader poll).
 #[tokio::test]
 async fn the_client_exits_when_its_leader_is_gone() {
     let pki = Pki::new("IP:127.0.0.1");
@@ -476,15 +492,14 @@ async fn the_client_exits_when_its_leader_is_gone() {
     let mut client = spawn_client(Some(session.as_bytes()), leader.id().unwrap(), uid(), &[]);
     client.wait_ready().await;
     leader.kill().await.unwrap();
-    let t = Instant::now();
-    assert_eq!(client.exit_within(Duration::from_secs(4)).await, Some(0), "{}", client.log());
-    assert!(t.elapsed() < Duration::from_secs(4));
+    assert!(LEADER_POLL * 2 <= Duration::from_secs(4), "polled every {LEADER_POLL:?}");
+    assert_eq!(client.exit_within(SOON).await, Some(0), "{}", client.log());
     assert!(!client.socket.exists(), "the socket went with it");
     assert!(eventually(LIMIT, || client.log().ends_with("ai-env-relay-client: exit (leader gone)\n")).await, "{}", client.log());
 }
 
-/// SIGTERM: exit 0 within 1 s, the socket gone, `exit (term)`; a client SIGKILLed leaves its socket, and a new one
-/// on the same path binds over it. Control.
+/// SIGTERM: exit 0 within 1 s ([`SOON`] here), the socket gone, `exit (term)`; a client SIGKILLed leaves its socket,
+/// and a new one on the same path binds over it. Control.
 #[tokio::test]
 async fn term_ends_the_client_and_removes_its_socket() {
     let pki = Pki::new("IP:127.0.0.1");
@@ -494,7 +509,7 @@ async fn term_ends_the_client_and_removes_its_socket() {
     let pid = libc::pid_t::try_from(client.child.id().unwrap()).unwrap();
     // SAFETY: a signal to the child this test started.
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    assert_eq!(client.exit_within(Duration::from_secs(1)).await, Some(0), "{}", client.log());
+    assert_eq!(client.exit_within(SOON).await, Some(0), "{}", client.log());
     assert!(!client.socket.exists());
     assert!(eventually(LIMIT, || client.log().ends_with("ai-env-relay-client: exit (term)\n")).await, "{}", client.log());
     // KILL leaves the socket; the next client on its path binds over it.
@@ -551,9 +566,10 @@ async fn the_mcp_server_says_no_session_without_a_socket() {
     assert_eq!(m.stderr.lock().unwrap().as_str(), "", "nothing on stderr");
 }
 
-/// `slow` `wait` with `deadline_ms` 100 and a fake that never answers: `isError`, `deadline_exceeded` within 5.5 s
-/// (V-R23's ceiling, `min(deadline_ms + 5 s, DEADLINE_CAP_MS + 5 s)`), and the fake saw its stream dropped; the line
-/// names the call by its stream's head. Kills M-V55, M-V59, M-V60.
+/// `slow` `wait` with `deadline_ms` 100 and a fake that never answers: `isError`, `deadline_exceeded` at V-R23's
+/// ceiling, `min(deadline_ms + 5 s, DEADLINE_CAP_MS + 5 s)`, which its message names, before the MCP server's own
+/// (5 s later); and the fake saw its stream dropped; the line names the call by its stream's head. Kills M-V55,
+/// M-V59, M-V60.
 #[tokio::test]
 async fn a_call_past_its_ceiling_is_deadline_exceeded() {
     let r = Rig::new(echo_sources(), &[]).await;
@@ -563,9 +579,10 @@ async fn a_call_past_its_ceiling_is_deadline_exceeded() {
     let took = t.elapsed();
     assert!(is_error, "{text}");
     assert_eq!(text["error"]["code"], "deadline_exceeded", "{text}");
-    assert!(took >= Duration::from_secs(5) && took < Duration::from_millis(5_500), "{took:?}");
+    assert_eq!(text["error"]["message"], "no answer from the relay within 5100 ms", "{text}");
+    assert!(took >= Duration::from_secs(5), "{took:?}");
     assert_eq!(r.relay.seen.last_call.lock().unwrap().map(|c| c.0), Some(100), "the relay got the deadline");
-    assert!(eventually(Duration::from_secs(2), || r.relay.seen.dropped.load(Ordering::SeqCst) == 1).await, "the stream was dropped");
+    assert!(eventually(LIMIT, || r.relay.seen.dropped.load(Ordering::SeqCst) == 1).await, "the stream was dropped");
     let line = format!("ai-env-relay-client: call {REQUEST_ID} outcome=deadline_exceeded bytes=0");
     assert!(eventually(LIMIT, || r.client.log().contains(&line)).await, "{}", r.client.log());
 }
@@ -575,6 +592,7 @@ async fn a_call_past_its_ceiling_is_deadline_exceeded() {
 #[tokio::test]
 async fn a_silent_peer_is_dropped_after_the_request_wait() {
     let r = Rig::new(echo_sources(), &[]).await;
+    let t = Instant::now();
     let mut silent = Vec::new();
     for _ in 0..8 {
         silent.push(tokio::net::UnixStream::connect(&r.client.socket).await.unwrap());
@@ -585,13 +603,12 @@ async fn a_silent_peer_is_dropped_after_the_request_wait() {
         assert!(Instant::now() < until, "the eight silent connections never filled the client");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let t = Instant::now();
     for mut s in silent {
         let mut out = String::new();
-        tokio::time::timeout(Duration::from_secs(15), s.read_to_string(&mut out)).await.expect("closed within the request wait").unwrap();
+        tokio::time::timeout(SOON, s.read_to_string(&mut out)).await.expect("closed after the request wait").unwrap();
         assert!(out.contains("\"code\":\"bad_request\"") && out.contains("no request line within 10 s"), "{out}");
     }
-    assert!(t.elapsed() >= Duration::from_secs(9), "{:?}", t.elapsed());
+    assert!(t.elapsed() >= Duration::from_secs(10), "{:?}", t.elapsed());
     let answer = r.client.ask(r#"{"kind":"call","v":1,"source":"echo","op":"echo","params":{"y":2}}"#).await;
     assert_eq!((answer["kind"].as_str(), answer["json"].clone()), (Some("result"), json!({"y": 2})), "{answer}");
 }

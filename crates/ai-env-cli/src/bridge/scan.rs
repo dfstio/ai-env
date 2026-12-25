@@ -1617,7 +1617,7 @@ mod tests {
     use super::*;
     use crate::age_material::stand_in_identity;
     use crate::temp_values::{anthropic_token, aws_key_id, db_url, echoes, github_token, pem_block, random_alnum, random_bytes, random_part, random_words, slack_token, temp_jwt, temp_secret, KEY_LABEL};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn p(src: &str) -> Pattern {
         Pattern::parse(src).unwrap_or_else(|e| panic!("{src:?}: {e}"))
@@ -1877,6 +1877,7 @@ mod tests {
         let (key, public, rsa) = (pem_block(KEY_LABEL, &random_bytes(48)), pem_block("PUBLIC KEY", &random_bytes(48)), pem_block("RSA PRIVATE KEY", &random_bytes(48)));
         let [a, b] = random_words();
         let variable = "MYSQL_PWD";
+        let start = "AGE-SECRET-KEY-1";
         let misses = [
             "sk-ant-".to_string(),
             token.replacen("oat01", "OAT01", 1),
@@ -1886,7 +1887,7 @@ mod tests {
             public,
             rsa.replacen("RSA ", "RSA\n", 1),
             key[1..].to_string(),
-            age.to_ascii_lowercase().replacen("age-secret-key-1", "AGE-SECRET-KEY-1", 1),
+            format!("{start}{}", age[start.len()..].to_ascii_lowercase()),
             age.replace(&age[16..], "GETTRACEPUTPATCHOPTIONS"),
             outside("1"),
             outside("B"),
@@ -1929,9 +1930,43 @@ mod tests {
         assert!(parse_policy("allow \n", "p").is_err());
     }
 
+    /// What `work` costs, in plain looks at every byte of `buf`. Both are
+    /// this thread's own CPU time (a scan uses no other thread), the look
+    /// taken before and after, the slower one counted: a busy machine does
+    /// not count, and a slow core slows both.
+    fn looks(buf: &[u8], work: impl FnOnce()) -> u128 {
+        let cpu = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `t` is writable memory for one timespec.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            Duration::new(u64::try_from(t.tv_sec).unwrap(), u32::try_from(t.tv_nsec).unwrap())
+        };
+        let look = || {
+            let start = cpu();
+            let (mut i, mut newlines) = (0, 0usize);
+            while i < buf.len() {
+                newlines += usize::from(std::hint::black_box(buf[i]) == b'\n');
+                i += 1;
+            }
+            std::hint::black_box(newlines);
+            cpu() - start
+        };
+        let before = look();
+        let start = cpu();
+        work();
+        let took = cpu() - start;
+        let one = before.max(look());
+        let cost = took.as_nanos() / one.as_nanos().max(1);
+        eprintln!("{} KiB: {took:?} of CPU time, {cost} looks of {one:?}", buf.len() >> 10);
+        cost
+    }
+
     /// 4 MiB of xorshift noise, with candidate prefixes planted so the
-    /// per-line pass runs too, scanned with every built-in: well under a
-    /// second even in a debug build.
+    /// per-line pass runs too, scanned with every built-in: fewer than eight
+    /// looks a rule. Only the search for each rule's literal prefix first
+    /// keeps it there: the per-line pass over every line would step all 90
+    /// atoms of the rules at every byte.
     #[test]
     fn four_mib_of_noise_scans_fast_with_every_default() {
         let mut x: u64 = 0x2545_F491_4F6C_DD1D;
@@ -1963,27 +1998,27 @@ mod tests {
             buf[at..at + line.len()].copy_from_slice(line.as_bytes());
         }
         let rules = Rules::defaults();
-        let t0 = Instant::now();
-        let found = rules.scan_bytes(&buf);
-        let took = t0.elapsed();
-        eprintln!("4 MiB of noise, every default: {took:?} ({} hits)", found.len());
-        assert!(took < Duration::from_secs(1), "4 MiB took {took:?} ({} hits)", found.len());
+        let mut found = Vec::new();
+        let cost = looks(&buf, || found = rules.scan_bytes(&buf));
+        assert!(cost < 8 * DEFAULT_RULES.len() as u128, "4 MiB took {cost} looks ({} hits)", found.len());
         for (id, _) in DEFAULT_RULES {
             let planted = cases.iter().filter(|(c, _)| *c == id).count();
             assert!(found.iter().filter(|(_, r)| r == id).count() >= planted, "{id}: planted {planted}, found {found:?}");
         }
     }
 
+    /// One pass whatever the pattern: the five together cost less than
+    /// walking one `{1,1000}` window at every byte would, let alone going
+    /// back over the line.
     #[test]
     fn no_pattern_backtracks_on_a_long_line() {
         let line = vec![b'a'; 256 << 10];
-        let t0 = Instant::now();
-        for src in ["a*a*a*a*b", "a.*b", "a{1,1000}b", "[a-z]+[a-z]+[a-z]+!", "a{1000}b"] {
-            assert_eq!(p(src).find(&line), None, "{src}");
-        }
-        let took = t0.elapsed();
-        eprintln!("256 KiB line, five patterns: {took:?}");
-        assert!(took < Duration::from_secs(1), "256 KiB line took {took:?}");
+        let cost = looks(&line, || {
+            for src in ["a*a*a*a*b", "a.*b", "a{1,1000}b", "[a-z]+[a-z]+[a-z]+!", "a{1000}b"] {
+                assert_eq!(p(src).find(&line), None, "{src}");
+            }
+        });
+        assert!(cost < MAX_COUNT as u128, "256 KiB line took {cost} looks");
     }
 
     /// A line that keeps every stage busy to its end (a prefix occurrence at
@@ -2005,17 +2040,15 @@ mod tests {
 
     /// The review's shape: one 16 MiB line that starts with a prefix hit
     /// (`eyJ`) and stays inside the next atom's class to its end, scanned with
-    /// every default. Linear time, and no scratch in proportion to the line.
+    /// every default. Linear time (a cost per byte that does not grow with
+    /// the line), and no scratch in proportion to the line.
     #[test]
     fn a_sixteen_mib_line_after_a_prefix_hit_scans_with_every_default() {
         let mut line = b"eyJ".to_vec();
         line.resize(16 << 20, b'a');
         let rules = Rules::defaults();
-        let t0 = Instant::now();
-        assert!(rules.scan_bytes(&line).is_empty());
-        let took = t0.elapsed();
-        eprintln!("16 MiB line after a prefix hit, every default: {took:?}");
-        assert!(took < Duration::from_secs(20), "16 MiB line took {took:?}");
+        let cost = looks(&line, || assert!(rules.scan_bytes(&line).is_empty()));
+        assert!(cost < 300, "16 MiB line took {cost} looks");
         let jwt = rules.rules.iter().find(|r| r.id == "jwt").unwrap();
         let mut stages = Vec::new();
         assert_eq!(jwt.pattern.leftmost_with(&line, &mut stages), None);

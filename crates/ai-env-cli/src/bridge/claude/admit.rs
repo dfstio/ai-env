@@ -1214,11 +1214,11 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1 filtered out; 
         assert_eq!(kept, [os("PATH", "/usr/bin:/bin"), os("HOME", "/h")]);
     }
 
-    /// The lock, retried for up to 5 s: between its fork and its exec, a child another test of this binary spawns
+    /// The lock, retried until it is free: between its fork and its exec, a child another test of this binary spawns
     /// holds every descriptor of this process (close-on-exec ones too), so a lock this test just let go may read as
     /// held for a moment.
     fn take_soon(p: &Paths, version: &str) -> Option<VersionLock> {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let until = std::time::Instant::now() + crate::bridge::MUST_HAPPEN;
         loop {
             if let Some(l) = VersionLock::take(p, version).unwrap() {
                 return Some(l);

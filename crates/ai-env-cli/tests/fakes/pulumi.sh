@@ -63,10 +63,14 @@ allowed() {
   esac
   return 1
 }
+# need NAME: stops when the variable NAME, which fake_env of tests/common/aws_keys.rs sets, is unset or empty.
+need() {
+  eval "[ -n \"\${$1:-}\" ]" || { echo "fake pulumi: $1 is not set (fake_env of tests/common/aws_keys.rs sets it)" >&2; exit 1; }
+}
 # needs_passphrase: the stack's secrets manager, built before anything else (above); the value is compared, never shown.
 needs_passphrase() {
   if [ -n "${PULUMI_CONFIG_PASSPHRASE+x}" ]; then
-    : "${FAKE_PULUMI_PASSPHRASE:?not set (fake_env of tests/common/aws_keys.rs gives it)}"
+    need FAKE_PULUMI_PASSPHRASE
     if [ "$PULUMI_CONFIG_PASSPHRASE" != "$FAKE_PULUMI_PASSPHRASE" ]; then
       echo "error: getting stack configuration: get stack secrets manager: incorrect passphrase" >&2
       exit 1

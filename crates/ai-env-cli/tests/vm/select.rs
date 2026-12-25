@@ -2,7 +2,7 @@
 //! resolution, SELECT_VM (locks, reuse, count, pending rows, RunMicrovm
 //! failures, the RUNNING poll), rows and audit, termination and the
 //! adoption sweep.
-use crate::common::{api, created_at, exit, fail_gets, fast, get_timeout, health_claiming, run_direct, Env, Spy, CONNECTOR, FOREIGN};
+use crate::common::{api, created_at, exit, fail_gets, fast, get_timeout, health_claiming, patient, run_direct, Env, Spy, CONNECTOR, FOREIGN};
 use ai_env_cli::bridge::api::{managed_connector_arn, Call, FakeMicrovmApi, ImageVersion, VmState, ENDPOINT_SUFFIX, FAKE_IMAGE_ARN};
 use ai_env_cli::bridge::errors::BridgeError;
 use ai_env_cli::bridge::vm::gc::{gc, GcOpts};
@@ -826,7 +826,7 @@ async fn wait_retries_transient_get_failures_while_starting() {
     api.fail_on("get", BridgeError::VmNotFound("MicroVM not found: (read-after-create)".into()), false);
     api.fail_on("get", BridgeError::Throttled("Rate exceeded".into()), false);
     api.fail_on("get", get_timeout(), false);
-    let sel = select_vm_detailed(&api, &env.paths, &env.plan(&env.flags()), fast()).await.unwrap();
+    let sel = select_vm_detailed(&api, &env.paths, &env.plan(&env.flags()), patient()).await.unwrap();
     let id = started_id(&sel);
     assert_eq!(sel.vm().state, VmState::Running);
     let row = env.row(&id);
@@ -1136,9 +1136,11 @@ mod s10 {
 
     /// S10 (F9): SELECT_VM's reuse of a suspended VM (P2's) polls it after
     /// the ResumeMicrovm on `Poll::RESUMED`'s ramp, at the caller's scale:
-    /// RUNNING at the fourth look, the three waits before it are 40, 60 and
-    /// 100 ms at 200 ms a second (the ramp's 200, 300, 500 ms), where the
-    /// steps alone take 600 ms; the VM is reused, resumed.
+    /// RUNNING at the fourth look, the three waits before it are 300, 450
+    /// and 750 ms at 1500 ms a second (the ramp's 200, 300, 500 ms), where
+    /// the steps alone take 4.5 s; the VM is reused, resumed. A scale above
+    /// one: a ramp that ignored it would look too early, and the steps stay
+    /// 3 s away from what a busy machine adds to the ramp.
     #[tokio::test]
     async fn a_resumed_vm_is_polled_on_the_resumed_ramp() {
         let env = Env::new();
@@ -1149,16 +1151,16 @@ mod s10 {
         let mut row = env.row(&id);
         row.status = RowStatus::Suspended;
         registry::write_row(&env.paths, &row).unwrap();
-        match select_vm(&api, &env.paths, &plan, Poll::RUNNING.scaled(Some(200))).await.unwrap() {
+        match select_vm(&api, &env.paths, &plan, Poll::RUNNING.scaled(Some(1500))).await.unwrap() {
             Selected::Reused { row, resumed, .. } => assert_eq!((row.id.as_str(), resumed), (id.as_str(), true)),
             other => panic!("expected the suspended VM resumed, started {}", other.row().id),
         }
         let looks = api.looks.lock().unwrap().clone();
         assert_eq!(looks.len(), 4, "RUNNING at the fourth look");
         let waits: Vec<Duration> = looks.windows(2).map(|w| w[1] - w[0]).collect();
-        for (wait, ramp) in waits.iter().zip([40, 60, 100]) {
+        for (wait, ramp) in waits.iter().zip([300, 450, 750]) {
             assert!(*wait >= Duration::from_millis(ramp), "{waits:?}");
         }
-        assert!(looks[3] - looks[0] < Duration::from_millis(500), "the ramp, not three 200 ms steps: {waits:?}");
+        assert!(looks[3] - looks[0] < Duration::from_millis(4500), "the ramp, not three 1.5 s steps: {waits:?}");
     }
 }

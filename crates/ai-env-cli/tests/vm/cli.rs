@@ -418,7 +418,7 @@ fn cli_smoke_adopts_after_ambiguous_run_failure() {
 /// exit was 101). On lab.rs's pty harness, as `lab run`'s hangup tests.
 #[test]
 fn cli_smoke_whose_terminal_closes_ends_its_vm_with_143() {
-    use super::lab::{exited_within_a_minute, pty_drain, spawn_on_pty, wait_for};
+    use super::lab::{exited_within_a_minute, pty_drain, spawn_on_pty, wait_for_polls};
     let w = World::new("");
     // The VM stays PENDING: the smoke waits for RUNNING, its polls scaled to
     // 200 ms a second (60 s become 12 s), so the hangup comes mid-wait.
@@ -426,8 +426,7 @@ fn cli_smoke_whose_terminal_closes_ends_its_vm_with_143() {
     let mut c = w.cmd(&["vm", "smoke"]);
     c.env("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "200");
     let (mut child, master) = spawn_on_pty(c);
-    wait_for(&w, "RunMicrovm", |s| !s.vms.is_empty());
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_polls(&w, 1);
     // What the terminal shows so far, read so its buffer never holds the smoke up.
     let shown = pty_drain(master);
     // SAFETY: the only master: closing it hangs the terminal up.

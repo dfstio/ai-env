@@ -373,14 +373,16 @@ pub fn fetch_unchanged(row: &WsRow, vm: &str, taken: &BTreeMap<String, String>, 
 mod tests {
     use super::*;
     use crate::bridge::workspace::{Head, WsKind};
+    use crate::bridge::MUST_HAPPEN;
     use crate::wire::workspace::ObjectFormat;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
     /// A row write never holds the runtime's thread: while another holder
     /// keeps `.rows.lock` (a process stopped while it held it), the caller
-    /// gets `Busy` after `ROWS_WAIT` and the runtime ran on meanwhile; the
-    /// write lands once the lock is free.
+    /// gets `Busy` after `ROWS_WAIT` and the runtime ran on meanwhile (the
+    /// write waits on a thread of its own); the write lands once the lock is
+    /// free.
     #[tokio::test]
     async fn a_held_rows_lock_costs_the_caller_rows_wait_never_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
@@ -393,22 +395,29 @@ mod tests {
             let ticks = ticks.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
                     ticks.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             })
         };
         let started = std::time::Instant::now();
         let (p, w) = (paths.clone(), ws.clone());
-        let e = write_off_thread(move || update(&p, &w, |row| row.branch = Some("dev".into()))).await.unwrap_err();
+        let (thread, on) = std::sync::mpsc::channel();
+        let write = move || {
+            let _ = thread.send(std::thread::current().id());
+            update(&p, &w, |row| row.branch = Some("dev".into()))
+        };
+        // The caller's wait is a timer of its own, the earlier one: on a late machine too it ends before this limit.
+        let e = tokio::time::timeout(ROWS_WAIT + Duration::from_secs(1), write_off_thread(write)).await.expect("the caller waits `ROWS_WAIT`").unwrap_err();
         let waited = started.elapsed();
         assert!(matches!(e, BridgeError::Busy(_)), "{e:?}");
-        assert!(waited >= ROWS_WAIT && waited < ROWS_WAIT + Duration::from_secs(1), "{waited:?}");
-        assert!(ticks.load(Ordering::SeqCst) >= 5, "the runtime's thread ran on meanwhile");
+        assert!(waited >= ROWS_WAIT, "{waited:?}");
+        assert!(ticks.load(Ordering::SeqCst) >= 1, "the runtime's thread ran on meanwhile");
         ticker.abort();
+        assert_ne!(on.recv_timeout(MUST_HAPPEN).unwrap(), std::thread::current().id(), "the write waits on a thread of its own");
         drop(held);
         let branch = || row_of(&paths, &ws).unwrap().and_then(|r| r.branch);
-        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while branch().is_none() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

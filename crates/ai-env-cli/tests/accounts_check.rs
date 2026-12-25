@@ -402,7 +402,7 @@ fn ctrl_c_during_a_turn_is_130_and_ends_claude() {
         if pids.len() == 2 {
             break pids[1];
         }
-        assert!(started.elapsed() < Duration::from_secs(60), "hh's turn never started: {}", shown(&w.claude_log()));
+        assert!(started.elapsed() < LIMIT, "hh's turn never started: {}", shown(&w.claude_log()));
         std::thread::sleep(Duration::from_millis(20));
     };
     std::thread::sleep(Duration::from_millis(300));
@@ -414,7 +414,7 @@ fn ctrl_c_during_a_turn_is_130_and_ends_claude() {
     assert!(stderr(&out).contains("ai-env: stopped while Claude account hh's turn ran (SIGINT): its claude was ended"), "{}", shown(&stderr(&out)));
     // SAFETY: signal 0 only asks whether the pid exists.
     let alive = || unsafe { libc::kill(pid, 0) } == 0;
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + LIMIT;
     while alive() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }

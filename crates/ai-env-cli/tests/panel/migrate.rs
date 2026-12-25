@@ -9,13 +9,11 @@
 use super::{Panel, T};
 use crate::common::remote::{toml_table, RemoteRig};
 use crate::common::{is_init, is_response_to, is_result_for, Harness, Link};
-use ai_env_cli::bridge::api::VmState;
 use serde_json::Value;
 use std::time::Duration;
 
 /// The fake claude as the real CLI is: an init with each turn, its transcript written, a resume needing it.
 const CLI: [(&str, &str); 3] = [("FAKE_INIT_AT_TURN", "1"), ("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_RESUME_NEEDS_FILE", "1")];
-const EXIT: Duration = Duration::from_secs(30);
 
 /// The host's start: `initialize`, `set_permission_mode` and `apply_flag_settings{model}`, each answered.
 fn started(h: &mut Harness) {
@@ -32,11 +30,12 @@ fn turn(h: &mut Harness, text: &str) -> String {
     u
 }
 
-/// The host's EOF, then the exit, which must be 0.
-fn closed(h: &mut Harness) {
+/// The host's EOF, then the exit, which must be 0: how long after the EOF it came.
+fn closed(h: &mut Harness) -> Duration {
     h.close_stdin();
-    let (status, _) = h.wait(EXIT);
+    let (status, took) = h.wait(T);
     assert_eq!(status.code(), Some(0), "{}", h.transcript());
+    took
 }
 
 /// The session id the CLI's first init named.
@@ -55,15 +54,6 @@ fn synced(h: &mut Harness, sid: &str, views: usize) {
 /// The VM of each generation that started, in order.
 fn vms_started(h: &Harness) -> Vec<String> {
     h.audit_events("session_remote_start").iter().map(|r| r["detail"]["id"].as_str().expect("the VM").to_string()).collect()
-}
-
-/// Until the fake says `vm` is in a state `f` takes.
-fn wait_for_state(rig: &RemoteRig, vm: &str, what: &str, f: impl Fn(&VmState) -> bool) {
-    let t = std::time::Instant::now();
-    while !rig.fake().vms.get(vm).is_some_and(|v| f(&v.state)) {
-        assert!(t.elapsed() < T, "{what}: {vm} is {:?}", rig.fake().vms.get(vm).map(|v| v.state.clone()));
-        std::thread::sleep(Duration::from_millis(25));
-    }
 }
 
 /// Until the rig's audit holds a row of `event` whose detail `pred` takes.
@@ -110,7 +100,7 @@ fn panel_migrate_is_session_migrate() {
     let rows = h.audit_rows();
     let end = the_row(&rows, "session_move_end", |d| d["request"] == nonce.as_str());
     let vm2 = end["detail"]["to_vm"].as_str().expect("the new VM").to_string();
-    assert_ne!(vm2, vm1);
+    assert_ne!(vm2, vm1, "the chat stayed on its VM: {end}");
     assert_eq!((done["state"].as_str(), done["code"].as_i64()), (Some("done"), Some(0)), "{done}\n{}", p.stderr());
     assert_eq!(done["line"].as_str(), Some(format!("session {sid}: moved from {vm1} to {vm2} (live)").as_str()), "the CLI's line: {done}");
     assert_eq!((end["detail"]["outcome"].as_str(), end["detail"]["actor"].as_str()), (Some("done"), Some("wrapper")), "{end}");
@@ -130,10 +120,10 @@ fn panel_migrate_is_session_migrate() {
     turn(&mut first, "one");
     let sid = session_of(&mut first);
     synced(&mut first, &sid, 1);
-    closed(&mut first);
+    let took = closed(&mut first);
     let vm1 = vms_started(&first)[0].clone();
-    wait_for_state(first.rig(), &vm1, "the closing suspend", |s| *s == VmState::Suspended);
     let rig = first.rig();
+    rig.suspended_by_the_close(&vm1, took);
     let decrypts = rig.decrypts();
     let p = panel_of(rig);
     let confirm = p.get(&format!("confirm?action=session-migrate&target={sid}&json=1")).json();

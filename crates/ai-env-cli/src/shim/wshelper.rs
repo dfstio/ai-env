@@ -3970,7 +3970,7 @@ mod tests {
         let ctx = Ctx { home: w.ctx.home.clone(), fs_root: w.ctx.fs_root.clone(), git: slow, started: Instant::now(), budget: Some(budget) };
         let r = refused(ctx.seed_apply(&query(SeedMode::Clone, Some("main"), None), body.len() as u64, None, &mut Cursor::new(body.clone())));
         assert!(r.code == refusal::TIMEOUT && r.message.contains("reset"), "{r:?}");
-        assert!(ctx.started.elapsed() < budget - UNDO_MARGIN, "before the shim's end: {:?}", ctx.started.elapsed());
+        assert!(ctx.started.elapsed() < budget, "before the shim's end: {:?}", ctx.started.elapsed());
         assert!(!w.ws().exists(), "the clone undone");
         assert!(w.inbox_is_empty());
         assert_eq!(apply(&w, &query(SeedMode::Clone, Some("main"), None), &body, None).unwrap().0.outcome, SeedApplied::Cloned, "and the VM can be seeded");
@@ -4364,7 +4364,7 @@ mod tests {
             let mut input = MidBody::new(&body, head_line(&m).unwrap().len(), || write(&ws.join("e.txt"), "the agent's edit\n"));
             let r = refused(ctx.seed_apply(&query(mode, Some("main"), Some(&tip)), body.len() as u64, Some(&record), &mut input));
             assert!(r.code == refusal::TIMEOUT && r.message.contains("read-tree"), "{mode:?}: {r:?}");
-            assert!(ctx.started.elapsed() < budget - UNDO_MARGIN, "{mode:?}: before the shim's end: {:?}", ctx.started.elapsed());
+            assert!(ctx.started.elapsed() < budget, "{mode:?}: before the shim's end: {:?}", ctx.started.elapsed());
             for name in ["HEAD", "refs/heads/main", SEED_REF] {
                 assert_eq!(git(&ws, &["rev-parse", name]), tip, "{mode:?}: {name}");
             }

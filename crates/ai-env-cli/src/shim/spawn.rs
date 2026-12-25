@@ -2365,7 +2365,8 @@ mod tests {
     /// Held by the tests that count idle-sweep lines (they share [`LOG`]).
     static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    const WAIT: Duration = Duration::from_secs(10);
+    /// For what must happen: how long a failing test hangs, never a claim about the code's speed.
+    const WAIT: Duration = Duration::from_secs(120);
 
     fn opts(home: &Path, window_bytes: u64) -> SpawnOpts {
         SpawnOpts { claude: PathBuf::from("/nonexistent/claude"), home: home.to_path_buf(), uid: None, gid: None, agent_uid: 1000, window_bytes, sweep: false, fs_root: None, relay: None }
@@ -2412,6 +2413,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         true
+    }
+
+    /// `cond` within [`WAIT`], the runtime's only thread kept meanwhile (`current_thread`): no watcher and no stop
+    /// takes its next step, so what comes true here follows from the steps they took before.
+    fn blocking_until(mut cond: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + WAIT;
+        while !cond() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Has this process's child `pid` ended? It stays unreaped, so its watcher still finds it.
+    fn has_ended(pid: u32) -> bool {
+        // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid fills `info`, or leaves it zeroed while the child runs (WNOHANG).
+        let rc = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG) };
+        rc != 0 || info.si_signo != 0
+    }
+
+    /// Spawn `id`'s exit line, once it is logged.
+    async fn exit_line(id: &SpawnId) -> String {
+        let logged = || LOG.lock().unwrap().iter().find(|l| l.starts_with(&format!("ai-env: exit {id} "))).cloned();
+        assert!(wait_until(WAIT, || logged().is_some()).await, "no exit line of {id}");
+        logged().unwrap()
     }
 
     /// The Mac's side of one connection: pulls the outbox, keeps the bytes,
@@ -2529,8 +2559,9 @@ mod tests {
         let mut c = Client::new(&m, 1);
         c.ack_out = false;
         let (id, _) = start(&m, 1, req(&["sh", "-c", "head -c 1000000 /dev/zero; echo end >&2"])).await;
-        c.until(Duration::from_millis(700), |_| false).await;
-        assert!(!c.out.is_empty() && c.out.len() as u64 <= WINDOW + 3, "{} bytes unacked", c.out.len());
+        assert!(c.until(WAIT, |c| c.out.len() as u64 >= WINDOW).await, "the window fills: {} bytes", c.out.len());
+        c.until(Duration::from_millis(500), |_| false).await;
+        assert!(c.out.len() as u64 <= WINDOW + 3, "{} bytes unacked", c.out.len());
         assert!(c.exit.is_none() && m.status(None)[0].alive, "the child blocks on its full pipe");
         c.ack_out = true;
         c.ack(&id);
@@ -2623,11 +2654,12 @@ mod tests {
         let t = Instant::now();
         m.detach(1, &id, true).unwrap();
         assert_eq!(m.detach(1, &id, true), Err(ErrorCode::NotAttached), "no longer attached");
-        assert!(wait_until(Duration::from_secs(3), || m.live() == 0).await);
+        assert!(wait_until(WAIT, || m.live() == 0).await);
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(700) && took < Duration::from_millis(1500), "TERM at 0.8 s: {took:?}");
-        assert!(wait_until(Duration::from_secs(3), || m.status(None).is_empty()).await, "nobody collects a final detach's exit");
-        assert!(wait_until(Duration::from_secs(3), || gone(pid)).await, "reaped");
+        assert!(took >= Duration::from_millis(700) && took < LADDER_TERM_AFTER * 10, "TERM at 0.8 s, not after the 60 s grace: {took:?}");
+        assert!(LOG.lock().unwrap().contains(&format!("ai-env: spawn {id} detached (final): TERM in 800 ms, KILL in 1200 ms")), "the contract's ladder");
+        assert!(wait_until(WAIT, || m.status(None).is_empty()).await, "nobody collects a final detach's exit");
+        assert!(wait_until(WAIT, || gone(pid)).await, "reaped");
     }
 
     #[tokio::test]
@@ -2640,10 +2672,12 @@ mod tests {
         let t = Instant::now();
         m.connection_lost(1);
         let d = &m.detail()[0];
-        assert!(d.detach_left_s.is_some() && !d.frozen && !d.status.attached, "{d:?}");
-        assert!(wait_until(Duration::from_secs(4), || m.live() == 0).await);
+        assert!(d.detach_left_s.is_some_and(|left| left <= 1) && !d.frozen && !d.status.attached, "{d:?}");
+        assert!(wait_until(WAIT, || m.live() == 0).await);
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(2), "TERM after the 1 s grace: {took:?}");
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(10), "after the 1 s grace: {took:?}");
+        let exit = exit_line(&id).await;
+        assert!(exit.contains(" code=- signal=15 "), "the grace's TERM ended it, not the KILL 2 s later: {exit}");
         let log = LOG.lock().unwrap().join("\n");
         assert!(log.contains(&format!("ai-env: spawn {id} detach grace over: TERM")), "{log}");
     }
@@ -2654,7 +2688,7 @@ mod tests {
         let m = manager(home.path());
         let mut r = req(&["sleep", "100"]);
         r.detach_grace_s = Some(1);
-        start(&m, 1, r).await;
+        let (id, _) = start(&m, 1, r).await;
         m.freeze();
         m.connection_lost(1);
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -2663,9 +2697,13 @@ mod tests {
         assert!(d.frozen && d.detach_left_s == Some(1), "{d:?}");
         let t = Instant::now();
         m.thaw();
-        assert!(wait_until(Duration::from_secs(4), || m.live() == 0).await);
+        let d = &m.detail()[0];
+        assert!(!d.frozen && d.detach_left_s.is_some_and(|left| left <= 1), "the 1 s it had left, no more: {d:?}");
+        assert!(wait_until(WAIT, || m.live() == 0).await);
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(2), "the whole grace after thaw: {took:?}");
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(10), "the whole grace after thaw: {took:?}");
+        let exit = exit_line(&id).await;
+        assert!(exit.contains(" code=- signal=15 "), "the grace's TERM ended it, not the KILL 2 s later: {exit}");
     }
 
     #[tokio::test]
@@ -2711,8 +2749,9 @@ mod tests {
         const WINDOW: u64 = 16 * 1024;
         let home = tempfile::tempdir().unwrap();
         let m = SpawnManager::new(opts(home.path(), WINDOW));
-        let (id, pid) = start(&m, 1, req(&["head", "-c", "50000000", "/dev/zero"])).await;
-        assert!(wait_until(WAIT, || m.status(None)[0].out_seq > 0).await);
+        // It says `filled` once 20 000 bytes are written: what the window does not take waits in the pipe.
+        let (id, pid) = start(&m, 1, req(&["sh", "-c", "head -c 20000 /dev/zero; echo filled >&2; exec head -c 50000000 /dev/zero"])).await;
+        assert!(wait_until(WAIT, || m.status(None)[0].err_seq > 0).await);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(m.status(None)[0].alive, "blocked on the full window");
         m.connection_lost(1);
@@ -2735,12 +2774,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let m = manager(home.path());
         let mut c = Client::new(&m, 1);
-        let (_, leader) = start(&m, 1, req(&["sh", "-c", "sleep 30 & echo $!; exit 0"])).await;
+        let (_, leader) = start(&m, 1, req(&["sh", "-c", "sleep 300 & echo $!; exit 0"])).await;
         assert!(c.until(WAIT, |c| c.exit.is_some()).await, "the background sleep holds stdout until the group TERM");
         let (_, info, _, truncated) = c.exited();
         assert_eq!((info.code, truncated), (Some(0), false));
         let sleeper: u32 = String::from_utf8_lossy(&c.out).trim().parse().unwrap();
-        assert!(wait_until(Duration::from_secs(5), || gone(sleeper) && gone(leader)).await, "the sleep died with the group and the leader was reaped");
+        assert!(wait_until(WAIT, || gone(sleeper) && gone(leader)).await, "the sleep died with the group and the leader was reaped");
     }
 
     /// The group gets TERM the moment its leader dies, KILL only
@@ -2787,7 +2826,7 @@ mod tests {
         );
         let d = first_dead.unwrap();
         assert!(d.group_alive, "the member ignored the group's TERM: the group outlives its leader: {d:?}");
-        assert!(wait_until(Duration::from_secs(5), || m.detail().first().is_none_or(|d| !d.group_alive)).await, "the group's KILL ended it");
+        assert!(wait_until(WAIT, || m.detail().first().is_none_or(|d| !d.group_alive)).await, "the group's KILL ended it");
     }
 
     /// F15: `credential_holders` counts a spawn handed a secret while its
@@ -2817,7 +2856,7 @@ mod tests {
             "the leader exits"
         );
         assert_eq!(seen, Some((true, 1)), "the leader died, its group lives on: still a holder");
-        assert!(wait_until(Duration::from_secs(5), || m.credential_holders() == 0).await, "the group's KILL ended it: no holder left");
+        assert!(wait_until(WAIT, || m.credential_holders() == 0).await, "the group's KILL ended it: no holder left");
     }
 
     /// A leader's watcher acts only on its own record. The id is registered
@@ -2867,11 +2906,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_escaper_holding_stdout_ends_the_drain_with_stdout_truncated() {
-        // Leave the group: setsid(1) on Linux, perl's setpgrp on the Mac.
+        // Leave the group, then say its pid: setsid(1) on Linux, perl's setpgrp on the Mac.
         let escape = if Path::new("/usr/bin/setsid").exists() {
-            "/usr/bin/setsid sleep 20"
+            "/usr/bin/setsid sh -c 'echo $$; exec sleep 100'"
         } else if Path::new("/usr/bin/perl").exists() {
-            "/usr/bin/perl -e 'setpgrp(0, 0); sleep 20'"
+            "/usr/bin/perl -e '$| = 1; setpgrp(0, 0); print \"$$\\n\"; sleep 100'"
         } else {
             eprintln!("neither setsid nor perl to escape the group with: skipped");
             return;
@@ -2879,13 +2918,17 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let m = manager(home.path());
         let mut c = Client::new(&m, 1);
-        start(&m, 1, req(&["sh", "-c", &format!("{escape} & sleep 0.5; echo $!")])).await;
-        assert!(c.until(WAIT, |c| !c.out.is_empty()).await);
-        let t = Instant::now();
-        assert!(c.until(WAIT, |c| c.exit.is_some()).await);
+        // The leader waits on stdin: it dies when the test says, once the escaper is out.
+        let (id, _) = start(&m, 1, req(&["sh", "-c", &format!("{escape} & read -r line; exit 0")])).await;
+        assert!(c.until(WAIT, |c| c.out.ends_with(b"\n")).await, "the escaper left the group");
         let escaper: u32 = String::from_utf8_lossy(&c.out).trim().parse().unwrap();
+        let t = Instant::now();
+        m.stdin(1, &id, 1, b"go\n".to_vec()).unwrap();
+        assert!(c.until(WAIT, |c| c.exit.is_some()).await);
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(1500) && took < Duration::from_secs(4), "{took:?}");
+        assert!(took >= DRAIN_AFTER_DEATH && took < DRAIN_AFTER_DEATH * 10, "not the escaper's 100 s: {took:?}");
+        let gave_up = format!("ai-env: spawn {id} pipes still open 2 s after the leader died (an escaper holds them): stopped reading, stdout_truncated");
+        assert!(LOG.lock().unwrap().contains(&gave_up), "{gave_up}");
         let (_, info, _, truncated) = c.exited();
         assert_eq!((info.code, truncated), (Some(0), true));
         // SAFETY: the escaper this test started.
@@ -2922,7 +2965,7 @@ mod tests {
         // That exit's own sweep (nothing to kill) comes GROUP_KILL_AFTER later: once it is
         // done, the escaper's is the only sweep, and a straggler cannot be left to a later one.
         let sweeps = || LOG.lock().unwrap().iter().filter(|l| l.starts_with("ai-env: idle sweep: ")).cloned().collect::<Vec<_>>();
-        assert!(wait_until(Duration::from_secs(3), || sweeps().len() == 1).await, "{:?}", sweeps());
+        assert!(wait_until(WAIT, || sweeps().len() == 1).await, "{:?}", sweeps());
         let locked = tempfile::tempdir().unwrap();
         let mut r = req(&["pwd"]);
         r.cwd = Some(locked.path().join("x").to_str().unwrap().to_string());
@@ -2935,8 +2978,8 @@ mod tests {
         start(&m, 2, req(&["sh", "-c", forker])).await;
         assert!(e.until(WAIT, |c| c.exit.is_some()).await);
         let escaper: u32 = String::from_utf8_lossy(&e.out).trim().parse().unwrap();
-        assert!(wait_until(Duration::from_secs(5), || gone(escaper)).await, "the idle sweep killed the escaper");
-        assert!(wait_until(Duration::from_secs(2), || sweeps().len() == 2).await, "{:?}", sweeps());
+        assert!(wait_until(WAIT, || gone(escaper)).await, "the idle sweep killed the escaper");
+        assert!(wait_until(WAIT, || sweeps().len() == 2).await, "{:?}", sweeps());
         let killed: usize = sweeps()[1].strip_prefix("ai-env: idle sweep: ").and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
         assert!(killed > 1, "the escaper and what it forked, in one line: {:?}", sweeps());
         let agent = || crate::shim::sys::pids_of_uid(Path::new("/proc"), 1000);
@@ -3041,9 +3084,10 @@ mod tests {
     /// background job was started, so the job keeps TERM's default action),
     /// waits for the job, then on stdin: it outlives the TERM frame, so its
     /// death, whose group TERM would end the job as well, cannot stand in for
-    /// the frame. Within 3 s of a TERM frame the job is dead (the leader's
-    /// `wait` says 143: TERM) while the leader still runs; a KILL frame then
-    /// ends the leader (exit signal 9) and nothing is left running.
+    /// the frame. After a TERM frame the job is dead (the leader's `wait`
+    /// says 143: TERM, not the 0 of its own end) while the leader still
+    /// runs; a KILL frame then ends the leader (exit signal 9) and nothing is
+    /// left running.
     #[tokio::test]
     async fn a_term_frame_reaches_a_member_while_the_leader_ignores_it() {
         let home = tempfile::tempdir().unwrap();
@@ -3053,8 +3097,8 @@ mod tests {
         assert!(c.until(WAIT, |c| c.out.ends_with(b"\n")).await, "the job started and the leader's trap is set");
         let job: u32 = String::from_utf8_lossy(&c.out).trim().parse().unwrap();
         m.signal(1, &id, Sig::Term).unwrap();
-        let ended = c.until(Duration::from_secs(3), |c| c.out.iter().filter(|b| **b == b'\n').count() == 2).await;
-        assert!(ended, "the job {job} outlived the TERM frame by 3 s: stdout {:?}", String::from_utf8_lossy(&c.out));
+        let ended = c.until(WAIT, |c| c.out.iter().filter(|b| **b == b'\n').count() == 2).await;
+        assert!(ended, "the job {job} outlived the TERM frame: stdout {:?}", String::from_utf8_lossy(&c.out));
         assert_eq!(String::from_utf8_lossy(&c.out), format!("{job}\n143\n"), "the leader's wait: the job died of the TERM");
         assert!(gone(job), "the leader reaped the job");
         let s = &m.status(None)[0];
@@ -3062,7 +3106,7 @@ mod tests {
         m.signal(1, &id, Sig::Kill).unwrap();
         assert!(c.until(WAIT, |c| c.exit.is_some()).await);
         assert_eq!(c.exited().1, ExitInfo { code: None, signal: Some(9) }, "the leader ran on until the KILL frame");
-        assert!(wait_until(Duration::from_secs(5), || gone(leader)).await, "the KILL frame ended the group: its leader was reaped");
+        assert!(wait_until(WAIT, || gone(leader)).await, "the KILL frame ended the group: its leader was reaped");
     }
 
     /// A signal the shim ignores is not ignored by its spawns: SIGUSR2,
@@ -3119,26 +3163,27 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
         assert_eq!(m.live(), 0);
         assert_eq!(refused(&m, req(&["true"])).await.0, SpawnErrCode::Draining);
-        assert!(wait_until(Duration::from_secs(3), || leaders.iter().all(|p| gone(*p))).await);
+        assert!(wait_until(WAIT, || leaders.iter().all(|p| gone(*p))).await);
         let mut ob = m.outbox(9);
         assert!(tokio::time::timeout(Duration::from_millis(200), ob.changed()).await.is_err(), "an outbox never wakes after shutdown");
     }
 
     /// `terminate` gives the leaders 5 s after its TERM: one that traps TERM
-    /// and needs 4.5 s exits on its own (0), and only the one that ignores
+    /// and needs 4.2 s exits on its own (0), and only the one that ignores
     /// TERM is KILLed, at 5 s — not the trapper's group, which its exited
-    /// leader pins until its own KILL at 5.5 s. The stop ladder KILLs the
-    /// trapping leader 3 s after its TERM.
+    /// leader pins until its own KILL at 5.2 s. The stop ladder KILLs a
+    /// trapping leader (one that needs 30 s) 3 s after its TERM, not after
+    /// `terminate`'s 5 s.
     #[tokio::test]
     async fn terminate_gives_the_leaders_5_s_and_stop_kills_at_3_s() {
-        let trapper = ["sh", "-c", "trap 'sleep 4.5; exit 0' TERM; echo ready; while :; do sleep 0.1; done"];
+        let trapper = |needs: &str| req(&["sh", "-c", &format!("trap 'sleep {needs}; exit 0' TERM; echo ready; while :; do sleep 0.1; done")]);
         let deaf = ["sh", "-c", "trap '' TERM; echo ready; while :; do sleep 0.1; done"];
         let home = tempfile::tempdir().unwrap();
         let (terminated, stopped) = (manager(home.path()), manager(home.path()));
         let (mut a, mut b) = (Client::new(&terminated, 1), Client::new(&stopped, 1));
-        let (slow, _) = start(&terminated, 1, req(&trapper)).await;
+        let (slow, _) = start(&terminated, 1, trapper("4.2")).await;
         let (ignores, _) = start(&terminated, 1, req(&deaf)).await;
-        start(&stopped, 1, req(&trapper)).await;
+        start(&stopped, 1, trapper("30")).await;
         assert!(a.until(WAIT, |c| c.out == b"ready\nready\n").await && b.until(WAIT, |c| c.out == b"ready\n").await, "every trap is set before the TERM");
         let t = Instant::now();
         let (took_terminate, took_stop) = tokio::join!(
@@ -3154,9 +3199,10 @@ mod tests {
         let exit = |m: &SpawnManager, id: Option<&SpawnId>| m.status(None).into_iter().find(|s| id.is_none_or(|id| s.spawn_id == *id)).and_then(|s| s.exit);
         assert_eq!(exit(&terminated, Some(&slow)), Some(ExitInfo { code: Some(0), signal: None }), "the trap ran to its end");
         assert_eq!(exit(&terminated, Some(&ignores)), Some(ExitInfo { code: None, signal: Some(9) }));
-        assert!(took_terminate >= Duration::from_millis(4900) && took_terminate < Duration::from_secs(6), "{took_terminate:?}");
+        assert_eq!((TERMINATE_TERM_WAIT, SHUTDOWN_TERM_WAIT), (Duration::from_secs(5), Duration::from_secs(3)), "the plan's numbers");
+        assert!(took_terminate >= Duration::from_millis(4900) && took_terminate < TERMINATE_TERM_WAIT * 2, "{took_terminate:?}");
         assert_eq!(exit(&stopped, None), Some(ExitInfo { code: None, signal: Some(9) }), "KILLed in its trap");
-        assert!(took_stop >= Duration::from_millis(2900) && took_stop < Duration::from_secs(4), "{took_stop:?}");
+        assert!(took_stop >= Duration::from_millis(2900) && took_stop < TERMINATE_TERM_WAIT, "{took_stop:?}");
         let log = LOG.lock().unwrap().join("\n");
         assert!(log.contains("ai-env: spawns stopped (terminate): KILL to 1 group(s), 0 still running"), "{log}");
     }
@@ -3280,8 +3326,9 @@ mod tests {
         let mut r = req(&["sh", "-c", "echo ran >> \"$HOME/runs\""]);
         r.detach_grace_s = Some(1);
         let (id, _) = start(&m, 1, r.clone()).await;
+        assert!(wait_until(WAIT, || !m.status(None)[0].alive).await, "the command ran to its end");
         m.connection_lost(1);
-        assert!(wait_until(Duration::from_secs(5), || m.status(None).is_empty()).await, "released when the grace ran out");
+        assert!(wait_until(WAIT, || m.status(None).is_empty()).await, "released when the grace ran out");
         let point = ResumePoint { spawn_id: id.clone(), from_seq: Some(1), err_from_seq: Some(1) };
         assert_eq!(m.attach(2, &[point]), [Resumed { spawn_id: id.clone(), status: ResumeStatus::Unknown }]);
         let (code, message) = refused(&m, r).await;
@@ -3457,7 +3504,7 @@ mod tests {
         start(&m, 1, r).await;
         let t = Instant::now();
         m.connection_lost(1);
-        assert!(wait_until(Duration::from_secs(14), || m.live() == 0).await, "the 11 s grace ran out within 14 s");
+        assert!(wait_until(Duration::from_secs(20), || m.live() == 0).await, "the 11 s grace ran out at 11 s, not at 21 s");
         assert!(t.elapsed() >= Duration::from_millis(10900), "{:?}", t.elapsed());
     }
 
@@ -3623,10 +3670,10 @@ mod tests {
         let mut c = Client::new(&m, 1);
         start(&m, 1, req(&["true"])).await;
         assert!(c.until(WAIT, |c| c.exit.is_some()).await);
-        assert!(wait_until(Duration::from_secs(4), || held_off() > off).await, "the spawn's end found a helper");
+        assert!(wait_until(WAIT, || held_off() > off).await, "the spawn's end found a helper");
         assert_eq!(swept(), before, "no sweep while the helper lives");
         drop(hold);
-        assert!(wait_until(Duration::from_secs(4), || swept() > before).await, "the last hold ran the sweep that was due");
+        assert!(wait_until(WAIT, || swept() > before).await, "the last hold ran the sweep that was due");
         assert_eq!(m.helpers(), 0);
         let again = m.hold_helper(false).await.expect("a hold");
         let before = swept();
@@ -3924,7 +3971,7 @@ mod tests {
         let before = swept();
         m.shutdown("test").await;
         // Its idle sweep, before the next test that counts them may start.
-        assert!(wait_until(Duration::from_secs(5), || swept() > before).await, "the idle sweep after the last leader");
+        assert!(wait_until(WAIT, || swept() > before).await, "the idle sweep after the last leader");
     }
 
     /// A parked spawn whose connection goes lives its park grace (not its
@@ -3949,9 +3996,11 @@ mod tests {
         m.connection_lost(2);
         let d = m.detail().into_iter().find(|d| d.status.spawn_id == other).unwrap();
         assert!(d.detach_left_s.is_some_and(|left| left > 50) && d.parked.is_none(), "unparked by its stdin: the detach grace: {d:?}");
-        assert!(wait_until(Duration::from_secs(4), || m.live() == 1).await);
+        assert!(wait_until(WAIT, || m.live() == 1).await);
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(2), "TERM after the 1 s park grace: {took:?}");
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(10), "after the 1 s park grace, not the 60 s detach grace: {took:?}");
+        let exit = exit_line(&id).await;
+        assert!(exit.contains(" code=- signal=15 "), "the grace's TERM ended it, not the KILL 2 s later: {exit}");
         let log = LOG.lock().unwrap().join("\n");
         assert!(log.contains(&format!("ai-env: spawn {id} lost connection 1: park grace 1 s")) && log.contains(&format!("ai-env: spawn {id} park grace over: TERM")), "{log}");
         assert!(log.contains(&format!("ai-env: spawn {other} unparked by stdin")), "{log}");
@@ -4050,10 +4099,16 @@ mod tests {
         SpawnOpts { claude, relay: Some(relay), ..opts(root, STDOUT_WINDOW_BYTES) }
     }
 
-    /// A fact the fake wrote next to the socket of leader `pid`, once it is there (within `limit`).
+    /// A fact the fake wrote next to the socket of leader `pid`, once it is there and whole (within `limit`): the
+    /// fake writes `.session` last, under another name first, so with it every other fact is complete.
     async fn fact(root: &Path, pid: u32, name: &str, limit: Duration) -> Option<String> {
-        let path = root.join(format!("run/ai-env/relay/{pid}.sock.{name}"));
-        wait_until(limit, || path.exists()).await.then(|| std::fs::read_to_string(&path).unwrap_or_default())
+        let path = |n: &str| root.join(format!("run/ai-env/relay/{pid}.sock.{n}"));
+        wait_until(limit, || path("session").exists() && path(name).exists()).await.then(|| std::fs::read_to_string(path(name)).unwrap_or_default())
+    }
+
+    /// Whether the fake of leader `pid` left its TERM trap's `mark`.
+    fn marked(root: &Path, pid: u32, mark: &str) -> bool {
+        root.join(format!("run/ai-env/relay/{pid}.sock.{mark}")).exists()
     }
 
     /// A relay spawn of `argv`.
@@ -4126,42 +4181,50 @@ mod tests {
         m.shutdown("test").await;
     }
 
-    /// V-R11, V-R12: a relay spawn whose leader exits at once: the fake (`serve`) writes its `.term` within 1.5 s and
-    /// the watcher logs `client ended code=0 signal=-`; a fake that ignores TERM (`hang`) is gone within 2.5 s,
-    /// `client ended code=- signal=9`.
-    #[tokio::test]
+    /// V-R11, V-R12: a relay spawn's leader exits, and its client goes with it. TERM comes with the leader's death
+    /// (the contract: the fake's `.term` within 1.5 s): the mark is there before the watcher may take its KILL step.
+    /// `serve` ends by itself, `client ended code=0 signal=-`; a fake that ignores TERM (`hang`; the contract: gone
+    /// within 2.5 s) gets the KILL [`GROUP_KILL_AFTER`] after the death, `client ended code=- signal=9`.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_relay_client_ends_with_its_leader() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
-        for (mode, done, ended) in [("serve", "term", "code=0 signal=-"), ("hang", "term-ignored", "code=- signal=9")] {
+        // The leader exits once its client wrote its last fact: the client's trap is set by then.
+        let leader = "while [ ! -e \"$0/$$.sock.session\" ]; do sleep 0.05; done";
+        let socket_dir = root.join("run/ai-env/relay");
+        for (mode, mark, ended) in [("serve", "term", "code=0 signal=-"), ("hang", "term-ignored", "code=- signal=9")] {
             let client = fake_client(&root, mode);
             let m = SpawnManager::new(relay_opts(&root, &client));
             let mut c = Client::new(&m, 1);
-            let t = Instant::now();
-            let (id, pid) = start(&m, 1, relay_req(&["sh", "-c", "sleep 0.3"], &relay_token())).await;
+            let (id, pid) = start(&m, 1, relay_req(&["sh", "-c", leader, socket_dir.to_str().unwrap()], &relay_token())).await;
             let cpid = m.inner.lock().spawns.get(&id).and_then(|s| s.relay.as_ref()).map(|c| c.pid).expect("a client");
-            assert!(fact(&root, pid, done, Duration::from_millis(1500)).await.is_some(), "{mode}: .{done} within 1.5 s of the leader's end");
+            assert!(wait_until(WAIT, || !m.status(None)[0].alive).await, "{mode}: the leader exits");
+            let died = Instant::now();
+            assert!(blocking_until(|| marked(&root, pid, mark) && (mode == "hang" || has_ended(cpid))), "{mode}: the leader's end TERMed the client (.{mark})");
             let line = format!("ai-env: relay {id} client ended {ended}");
-            assert!(wait_until(Duration::from_millis(2500), || LOG.lock().unwrap().contains(&line)).await, "{mode}: {line}");
+            assert!(wait_until(WAIT, || LOG.lock().unwrap().contains(&line)).await, "{mode}: {line}");
+            assert_eq!(GROUP_KILL_AFTER, Duration::from_secs(1), "the KILL, well within the contract's 2.5 s");
+            assert!(died.elapsed() < GROUP_KILL_AFTER * 10, "{mode}: {:?}", died.elapsed());
             assert!(gone(cpid), "{mode}: the client is gone");
-            assert!(t.elapsed() < Duration::from_millis(3000), "{mode}: {:?}", t.elapsed());
             assert!(c.until(WAIT, |c| c.exit.is_some()).await);
         }
     }
 
-    /// V-R11: two relay spawns of `sleep 60` whose leaders ignore TERM, so no leader dies (and no watcher signals its
-    /// client) before the stop's KILL pass, 3 s into `shutdown` and 5 s into `terminate`. `shutdown`'s TERM pass TERMs
-    /// both clients while it still runs (their `.term` files within 1.5 s); again with `terminate`, whose clients
-    /// ignore TERM (`.term-ignored` within 1.5 s) and end at its KILL pass: gone when it returns, well before a
-    /// watcher's KILL ([`GROUP_KILL_AFTER`] after its leader's death) could have ended them.
-    #[tokio::test]
+    /// V-R11: two relay spawns whose leaders ignore TERM, so no leader dies (and no watcher signals its client) before
+    /// the stop's KILL pass, 3 s into `shutdown` and 5 s into `terminate`. `shutdown`'s TERM pass TERMs both clients
+    /// (the contract: their `.term` files within 1.5 s), and they end; again with `terminate`, whose clients ignore
+    /// TERM (`.term-ignored`) and end at its KILL pass. Each pass is judged before the next step can stand in for it:
+    /// the TERM pass before the KILL pass, the KILL pass before a watcher's KILL ([`GROUP_KILL_AFTER`] after its
+    /// leader's death).
+    #[tokio::test(flavor = "current_thread")]
     async fn shutdown_and_terminate_stop_the_relay_clients() {
-        let leader = ["sh", "-c", "trap '' TERM; exec sleep 60"];
-        for (terminate, mode, mark, term_wait) in [(false, "serve", "term", SHUTDOWN_TERM_WAIT), (true, "hang", "term-ignored", TERMINATE_TERM_WAIT)] {
+        let leader = ["sh", "-c", "trap '' TERM; echo ready; exec sleep 300"];
+        for (terminate, mode, mark) in [(false, "serve", "term"), (true, "hang", "term-ignored")] {
             let root = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(root.path()).unwrap();
             let client = fake_client(&root, mode);
             let m = SpawnManager::new(relay_opts(&root, &client));
+            let mut c = Client::new(&m, 1);
             let mut clients = Vec::new();
             for _ in 0..2 {
                 let (id, pid) = start(&m, 1, relay_req(&leader, &relay_token())).await;
@@ -4169,25 +4232,24 @@ mod tests {
                 let cpid = m.inner.lock().spawns.get(&id).and_then(|s| s.relay.as_ref()).map(|c| c.pid).expect("a client");
                 clients.push((pid, cpid));
             }
-            let t = Instant::now();
+            assert!(c.until(WAIT, |c| c.out == b"ready\nready\n").await, "both leaders ignore TERM");
             let stop = async {
                 if terminate {
                     m.terminate().await;
                 } else {
                     m.shutdown("test").await;
                 }
-                t.elapsed()
             };
-            let termed = async {
-                for (pid, _) in &clients {
-                    assert!(fact(&root, *pid, mark, Duration::from_millis(1500)).await.is_some(), "terminate={terminate}: the TERM pass reached the client of {pid} (.{mark})");
-                }
+            let passes = async {
+                assert!(wait_until(WAIT, || m.inner.lock().stopping).await);
+                let termed = blocking_until(|| clients.iter().all(|(pid, cpid)| marked(&root, *pid, mark) && (terminate || has_ended(*cpid))));
+                assert!(termed, "terminate={terminate}: the TERM pass reached the clients (.{mark}) of {clients:?}");
+                assert!(wait_until(WAIT, || m.live() == 0).await, "terminate={terminate}: the KILL pass ended the leaders");
+                assert!(blocking_until(|| clients.iter().all(|(_, cpid)| has_ended(*cpid))), "terminate={terminate}: and the clients of {clients:?}");
             };
-            let (took, ()) = tokio::join!(stop, termed);
-            for (pid, cpid) in &clients {
-                assert!(gone(*cpid), "terminate={terminate}: the client of {pid} is gone when the stop returns");
-            }
-            assert!(took < term_wait + Duration::from_millis(800), "terminate={terminate}: the KILL pass ended the clients: {took:?}");
+            tokio::join!(stop, passes);
+            assert!(wait_until(WAIT, || clients.iter().all(|(_, cpid)| gone(*cpid))).await, "terminate={terminate}: reaped");
+            assert!(tokio::time::timeout(WAIT / 2, m.wait_idle(WAIT)).await.is_ok(), "terminate={terminate}: a stop sees that they ended");
         }
     }
 

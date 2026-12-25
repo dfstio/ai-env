@@ -513,7 +513,7 @@ fn a_use_made_while_the_token_is_asked_for_stays() {
     // Its age probe is its preflight's: it has chosen default, the active account, and reads the pipe next.
     let started = std::time::Instant::now();
     while probes() == before {
-        assert!(started.elapsed() < Duration::from_secs(30), "creds setup-token never reached its preflight");
+        assert!(started.elapsed() < RUN_LIMIT, "creds setup-token never reached its preflight");
         std::thread::sleep(Duration::from_millis(20));
     }
     let out = account(&env, &["use", "spare"]);

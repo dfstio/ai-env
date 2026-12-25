@@ -115,6 +115,12 @@ pub fn fast() -> Poll {
     Poll::RUNNING.scaled(Some(1))
 }
 
+/// [`fast`]'s steps within the real 60 s: for a wait that a later look ends
+/// (a busy machine may need more than 60 ms for a few of them).
+pub fn patient() -> Poll {
+    Poll { budget: Poll::RUNNING.budget, ..fast() }
+}
+
 /// The fake with PENDING → RUNNING on the first GetMicrovm.
 pub fn api() -> FakeMicrovmApi {
     let a = FakeMicrovmApi::new();

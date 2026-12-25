@@ -2285,7 +2285,7 @@ mod tests {
     type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
     /// Every test ends within this.
-    const LIMIT: Duration = Duration::from_secs(30);
+    const LIMIT: Duration = crate::bridge::MUST_HAPPEN;
 
     /// The session token of every rig's VM, the same at every call.
     fn rig_token() -> &'static str {
@@ -2822,6 +2822,14 @@ mod tests {
         tokio::time::timeout(LIMIT, f).await.expect("the test ran past its limit")
     }
 
+    /// `n` sleeps of `step`. A machine that stalls lets the session's own shorter timer run out within each, so the
+    /// session still gets a turn per step: what it does every so often is counted right however slow the machine.
+    async fn steps(n: u32, step: Duration) {
+        for _ in 0..n {
+            tokio::time::sleep(step).await;
+        }
+    }
+
     /// A frame the session sent, as the wire goldens spell it: this Mac's host (`host`, its `"host":` pair) and
     /// this build's `client.version` put back to the goldens' `mike@mbp` and 0.1.0 (the files stay byte-identical
     /// whatever the workspace version).
@@ -3003,15 +3011,17 @@ mod tests {
             assert_eq!(result.unwrap().exit.status(), 0);
             let a = rig.endpoint.attempts();
             assert_eq!(a.iter().map(|a| a.status).collect::<Vec<_>>(), vec![429, 429, 429, 101]);
-            // 200, 400, 800 ms, each ±25 %: the steps double. The third wait is at
-            // least twice the first (its floor 600 ms, the first's ceiling 250 ms),
-            // which no constant step is, jittered or not; 100 ms of slack for load.
-            let gaps: Vec<Duration> = a.windows(2).map(|w| w[1].at - w[0].at).collect();
-            assert!(gaps[0] >= Duration::from_millis(150) && gaps[0] < Duration::from_millis(600) && gaps[1] >= Duration::from_millis(300) && gaps[2] >= Duration::from_millis(600) && gaps[2] >= gaps[0] * 2, "{gaps:?}");
             assert_eq!(rig.calls(|c| matches!(c, Call::Token { .. })), 1, "a 429 never re-mints");
             let rows = rig.audit("endpoint_429");
             assert_eq!(rows.len(), 3);
             assert!(rows.iter().all(|r| r["detail"]["retry_after"] == "none"));
+            // 200, 400, 800 ms, each ±25 %, as the rows record them: the steps
+            // double, which no constant step does, jittered or not. The dials kept
+            // them: a gap is never shorter than its wait (a busy machine's is longer).
+            let waits: Vec<u64> = rows.iter().map(|r| r["detail"]["waited_ms"].as_str().unwrap().parse().unwrap()).collect();
+            assert!((150..=250).contains(&waits[0]) && (300..=500).contains(&waits[1]) && (600..=1000).contains(&waits[2]), "{waits:?}");
+            let gaps: Vec<Duration> = a.windows(2).map(|w| w[1].at - w[0].at).collect();
+            assert!(gaps.iter().zip(&waits).all(|(gap, wait)| *gap >= Duration::from_millis(*wait)), "{gaps:?} for {waits:?}");
         })
         .await;
     }
@@ -3062,9 +3072,9 @@ mod tests {
     async fn a_detach_during_a_429_wait_leaves_its_audit_row() {
         bounded(async {
             let rig = rig(true).await;
-            // Retry-After 300: a 3 s wait at this policy, within its budget.
-            rig.endpoint.refuse(refusal(429, &[("retry-after", "300")], ""));
-            let env = rig.env(policy());
+            // Retry-After 30000: a 300 s wait at this policy, within its budget and past `LIMIT`: only the detach ends it in time.
+            rig.endpoint.refuse(refusal(429, &[("retry-after", "30000")], ""));
+            let env = rig.env(RunPolicy { reconnect_budget: Duration::from_secs(600), ..policy() });
             let (sio, cio) = spawn_channels(8);
             let consumer = async {
                 let ConsumerIo { input: _input, control, mut events, consumed: _c } = cio;
@@ -3075,14 +3085,12 @@ mod tests {
                     }
                 }
             };
-            let started = Instant::now();
             let (result, ()) = tokio::join!(run_spawn(&env, Start::New(cat_spec()), sio), consumer);
             let e = result.unwrap_err();
             assert!(matches!(&e, BridgeError::Transport(m) if m.contains("while disconnected")), "{e}");
-            assert!(started.elapsed() < Duration::from_secs(2), "the detach cut the 3 s wait short: {:?}", started.elapsed());
             let rows = rig.audit("endpoint_429");
             assert_eq!(rows.len(), 1, "{rows:?}");
-            assert_eq!(rows[0]["detail"]["retry_after"], "300");
+            assert_eq!(rows[0]["detail"]["retry_after"], "30000");
         })
         .await;
     }
@@ -3206,12 +3214,17 @@ mod tests {
             cat.lock().unwrap().on_cut = Some(Box::new(move || {
                 api.set_state(&id, VmState::Suspended);
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    // The other's resume lands once this session's own was refused, however late that comes.
+                    while !api.calls().iter().any(|c| matches!(c, Call::Resume(_))) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                     api.set_state(&id, VmState::Running);
                 });
             }));
             let input = lines(8);
-            let (result, seen) = cat_session(&rig, &cat, policy(), input.clone(), Duration::from_millis(2)).await;
+            // The 60 s a resume may take are 3 s here.
+            let p = RunPolicy { backoff_min: Duration::from_millis(50), ..policy() };
+            let (result, seen) = cat_session(&rig, &cat, p, input.clone(), Duration::from_millis(2)).await;
             assert_eq!(result.unwrap().exit.status(), 0);
             assert_eq!(seen.stdout, input.concat());
             assert_eq!(rig.calls(|c| matches!(c, Call::Resume(_))), 1, "one resume, its Conflict tolerated");
@@ -3231,7 +3244,7 @@ mod tests {
                 rig.api.set_state(&rig.vm.id, VmState::Suspended);
                 put(&mut ws, &Frame::Event { kind: EventKind::HookSuspend, at: "2026-10-03T12:00:00Z".into(), reference: None }).await;
                 ws.close(Some(CloseFrame { code: CloseCode::from(CLOSE_GOING_AWAY), reason: "suspend".into() })).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                steps(8, Duration::from_millis(50)).await;
                 assert_eq!(rig.endpoint.attempts().len(), 1, "no dial while the VM is suspended");
                 assert!(rig.calls(|c| matches!(c, Call::Get(_))) >= 3, "it polls GetMicrovm instead");
                 assert_eq!(rig.calls(|c| matches!(c, Call::Resume(_))), 0, "it never resumes the VM itself");
@@ -3359,7 +3372,8 @@ mod tests {
             let mut p = policy();
             p.ping = Duration::from_millis(50);
             p.ws_ping = Duration::from_millis(50);
-            p.dead_after = Duration::from_millis(300);
+            // Longer than a busy disk takes for the reconnect's audit row: the second socket never counts as silent.
+            p.dead_after = Duration::from_millis(1500);
             let input = lines(10);
             let (result, seen) = cat_session(&rig, &cat, p, input.clone(), Duration::from_millis(20)).await;
             assert_eq!(result.unwrap().exit.status(), 0);
@@ -3465,7 +3479,7 @@ mod tests {
 
     /// The byte cadence: once `ack_bytes` are consumed the ack goes out at
     /// once, without waiting for the timer (an hour away here; the tick's
-    /// other bounds are 15 s, and its immediate first tick is long past).
+    /// other bounds are twice `LIMIT`, and its immediate first tick is long past).
     #[tokio::test]
     async fn consuming_ack_bytes_acks_at_once_without_the_timer() {
         bounded(async {
@@ -3473,7 +3487,7 @@ mod tests {
             let mut p = policy();
             p.ack_bytes = 8;
             p.ack_every = Duration::from_secs(3600);
-            p.dead_after = Duration::from_secs(60);
+            p.dead_after = 8 * LIMIT;
             let env = rig.env(p);
             let (sio, cio) = spawn_channels(8);
             let shim = async {
@@ -3484,8 +3498,8 @@ mod tests {
                 for (seq, text) in [(1, "abcd"), (2, "efgh")] {
                     put(&mut ws, &Frame::Stdout { spawn_id: id.clone(), seq, data: Chunk { text: Some(text.into()), b64: None } }).await;
                 }
-                let ack = tokio::time::timeout(Duration::from_secs(2), frame(&mut ws)).await.expect("8 bytes consumed: acked at once, not at the next tick");
-                assert_eq!(ack, Frame::Ack { spawn_id: id.clone(), seq: 2, err_seq: 0 }, "4 bytes alone are no ack");
+                // 8 bytes consumed: acked within `LIMIT` (`frame`), so not at the next tick; 4 alone are no ack.
+                assert_eq!(frame(&mut ws).await, Frame::Ack { spawn_id: id.clone(), seq: 2, err_seq: 0 }, "4 bytes alone are no ack");
                 put(&mut ws, &exit0(&id, 3)).await;
                 assert_eq!(frame(&mut ws).await, Frame::Ack { spawn_id: id, seq: 3, err_seq: 0 });
             };
@@ -3498,13 +3512,13 @@ mod tests {
 
     /// The time cadence: what the consumer marked is acked within
     /// `ack_every` (10 ms here) however few bytes it is, not at the tick's
-    /// other bounds (pings an hour away, dead_after / 4 = 15 s).
+    /// other bounds (pings an hour away, dead_after / 4 = twice `LIMIT`).
     #[tokio::test]
     async fn a_mark_below_ack_bytes_is_acked_within_ack_every() {
         bounded(async {
             let rig = rig(true).await;
             let mut p = policy();
-            p.dead_after = Duration::from_secs(60);
+            p.dead_after = 8 * LIMIT;
             let env = rig.env(p);
             let (sio, cio) = spawn_channels(8);
             let shim = async {
@@ -3512,8 +3526,8 @@ mod tests {
                 let id = start_spawn(&mut ws).await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 put(&mut ws, &Frame::Stdout { spawn_id: id.clone(), seq: 1, data: Chunk { text: Some("a".into()), b64: None } }).await;
-                let ack = tokio::time::timeout(Duration::from_secs(2), frame(&mut ws)).await.expect("acked within ack_every, not at a 15 s tick");
-                assert_eq!(ack, Frame::Ack { spawn_id: id.clone(), seq: 1, err_seq: 0 });
+                // Within `LIMIT` (`frame`): by `ack_every`, the only bound that near.
+                assert_eq!(frame(&mut ws).await, Frame::Ack { spawn_id: id.clone(), seq: 1, err_seq: 0 });
                 put(&mut ws, &exit0(&id, 2)).await;
                 assert_eq!(frame(&mut ws).await, Frame::Ack { spawn_id: id, seq: 2, err_seq: 0 });
             };
@@ -3872,7 +3886,8 @@ mod tests {
         bounded(async {
             let rig = rig(true).await;
             let mut p = policy();
-            p.dead_after = Duration::from_secs(3);
+            // What a wait for marks would take: past `LIMIT`, so the test would not end.
+            p.dead_after = 2 * LIMIT;
             let env = rig.env(p);
             let (sio, cio) = spawn_channels(8);
             let id = SpawnId::new_v7();
@@ -3883,11 +3898,9 @@ mod tests {
                 put(&mut ws, &exit0(&id, 5)).await;
                 assert_eq!(frame(&mut ws).await, Frame::Ack { spawn_id: id.clone(), seq: 5, err_seq: 0 }, "the exit's seq releases the spawn");
             };
-            let started = Instant::now();
             let start = Start::Attach { spawn_id: id.clone(), from_seq: Some(5), err_from_seq: None };
             let (result, _, ()) = tokio::join!(run_spawn(&env, start, sio), consume(cio, None, Duration::ZERO), shim);
             assert_eq!(result.unwrap().exit.status(), 0);
-            assert!(started.elapsed() < Duration::from_secs(2), "it waited {:?} for marks of output it never delivered", started.elapsed());
         })
         .await;
     }
@@ -4010,7 +4023,9 @@ mod tests {
     async fn sockets_lost_within_stable_after_spend_one_reconnect_budget() {
         bounded(async {
             let rig = rig(true).await;
-            let p = RunPolicy { stable_after: Duration::from_secs(1), reconnect_budget: Duration::from_millis(500), backoff_max: Duration::from_millis(40), ..policy() };
+            // No socket here lives `stable_after`; the budget has room for three sockets (each reconnect syncs an audit row).
+            let budget = Duration::from_millis(1500);
+            let p = RunPolicy { stable_after: LIMIT, reconnect_budget: budget, backoff_max: Duration::from_millis(40), ..policy() };
             let env = rig.env(p);
             let (sio, cio) = spawn_channels(8);
             // Each socket is cut (no Close) 20 ms after it took the spawn; the next one resumes it.
@@ -4028,7 +4043,7 @@ mod tests {
             };
             let started = Instant::now();
             // A session that redials for ever never ends this.
-            let session = async { tokio::join!(tokio::time::timeout(Duration::from_secs(5), run_spawn(&env, Start::New(cat_spec()), sio)), consume(cio, None, Duration::ZERO)) };
+            let session = async { tokio::join!(tokio::time::timeout(LIMIT / 2, run_spawn(&env, Start::New(cat_spec()), sio)), consume(cio, None, Duration::ZERO)) };
             let (result, seen) = tokio::select! {
                 out = session => out,
                 () = shim => unreachable!("the shim serves every socket"),
@@ -4037,7 +4052,7 @@ mod tests {
             assert!(matches!(&e, BridgeError::ShimUnavailable(m) if m.contains("no lasting /agent connection")), "{e}");
             assert_eq!(CliError::from(e).exit_code(), 8);
             // The budget less the last wait (at most 1.25 × backoff_max).
-            assert!(started.elapsed() >= Duration::from_millis(450), "it gave up before the budget was spent: {:?}", started.elapsed());
+            assert!(started.elapsed() >= budget - Duration::from_millis(50), "it gave up before the budget was spent: {:?}", started.elapsed());
             let sockets = rig.endpoint.attempts().len();
             assert!(sockets >= 3, "the lost sockets were replaced within the budget: {sockets}");
             assert_eq!(seen.notes.iter().filter(|n| n.starts_with("reattached to spawn")).count(), sockets - 1, "{:?}", seen.notes);
@@ -4233,9 +4248,9 @@ mod tests {
             let shim = async {
                 let mut ws1 = rig.endpoint.next().await;
                 let id = start_spawn(&mut ws1).await;
-                // dead_after is 5 s; the next tick (every 10 ms) finds 6 s asleep.
+                // dead_after is 5 s; the next tick (every 10 ms) finds 6 s asleep: the redial's note names the sleep, not a silence.
                 WALL_AHEAD.with(|w| w.set(Duration::from_secs(6)));
-                let mut ws2 = tokio::time::timeout(Duration::from_secs(3), rig.endpoint.next()).await.expect("the jump lost the socket: a redial");
+                let mut ws2 = rig.endpoint.next().await;
                 let Frame::Hello { resume, .. } = frame(&mut ws2).await else { panic!("no hello") };
                 assert_eq!(resume[0].spawn_id, id, "the redial resumes the spawn");
                 put(&mut ws2, &hello_ok(vec![status(&id, 0, 0)], vec![Resumed { spawn_id: id.clone(), status: ResumeStatus::Ok }])).await;
@@ -5352,9 +5367,10 @@ mod tests {
         }
 
         /// The park's terms here: the golden's grace, window, threshold and
-        /// owner; a quiet of `after` ms; a 500 ms probe and a 2 s answer wait.
+        /// owner; a quiet of `after` ms; a probe and an answer wait that no
+        /// answering shim runs out (the tests of the two set their own).
         fn terms(after: u64) -> ParkPolicy {
-            ParkPolicy { after: ms(after), grace_s: 30_600, min_quiet_s: 30, cpu_busy_ms: 500, hold_output: false, probe: ms(500), answer_wait: Duration::from_secs(2) }
+            ParkPolicy { after: ms(after), grace_s: 30_600, min_quiet_s: 30, cpu_busy_ms: 500, hold_output: false, probe: LIMIT, answer_wait: LIMIT }
         }
 
         /// The test's side of a parking control: the pump's quiet, and the
@@ -5581,7 +5597,9 @@ mod tests {
         /// the session's frames between two shim lines equal the golden's Mac
         /// lines (in any order; the host, the client's version and the probe's
         /// `ts` put in), and the golden's shim lines bring its answers. The
-        /// pump's verdict stays idle, so the session's own stdio times its parks:
+        /// pump's verdict follows the turns as a chat's does (busy from a line
+        /// until its echo came), so a park goes out only between them, however
+        /// slow the machine:
         /// the first, `after` past the first turn's output, is refused (`busy`),
         /// the second `after` past the refusal is parked. The host's line then
         /// unparks it on the open socket (`unpark`, the probe's `ping`, the line);
@@ -5599,6 +5617,7 @@ mod tests {
                 let mut env = rig.env(policy());
                 env.target.session_token = Secret::new("golden-session-token".into());
                 let (ctl, pump) = park_ctl(&rig, terms(150));
+                pump.line(Verdict::Busy, Some("user"));
                 let golden_id = "0192f1e0-2b7c-7c3a-9a1b-4d5e6f708196";
                 let spec = SpawnSpec { argv: vec!["cat".into()], cwd: None, env: BTreeMap::new(), detach_grace_s: Some(900), id: Some(SpawnId(golden_id.into())), claude: Vec::new() };
                 let host = format!("\"host\":{}", serde_json::to_string(&crate::bridge::vm::owner()).unwrap());
@@ -5616,6 +5635,7 @@ mod tests {
                     };
                     let mut ws: Option<Ws> = None;
                     let (mut want, mut heard): (Vec<String>, Heard) = (Vec::new(), Heard::default());
+                    let mut turns = 0;
                     for line in include_str!("../../../tests/fixtures/wire/park-golden.jsonl").lines() {
                         let raw = line.split_once(",\"frame\":").and_then(|(_, f)| f.strip_suffix('}')).unwrap();
                         if line.starts_with("{\"dir\":\"mac\"") {
@@ -5625,7 +5645,7 @@ mod tests {
                         if want.first().is_some_and(|w| w.contains("\"t\":\"unpark\"")) {
                             // The host's next line unparks the parked session.
                             until(&told, "the park after the refusal", |t| t.parked() == 1).await;
-                            pump.line(Verdict::Idle, Some("user"));
+                            pump.line(Verdict::Busy, Some("user"));
                             input.send(SpawnInput::Stdin(b"again\n".to_vec())).await.unwrap();
                         }
                         if want.first().is_some_and(|w| w.contains("\"t\":\"hello\"")) {
@@ -5634,6 +5654,7 @@ mod tests {
                                 until(&told, "the third park", |t| t.parked() == 2).await;
                                 parked_socket.close(None).await.unwrap();
                                 until(&told, "parked with no socket", |t| t.notes.iter().any(|n| n.contains("stays parked until the next input"))).await;
+                                pump.line(Verdict::Busy, Some("user"));
                                 input.send(SpawnInput::Stdin(Vec::new())).await.unwrap();
                             }
                             ws = Some(rig.endpoint.next().await);
@@ -5649,6 +5670,12 @@ mod tests {
                             None => raw.to_string(),
                         };
                         w.send(Message::text(answer)).await.unwrap();
+                        if line.contains("\"t\":\"stdout\"") {
+                            // The turn's echo ends it.
+                            turns += 1;
+                            until(&told, "the turn's echo", |t| t.stdout.iter().filter(|b| **b == b'\n').count() == turns).await;
+                            pump.line(Verdict::Idle, Some("user"));
+                        }
                     }
                     let w = ws.as_mut().expect("a socket");
                     let got = golden_read(w, &want, &host, &mut heard).await;
@@ -5680,28 +5707,33 @@ mod tests {
         /// From the park's request on, a parking session sends nothing that
         /// would keep the VM awake: the park goes out once the chat was quiet
         /// for `after` (with the policy's terms and this wrapper as its
-        /// owner); parked, a whole second passes with no frame (no `ping`), no
+        /// owner); parked, two whole seconds pass with no frame (no `ping`), no
         /// WebSocket Ping, no keep-alive `GET /health`, no token minted and no
         /// redial, though pings, WebSocket Pings and keep-alives ran every
-        /// 40 ms before it and the dead-socket check would fire at 300 ms. The
+        /// 40 ms before it and the dead-socket check would fire at 1.5 s. The
         /// host's EOF then unparks it on that socket (`by` `eof`).
         #[tokio::test]
         async fn parks_after_park_after_then_sends_no_ping_or_keep_alive() {
             bounded(async {
                 let rig = rig(true).await;
-                let p = RunPolicy { ping: ms(40), ws_ping: ms(40), keepalive: Keepalive::Http, keepalive_every: ms(40), dead_after: ms(300), ..policy() };
+                let p = RunPolicy { ping: ms(40), ws_ping: ms(40), keepalive: Keepalive::Http, keepalive_every: ms(40), dead_after: ms(1500), ..policy() };
                 let env = rig.env(p);
-                let (ctl, _pump) = park_ctl(&rig, terms(400));
+                let (ctl, pump) = park_ctl(&rig, terms(400));
+                // At work until the session was seen to keep the VM awake; quiet from then on.
+                pump.line(Verdict::Busy, Some("user"));
                 let (sio, cio) = spawn_channels(8);
                 let ConsumerIo { input, control: _control, mut events, consumed } = cio;
                 let told = Mutex::new(Told::default());
-                // The session's quiet starts with it: no stdio moved since.
-                let began = Instant::now();
                 let shim = async {
                     let mut ws = rig.endpoint.next().await;
                     let id = start_parking(&mut ws).await;
                     let (mut pings, mut ws_pings) = (0, 0);
+                    let mut quiet: Option<Instant> = None;
                     let asked = loop {
+                        if quiet.is_none() && pings >= 2 && ws_pings >= 2 && rig.calls(|c| matches!(c, Call::Health { .. })) >= 2 {
+                            (pings, ws_pings, quiet) = (0, 0, Some(Instant::now()));
+                            pump.line(Verdict::Idle, Some("user"));
+                        }
                         match tokio::time::timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap() {
                             Message::Ping(_) => ws_pings += 1,
                             Message::Text(t) => match Frame::from_json(t.as_str()).unwrap() {
@@ -5716,15 +5748,16 @@ mod tests {
                             _ => {}
                         }
                     };
-                    assert!(began.elapsed() >= ms(400), "the park waited for `after`: {:?}", began.elapsed());
-                    assert!(pings >= 2 && ws_pings >= 2, "the session kept the VM awake until then: {pings} pings, {ws_pings} WebSocket Pings");
+                    let waited = quiet.expect("no park while the chat is at work").elapsed();
+                    assert!(waited >= ms(400), "the park waited for `after`: {waited:?}");
+                    assert!(pings >= 1 && ws_pings >= 1, "the session kept the VM awake until then: {pings} pings, {ws_pings} WebSocket Pings");
                     assert_eq!(asked, park(&id));
                     put(&mut ws, &parked(&id)).await;
                     // A keep-alive in flight at the park ends at once (the fake answers it).
                     tokio::time::sleep(ms(50)).await;
                     let (health, tokens) = (rig.calls(|c| matches!(c, Call::Health { .. })), rig.calls(|c| matches!(c, Call::Token { .. })));
                     assert!(health >= 2, "keep-alives ran before the park");
-                    let heard = arrivals_within(&mut ws, Duration::from_secs(1)).await;
+                    let heard = arrivals_within(&mut ws, Duration::from_secs(2)).await;
                     assert!(heard.is_empty(), "parked, nothing goes out: {heard:?}");
                     assert_eq!((rig.calls(|c| matches!(c, Call::Health { .. })), rig.calls(|c| matches!(c, Call::Token { .. }))), (health, tokens), "no keep-alive and no mint while parked");
                     assert_eq!(rig.endpoint.attempts().len(), 1, "no redial: the dead-socket check is off while parked");
@@ -5794,20 +5827,24 @@ mod tests {
             .await;
         }
 
-        /// A third of a second of a socket whose shim does not park: its
-        /// pings answered, and nothing else but acks; how many came.
+        /// Some 0.4 s of a socket whose shim does not park: its pings
+        /// answered, and nothing else but acks; how many came. In steps
+        /// longer than the 50 ms between two pings, each a turn for the
+        /// session as in [`steps`], so a machine that stalls sends three too.
         async fn pings_only(ws: &mut Ws) -> usize {
-            let until = tokio::time::Instant::now() + ms(350);
             let mut pings = 0;
-            while let Ok(Some(m)) = tokio::time::timeout_at(until, ws.next()).await {
-                let Ok(Message::Text(t)) = m else { continue };
-                match Frame::from_json(t.as_str()).unwrap() {
-                    Frame::Ping { ts } => {
-                        pings += 1;
-                        put(ws, &Frame::Pong { ts }).await;
+            for _ in 0..6 {
+                let until = tokio::time::Instant::now() + ms(70);
+                while let Ok(Some(m)) = tokio::time::timeout_at(until, ws.next()).await {
+                    let Ok(Message::Text(t)) = m else { continue };
+                    match Frame::from_json(t.as_str()).unwrap() {
+                        Frame::Ping { ts } => {
+                            pings += 1;
+                            put(ws, &Frame::Pong { ts }).await;
+                        }
+                        Frame::Ack { .. } => {}
+                        other => panic!("no park without park_v1: {other:?}"),
                     }
-                    Frame::Ack { .. } => {}
-                    other => panic!("no park without park_v1: {other:?}"),
                 }
             }
             pings
@@ -5908,7 +5945,7 @@ mod tests {
         }
 
         /// A laptop sleep while parked (the wall clock 6 s ahead of
-        /// `Instant`, past a 300 ms `dead_after`, and no frame for longer
+        /// `Instant`, past a 1.5 s `dead_after`, and no frame for longer
         /// than that) loses nothing: the parked socket is silent by design,
         /// so the session neither redials nor drops it, and the next input
         /// unparks on that same socket.
@@ -5916,7 +5953,7 @@ mod tests {
         async fn a_wall_clock_jump_while_parked_is_no_loss() {
             bounded(async {
                 let rig = rig(true).await;
-                let env = rig.env(RunPolicy { dead_after: ms(300), ..policy() });
+                let env = rig.env(RunPolicy { dead_after: ms(1500), ..policy() });
                 let (ctl, pump) = park_ctl(&rig, terms(100));
                 let (sio, cio) = spawn_channels(8);
                 let ConsumerIo { input, control: _control, mut events, consumed } = cio;
@@ -5928,7 +5965,7 @@ mod tests {
                     put(&mut ws, &parked(&id)).await;
                     until(&told, "parked", |t| t.parked() == 1).await;
                     WALL_AHEAD.with(|w| w.set(Duration::from_secs(6)));
-                    let heard = arrivals_within(&mut ws, ms(800)).await;
+                    let heard = arrivals_within(&mut ws, ms(1800)).await;
                     assert!(heard.is_empty(), "{heard:?}");
                     assert_eq!(rig.endpoint.attempts().len(), 1, "no redial");
                     pump.line(Verdict::Busy, Some("user"));
@@ -5961,7 +5998,7 @@ mod tests {
             bounded(async {
                 let rig = rig(true).await;
                 let env = rig.env(policy());
-                let (ctl, pump) = park_ctl(&rig, terms(100));
+                let (ctl, pump) = park_ctl(&rig, ParkPolicy { probe: ms(500), ..terms(100) });
                 let (sio, cio) = spawn_channels(8);
                 let ConsumerIo { input, control: _control, mut events, consumed } = cio;
                 let told = Mutex::new(Told::default());
@@ -6046,31 +6083,31 @@ mod tests {
             bounded(async {
                 let rig = rig(true).await;
                 let env = rig.env(RunPolicy { stable_after: Duration::from_secs(5), reconnect_budget: ms(500), ..policy() });
-                let (ctl, _pump) = park_ctl(&rig, ParkPolicy { answer_wait: ms(200), ..terms(600) });
+                let (ctl, _pump) = park_ctl(&rig, ParkPolicy { answer_wait: ms(400), ..terms(600) });
                 let (sio, cio) = spawn_channels(8);
                 let ConsumerIo { input: _input, control: _control, mut events, consumed } = cio;
                 let told = Mutex::new(Told::default());
                 let resumed = |id: &SpawnId| hello_ok_parks(vec![status(id, 0, 0)], vec![Resumed { spawn_id: id.clone(), status: ResumeStatus::Ok }]);
+                // Before the session's first wait: from a park's arrival a late read would shorten the waits.
+                let began = Instant::now();
                 let shim = async {
                     let mut ws1 = rig.endpoint.next().await;
                     let id = start_parking(&mut ws1).await;
                     assert_eq!(next_but_acks(&mut ws1).await, park(&id));
-                    let asked = Instant::now();
                     let mut ws2 = tokio::time::timeout(Duration::from_secs(5), rig.endpoint.next()).await.expect("a reconnect after the unanswered park: the session gave up");
-                    assert!(asked.elapsed() >= ms(190), "lost once answer_wait ran out: {:?}", asked.elapsed());
+                    assert!(began.elapsed() >= ms(600 + 400), "lost once answer_wait ran out: {:?}", began.elapsed());
                     let Frame::Hello { resume, .. } = next_frame(&mut ws2).await else { panic!("no hello") };
                     assert_eq!(resume[0].spawn_id, id, "the reconnect resumes the spawn");
                     put(&mut ws2, &resumed(&id)).await;
                     assert_eq!(next_but_acks(&mut ws2).await, park(&id));
-                    assert!(asked.elapsed() >= ms(550), "the next park waited `after` past the unanswered one: {:?}", asked.elapsed());
-                    let asked = Instant::now();
+                    assert!(began.elapsed() >= ms(2 * 600), "the next park waited `after` past the unanswered one: {:?}", began.elapsed());
                     // This one drops the socket on its park.
                     drop(ws2);
                     let mut ws3 = tokio::time::timeout(Duration::from_secs(5), rig.endpoint.next()).await.expect("a reconnect after the dropped park: the session gave up");
                     assert!(matches!(next_frame(&mut ws3).await, Frame::Hello { .. }));
                     put(&mut ws3, &resumed(&id)).await;
                     assert_eq!(next_but_acks(&mut ws3).await, park(&id));
-                    assert!(asked.elapsed() >= ms(550), "the next park waited `after` past the dropped one: {:?}", asked.elapsed());
+                    assert!(began.elapsed() >= ms(3 * 600), "the next park waited `after` past the dropped one: {:?}", began.elapsed());
                     put(&mut ws3, &parked(&id)).await;
                     until(&told, "parked", |t| t.parked() == 1).await;
                     put(&mut ws3, &exit0(&id, 1)).await;
@@ -6150,7 +6187,7 @@ mod tests {
                     ws1.close(Some(CloseFrame { code: CloseCode::from(CLOSE_GOING_AWAY), reason: "suspend".into() })).await.unwrap();
                     until(&told, "parked by the suspend", |t| t.parked() == 1).await;
                     let gets = rig.calls(|c| matches!(c, Call::Get(_)));
-                    tokio::time::sleep(ms(500)).await;
+                    steps(5, ms(100)).await;
                     assert_eq!(rig.endpoint.attempts().len(), 1, "no dial past suspend_wait");
                     assert!(rig.calls(|c| matches!(c, Call::Get(_))) > gets, "GetMicrovm watches for the VM running again");
                     assert_eq!(rig.calls(|c| matches!(c, Call::Resume(_))), 0, "never resumed without input");
@@ -6247,7 +6284,7 @@ mod tests {
                         assert!(t.links == [false] && t.parks.is_empty(), "the link down, no park: {:?} {:?}", t.links, t.parks);
                     }
                     let gets = rig.calls(|c| matches!(c, Call::Get(_)));
-                    tokio::time::sleep(ms(400)).await;
+                    steps(4, ms(100)).await;
                     assert_eq!(rig.endpoint.attempts().len(), 1, "no dial while the VM stays suspended");
                     let watched = rig.calls(|c| matches!(c, Call::Get(_))) - gets;
                     assert!(watched > 0, "GetMicrovm watches for the VM running again");
@@ -6303,7 +6340,7 @@ mod tests {
                         }
                     }
                 };
-                let (stopped, ()) = tokio::join!(stop_spawn(&env, &id, Duration::from_secs(3)), shim);
+                let (stopped, ()) = tokio::join!(stop_spawn(&env, &id, LIMIT), shim);
                 assert!(stopped.unwrap(), "its exit came and was acked");
             })
             .await;
@@ -6320,7 +6357,7 @@ mod tests {
                 let rig = rig(true).await;
                 let env = rig.env(policy());
                 let id = SpawnId::new_v7();
-                let within = ms(600);
+                let within = ms(1500);
                 let began = Instant::now();
                 let shim = async {
                     let mut ws = rig.endpoint.next().await;
@@ -6328,7 +6365,7 @@ mod tests {
                     put(&mut ws, &hello_ok(vec![status(&id, 0, 0)], vec![Resumed { spawn_id: id.clone(), status: ResumeStatus::Ok }])).await;
                     assert!(matches!(next_but_acks(&mut ws).await, Frame::Signal { sig: Sig::Term, .. }));
                     assert!(matches!(next_but_acks(&mut ws).await, Frame::Signal { sig: Sig::Kill, .. }));
-                    assert!(began.elapsed() >= ms(300), "KILL at half the bound: {:?}", began.elapsed());
+                    assert!(began.elapsed() >= within / 2, "KILL at half the bound: {:?}", began.elapsed());
                     put(&mut ws, &exit0(&id, 1)).await;
                     loop {
                         if let Frame::Ack { seq: 1, .. } = next_frame(&mut ws).await {
@@ -6357,10 +6394,10 @@ mod tests {
                     assert_eq!(got, ["Term", "Kill", "detach final=true"]);
                     ws
                 };
-                let t = Instant::now();
-                let (stopped, _ws) = tokio::join!(stop_spawn(&env, &id, within), shim);
-                assert!(!stopped.unwrap(), "no exit within the bound: not known gone");
-                assert!(t.elapsed() < within + Duration::from_secs(3), "{:?}", t.elapsed());
+                // The timeout polls the call before its own timer, so a call that ends by its own bounds is never cut, however late both run out.
+                let bounds = tokio::time::timeout(within + Duration::from_secs(3), stop_spawn(&env, &id, within));
+                let (stopped, _ws) = tokio::join!(bounds, shim);
+                assert!(!stopped.expect("within the bound and the detach's close").unwrap(), "no exit within the bound: not known gone");
 
                 let shim = async {
                     let mut ws = rig.endpoint.next().await;

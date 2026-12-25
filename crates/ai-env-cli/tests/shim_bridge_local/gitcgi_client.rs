@@ -35,12 +35,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-/// Every child a test runs itself (a git, an `ai-env` but the many refs' fetch).
+/// Every child a test runs itself (a git, an `ai-env`) but one that makes or fetches [`MANY`] branches.
 const LIMIT: Duration = Duration::from_secs(60);
-/// `box fetch` of [`MANY`] branches: S8's import scanned and promoted each
-/// ref with git runs of its own (some 90 s alone on this Mac, twice that
-/// beside the binary's other tests); S10's batch (F4) scans them as one, and
-/// the test prints how long it took.
+/// The making of [`MANY`] branches, and a fetch of them, a git client's or
+/// `box fetch`'s: S8's import scanned and promoted each ref with git runs of
+/// its own (some 90 s alone on this Mac, twice that beside the binary's other
+/// tests); S10's batch (F4) scans them as one, and the test prints how long
+/// it took.
 const MANY_LIMIT: Duration = Duration::from_secs(600);
 /// The VM branches of the many-refs tests (the design's 2100): an `ls-refs`
 /// answer of about 127 KiB and a request of 2100 wants (some 103 KiB), each past 64 KiB.
@@ -92,12 +93,17 @@ fn clean_env(cmd: &mut Command, home: &Path) {
 /// maintenance: a background repack would race the next git's loose
 /// objects; no signing), `stdin` fed: its output, whatever its exit.
 fn git_out(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
+    git_within(dir, args, stdin, LIMIT)
+}
+
+/// [`git_out`] within `limit`.
+fn git_within(dir: &Path, args: &[&str], stdin: Option<&[u8]>, limit: Duration) -> Output {
     let mut all = vec!["-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
     all.extend_from_slice(args);
     let mut cmd = Command::new(git_real());
     cmd.args(all).current_dir(dir);
     clean_env(&mut cmd, dir);
-    run_within(cmd, stdin, LIMIT, "git")
+    run_within(cmd, stdin, limit, "git")
 }
 
 /// `git args` in `dir` ([`git_out`]): its stdout, trimmed; a failure panics with its stderr.
@@ -147,7 +153,7 @@ fn many_branches(vm: &Path, n: usize) -> BTreeMap<String, String> {
         ));
     }
     stream.push_str("done\n");
-    let o = git_out(vm, &["fast-import", "--quiet", "--done"], Some(stream.as_bytes()));
+    let o = git_within(vm, &["fast-import", "--quiet", "--done"], Some(stream.as_bytes()), MANY_LIMIT);
     assert!(o.status.success(), "fast-import: {}", text(&o.stderr));
     let made = refs_in(vm, "refs/heads/b*");
     assert_eq!(made.len(), n, "the VM's branches");
@@ -291,8 +297,8 @@ fn url(rig: &RemoteRig) -> String {
 /// The real git as a client of `vm`'s git routes through the endpoint, in
 /// `dir`: the VM's endpoint host, a 9418 token and the session bearer as
 /// `http.extraHeader`s (a test's own client, the one place a git is handed
-/// them: the code under test never does), `env` beside: its output.
-fn client_git(rig: &RemoteRig, vm: &str, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+/// them: the code under test never does), `env` beside: its output, within `limit`.
+fn client_git(rig: &RemoteRig, vm: &str, dir: &Path, args: &[&str], env: &[(&str, &str)], limit: Duration) -> Output {
     let host = rig.fake().vms.get(vm).unwrap_or_else(|| panic!("no VM {vm} in the fake")).endpoint.clone();
     let headers = [format!("Host: {host}"), format!("x-aws-proxy-auth: {}", rig.mint(vm, CODE_PORT)), format!("x-aws-proxy-port: {CODE_PORT}"), format!("Authorization: Bearer {}", session_token(rig, vm))];
     let mut cmd = Command::new(git_real());
@@ -305,7 +311,7 @@ fn client_git(rig: &RemoteRig, vm: &str, dir: &Path, args: &[&str], env: &[(&str
     for (k, v) in env {
         cmd.env(k, v);
     }
-    run_within(cmd, None, LIMIT, "a git client through the endpoint")
+    run_within(cmd, None, limit, "a git client through the endpoint")
 }
 
 /// `ai-env args` of the rig with this Mac's git first on its `PATH` (a
@@ -574,7 +580,7 @@ fn t9_1_push_is_403_and_starts_no_helper() {
         let r = code_request(rig, &vm, method, path, headers, body);
         assert_eq!((r.status, r.text()), (403, GIT_RECEIVE_PACK_REFUSAL.to_string()), "{method} {path}");
     }
-    let o = client_git(rig, &vm, &work, &["push", &url(rig), "HEAD:refs/heads/pushed"], &[]);
+    let o = client_git(rig, &vm, &work, &["push", &url(rig), "HEAD:refs/heads/pushed"], &[], LIMIT);
     assert!(!o.status.success() && text(&o.stderr).contains("403"), "the push: {}", text(&o.stderr));
     let refused: Vec<(String, u16)> = rig.endpoint.attempts()[before..].iter().map(|a| (a.path.clone(), a.status)).collect();
     let (route, advert) = ("/workspace.git/git-receive-pack", "/workspace.git/info/refs?service=git-receive-pack");
@@ -648,7 +654,7 @@ fn t9_1_traversal_and_dumb_paths_are_404() {
     let attempts = rig.endpoint.attempts();
     assert_eq!(attempts.len() - before, gets.len() + posts.len());
     assert!(attempts[before..].iter().all(|a| a.status == 404 && a.port == CODE_PORT), "each reached the shim and got its 404");
-    let o = client_git(rig, &vm, rig.root(), &["ls-remote", &url(rig)], &[("GIT_SMART_HTTP", "0")]);
+    let o = client_git(rig, &vm, rig.root(), &["ls-remote", &url(rig)], &[("GIT_SMART_HTTP", "0")], LIMIT);
     assert!(!o.status.success(), "a dumb client: {}", text(&o.stdout));
     let last = rig.endpoint.attempts().last().map(|a| (a.path.clone(), a.status));
     assert_eq!(last, Some(("/workspace.git/info/refs".to_string(), 404)), "{}", text(&o.stderr));
@@ -683,7 +689,7 @@ fn t9_1_a_real_git_client_with_2100_refs_fetches_with_gzip_over_v2_and_v0() {
         git(rig.root(), &["init", "-q", "--bare", &dest.display().to_string()]);
         let calls = rig.vm_git_calls().len();
         let protocol = format!("protocol.version={version}");
-        let o = client_git(rig, &vm, &dest, &["-c", &protocol, "fetch", "-q", "--update-shallow", &url(rig), "+refs/heads/*:refs/heads/*"], &[]);
+        let o = client_git(rig, &vm, &dest, &["-c", &protocol, "fetch", "-q", "--update-shallow", &url(rig), "+refs/heads/*:refs/heads/*"], &[], MANY_LIMIT);
         assert!(o.status.success(), "v{version}: {}", text(&o.stderr));
         let fetched = refs_in(&dest, "refs/heads/");
         assert!(fetched == branches, "v{version}: {} branches fetched of {}", fetched.len(), branches.len());

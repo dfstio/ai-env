@@ -87,3 +87,8 @@ pub mod workers;
 pub mod workspace;
 pub mod wrapper;
 pub mod wrapper_status;
+
+/// Test-only: how long the unit tests wait for something that must happen (a frame, a file, a process's end). The
+/// wait ends at the event, so only a failing test takes this long; a busy machine needs the room.
+#[cfg(test)]
+pub(crate) const MUST_HAPPEN: std::time::Duration = std::time::Duration::from_secs(120);

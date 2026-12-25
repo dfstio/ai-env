@@ -159,10 +159,10 @@ fn run_closed_stdout(cmd: &mut Command) -> Output {
     finish(child, RUN_LIMIT, "ai-env with a closed stdout")
 }
 
-/// Wait for `child`, killing it and failing the test after 30 s: a child that
-/// reads a stdin nobody writes to would otherwise hang the suite.
+/// Wait for `child`, killing it and failing the test after [`RUN_LIMIT`]: a child
+/// that reads a stdin nobody writes to would otherwise hang the suite.
 pub(crate) fn wait_bounded(child: std::process::Child, what: &str) -> Output {
-    finish(child, Duration::from_secs(30), what)
+    finish(child, RUN_LIMIT, what)
 }
 
 /// What `aws iam create-access-key --output json` prints.

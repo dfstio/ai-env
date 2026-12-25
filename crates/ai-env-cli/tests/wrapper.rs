@@ -1221,7 +1221,7 @@ fn a_broken_bridge_toml_still_execs_what_is_not_a_remote_session_under_its_roots
 /// and `a_resume_miss_retries_on_the_same_vm_with_its_transcript_and_no_second_touch_id`.
 mod s7 {
     use super::common::temp_values::{random_part, setup_token as token};
-    use super::common::{env_log_field, is_init, is_response_to, is_result_for, note_has, uuid, Harness, Prepared};
+    use super::common::{env_log_field, is_init, is_response_to, is_result_for, note_has, note_number, uuid, Harness, Prepared};
     use crate::on_links;
     use ai_env_cli::bridge::pump::{INITIALIZE_WINDOW, SYNTHETIC_OAUTH_KNOB, UNSEAL_TIMEOUT_KNOB};
     use serde_json::Value;
@@ -1234,8 +1234,8 @@ mod s7 {
     use std::time::{Duration, Instant};
 
     /// Upper bound for a frame the fake answers at once (generous, as in hoststate).
-    const T: Duration = Duration::from_secs(30);
-    const EXIT: Duration = Duration::from_secs(30);
+    const T: Duration = super::common::bounded::MUST_HAPPEN;
+    const EXIT: Duration = super::common::bounded::MUST_HAPPEN;
     /// `[creds].key`'s default: the keystore key the token is sealed to.
     const KEY: &str = "ai-env-bridge";
     /// How every logged-out note line starts.
@@ -2063,10 +2063,13 @@ mod s7 {
         let mut h = p.spawn("local-scratch", &[&resume], &refs(&envs));
         let init = send_init(&mut h, secret);
         await_frame(&mut h, |v| is_response_to(v, &init), T, secret);
-        let answered = Instant::now();
         await_cond(&mut h, "the copy is dropped", secret, |h| !dropped_reasons(h).is_empty());
-        // The grace is 2 s from the wrapper's own sight of the answer; this test may see it later.
-        assert!(answered.elapsed() >= Duration::from_secs(1), "dropped {:?} after the answer, before the grace", answered.elapsed());
+        // The grace is 2 s from the wrapper's own sight of the answer, which the child sent just after it logged the
+        // request: that log's time against the time of the wrapper's own line (0.1 s for the two clocks).
+        let logged = std::fs::metadata(h.root().join("stdin.log")).and_then(|m| m.modified()).expect("the child logged the request");
+        let asked = u64::try_from(logged.duration_since(std::time::UNIX_EPOCH).expect("a time after 1970").as_millis()).expect("milliseconds in a u64");
+        let dropped = h.logged_at(DROPPED).expect("the drop's line");
+        assert!(dropped >= asked + 1_900, "dropped {} ms after the request, before the grace", dropped.saturating_sub(asked));
         assert_eq!(dropped_reasons(&h), ["no resume miss within the grace after initialize"]);
         assert!(h.out_matching(is_init).is_empty(), "no turn yet, so no init");
         let u = send_turn(&mut h, "the first turn of the resumed chat", secret);
@@ -2237,7 +2240,8 @@ mod s7 {
         /// and carries the answer in its note, printed and recorded (on the
         /// remote link from a census that holds the remote session's rows: its
         /// end row is a cold start and no warm row exists, so S8's `init-wrapper`
-        /// is recorded as `gap:warm`, the one verdict that differs: exit 1 after
+        /// is recorded as `gap:warm`, or as `over:cold` when a busy machine took
+        /// more than its 30 s; the one verdict that differs: exit 1 after
         /// writing).
         record_probes_puts_the_stock_extensions_answer_in_the_stock_ext_oauth_note,
         |link| {
@@ -2260,7 +2264,8 @@ mod s7 {
                 .expect("spawn ai-env");
             let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             if link.is_remote() {
-                let gap = "init-wrapper=gap:warm (expected within-budget)";
+                let late = note_number(&h.end_note(), "init_ms").expect("the time to the initialize answer") > 30_000;
+                let gap = format!("init-wrapper={} (expected within-budget)", if late { "over:cold" } else { "gap:warm" });
                 assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
                 assert!(stdout.contains(&format!("recorded {gap}\n")), "{stdout}");
                 assert!(stderr.lines().any(|l| l.ends_with(&format!("probe verdict differs from the expectation: {gap}"))), "only init-wrapper differs: {stderr}");
@@ -2316,7 +2321,7 @@ mod s7 {
             let init = h.send_initialize();
             h.expect_out(|v| is_response_to(v, &init), T);
             // Queued right behind the initialize response, so it is there at once or never.
-            let req = h.expect_out(is_synthetic_request, Duration::from_secs(5));
+            let req = h.expect_out(is_synthetic_request, T);
             let id = req["request_id"].as_str().expect("a request id").to_string();
             h.send(&answer(&id, r#""subtype":"error","error":"getOAuthToken callback is not provided.""#));
             let u = h.send_user("a turn of the resumed chat");

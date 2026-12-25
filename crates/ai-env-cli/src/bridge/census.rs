@@ -853,7 +853,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let at = fifo.clone();
         std::thread::spawn(move || tx.send(read_tail(&at, 1).map_err(|e| e.to_string())).unwrap());
-        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("opening a FIFO must not block");
+        let got = rx.recv_timeout(crate::bridge::MUST_HAPPEN).expect("opening a FIFO must not block");
         assert_eq!(got, Err(format!("config: {} is not a regular file", fifo.display())));
         assert_eq!(read_tail(root.path(), 1).unwrap_err().to_string(), format!("config: {} is not a regular file", root.path().display()));
     }
@@ -888,7 +888,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let at = fifo.clone();
         std::thread::spawn(move || tx.send(read_rows(&at, None).map_err(|e| e.to_string())).unwrap());
-        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("opening a FIFO must not block");
+        let got = rx.recv_timeout(crate::bridge::MUST_HAPPEN).expect("opening a FIFO must not block");
         assert_eq!(got, Err(format!("config: {} is not a regular file", fifo.display())));
         assert_eq!(read_rows(root.path(), None).unwrap_err().to_string(), format!("config: {} is not a regular file", root.path().display()));
         assert!(matches!(open_for_read(&root.path().join("absent")), Ok(None)));

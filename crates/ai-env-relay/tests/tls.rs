@@ -341,16 +341,13 @@ async fn run_binds_both_faces_then_notifies_ready_and_pings_the_watchdog() {
     let (public, private) = b.app.bound().expect("bound before READY");
     TcpStream::connect(public).await.expect("the public face accepts");
     TcpStream::connect(private).await.expect("the private face accepts");
-    let start = tokio::time::Instant::now();
-    let mut pings = 0;
-    while start.elapsed() < Duration::from_secs(1) {
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), sock.recv(&mut buf)).await {
-            if &buf[..n] == b"WATCHDOG=1\n" {
-                pings += 1;
-            }
-        }
-    }
-    assert!(pings >= 3, "{pings} pings in a second");
+    // On the paused clock from here: a second holds its five pings however late a busy machine runs the relay's task.
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pings_waiting(&sock);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pings = pings_waiting(&sock);
+    assert!((4..=6).contains(&pings), "{pings} pings in a second");
     let stopped = tokio::time::Instant::now();
     b.app.shutdown();
     let mut stopping = false;
@@ -366,25 +363,48 @@ async fn run_binds_both_faces_then_notifies_ready_and_pings_the_watchdog() {
     assert!(stopped.elapsed() <= Duration::from_secs(6));
 }
 
+/// Reads the sd_notify datagrams that wait; how many of them are pings.
+fn pings_waiting(sock: &tokio::net::UnixDatagram) -> usize {
+    let mut buf = [0u8; 256];
+    let mut pings = 0;
+    while let Ok(n) = sock.try_recv(&mut buf) {
+        if &buf[..n] == b"WATCHDOG=1\n" {
+            pings += 1;
+        }
+    }
+    pings
+}
+
 /// The next sd_notify datagram.
 async fn datagram(sock: &tokio::net::UnixDatagram, buf: &mut [u8; 256]) -> String {
     let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(buf)).await.expect("a datagram").unwrap();
     String::from_utf8(buf[..n].to_vec()).unwrap()
 }
 
-/// TLS 5: a TCP connection that never starts TLS is cut at `tls_handshake_timeout_ms` (R-2), here a tenth of the
-/// default's 3 s (F24), with a peer line `tls_timeout`.
-#[tokio::test]
+/// TLS 5: a connection that never starts TLS is cut at `tls_handshake_timeout_ms` (R-2), here a tenth of the default's
+/// 3 s (F24), with a peer line `tls_timeout`: through `admit` on the paused clock, at that instant; then a TCP
+/// connection through `run`, on the real clock, not before it.
+#[tokio::test(start_paused = true)]
 async fn a_slow_tls_client_is_cut() {
     let _serial = SERIAL.lock().await;
     assert_eq!(Limits::default().tls_handshake_timeout_ms, 3000, "F24: 3 s, not 10");
-    let b = relay(Limits { tls_handshake_timeout_ms: Limits::default().tls_handshake_timeout_ms / 10, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
+    let l = Limits { tls_handshake_timeout_ms: Limits::default().tls_handshake_timeout_ms / 10, ..limits() };
+    let b = relay(l.clone(), &["127.0.0.0/8"], true, Notifier::disabled());
+    b.app.poll_files();
+    let (_client, server) = tokio::io::duplex(1 << 16);
+    let t0 = tokio::time::Instant::now();
+    assert!(b.app.admit(Face::Public, server, "198.51.100.7".parse().unwrap()).await.is_none(), "no TLS");
+    assert_eq!(t0.elapsed(), Duration::from_millis(300), "cut at the relay's own limit");
+    assert_eq!(peer_lines(&b, "tls_timeout").len(), 1);
+
+    tokio::time::resume();
+    let b = relay(l, &["127.0.0.0/8"], true, Notifier::disabled());
     let (task, public, _private) = running(&b).await;
-    let tcp = TcpStream::connect(public).await.unwrap();
     let t0 = std::time::Instant::now();
+    let tcp = TcpStream::connect(public).await.unwrap();
     read_to_close(tcp, Duration::from_secs(5)).await;
     let took = t0.elapsed();
-    assert!(took >= Duration::from_millis(300) && took <= Duration::from_millis(600), "{took:?}");
+    assert!(took >= Duration::from_millis(300), "{took:?}");
     assert!(b.sink.lines().iter().any(|l| l.contains("\"reason\":\"tls_timeout\"")));
     b.app.shutdown();
     task.await.unwrap().unwrap();
@@ -409,8 +429,9 @@ async fn admitted_over(app: &RelayApp, cfg: Arc<rustls::ClientConfig>, ip: IpAdd
     }
 }
 
-/// TLS 6 (R-2): the accept bucket and the live count per IP; after the stop, on either face, a peer line `shutting_down`.
-#[tokio::test]
+/// TLS 6 (paused; R-2): the accept bucket and the live count per IP; after the stop, on either face, a peer line
+/// `shutting_down`. The bucket gets a token back each 3 s: on the real clock, twenty slow handshakes would earn one.
+#[tokio::test(start_paused = true)]
 async fn public_admission_limits_per_ip() {
     let _serial = SERIAL.lock().await;
     let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
@@ -421,9 +442,9 @@ async fn public_admission_limits_per_ip() {
         assert!(admitted(&b.app, Arc::clone(&cfg), one).await.is_some(), "connection {i} within the burst");
     }
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    let t0 = std::time::Instant::now();
+    let t0 = tokio::time::Instant::now();
     assert!(b.app.admit(Face::Public, server, one).await.is_none(), "the 21st within a minute");
-    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert_eq!(t0.elapsed(), Duration::ZERO, "refused at once");
     let mut got = Vec::new();
     client.write_all(b"\x16\x03\x01").await.ok();
     client.read_to_end(&mut got).await.ok();
@@ -496,15 +517,16 @@ fn client_hello(cfg: &Arc<rustls::ClientConfig>) -> Vec<u8> {
     flight
 }
 
-/// One public connection through `admit` that must be refused before any TLS byte: a whole ClientHello (`flight`)
-/// already waits in the pipe, `admit` gives nothing within 100 ms (as TLS 6's refusal; TLS would have waited up to
-/// `tls_handshake_timeout_ms`), and the client reads the end with no byte (a relay that began TLS answers it).
+/// One public connection through `admit`, on the paused clock, that must be refused before any TLS byte: a whole
+/// ClientHello (`flight`) already waits in the pipe, `admit` gives nothing and takes no time (as TLS 6's refusal; TLS
+/// would have waited up to `tls_handshake_timeout_ms`), and the client reads the end with no byte (a relay that began
+/// TLS answers it).
 async fn refused_before_tls(app: &RelayApp, flight: &[u8], ip: &str) {
     let (mut client, server) = tokio::io::duplex(1 << 16);
     client.write_all(flight).await.unwrap();
-    let t0 = std::time::Instant::now();
+    let t0 = tokio::time::Instant::now();
     assert!(app.admit(Face::Public, server, ip.parse().unwrap()).await.is_none(), "{ip} refused");
-    assert!(t0.elapsed() < Duration::from_millis(100), "{ip}: refused at once, not after a handshake: {:?}", t0.elapsed());
+    assert_eq!(t0.elapsed(), Duration::ZERO, "{ip}: refused at once, not after a handshake");
     let mut got = Vec::new();
     client.read_to_end(&mut got).await.ok();
     assert!(got.is_empty(), "{ip}: closed before any TLS byte");
@@ -512,28 +534,25 @@ async fn refused_before_tls(app: &RelayApp, flight: &[u8], ip: &str) {
 
 /// TLS 12 (R-89): the public face admits the peers file's in-force networks alone, before its per-IP state and any
 /// TLS byte. Through `run`, with no peers.json: a loopback client of the public face sends a whole ClientHello and is
-/// closed at once (well within `tls_handshake_timeout_ms`) with no byte written and one peer line `no_peers`, while
-/// the private face completes TLS (it never reads the file). Through `admit`, with one accept a minute per address: a
-/// listed `/32` and an address inside a listed `/24` are admitted; an address beside them is refused `not_in_peers`
-/// five times and never `rate_limited` (the check precedes the bucket); a lapsed entry's address is refused; the file
-/// turned stale refuses a listed address `no_peers` while the private face still admits; `poll_files` gives six
-/// outcomes, peers and then access last (R-144, its absence admitted as ever). Each refusal answers no ClientHello and
-/// comes at once (`refused_before_tls`).
+/// closed at once (within half of `tls_handshake_timeout_ms`, a minute here) with no byte written and one peer line
+/// `no_peers`, while the private face completes TLS (it never reads the file). Through `admit`, on the paused clock,
+/// with one accept a minute per address: a listed `/32` and an address inside a listed `/24` are admitted; an address
+/// beside them is refused `not_in_peers` five times and never `rate_limited` (the check precedes the bucket); a lapsed
+/// entry's address is refused; the file turned stale refuses a listed address `no_peers` while the private face still
+/// admits; `poll_files` gives six outcomes, peers and then access last (R-144, its absence admitted as ever). Each
+/// refusal answers no ClientHello and comes at once (`refused_before_tls`).
 #[tokio::test]
 async fn the_public_face_admits_listed_peers_only() {
     let _serial = SERIAL.lock().await;
-    let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
+    let b = relay(Limits { tls_handshake_timeout_ms: 60_000, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
     std::fs::remove_file(b.dir.path().join(ai_env_relay::lists::PEERS_FILE)).unwrap();
     let (task, public, private) = running(&b).await;
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
     let flight = client_hello(&cfg);
     let mut tcp = TcpStream::connect(public).await.unwrap();
-    let t0 = std::time::Instant::now();
     // The relay may have closed already: then the write fails, or the close it meets resets the connection.
     tcp.write_all(&flight).await.ok();
-    assert!(read_to_close(tcp, Duration::from_secs(5)).await.is_empty(), "closed with no byte written, the ClientHello unanswered");
-    let budget = Duration::from_millis(u64::from(limits().tls_handshake_timeout_ms));
-    assert!(t0.elapsed() < budget / 3, "closed before any handshake's wait: {:?}", t0.elapsed());
+    assert!(read_to_close(tcp, Duration::from_secs(30)).await.is_empty(), "closed before any handshake's wait with no byte written, the ClientHello unanswered");
     assert_eq!(public_refusals(&b), [("no_peers".to_string(), "127.0.0.1".to_string())]);
     tls_connect(private, Arc::clone(&cfg)).await.expect("the private face never reads the peers file");
     let mut client = RelayClient::new(channel(private, cfg).await);
@@ -542,6 +561,7 @@ async fn the_public_face_admits_listed_peers_only() {
     b.app.shutdown();
     task.await.unwrap().unwrap();
 
+    tokio::time::pause();
     let b = relay(Limits { public_accepts_burst: 1, public_accepts_per_min: 1, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
     let lapsed = policy::PeerEntry { not_after: "2027-01-15T07:59:59Z".into(), ..common::rig::peer_entry("192.0.2.0/24", "lapsed") };
     let until_t0 = policy::PeerEntry { not_after: "2027-01-15T08:00:00Z".into(), ..common::rig::peer_entry("203.0.113.0/24", "office") };

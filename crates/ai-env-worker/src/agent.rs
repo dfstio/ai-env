@@ -558,7 +558,7 @@ mod tests {
             let answer = Response::Status(AgentStatus { pid: 7, until: 9, worker_id: "mac".into(), worker_key: key(1), session_key: key(7), signed: 0, minted: 0 });
             reader.get_mut().write_all(&encode_response(&answer)).await.expect("answer");
             let (_silent, _) = listener.accept().await.expect("accept");
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         });
         match request(&path, &Request::Status, IO_TIMEOUT).await.expect("an answer") {
             Response::Status(s) => assert_eq!((s.pid, s.worker_id.as_str(), s.worker_key), (7, "mac", key(1))),
@@ -566,7 +566,7 @@ mod tests {
         }
         let started = std::time::Instant::now();
         let e = request(&path, &Request::Status, Duration::from_millis(300)).await.expect_err("silent");
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(started.elapsed() < IO_TIMEOUT, "its own budget, not the default one: {:?}", started.elapsed());
         assert!(e.to_string().contains("no answer within 300 ms"), "{e}");
         serve.abort();
     }

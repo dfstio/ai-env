@@ -46,7 +46,8 @@ ai-env-source = { path = "../ai-env-source", version = "0.1", features = ["testk
 # One `#[async_trait]` signer in the tests (Q-WM19): the trait takes the form async-trait expands to.
 async-trait = "0.1"
 tempfile = "3"
-tokio = { version = "1.40", features = ["full"] }
+# `test-util`: the runtime tests run on a paused clock.
+tokio = { version = "1.40", features = ["full", "test-util"] }
 # `tls-aws-lc` turns tonic's `_tls-any` on in the test build, as a private repo's graph may:
 # an `https` origin through the custom connector then fails every runtime test (M-WM6).
 tonic = { version = "0.14", default-features = false, features = ["server", "channel", "tls-aws-lc"] }

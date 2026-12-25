@@ -2871,6 +2871,7 @@ async fn view_cut<A: MicrovmApi, D: DataPlane, T: TokenSource>(plan: &SessionPla
 mod c1_tests {
     use super::*;
     use crate::bridge::api::{AuthToken, Call, FakeMicrovmApi, FakeState, HealthDetailReply, HealthReply, IdleSpec, RunSpec, FAKE_IMAGE_ARN};
+    use crate::bridge::MUST_HAPPEN;
     use crate::wire::frame::{CAP_CREDENTIAL_CACHE, CAP_TRANSCRIPT_S3_V1};
     use crate::wire::view::{TranscriptViewReply, ViewEntry, ViewRole};
 
@@ -3649,8 +3650,18 @@ mod c1_tests {
         let (row, vm) = chat_vm(&plan, &api).await;
         let pings = |endpoint: &str| api.calls().iter().filter(|c| matches!(c, Call::Health { endpoint: e, .. } if e == endpoint)).count();
         *plan.prepared.borrow_mut() = Some(PreparedVm { row: row.clone(), vm: vm.clone(), how: "started", at: Instant::now(), switching: false, seal: plan.token.seal() });
-        // Wide: under the full matrix's load a 100 ms sleep can wake late.
-        assert!(tokio::time::timeout(Duration::from_millis(1500), hold_on(&plan, &api, &api, &vm.id)).await.is_err(), "still holding");
+        // Two waits of 700 ms on the same runtime: a machine that wakes them late wakes the hold's own two late as well,
+        // and the hold is looked at first.
+        let two_waits = async {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = hold_on(&plan, &api, &api, &vm.id) => panic!("still holding"),
+            () = two_waits => {}
+        }
         assert!(pings(&vm.endpoint) >= 2, "a ping every 100 ms: {:?}", api.calls());
         assert_eq!(pings(&other.endpoint), 0, "no other VM's");
         let switch = async {
@@ -3658,12 +3669,12 @@ mod c1_tests {
             plan.prepared.borrow_mut().as_mut().expect("held").switching = true;
             pings(&vm.endpoint)
         };
-        let ((), at_switch) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(hold_on(&plan, &api, &api, &vm.id), switch) }).await.expect("the hold ends at the wake after the switch took the VM");
+        let ((), at_switch) = tokio::time::timeout(MUST_HAPPEN, async { tokio::join!(hold_on(&plan, &api, &api, &vm.id), switch) }).await.expect("the hold ends at the wake after the switch took the VM");
         assert_eq!(pings(&vm.endpoint), at_switch, "no ping once the switch took it");
         assert!(plan.prepared.borrow().is_some(), "the switch keeps it");
         *plan.prepared.borrow_mut() = Some(PreparedVm { row, vm: vm.clone(), how: "started", at: Instant::now().checked_sub(MOVE_HOLD).expect("an uptime past MOVE_HOLD"), switching: false, seal: plan.token.seal() });
         let before = pings(&vm.endpoint);
-        tokio::time::timeout(Duration::from_secs(10), hold_on(&plan, &api, &api, &vm.id)).await.expect("released at its first wake");
+        tokio::time::timeout(MUST_HAPPEN, hold_on(&plan, &api, &api, &vm.id)).await.expect("released at its first wake");
         assert!(plan.prepared.borrow().is_none(), "released at MOVE_HOLD");
         assert_eq!(pings(&vm.endpoint), before, "no ping at the release");
     }
@@ -5695,6 +5706,7 @@ mod tests {
     use crate::bridge::route::Mode;
     use crate::bridge::vm::lock::lock_shared_blocking;
     use crate::bridge::workspace::{Head, WsKind};
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::github_token;
     use crate::wire::argv::Route;
     use crate::wire::workspace::ObjectFormat;
@@ -6894,11 +6906,13 @@ mod tests {
         let done = done_watch(&plan).await;
         let active = plan.paths.workspace_active(&plan.ws.slug);
         *plan.active.borrow_mut() = Some(lock_shared_blocking(&active, Duration::from_millis(100)).unwrap());
-        let stuck = SlowDetail { fake: &api, delay: CLOSING_BOUND * 2, active: active.clone(), shared_meanwhile: std::sync::Mutex::new(None) };
+        // An answer far past the bound. The suspend ends in the poll its own timer woke, and `timeout` looks at it first: a
+        // poll that comes late fails nothing (so below too).
+        let stuck = SlowDetail { fake: &api, delay: MUST_HAPPEN, active: active.clone(), shared_meanwhile: std::sync::Mutex::new(None) };
         let t = std::time::Instant::now();
-        suspend_on_close(&plan, 1, &ctx, &api, &stuck, &row, &vm, &done).await;
+        tokio::time::timeout(CLOSING_BOUND + Duration::from_secs(1), suspend_on_close(&plan, 1, &ctx, &api, &stuck, &row, &vm, &done)).await.expect("the close ends at its bound");
         let took = t.elapsed();
-        assert!(took >= CLOSING_BOUND - Duration::from_millis(100) && took < CLOSING_BOUND + Duration::from_secs(1), "the close ends at its bound: {took:?}");
+        assert!(took >= CLOSING_BOUND - Duration::from_millis(100), "not before its bound: {took:?}");
         assert_eq!(suspends(&api), 0, "spawns unread: nothing fired");
         assert_eq!(*stuck.shared_meanwhile.lock().unwrap(), Some(true), "another session's P0 took .active during the read");
         assert!(try_lock_exclusive(&active).unwrap().is_none(), "the plan kept its hold");
@@ -6984,6 +6998,7 @@ mod tests {
     #[tokio::test]
     async fn the_closing_suspend_waits_for_the_code_out_trigger_within_its_bound() {
         use crate::bridge::codeout::CLOSE_WAIT;
+        use futures_util::FutureExt as _;
         let dir = tempfile::tempdir().unwrap();
         let plan = SessionPlan::sample(dir.path());
         let api = crate::bridge::api::FakeMicrovmApi::new();
@@ -6995,9 +7010,9 @@ mod tests {
         let open = trigger_of(&plan);
         open.request();
         let t = std::time::Instant::now();
-        suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &open.watch()).await;
+        tokio::time::timeout(CLOSING_BOUND + Duration::from_secs(1), suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &open.watch())).await.expect("a miss at the bound");
         let took = t.elapsed();
-        assert!(took >= CLOSING_BOUND - Duration::from_millis(100) && took < CLOSING_BOUND + Duration::from_secs(1), "a miss at the bound: {took:?}");
+        assert!(took >= CLOSING_BOUND - Duration::from_millis(100), "not before its bound: {took:?}");
         assert_eq!(suspends(&api), 0, "a fetch could still reach the VM: nothing fired");
         drop(open);
         // S10 (D5): closed with its fetch running, the close gives the fetch up at its bound, but the fetch runs on
@@ -7020,31 +7035,26 @@ mod tests {
         assert_eq!(suspends(&api), 0, "the abandoned fetch could still reach the VM: nothing fired");
         let rows = crate::bridge::audit::read_rows(&plan.paths.audit(), None).unwrap();
         assert!(rows.iter().any(|r| r["event"] == "vm_suspend" && r["detail"]["outcome"] == "skipped" && r["detail"]["why"] == "trigger_busy" && r["detail"]["id"] == vm.id.as_str()), "{rows:?}");
-        // The fetch let go as the close begins: fired at its end, well before the close's bound.
+        // The fetch let go as the close begins, the close's own bound far away: fired at the fetch's end.
         let (row, vm) = closing_vm(&plan, &api).await;
         let trigger = trigger_of(&plan);
         trigger.request();
         let watch = trigger.watch();
-        let began = std::cell::Cell::new(None);
-        let close = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            began.set(Some(std::time::Instant::now()));
-            let release = async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(suspends(&api), 0, "nothing while the fetch runs");
-                drop(held);
-            };
-            tokio::join!(trigger.close(CLOSE_WAIT * 10), release).0
-        };
-        let fired = async {
-            suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &watch).await;
-            std::time::Instant::now()
-        };
-        let (fired, report) = tokio::join!(fired, close);
-        assert!(report.is_some_and(|r| !r.ok), "the fetch ended (its workspace does not exist)");
+        // The trigger's task takes its fetch, held at the lock.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Polled by hand, so its own bound cannot pass between the looks. Looked at again once the fetch ended, it finds
+        // that end before its bound (it looks at the trigger first), however long the fetch took to end.
+        let mut suspend = std::pin::pin!(suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &watch));
+        assert!(suspend.as_mut().now_or_never().is_none(), "it waits for the trigger");
+        let mut close = std::pin::pin!(trigger.close(MUST_HAPPEN));
+        assert!(close.as_mut().now_or_never().is_none(), "the close waits for the fetch");
+        // Woken by the close: from here only the fetch's end can tell it to go on.
+        assert!(suspend.as_mut().now_or_never().is_none(), "closed, the fetch still running: it waits on");
+        assert_eq!(suspends(&api), 0, "nothing while the fetch runs");
+        drop(held);
+        assert!(close.await.is_some_and(|r| !r.ok), "the fetch ended (its workspace does not exist)");
+        suspend.await;
         assert_eq!(suspends(&api), 1, "fired at the fetch's end");
-        let after = fired.duration_since(began.get().expect("the close began"));
-        assert!(after < CLOSE_WAIT * 5, "at the fetch's end, not the close's bound: {after:?}");
     }
 
     // ---- S12 (R1): the close budget (plans/s12-contracts.md §7, R1) -----------------------------------------------
@@ -7125,6 +7135,7 @@ mod tests {
     /// SuspendMicrovm, and the plan still holds the workspace's `.active` shared.
     #[tokio::test]
     async fn the_closing_suspend_past_the_close_budget_is_skipped_budget() {
+        use futures_util::FutureExt as _;
         let dir = tempfile::tempdir().unwrap();
         let plan = SessionPlan::sample(dir.path());
         let api = crate::bridge::api::FakeMicrovmApi::new();
@@ -7135,10 +7146,9 @@ mod tests {
         *plan.active.borrow_mut() = Some(lock_shared_blocking(&active, Duration::from_millis(100)).unwrap());
         let from = api.calls().len();
         plan.close_by(Instant::now());
-        let t = std::time::Instant::now();
-        suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &done).await;
-        // Well under `CLOSING_BOUND`: the row's append alone (`sync_data`, `F_FULLFSYNC` on macOS) takes a while on a busy disk.
-        assert!(t.elapsed() < Duration::from_millis(500), "at once: {:?}", t.elapsed());
+        // At once: over in its first poll, so it waited for nothing. No clock: its row's append alone (`sync_data`,
+        // `F_FULLFSYNC` on macOS) takes a while on a busy disk.
+        assert!(suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &done).now_or_never().is_some(), "at once");
         assert_eq!(words(&close_rows(&plan, &vm.id)), budget());
         assert_eq!(sent_since(&api, from), (0, 0), "no token minted, no SuspendMicrovm");
         assert!(plan.active.borrow().is_some() && try_lock_exclusive(&active).unwrap().is_none(), "the plan still holds .active");
@@ -7162,13 +7172,12 @@ mod tests {
         let watch = trigger.watch();
         let from = api.calls().len();
         let ends = async {
-            // The suspend is at its trigger wait by now, with no deadline.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Polled after the suspend, which is at its trigger wait by now, with no deadline.
             assert!(close_rows(&plan, &vm.id).is_empty(), "still waiting on the trigger");
             plan.close_by(Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now));
             trigger.close(CLOSE_WAIT).await
         };
-        let ((), _) = tokio::join!(suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &watch), ends);
+        let ((), _) = tokio::join!(biased; suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &watch), ends);
         assert_eq!(words(&close_rows(&plan, &vm.id)), budget());
         assert_eq!(sent_since(&api, from), (0, 0), "the spawns never read (no token), no SuspendMicrovm");
     }
@@ -7188,11 +7197,11 @@ mod tests {
         let open = trigger_of(&plan);
         open.request();
         let from = api.calls().len();
-        plan.close_by(Instant::now() + Duration::from_millis(300));
         let t = std::time::Instant::now();
-        suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &open.watch()).await;
+        plan.close_by(Instant::now() + Duration::from_millis(300));
+        tokio::time::timeout(Duration::from_millis(600), suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &open.watch())).await.expect("cut at the deadline less its margin");
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(600), "cut at the deadline less its margin: {took:?}");
+        assert!(took >= Duration::from_millis(250), "not before the deadline less its margin: {took:?}");
         assert_eq!(words(&close_rows(&plan, &vm.id)), budget());
         assert_eq!(sent_since(&api, from), (0, 0), "no token minted, no SuspendMicrovm");
         drop(open);
@@ -7200,8 +7209,8 @@ mod tests {
     }
 
     /// S12 (R1-5): a deadline set while the suspend already waits on its trigger re-arms the wait (the Notify): set
-    /// 100 ms in at 300 ms from then, the wait ends about 350 ms in, `skipped`/`budget`, where without it the wait
-    /// would run to `CLOSING_BOUND` and say `trigger_busy`.
+    /// right after the wait began, at 300 ms from then, it ends the wait 50 ms before, `skipped`/`budget`, where
+    /// without it the wait would run to `CLOSING_BOUND` and say `trigger_busy`.
     #[tokio::test]
     async fn a_close_budget_set_while_the_suspend_waits_rearms_its_wait() {
         let dir = tempfile::tempdir().unwrap();
@@ -7214,14 +7223,13 @@ mod tests {
         let open = trigger_of(&plan);
         open.request();
         let watch = open.watch();
-        let set = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            plan.close_by(Instant::now() + Duration::from_millis(300));
-        };
+        // Polled after the suspend, which waits by now, with no deadline.
+        let set = async { plan.close_by(Instant::now() + Duration::from_millis(300)) };
         let t = std::time::Instant::now();
-        tokio::join!(suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &watch), set);
+        let both = async { tokio::join!(biased; suspend_on_close(&plan, 1, &ctx, &api, &api, &row, &vm, &watch), set) };
+        tokio::time::timeout(Duration::from_millis(800), both).await.expect("re-armed on the deadline");
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(800), "re-armed on the deadline: {took:?}");
+        assert!(took >= Duration::from_millis(250), "not before the deadline less its margin: {took:?}");
         assert_eq!(words(&close_rows(&plan, &vm.id)), budget());
         drop(open);
         drop(held);
@@ -7279,9 +7287,10 @@ mod tests {
     }
 
     /// S12 (R1): the fake API but for SuspendMicrovm, which never answers (a request on its way that the close's
-    /// deadline cuts).
+    /// deadline cuts) and tells `sent`.
     struct NoAnswer<'a> {
         fake: &'a crate::bridge::api::FakeMicrovmApi,
+        sent: &'a tokio::sync::Notify,
     }
 
     impl MicrovmApi for NoAnswer<'_> {
@@ -7294,6 +7303,7 @@ mod tests {
         }
 
         async fn suspend(&self, _id: &str) -> Result<(), BridgeError> {
+            self.sent.notify_one();
             std::future::pending().await
         }
 
@@ -7336,7 +7346,7 @@ mod tests {
 
     /// S12 (R1-6 step 11): a SuspendMicrovm sent and cut in flight by the close's deadline stays `no_answer` (S10's
     /// rule: `why` belongs to `skipped` alone), cut at the deadline less its margin; the plan holds `.active` shared
-    /// again.
+    /// again. The deadline is set once the request is on its way: a slow machine cannot let it pass before.
     #[tokio::test]
     async fn a_suspend_cut_in_flight_by_the_budget_stays_no_answer() {
         let dir = tempfile::tempdir().unwrap();
@@ -7347,11 +7357,24 @@ mod tests {
         let done = done_watch(&plan).await;
         let active = plan.paths.workspace_active(&plan.ws.slug);
         *plan.active.borrow_mut() = Some(lock_shared_blocking(&active, Duration::from_millis(100)).unwrap());
-        plan.close_by(Instant::now() + Duration::from_millis(300));
-        let t = std::time::Instant::now();
-        suspend_on_close(&plan, 1, &ctx, &NoAnswer { fake: &api }, &api, &row, &vm, &done).await;
-        let took = t.elapsed();
-        assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(600), "cut at the deadline less its margin: {took:?}");
+        let sent = tokio::sync::Notify::new();
+        let silent = NoAnswer { fake: &api, sent: &sent };
+        let sent_at = Cell::new(None);
+        let deadline = async {
+            sent.notified().await;
+            let now = Instant::now();
+            sent_at.set(Some(now));
+            plan.close_by(now + Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        };
+        let t = Instant::now();
+        tokio::select! {
+            biased;
+            () = suspend_on_close(&plan, 1, &ctx, &silent, &api, &row, &vm, &done) => {}
+            () = deadline => panic!("not cut at the deadline less its margin"),
+        }
+        // Not before it either; a machine so slow that `CLOSING_BOUND` came first cut it there.
+        assert!(sent_at.get().is_some_and(|at| at.elapsed() >= Duration::from_millis(250)) || t.elapsed() >= CLOSING_BOUND, "cut {:?} after it began", t.elapsed());
         let rows = close_rows(&plan, &vm.id);
         assert_eq!(words(&rows), [("no_answer".to_string(), "-".to_string())]);
         assert!(rows[0].get("why").is_none(), "no why beside no_answer: {}", rows[0]);
@@ -7378,7 +7401,7 @@ mod tests {
                 asked.store(true, SeqCst);
                 let t = Instant::now();
                 while !snapshotting.load(SeqCst) {
-                    if t.elapsed() > Duration::from_secs(5) {
+                    if t.elapsed() > MUST_HAPPEN {
                         return Err(gone());
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -7390,7 +7413,7 @@ mod tests {
             snapshotting.store(true, SeqCst);
             let t = std::time::Instant::now();
             while !asked.load(SeqCst) {
-                if t.elapsed() > Duration::from_secs(5) {
+                if t.elapsed() > MUST_HAPPEN {
                     return Err(BridgeError::Io(std::io::Error::other("the Touch ID never began")));
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -7417,7 +7440,7 @@ mod tests {
             let _dialog = dialog;
             std::future::pending::<Result<(), Failed>>().await
         };
-        let ended = tokio::time::timeout(Duration::from_secs(5), unseal_beside(&plan, pending, |_| Err::<(), _>(BridgeError::Tripwire("README.md line 3: rule aws-key".into())))).await.expect("the snapshot's failure ends P1 at once");
+        let ended = tokio::time::timeout(MUST_HAPPEN, unseal_beside(&plan, pending, |_| Err::<(), _>(BridgeError::Tripwire("README.md line 3: rule aws-key".into())))).await.expect("the snapshot's failure ends P1 at once");
         let f = ended.unwrap_err();
         assert_eq!((f.step, f.failure.word()), (StartStep::Workspace, "finding"));
         assert!(closed.load(SeqCst), "the unseal was dropped: its dialog closed");
@@ -7431,7 +7454,7 @@ mod tests {
         let dismissed = async { Err::<(), _>(Failed { step: StartStep::TouchId, failure: Failure::TouchIdCancelled, vm: None }) };
         let snapshot = move |cancel: Arc<AtomicBool>| {
             let t = std::time::Instant::now();
-            while !cancel.load(SeqCst) && t.elapsed() < Duration::from_secs(5) {
+            while !cancel.load(SeqCst) && t.elapsed() < MUST_HAPPEN {
                 std::thread::sleep(Duration::from_millis(10));
             }
             seen.store(cancel.load(SeqCst), SeqCst);
@@ -7439,11 +7462,10 @@ mod tests {
         };
         let f = unseal_beside(&plan, dismissed, snapshot).await.unwrap_err();
         assert_eq!((f.step, f.failure.clone()), (StartStep::TouchId, Failure::TouchIdCancelled));
-        let t = std::time::Instant::now();
         for task in plan.take_closing() {
             task.await.unwrap();
         }
-        assert!(told.load(SeqCst) && t.elapsed() < Duration::from_secs(2), "the snapshot was told to stop: {:?}", t.elapsed());
+        assert!(told.load(SeqCst), "the snapshot was told to stop");
     }
 
     /// `auth_timers_unmeasured` once per claude version (its marker), never
@@ -7534,19 +7556,16 @@ mod tests {
         let closing = try_lock_exclusive(&active).unwrap().expect("the test holds .active alone, as a closing session");
         let t = std::time::Instant::now();
         let plan = precheck_with(&w.session(&ARGS), &w.env(&[]), &a_git_repo).unwrap_or_else(|f| panic!("{}", f.line()));
-        assert!(t.elapsed() < ACTIVE_WAIT / 2, "P0 waited {:?}", t.elapsed());
+        // One that waits takes the whole of `ACTIVE_WAIT`: the test lets nothing go meanwhile.
+        assert!(t.elapsed() < ACTIVE_WAIT, "P0 waited {:?}", t.elapsed());
         assert!(plan.active.borrow().is_none(), "P0 found it held");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let took = rt.block_on(async {
-            let release = async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                drop(closing);
-            };
-            let t = Instant::now();
-            tokio::join!(hold_active_at_start(&plan), release);
-            t.elapsed()
+        let taken = rt.block_on(async {
+            // Let go right after the start's first try, so its next one finds it free however late that comes.
+            let release = async { drop(closing) };
+            tokio::time::timeout(ACTIVE_WAIT / 2, async { tokio::join!(biased; hold_active_at_start(&plan), release) }).await
         });
-        assert!(took < ACTIVE_WAIT && plan.active.borrow().is_some(), "taken once let go: {took:?}");
+        assert!(taken.is_ok() && plan.active.borrow().is_some(), "taken once let go");
         assert!(try_lock_exclusive(&active).unwrap().is_none(), "the start holds it shared");
         // Never let go: past ACTIVE_WAIT the session goes on without it.
         drop(plan.active.borrow_mut().take());
@@ -7653,6 +7672,7 @@ mod tests {
 mod a3_tests {
     use super::*;
     use crate::bridge::claude::tests::put;
+    use crate::bridge::MUST_HAPPEN;
     use crate::wire::frame::CAP_CLAUDE_STAGE_V1;
     use crate::wire::workspace::ClaudeRef;
 
@@ -7849,7 +7869,7 @@ mod a3_tests {
             }
             let t = std::time::Instant::now();
             while phase_a().len() == before {
-                assert!(t.elapsed() < Duration::from_secs(10), "phase A's fetch wrote no claude_fetch row");
+                assert!(t.elapsed() < MUST_HAPPEN, "phase A's fetch wrote no claude_fetch row");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });

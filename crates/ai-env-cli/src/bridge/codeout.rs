@@ -2009,6 +2009,7 @@ mod c2_tests {
     use crate::bridge::api::FakeMicrovmApi;
     use crate::bridge::dataplane::Unreached;
     use crate::bridge::workspace::Head;
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::{anthropic_token, echoes, random_part};
     use crate::wire::redact::Secret;
     use crate::wire::workspace::ObjectFormat;
@@ -2276,9 +2277,9 @@ mod c2_tests {
         }
     }
 
-    /// Until `done`, at most 20 s.
+    /// Until `done`, at most [`MUST_HAPPEN`].
     async fn until(mut done: impl FnMut() -> bool) {
-        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let end = std::time::Instant::now() + MUST_HAPPEN;
         while !done() && std::time::Instant::now() < end {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2334,16 +2335,32 @@ mod tests {
     use crate::bridge::api::FakeMicrovmApi;
     use crate::bridge::dataplane::Unreached;
     use crate::bridge::workspace::Head;
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::{anthropic_token, aws_key_id, random_word};
     use crate::wire::redact::Secret;
     use crate::wire::workspace::ObjectFormat;
+
+    /// Closes `trigger`, whose task ends by itself once it is closed (`what`): the close ends with it within a few turns
+    /// of the runtime. "At once" is without waiting for any timer: not the close's bound, not one of the task's own.
+    async fn close_at_once(trigger: CodeoutTrigger, what: &str) -> Option<FetchReport> {
+        use futures_util::FutureExt as _;
+        let mut close = std::pin::pin!(trigger.close(MUST_HAPPEN));
+        for _ in 0..50 {
+            if let Some(report) = close.as_mut().now_or_never() {
+                return report;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{what}: the close waits")
+    }
 
     /// The trigger: never asked, it closes at once with no report; asked
     /// twice before its task first ran, it runs once (here: a fetch that
     /// fails, its workspace gone; each failure is one `codeout_fetch` audit
     /// row) and keeps the last report, a failure a report, never a panic or
-    /// an error; closing waits at most its budget. Outside a runtime it runs
-    /// nothing and says so.
+    /// an error; its fetch over, it closes at once too (a close that gives a
+    /// fetch up at its budget: `the_watch_is_done_once…`). Outside a runtime
+    /// it runs nothing and says so.
     #[tokio::test]
     async fn the_trigger_coalesces_reports_and_closes_within_its_budget() {
         let dir = tempfile::tempdir().unwrap();
@@ -2369,15 +2386,13 @@ mod tests {
             transcript: None,
         };
         let quiet = CodeoutTrigger::spawn(ctx());
-        let t = std::time::Instant::now();
-        assert_eq!(quiet.close(CLOSE_WAIT).await, None, "never asked: no report");
-        assert!(t.elapsed() < CLOSE_WAIT);
+        assert_eq!(close_at_once(quiet, "never asked").await, None, "never asked: no report");
         let trigger = CodeoutTrigger::spawn(ctx());
         assert_eq!(trigger.last(), None);
         trigger.request();
         trigger.request();
         trigger.set_session("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while trigger.last().is_none() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2388,9 +2403,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let audit = std::fs::read_to_string(Paths::from_root_and_env(dir.path().to_path_buf(), None).audit()).unwrap_or_default();
         assert_eq!(audit.lines().filter(|l| l.contains("\"event\":\"codeout_fetch\"")).count(), 1, "{audit}");
-        let t = std::time::Instant::now();
-        assert!(trigger.close(CLOSE_WAIT).await.is_some_and(|r| !r.ok));
-        assert!(t.elapsed() < CLOSE_WAIT + Duration::from_millis(200), "{:?}", t.elapsed());
+        assert!(close_at_once(trigger, "its fetch over").await.is_some_and(|r| !r.ok));
         // Outside any runtime: nothing runs, and the report says so.
         let lone = ctx();
         let outside = std::thread::spawn(move || {
@@ -2512,7 +2525,7 @@ mod tests {
         let trigger = CodeoutTrigger::spawn(settings_ctx(dir.path(), vm.clone()));
         trigger.request();
         trigger.set_session(SESSION);
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while (trigger.last().is_none() || vm.gets.load(std::sync::atomic::Ordering::SeqCst) < 2) && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2523,7 +2536,7 @@ mod tests {
         trigger.set_session(SESSION);
         let other = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
         trigger.set_session(other);
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while vm.gets.load(std::sync::atomic::Ordering::SeqCst) < 3 && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2553,7 +2566,7 @@ mod tests {
         let trigger = CodeoutTrigger::spawn(ctx(Arc::new(settings_vm(false))));
         trigger.set_session(SESSION);
         let view = projects.join("-w").join(format!("{SESSION}.jsonl"));
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while !view.exists() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2593,9 +2606,9 @@ mod tests {
         crate::bridge::view::custom_titles(&std::fs::read(path).unwrap_or_default())
     }
 
-    /// Until `done`, at most 20 s (the trigger's task runs on this runtime: each poll yields to it).
+    /// Until `done`, at most [`MUST_HAPPEN`] (the trigger's task runs on this runtime: each poll yields to it).
     async fn settle(mut done: impl FnMut() -> bool) {
-        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let end = std::time::Instant::now() + MUST_HAPPEN;
         while !done() && std::time::Instant::now() < end {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2710,9 +2723,7 @@ mod tests {
         trigger.set_title(ensure_of("Harbour-s12 renamed", false));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(titles_in(&view_at(dir.path())).is_empty(), "the task is held: nothing written yet");
-        let t = std::time::Instant::now();
-        let _ = trigger.close(CLOSE_WAIT).await;
-        assert!(t.elapsed() < CLOSE_WAIT, "the capture given up at once: {:?}", t.elapsed());
+        let _ = close_at_once(trigger, "the capture given up at once").await;
         let view = std::fs::read(view_at(dir.path())).unwrap();
         assert!(view.ends_with(&crate::bridge::title::custom_title_line(SESSION, "Harbour-s12 renamed")), "{}", String::from_utf8_lossy(&view));
     }
@@ -2767,7 +2778,7 @@ mod tests {
         assert_eq!(titles_in(&view_at(dir.path())), std::slice::from_ref(&line), "written by the close, the fetch still held");
         assert!(!watch.done(), "the abandoned fetch runs on");
         drop(held);
-        tokio::time::timeout(Duration::from_secs(10), watch.wait_done()).await.expect("the fetch ended: done");
+        tokio::time::timeout(MUST_HAPPEN, watch.wait_done()).await.expect("the fetch ended: done");
         assert_eq!(titles_in(&view_at(dir.path())), [line], "the task's own step found nothing due");
     }
 
@@ -2792,11 +2803,12 @@ mod tests {
             trigger.set_title(ensure_of("Harbour-s12 renamed", false));
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(titles_in(&view_at(dir.path())).is_empty(), "the task is held in the fetch: nothing written yet");
-            assert!(tokio::time::timeout(budget, trigger.close(CLOSE_WAIT)).await.is_err(), "{budget:?}: the caller's budget cut the close before its wait ran out");
+            // The close's own bound far away: only the caller's budget can end it here.
+            assert!(tokio::time::timeout(budget, trigger.close(MUST_HAPPEN)).await.is_err(), "{budget:?}: the caller's budget cut the close before its wait ran out");
             let line = crate::bridge::title::custom_title_line(SESSION, "Harbour-s12 renamed");
             assert_eq!(titles_in(&view_at(dir.path())), std::slice::from_ref(&line), "{budget:?}: written at the close's start, the fetch still held");
             drop(held);
-            tokio::time::timeout(Duration::from_secs(10), watch.wait_done()).await.expect("the fetch ended: done");
+            tokio::time::timeout(MUST_HAPPEN, watch.wait_done()).await.expect("the fetch ended: done");
             assert_eq!(titles_in(&view_at(dir.path())), [line], "{budget:?}: the task's own step found nothing due");
         }
     }
@@ -2806,6 +2818,7 @@ mod tests {
     /// fetch held at the workspace's fetch lock) writes it then.
     #[tokio::test]
     async fn a_title_the_close_could_not_write_at_its_start_is_written_when_its_wait_runs_out() {
+        use futures_util::FutureExt as _;
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let ctx = title_ctx(dir.path(), Arc::new(settings_vm(false)), false);
@@ -2820,19 +2833,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let project = view_at(dir.path()).parent().unwrap().to_path_buf();
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let writable = {
-            let project = project.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
-            })
-        };
-        let _ = trigger.close(CLOSE_WAIT).await;
-        writable.await.unwrap();
+        // Polled once by hand: its step at its start, refused, then its wait; the directory is writable again before
+        // that wait can run out.
+        let mut close = std::pin::pin!(trigger.close(CLOSE_WAIT));
+        assert!(close.as_mut().now_or_never().is_none(), "the close waits for the fetch");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = close.await;
         let line = crate::bridge::title::custom_title_line(SESSION, "Harbour-s12 renamed");
         assert_eq!(titles_in(&view_at(dir.path())), std::slice::from_ref(&line), "written when the close's wait ran out");
         drop(held);
-        tokio::time::timeout(Duration::from_secs(10), watch.wait_done()).await.expect("the fetch ended: done");
+        tokio::time::timeout(MUST_HAPPEN, watch.wait_done()).await.expect("the fetch ended: done");
         assert_eq!(titles_in(&view_at(dir.path())), [line]);
     }
 
@@ -2885,9 +2895,7 @@ mod tests {
         trigger.set_title(ensure_of("Harbour-s12 renamed", false));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(titles_in(&view_at(dir.path())).is_empty(), "the task is held in the tail: nothing written yet");
-        let t = std::time::Instant::now();
-        assert_eq!(trigger.close(CLOSE_WAIT).await, None, "no fetch ran");
-        assert!(t.elapsed() < CLOSE_WAIT, "the tail given up at once: {:?}", t.elapsed());
+        assert_eq!(close_at_once(trigger, "the tail given up at once").await, None, "no fetch ran");
         let view = std::fs::read(view_at(dir.path())).unwrap();
         assert!(view.ends_with(&crate::bridge::title::custom_title_line(SESSION, "Harbour-s12 renamed")), "{}", String::from_utf8_lossy(&view));
     }
@@ -2922,29 +2930,25 @@ mod tests {
         assert_eq!(trigger.due_title(), None);
         // C, set right after B's write: the close's step writes it, unfloored.
         trigger.set_title(ensure_of("Harbour-s12 C", false));
-        let t = std::time::Instant::now();
-        let _ = trigger.close(CLOSE_WAIT).await;
-        assert!(t.elapsed() < CLOSE_WAIT, "{:?}", t.elapsed());
+        let _ = close_at_once(trigger, "nothing running").await;
         assert_eq!(titles_in(&view).last(), Some(&line("Harbour-s12 C")), "the close's step is not floored");
     }
 
     /// Never inside the close budget: a capture still waiting for the VM as
-    /// the trigger closes is given up at once (not after `CLOSE_WAIT`), and
-    /// nothing of it is written.
+    /// the trigger closes is given up at once (not after the close's bound),
+    /// and nothing of it is written.
     #[tokio::test]
     async fn a_capture_running_at_close_is_given_up_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let vm = Arc::new(settings_vm(true));
         let trigger = CodeoutTrigger::spawn(settings_ctx(dir.path(), vm.clone()));
         trigger.set_session(SESSION);
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while vm.gets.load(std::sync::atomic::Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(vm.gets.load(std::sync::atomic::Ordering::SeqCst), 1, "the start capture is waiting for the VM");
-        let t = std::time::Instant::now();
-        assert_eq!(trigger.close(CLOSE_WAIT).await, None);
-        assert!(t.elapsed() < CLOSE_WAIT, "given up at once, not waited for: {:?}", t.elapsed());
+        assert_eq!(close_at_once(trigger, "given up at once, not waited for").await, None);
         assert!(!Paths::from_root_and_env(dir.path().to_path_buf(), None).quarantine().exists(), "nothing written");
         assert!(events(dir.path()).is_empty(), "{:?}", events(dir.path()));
     }
@@ -2970,14 +2974,12 @@ mod tests {
         let watch = trigger.watch();
         trigger.set_session(SESSION);
         trigger.request();
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while vm.tails.load(SeqCst) < 2 && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(vm.tails.load(SeqCst), 2, "the turn's tail waits at the VM");
-        let t = std::time::Instant::now();
-        assert_eq!(trigger.close(CLOSE_WAIT).await, None, "no fetch ran");
-        assert!(t.elapsed() < CLOSE_WAIT, "the tail given up at once: {:?}", t.elapsed());
+        assert_eq!(close_at_once(trigger, "the tail given up at once").await, None, "no fetch ran");
         assert!(watch.done());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!events(dir.path()).iter().any(|e| e.starts_with("codeout_fetch")), "{:?}", events(dir.path()));
@@ -2998,7 +3000,7 @@ mod tests {
             let rows = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|r| r["event"] == "settings_capture");
             rows.map(|r| (r["session_id"].as_str().unwrap_or("?").to_string(), r["detail"]["phase"].as_str().unwrap_or("?").to_string())).collect()
         };
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         trigger.set_session(SESSION);
         while captures().is_empty() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3036,15 +3038,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = settings_ctx(dir.path(), Arc::new(settings_vm(false)));
         let lock = ctx.paths.workspace_fetch_lock(&ctx.ws.slug);
-        let (quick, bound) = (Duration::from_millis(150), Duration::from_secs(10));
+        let quick = Duration::from_millis(150);
         // Open and idle: not done.
         let idle = CodeoutTrigger::spawn(settings_ctx(dir.path(), Arc::new(settings_vm(false))));
         let watch = idle.watch();
         assert!(!watch.done() && tokio::time::timeout(quick, watch.wait_done()).await.is_err(), "an open trigger is not done");
-        let t = std::time::Instant::now();
-        let _ = idle.close(CLOSE_WAIT).await;
+        let _ = close_at_once(idle, "idle").await;
         tokio::time::timeout(quick, watch.wait_done()).await.expect("closed with nothing running: done at once");
-        assert!(t.elapsed() < CLOSE_WAIT);
         // A fetch held at the lock, given up at the close's bound: S10 (D5) it runs on, so the watch is done only at
         // its end (the closing suspend waits for it), here once the test lets the lock go.
         let held = crate::bridge::vm::lock::try_lock_exclusive(&lock).unwrap().expect("the test holds the fetch lock");
@@ -3053,29 +3053,33 @@ mod tests {
         trigger.request();
         assert!(tokio::time::timeout(quick, watch.wait_done()).await.is_err(), "a fetch runs: not done");
         let t = std::time::Instant::now();
-        let report = trigger.close(CLOSE_WAIT).await;
-        assert!(report.is_none() && t.elapsed() >= CLOSE_WAIT && t.elapsed() < CLOSE_WAIT + Duration::from_secs(2), "the close gives the fetch up at its bound: {:?}", t.elapsed());
+        // The close ends in the poll its own timer woke, and `timeout` looks at it first: a late poll fails nothing.
+        let report = tokio::time::timeout(CLOSE_WAIT + Duration::from_secs(2), trigger.close(CLOSE_WAIT)).await.expect("the close gives the fetch up at its bound");
+        assert!(report.is_none() && t.elapsed() >= CLOSE_WAIT, "not before its bound: {:?}", t.elapsed());
         assert!(tokio::time::timeout(quick, watch.wait_done()).await.is_err(), "the abandoned fetch runs on: not done");
         drop(held);
-        tokio::time::timeout(bound, watch.wait_done()).await.expect("the abandoned fetch ended: done");
+        tokio::time::timeout(MUST_HAPPEN, watch.wait_done()).await.expect("the abandoned fetch ended: done");
         assert!(watch.done());
         let held = crate::bridge::vm::lock::try_lock_exclusive(&lock).unwrap().expect("the test holds the fetch lock again");
-        // A fetch held at the lock that ends once the lock goes: done at its end, before `CLOSE_WAIT`.
+        // A fetch held at the lock that ends once the lock goes: done at its end, before the close's bound.
         let trigger = CodeoutTrigger::spawn(settings_ctx(dir.path(), Arc::new(settings_vm(false))));
         let watch = trigger.watch();
         trigger.request();
         assert!(tokio::time::timeout(quick, watch.wait_done()).await.is_err(), "a fetch runs: not done");
-        let t = std::time::Instant::now();
-        let close = trigger.close(CLOSE_WAIT * 20);
+        let close = async {
+            let t = std::time::Instant::now();
+            let report = trigger.close(MUST_HAPPEN).await;
+            assert!(t.elapsed() < MUST_HAPPEN, "done at the fetch's end, not the close's bound: {:?}", t.elapsed());
+            report
+        };
         let release = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(!watch.done(), "closed, the fetch still running: not done");
             drop(held);
-            tokio::time::timeout(bound, watch.wait_done()).await.expect("the fetch ended: done");
+            tokio::time::timeout(MUST_HAPPEN, watch.wait_done()).await.expect("the fetch ended: done");
         };
         let (report, ()) = tokio::join!(close, release);
         assert!(report.is_some_and(|r| !r.ok), "the fetch ended (its workspace is gone): a report");
-        assert!(t.elapsed() < CLOSE_WAIT * 10, "done at the fetch's end, not the close's bound: {:?}", t.elapsed());
         // No runtime: nothing ever runs.
         let lone = settings_ctx(dir.path(), Arc::new(settings_vm(false)));
         assert!(std::thread::spawn(move || CodeoutTrigger::spawn(lone).watch().done()).join().unwrap());
@@ -3101,7 +3105,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!watch.quiet(), "a fetch running (held at the lock)");
         drop(held);
-        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let until = std::time::Instant::now() + MUST_HAPPEN;
         while !watch.quiet() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

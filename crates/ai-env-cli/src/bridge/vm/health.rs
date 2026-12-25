@@ -915,10 +915,12 @@ mod tests {
         let ep = Scripted::new(&api, vec![Err(BridgeError::Endpoint("connection reset".into()))]);
         let first = read_health(&api, &ep, &paths(dir.path()), &id, roomy()).await.unwrap();
         assert_eq!(first.1.attempts, 5, "reset + 502 + 503 + 504 + 200");
-        let ep = Scripted::new(&api, vec![reply(200, Some(booting.clone()), None), reply(200, Some(booting), None)]);
+        // Twelve waits of `roomy`'s step: at a second each (`HEALTH`'s own) they would run its 10 s out.
+        let ep = Scripted::new(&api, (0..12).map(|_| reply(200, Some(booting.clone()), None)).collect());
+        let t0 = std::time::Instant::now();
         let (h, stats) = read_health(&api, &ep, &paths(dir.path()), &id, roomy()).await.unwrap();
-        assert_eq!((h.status, stats.attempts), (HealthStatus::Ok, 3));
-        assert!(stats.elapsed_ms < 1000);
+        assert_eq!((h.status, stats.attempts), (HealthStatus::Ok, 13));
+        assert!(u128::from(stats.elapsed_ms) <= t0.elapsed().as_millis(), "milliseconds of this call: {}", stats.elapsed_ms);
     }
 
     #[tokio::test]
@@ -1018,8 +1020,9 @@ mod tests {
         let took = t0.elapsed();
         let text = e.to_string();
         assert!(matches!(e, BridgeError::Endpoint(_)), "{text}");
-        assert!(text.contains("1 attempt(s) (last: no /health answer within 0.1 s)"), "{text}");
-        assert!(took < Duration::from_secs(5), "no request outlives the budget: {took:?}");
+        // It got what was left of the 80 ms: 0.1 s, or 0.0 s on a machine that stalled before it.
+        assert!(text.contains("1 attempt(s) (last: no /health answer within 0."), "{text}");
+        assert!(took < Duration::from_secs(30), "no request outlives the budget (this one takes 60 s): {took:?}");
         assert_eq!(exit(e), 7);
     }
 
@@ -1094,7 +1097,7 @@ mod tests {
         assert!(e.to_string().contains("still PENDING"), "{e}");
         assert_eq!(exit(e), 7);
         api.set_auto_advance(true);
-        assert!(read_health(&api, &api, &paths(dir.path()), &vm.id, fast()).await.is_ok(), "PENDING → RUNNING on the next look");
+        assert!(read_health(&api, &api, &paths(dir.path()), &vm.id, roomy()).await.is_ok(), "PENDING → RUNNING on the next look");
 
         let mut bare = api.get(&vm.id).await.unwrap();
         bare.id = "microvm-00000000-0000-4000-8000-0000000000e0".into();

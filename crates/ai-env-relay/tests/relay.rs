@@ -1079,8 +1079,8 @@ async fn the_caller_is_the_tokens_never_the_requests() {
     assert!(!printed.contains(&token) && !printed.contains(token.split('.').nth(2).unwrap()), "no Invoke field holds the token");
 }
 
-/// Relay 21.
-#[tokio::test]
+/// Relay 21 (paused: a session's bucket gets a token back each half second, which twenty slow lists would take).
+#[tokio::test(start_paused = true)]
 async fn session_limits_refuse_the_excess() {
     let rig = Rig::start().await;
     let _a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::silent());

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Every wait's bound.
-const T: Duration = Duration::from_secs(60);
+const T: Duration = common::bounded::MUST_HAPPEN;
 const INIT: &str = r#"{"request_id":"i1","type":"control_request","request":{"subtype":"initialize"}}"#;
 
 /// Poll `done` every 25 ms until it holds; past `within` panic naming `what`.

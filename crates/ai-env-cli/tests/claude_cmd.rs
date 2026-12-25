@@ -1291,8 +1291,11 @@ fn stagers_are_single_flight() {
     assert_eq!(out.status.code(), Some(1), "{}", all(&out));
     assert!(text(&out.stderr).contains(&format!("another admission or staging of claude {V} is running")), "{}", all(&out));
     assert!(w.state().calls.is_empty(), "nothing asked of the API");
-    drop(held);
-    assert!(w.staged(&st, &["claude", "stage", V]).status.success());
+    // Unlocked, not only closed, as in `admit_refuses_while_another_holds_the_lock`.
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
+    let out = w.staged(&st, &["claude", "stage", V]);
+    assert!(out.status.success(), "the lock released: {}", all(&out));
 }
 
 /// `ai-env claude update` (the installed bundle's version by default): admits (no Touch ID), then stages.

@@ -27,9 +27,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Upper bounds only (timing is `race.rs`'s): a loaded Mac can start a child seconds late.
-const T: Duration = Duration::from_secs(30);
-const EXIT: Duration = Duration::from_secs(30);
+/// The waits for what must happen, a frame or a wrapper's end: no proof of a time (those are `race.rs`'s).
+const T: Duration = common::bounded::MUST_HAPPEN;
+const EXIT: Duration = common::bounded::MUST_HAPPEN;
 
 fn raw(text: &str) -> Box<RawValue> {
     RawValue::from_string(text.to_string()).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
@@ -155,7 +155,7 @@ fn remote_frames_are_dropped_and_counted(link: Link) {
         .map(|rel| format!("{{\"type\":\"transcript_mirror\",\"filePath\":{},\"entries\":[{{\"type\":\"user\",\"n\":1}}]}}\n", serde_json::to_string(&format!("{}/{rel}/{sid}.jsonl", projects.display())).unwrap()))
         .collect();
     let file = p.write_file("refused-frames.ndjson", &refused);
-    let knobs = [("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_STDOUT_FILE", file.to_str().unwrap()), ("FAKE_FINAL_MIRROR_MS", "200"), ("FAKE_EXIT_DELAY_MS", "500")];
+    let knobs = [("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_STDOUT_FILE", file.to_str().unwrap()), ("FAKE_FINAL_MIRROR_MS", "10")];
     let mut h = p.spawn_on(link, "local-child", &[], &knobs);
     h.send_initialize();
     h.expect_out(is_init, T);

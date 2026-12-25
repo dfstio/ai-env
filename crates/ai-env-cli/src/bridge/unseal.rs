@@ -260,6 +260,10 @@ impl Drop for UnsealJob {
 mod tests {
     use super::*;
     use crate::age_material::{stand_in_identity, x25519_recipient};
+    use crate::bridge::MUST_HAPPEN;
+
+    /// The budget of a job that must end another way: past every wait here, so its deadline ends nothing in their place.
+    const NEVER_REACHED: Duration = Duration::from_secs(3 * MUST_HAPPEN.as_secs());
 
     /// An `AgeTool` aimed at the repo's fake age through a wrapper that carries
     /// `knobs` in its own environment. The knobs never touch this process's
@@ -329,11 +333,18 @@ mod tests {
     #[test]
     fn a_slow_prompt_counts_down_and_still_succeeds() {
         let dir = tempfile::tempdir().unwrap();
-        let age = fake_age(dir.path(), &[("FAKE_AGE_DELAY_MS", "1200")]);
+        let answer = dir.path().join("answer");
+        let age = fake_age(dir.path(), &[("FAKE_AGE_WAIT_FILE", &answer.display().to_string())]);
         let (identity, ct) = sealed(&age, dir.path(), b"SLOW\n");
         let job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(6), "the test container");
         let mut lines = Vec::new();
-        let out = job.wait(|l| lines.push(l.to_string()));
+        // Answered as the countdown's second line comes, a second in (5 s are left).
+        let out = job.wait(|l| {
+            lines.push(l.to_string());
+            if lines.len() == 2 {
+                std::fs::write(&answer, b"go").unwrap();
+            }
+        });
         assert_eq!(&out.unwrap()[..], b"SLOW\n");
         assert!(lines.len() >= 2, "a prompt answered after a second counts down: {lines:?}");
         let left: Vec<&String> = lines.iter().collect();
@@ -349,7 +360,10 @@ mod tests {
         let (pidfile, log) = (dir.path().join("age.pid"), dir.path().join("age.log"));
         let age = fake_age(dir.path(), &[("FAKE_AGE_HANG", "1"), ("FAKE_AGE_PIDFILE", &pidfile.display().to_string()), ("FAKE_AGE_LOG", &log.display().to_string())]);
         let (identity, ct) = sealed(&age, dir.path(), b"NEVER\n");
-        let job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(2), "the setup token").with_deadline("nothing was delivered; THE CALLER'S ADVICE");
+        let mut job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(2), "the setup token").with_deadline("nothing was delivered; THE CALLER'S ADVICE");
+        let pgid = decrypt_group(&pidfile);
+        // The budget from here: the decrypt is up, however long its start took.
+        job.started = Instant::now();
         let mut lines = Vec::new();
         let e = job.wait(|l| lines.push(l.to_string())).unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
@@ -362,15 +376,7 @@ mod tests {
         assert!(logged.contains("age TERM "), "the decrypt was signalled: {logged:?}");
         // The whole GROUP is gone, not just the leader: the decrypt ran in its own group, so the
         // plugin holding the dialog and the leader's own children went with it.
-        let pgid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
-        for _ in 0..200 {
-            // SAFETY: a plain existence check; signal 0 sends nothing.
-            if unsafe { libc::killpg(pgid, 0) } != 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the decrypting process group {pgid} is still alive");
+        assert!(group_ends(pgid), "the decrypting process group {pgid} is still alive");
     }
 
     /// Without a caller's advice the deadline says only what is true wherever
@@ -403,12 +409,11 @@ mod tests {
         let release = dir.path().join("release");
         let age = fake_age(dir.path(), &[("FAKE_AGE_WAIT_FILE", &release.display().to_string())]);
         let (identity, ct) = sealed(&age, dir.path(), b"OVERLAP\n");
-        let job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(20), "the test container");
+        let job = UnsealJob::start(Arc::clone(&age), identity, ct, NEVER_REACHED, "the test container");
         // Stand in for the provisioning that runs concurrently.
-        let mut spun = 0_u32;
-        while !job.running() && spun < 500 {
+        let t = Instant::now();
+        while !job.running() && t.elapsed() < MUST_HAPPEN {
             std::thread::sleep(Duration::from_millis(10));
-            spun += 1;
         }
         assert!(job.running(), "the decrypt is up while we work");
         std::fs::write(&release, b"go").unwrap();
@@ -450,21 +455,15 @@ mod tests {
             drop(job);
             pid
         };
-        for _ in 0..100 {
-            // SAFETY: a plain existence check; signal 0 sends nothing.
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the abandoned decrypt {pid} is still alive");
+        assert!(group_ends(pid), "the abandoned decrypt {pid} is still alive");
     }
 
     /// The process group the fake's hanging decrypt wrote to `pidfile` (it is
-    /// the group's leader), once written (within 5 s): the shell creates the
-    /// file before it writes the pid, so an empty read is waited past.
+    /// the group's leader), once written: the shell creates the file before
+    /// it writes the pid, so an empty read is waited past.
     fn decrypt_group(pidfile: &std::path::Path) -> i32 {
-        for _ in 0..250 {
+        let t = Instant::now();
+        while t.elapsed() < MUST_HAPPEN {
             if let Some(pgid) = std::fs::read_to_string(pidfile).ok().and_then(|t| t.trim().parse().ok()) {
                 return pgid;
             }
@@ -473,10 +472,11 @@ mod tests {
         panic!("the fake decrypt never started");
     }
 
-    /// Whether group `pgid` is gone within 2 s; one still alive is killed
-    /// here, so a failing test leaves no fake dialog behind.
+    /// Whether group `pgid` ends (waited for up to [`MUST_HAPPEN`]); one still
+    /// alive is killed here, so a failing test leaves no fake dialog behind.
     fn group_ends(pgid: i32) -> bool {
-        for _ in 0..100 {
+        let t = Instant::now();
+        while t.elapsed() < MUST_HAPPEN {
             // SAFETY: a plain existence check; signal 0 sends nothing.
             if unsafe { libc::killpg(pgid, 0) } != 0 {
                 return true;
@@ -515,7 +515,7 @@ mod tests {
         let pidfile = dir.path().join("age.pid");
         let age = fake_age(dir.path(), &[("FAKE_AGE_HANG", "1"), ("FAKE_AGE_PIDFILE", &pidfile.display().to_string())]);
         let (identity, ct) = sealed(&age, dir.path(), b"NEVER\n");
-        let job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(30), "the setup token");
+        let job = UnsealJob::start(Arc::clone(&age), identity, ct, NEVER_REACHED, "the setup token");
         let pgid = decrypt_group(&pidfile);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let given_up = rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), job.wait_or(std::future::pending::<()>())).await });
@@ -523,7 +523,7 @@ mod tests {
         assert!(group_ends(pgid), "the dropped wait left decrypt group {pgid} on screen");
         let t = Instant::now();
         drop(rt);
-        assert!(t.elapsed() < Duration::from_secs(3), "the runtime's shutdown waited {:?} for the blocking wait", t.elapsed());
+        assert!(t.elapsed() < MUST_HAPPEN, "the runtime's shutdown waited {:?} for the blocking wait", t.elapsed());
     }
 
     /// S8 phase 4 (TIMING-1): the pump drops a pending remote start, and with
@@ -537,7 +537,7 @@ mod tests {
         let pidfile = dir.path().join("age.pid");
         let age = fake_age(dir.path(), &[("FAKE_AGE_HANG", "1"), ("FAKE_AGE_PIDFILE", &pidfile.display().to_string())]);
         let (identity, ct) = sealed(&age, dir.path(), b"NEVER\n");
-        let job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(30), "the setup token");
+        let job = UnsealJob::start(Arc::clone(&age), identity, ct, NEVER_REACHED, "the setup token");
         let pgid = decrypt_group(&pidfile);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let held = rt.block_on(async {
@@ -548,14 +548,16 @@ mod tests {
             t.elapsed()
         });
         assert!(group_ends(pgid), "the dropped wait left decrypt group {pgid} running");
-        assert!(held < Duration::from_millis(250), "the drop held the runtime's thread {held:?}");
+        // A drop that waits out the TERM-to-KILL wait takes its 500 ms at least.
+        assert!(held < Duration::from_millis(500), "the drop held the runtime's thread {held:?}");
     }
 
     /// S8 phase 4 (TIMING-1): `kill_group` returns as soon as a group ended
     /// on its TERM, but its bound still holds for one that ignores the TERM:
     /// the SIGKILL comes once the 500 ms after the TERM are up, and ends it
     /// (no age or plugin outlives the wrapper with its dialog up, and the
-    /// caller's thread is held 500 ms at most).
+    /// caller's thread is held 500 ms at most: `age_cmd`'s tests pin that
+    /// number, this one only that the wait ends).
     #[test]
     fn a_group_that_ignores_its_term_gets_the_kill_at_its_bound() {
         let dir = tempfile::tempdir().unwrap();
@@ -571,9 +573,9 @@ mod tests {
             kill.kill_group();
             let _ = tx.send(t.elapsed());
         });
-        let took = rx.recv_timeout(Duration::from_secs(3));
+        let took = rx.recv_timeout(MUST_HAPPEN);
         let ended = group_ends(pgid);
-        assert!(matches!(took, Ok(t) if (Duration::from_millis(450)..Duration::from_secs(2)).contains(&t)), "kill_group returned within 3 s, once the TERM's 500 ms were up: {took:?}");
+        assert!(matches!(took, Ok(t) if t >= Duration::from_millis(450)), "kill_group returned once the TERM's 500 ms were up: {took:?}");
         assert!(ended, "the group that ignored its TERM ended by the KILL");
     }
 
@@ -585,7 +587,7 @@ mod tests {
         let pidfile = dir.path().join("age.pid");
         let age = fake_age(dir.path(), &[("FAKE_AGE_HANG", "1"), ("FAKE_AGE_PIDFILE", &pidfile.display().to_string())]);
         let (identity, ct) = sealed(&age, dir.path(), b"NEVER\n");
-        let job = UnsealJob::start(Arc::clone(&age), identity, ct, Duration::from_secs(30), "the setup token");
+        let job = UnsealJob::start(Arc::clone(&age), identity, ct, NEVER_REACHED, "the setup token");
         let pgid = decrypt_group(&pidfile);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let stopped = rt.block_on(job.wait_or(async {

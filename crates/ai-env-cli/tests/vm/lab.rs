@@ -701,11 +701,12 @@ fn fresh_rig(root: &Path, knobs: &[(&str, &str)]) -> rig::remote::RemoteRig {
     rig
 }
 
-/// `ai-env lab run fresh-claude-json` from `rig`'s workspace, to its end (bounded).
+/// `ai-env lab run fresh-claude-json` from `rig`'s workspace with `envs` over
+/// the rig's, to its end (bounded).
 #[cfg(feature = "shim")]
-fn run_fresh(rig: &rig::remote::RemoteRig) -> std::process::Output {
+fn run_fresh(rig: &rig::remote::RemoteRig, envs: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = rig.ai_env(&["lab", "run", "fresh-claude-json"]);
-    cmd.current_dir(rig.work()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.envs(envs.iter().copied()).current_dir(rig.work()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     finished(cmd.spawn().expect("spawn ai-env"))
 }
 
@@ -720,8 +721,8 @@ fn run_fresh(rig: &rig::remote::RemoteRig) -> std::process::Output {
 /// entrypoint, and the proxy variables) in that path: `initialize`, then
 /// one turn. The fake answers both: no-stall,
 /// one Touch ID (combined.env), the VM terminated. With `FAKE_ONBOARDING` it
-/// answers nothing: stall:initialize after Cursor's window (6 s under the
-/// rig's backoff), its stderr line in the note, the command failing after
+/// answers nothing: stall:initialize after Cursor's window (6 s at this
+/// run's shorter backoff), its stderr line in the note, the command failing after
 /// the row is written, its VM terminated too. The token is in neither
 /// output. With `FAKE_EXIT_AFTER_INIT` it answers `initialize` and ends
 /// before the turn's result: stall:turn, its exit named; there the agent's
@@ -751,7 +752,7 @@ fn fresh_claude_json_runs_offline_on_the_emulated_platform() {
     let root = fs::canonicalize(tmp.path()).unwrap();
     let rig = fresh_rig(&root.join("answers"), &[]);
     let before = rig.decrypts();
-    let o = run_fresh(&rig);
+    let o = run_fresh(&rig, &[]);
     let (out, err) = (stdout(&o), stderr(&o));
     assert_eq!(code(&o), 0, "{out}\n{err}");
     assert!(out.contains("recorded fresh-claude-json=no-stall (expected no-stall)"), "{out}");
@@ -796,7 +797,7 @@ fn fresh_claude_json_runs_offline_on_the_emulated_platform() {
     drop(rig);
 
     let rig = fresh_rig(&root.join("onboarding"), &[("FAKE_ONBOARDING", "1")]);
-    let o = run_fresh(&rig);
+    let o = run_fresh(&rig, &[rig::remote::QUICK]);
     let (out, err) = (stdout(&o), stderr(&o));
     assert_eq!(code(&o), 1, "{out}\n{err}");
     assert!(err.contains("probe verdict differs from the expectation: fresh-claude-json=stall:initialize (expected no-stall)"), "{err}");
@@ -818,7 +819,7 @@ fn fresh_claude_json_runs_offline_on_the_emulated_platform() {
     let config_dir = rig.vm_home().join(".claude");
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(config_dir.join(".claude.json"), serde_json::json!({"projects": {rig.vm_cwd(): {"hasTrustDialogAccepted": false}}}).to_string()).unwrap();
-    let o = run_fresh(&rig);
+    let o = run_fresh(&rig, &[]);
     assert_eq!(code(&o), 1, "{}\n{}", stdout(&o), stderr(&o));
     let row = rig_rows(&rig, "fresh-claude-json").pop().expect("the stall is recorded");
     let note = row["note"].as_str().unwrap();
@@ -834,7 +835,7 @@ fn fresh_claude_json_runs_offline_on_the_emulated_platform() {
     let toml = fs::read_to_string(&config).unwrap();
     fs::write(&config, format!("{toml}\n[wrapper]\nenv_extra = [\"AWS_SECRET_ACCESS_KEY\"]\n")).unwrap();
     let (decrypts, vms, recorded) = (rig.decrypts(), rig.fake().vms.len(), rig_rows(&rig, "fresh-claude-json").len());
-    let o = run_fresh(&rig);
+    let o = run_fresh(&rig, &[]);
     assert_eq!(code(&o), 9, "{}\n{}", stdout(&o), stderr(&o));
     assert!(stderr(&o).contains("[wrapper].env_extra names AWS_SECRET_ACCESS_KEY: "), "{}", stderr(&o));
     assert_eq!((rig.decrypts(), rig.fake().vms.len(), rig_rows(&rig, "fresh-claude-json").len()), (decrypts, vms, recorded), "no Touch ID, no VM, no row");
@@ -2457,23 +2458,29 @@ fn lab_in_background_ignoring(w: &World, probe: &str, ignored: &'static [libc::c
     c.spawn().expect("spawn ai-env")
 }
 
-/// Wait (at most 30 s) until the fake's state shows `what`.
+/// Wait until the fake's state shows `what`, which must happen.
 pub(super) fn wait_for(w: &World, what: &str, seen: impl Fn(&ai_env_cli::bridge::api::FakeState) -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while !seen(&w.state()) {
-        assert!(std::time::Instant::now() < deadline, "no {what} within 30 s");
+        assert!(std::time::Instant::now() < deadline, "no {what} within 120 s");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
-/// A moment later, Ctrl-C (SIGINT) to `child`; then its output.
+/// Wait until the command polls each of its `n` VMs for RUNNING: their rows
+/// carry their ids then. Right after RunMicrovm a row may still be pending,
+/// and a stop's sweep cannot adopt a VM that never gets to RUNNING.
+pub(super) fn wait_for_polls(w: &World, n: usize) {
+    wait_for(w, "GetMicrovm of every VM", |s| s.vms.len() == n && s.vms.keys().all(|id| s.calls.contains(&Call::Get(id.clone()))));
+}
+
+/// Ctrl-C (SIGINT) to `child`; then its output.
 fn interrupt(child: std::process::Child) -> std::process::Output {
     stop_with(child, libc::SIGINT)
 }
 
-/// A moment later, `sig` to `child`; then its output.
+/// `sig` to `child`; then its output.
 fn stop_with(child: std::process::Child, sig: libc::c_int) -> std::process::Output {
-    std::thread::sleep(std::time::Duration::from_millis(300));
     // SAFETY: kill(2) on our own child's pid, not yet reaped.
     assert_eq!(unsafe { libc::kill(i32::try_from(child.id()).unwrap(), sig) }, 0);
     finished(child)
@@ -2506,7 +2513,7 @@ fn lab_ctrl_c_while_its_vm_starts_ends_that_vm_too() {
     let w = World::new("");
     w.update(|s| s.auto_advance = false);
     let child = lab_in_background(&w, "e0");
-    wait_for(&w, "RunMicrovm", |s| !s.vms.is_empty());
+    wait_for_polls(&w, 1);
     let o = interrupt(child);
     assert_eq!(code(&o), 3, "{}\n{}", stdout(&o), stderr(&o));
     assert!(stderr(&o).contains("lab: terminated microvm-"), "{}", stderr(&o));
@@ -2546,7 +2553,7 @@ fn lab_sigterm_or_sighup_while_its_vm_starts_ends_that_vm_too() {
         let w = World::new("");
         w.update(|s| s.auto_advance = false);
         let child = lab_in_background(&w, "e0");
-        wait_for(&w, "RunMicrovm", |s| !s.vms.is_empty());
+        wait_for_polls(&w, 1);
         let o = stop_with(child, sig);
         assert_eq!(code(&o), 143, "{name}: {}\n{}", stdout(&o), stderr(&o));
         assert!(stderr(&o).contains(&format!("lab: terminated ({name}): ending every VM this probe started")) && stderr(&o).contains("lab: terminated microvm-"), "{name}: {}", stderr(&o));
@@ -2655,8 +2662,7 @@ fn lab_sighup_from_a_closed_terminal_ends_every_vm_with_143() {
     let mut c = w.cmd(&["lab", "run", "snapshot-uniqueness"]);
     c.env("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "200");
     let (mut child, master) = spawn_on_pty(c);
-    wait_for(&w, "both RunMicrovm calls", |s| s.vms.len() >= 2);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_polls(&w, 2);
     let shown = pty_drain(master);
     // SAFETY: the only master: closing it hangs the terminal up.
     unsafe { libc::close(master) };
@@ -2687,8 +2693,7 @@ fn lab_sighup_from_a_closed_terminal_still_ends_the_rest_after_a_refused_termina
     let mut c = w.cmd(&["lab", "run", "snapshot-uniqueness"]);
     c.env("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "200");
     let (mut child, master) = spawn_on_pty(c);
-    wait_for(&w, "both RunMicrovm calls", |s| s.vms.len() >= 2);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_polls(&w, 2);
     let shown = pty_drain(master);
     // SAFETY: the only master: closing it hangs the terminal up.
     unsafe { libc::close(master) };
@@ -2717,8 +2722,7 @@ fn lab_ctrl_c_with_stderr_a_closed_pipe_ends_the_vm_with_3() {
     // Its first line (the lab knobs' banner) read, then the reader dropped.
     let mut first = String::new();
     std::io::BufReader::new(child.stderr.take().unwrap()).read_line(&mut first).unwrap();
-    wait_for(&w, "RunMicrovm", |s| !s.vms.is_empty());
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_polls(&w, 1);
     // SAFETY: kill(2) on our own child's pid, not yet reaped.
     assert_eq!(unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGINT) }, 0);
     let status = exited_within_a_minute(&mut child);

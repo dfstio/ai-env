@@ -344,11 +344,13 @@ async fn a_fetch_brings_the_vms_commits_and_snapshot_into_box_refs() {
 /// The per-result trigger end to end: requests coalesce into fetches on
 /// the session's runtime (a burst of five before the task first runs is one
 /// `POST /codeout`, and nothing is fetched after it while no result asks);
-/// the fetch brings the VM's new snapshot into `box/wip/*`; closing returns
-/// the last report within its budget.
+/// the fetch brings the VM's new snapshot into `box/wip/*`; closing with no
+/// fetch running returns the last report at once, never at its bound.
 #[tokio::test]
 async fn the_trigger_fetches_after_results_without_blocking() {
-    use ai_env_cli::bridge::codeout::{CodeoutTrigger, CLOSE_WAIT};
+    use super::common::bounded::MUST_HAPPEN;
+    use ai_env_cli::bridge::codeout::CodeoutTrigger;
+    use std::time::{Duration, Instant};
     let w = World::new();
     let repo = w.repo("app");
     let (paths, cfg) = (w.paths(), w.cfg(""));
@@ -361,15 +363,18 @@ async fn the_trigger_fetches_after_results_without_blocking() {
     let ctx = CodeoutCtx { api: Arc::new(api().await), dp: vm.clone(), tokens: Arc::new(Tokens), paths: paths.clone(), cfg: Arc::new(cfg.clone()), target: target(), ws: ws.clone(), capture_settings: false, transcript: None };
     let fetches = || vm.calls().iter().filter(|c| c.starts_with("POST /codeout")).count();
     let trigger = CodeoutTrigger::spawn(ctx);
-    let asked = std::time::Instant::now();
-    // No await in between: the task (on this current-thread runtime) has not run yet.
-    for _ in 0..5 {
+    // No await in between: the task (on this current-thread runtime) has not run yet. The quickest of the five is
+    // judged: a wait in `request` slows each of them, a busy machine one or two.
+    let ask = || {
+        let asked = Instant::now();
         trigger.request();
-    }
-    assert!(asked.elapsed() < std::time::Duration::from_millis(50), "a request never waits for its fetch");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while trigger.last().is_none() && std::time::Instant::now() < until {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        asked.elapsed()
+    };
+    let quickest = (0..5).map(|_| ask()).min().expect("five requests");
+    assert!(quickest < Duration::from_millis(10) && fetches() == 0, "a request never waits for its fetch: {quickest:?}, {:?}", vm.calls());
+    let until = Instant::now() + MUST_HAPPEN;
+    while trigger.last().is_none() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let first = trigger.last().expect("a fetch ran");
     assert!(first.ok, "{first:?}");
@@ -377,11 +382,11 @@ async fn the_trigger_fetches_after_results_without_blocking() {
     assert!(first.promoted.contains_key(&format!("{BOX_REFS}{}", snapshot.trim_start_matches("refs/"))), "{first:?}");
     assert_eq!(repo.git(&["show", &format!("{BOX_REFS}{}:edit.txt", snapshot.trim_start_matches("refs/"))]), "the agent's edit");
     // A quiet second: the burst was one fetch, and none follows it.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(fetches(), 1, "five requests before the first fetch started: {:?}", vm.calls());
-    let closed = std::time::Instant::now();
-    let last = trigger.close(CLOSE_WAIT).await.expect("the last report");
-    assert!(last.ok && closed.elapsed() < CLOSE_WAIT + std::time::Duration::from_millis(500), "{:?}", closed.elapsed());
+    let closed = Instant::now();
+    let last = trigger.close(MUST_HAPPEN).await.expect("the last report");
+    assert!(last.ok && closed.elapsed() < MUST_HAPPEN / 4, "a close with nothing to wait for: {:?}", closed.elapsed());
     assert_eq!(fetches(), 1, "closing starts none");
 }
 

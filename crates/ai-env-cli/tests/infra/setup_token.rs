@@ -285,7 +285,7 @@ fn interrupted_at_the_prompt(env: &Env, cmd: &mut Command, input: &str) -> (Outp
     let mut child = cmd.spawn().expect("spawn ai-env");
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     // The fake age writes its pid only on `-d`: here the rebuild's unseal.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + RUN_LIMIT;
     while !pidfile.exists() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
         std::thread::sleep(Duration::from_millis(20));
     }

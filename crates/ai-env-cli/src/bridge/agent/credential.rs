@@ -1327,6 +1327,7 @@ async fn warm_socket<A: MicrovmApi, E: EndpointClient>(env: &super::AgentEnv<'_,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::{anthropic_token, aws_key_id, aws_secret};
 
     #[test]
@@ -1699,17 +1700,15 @@ mod tests {
         let (first, second) = (dialog(&age, d.path(), b"ONE\n", "the first"), dialog(&age, d.path(), b"TWO\n", "the second"));
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (a, b) = rt.block_on(async {
-            let one = unseal_by_drop(&paths, first, Duration::from_secs(30), Instant::now() + crate::bridge::remote::INIT_DEADLINE);
+            let one = unseal_by_drop(&paths, first, MUST_HAPPEN, Instant::now() + MUST_HAPPEN * 2);
             let two = async {
                 // The second asks once the first's dialog is up, and gets no dialog of its own while it is.
-                for _ in 0..250 {
-                    if decrypts() == 1 {
-                        break;
-                    }
+                let t = Instant::now();
+                while decrypts() == 0 && t.elapsed() < MUST_HAPPEN {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 assert_eq!(decrypts(), 1, "the first dialog is up");
-                let asked = unseal_by_drop(&paths, second, Duration::from_secs(30), Instant::now() + crate::bridge::remote::INIT_DEADLINE);
+                let asked = unseal_by_drop(&paths, second, MUST_HAPPEN, Instant::now() + MUST_HAPPEN * 2);
                 let watch = async {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     assert_eq!(decrypts(), 1, "the second opened nothing while the first was up");
@@ -1802,7 +1801,7 @@ mod tests {
         });
         assert!(crate::bridge::unseal::is_deadline(&e) && e.exit_code() == 5, "{e}");
         assert_eq!(e.to_string(), "no Touch ID within 1 s, so the runtime key stayed sealed (the advice)");
-        let allowed = Duration::from_secs(3);
+        let allowed = MUST_HAPPEN;
         let (lock, at_once) = rt.block_on(turn(&paths, allowed, |waited| left_after(allowed, waited), "the runtime key", "the advice")).unwrap();
         assert_eq!(at_once, allowed, "no wait: the whole budget");
         drop(lock);
@@ -1821,12 +1820,14 @@ mod tests {
 
     /// Set only in the environment of the by-drop test's child half: its directory.
     const BY_DROP_DIR: &str = "AI_ENV_TEST_UNSEAL_BY_DROP";
+    /// The child half's stderr, a file in that directory: it waits there for its own countdown.
+    const BY_DROP_STDERR: &str = "stderr";
 
     /// S8 [`Stopping::ByDrop`]: the wrapper's dialog has no listener and no
     /// stop line; dropping its future (the pump's EOF or signal drops the
     /// pipeline) closes the dialog. The test runs itself again as its child
     /// half, which speaks as the wrapper, opens a dialog of a fake age that
-    /// never answers and drops it after 300 ms; this half reads the child's
+    /// never answers and drops it once it is up; this half reads the child's
     /// stderr: the countdown alone (`ai-env-claude:`), no `stopped` line, no
     /// `ai-env:` line; the child saw the decrypt's group gone.
     #[test]
@@ -1838,21 +1839,23 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let name = format!("{}::a_dropped_by_drop_unseal_closes_its_dialog_and_says_no_stop_line", module_path!().split_once("::").map_or("", |(_, m)| m));
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", name.as_str(), "--test-threads=1", "--nocapture"]).env(BY_DROP_DIR, d.path()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let said = d.path().join(BY_DROP_STDERR);
+        cmd.args(["--exact", name.as_str(), "--test-threads=1", "--nocapture"]).env(BY_DROP_DIR, d.path()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::fs::File::create(&said).unwrap());
         let child = {
             // Held across the spawn, as every fork of these tests holds it (`test_locks`).
             let _fork = crate::test_locks::forking();
             cmd.spawn().unwrap()
         };
         let out = child.wait_with_output().unwrap();
-        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(&said).unwrap());
         assert!(out.status.success() && stdout.contains("test result: ok. 1 passed"), "{stdout}\n{stderr}");
         let said: Vec<&str> = stderr.lines().filter(|l| l.starts_with("ai-env")).collect();
         assert!(!said.is_empty() && said.iter().all(|l| l.starts_with("ai-env-claude: waiting for Touch ID to unseal the runtime key")), "the countdown alone: {said:?}");
         assert!(!stderr.contains("stopped"), "{stderr}");
     }
 
-    /// The child half: the wrapper's voice, a hanging dialog dropped after 300 ms, its group gone.
+    /// The child half: the wrapper's voice, a hanging dialog dropped once its decrypt runs and its countdown was said, its
+    /// group gone.
     fn by_drop_in_this_process(dir: &Path) {
         crate::bridge::voice::set(crate::bridge::voice::Voice::Wrapper);
         let paths = Paths::from_root_and_env(dir.join("bridge"), None);
@@ -1860,22 +1863,35 @@ mod tests {
         let age = fake_age(dir, &[("FAKE_AGE_HANG", "1".into()), ("FAKE_AGE_PIDFILE", pidfile.display().to_string())]);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let hanging = dialog(&age, dir, b"NEVER\n", "the runtime key");
-        let dropped = rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), unseal_by_drop(&paths, hanging, Duration::from_secs(30), Instant::now() + crate::bridge::remote::INIT_DEADLINE)).await });
-        assert!(dropped.is_err(), "the timeout dropped the unseal");
-        let pgid: i32 = (0..250)
-            .find_map(|_| {
-                let pgid = std::fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse().ok());
-                if pgid.is_none() {
-                    std::thread::sleep(Duration::from_millis(20));
+        let pgid: i32 = rt.block_on(async {
+            let up = async {
+                loop {
+                    let pgid: Option<i32> = std::fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse().ok());
+                    let counting = std::fs::read_to_string(dir.join(BY_DROP_STDERR)).is_ok_and(|t| t.contains("waiting for Touch ID"));
+                    if let (Some(pgid), true) = (pgid, counting) {
+                        break pgid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                pgid
-            })
-            .expect("the fake decrypt started");
-        // SAFETY: a plain existence check of the test's own fake decrypt group; signal 0 sends nothing.
-        let gone = (0..150).any(|_| unsafe { libc::killpg(pgid, 0) } != 0 || {
-            std::thread::sleep(Duration::from_millis(20));
-            false
+            };
+            // A budget no wait here reaches: only the drop ends this dialog.
+            let unseal = unseal_by_drop(&paths, hanging, MUST_HAPPEN * 3, Instant::now() + MUST_HAPPEN * 4);
+            tokio::select! {
+                ended = unseal => panic!("the hanging dialog ended by itself: {:?}", ended.map(drop)),
+                pgid = tokio::time::timeout(MUST_HAPPEN, up) => pgid.expect("the fake decrypt started, its countdown said"),
+            }
         });
+        // SAFETY: a plain existence check of the test's own fake decrypt group; signal 0 sends nothing.
+        let alive = || unsafe { libc::killpg(pgid, 0) } == 0;
+        let t = Instant::now();
+        while alive() && t.elapsed() < MUST_HAPPEN {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let gone = !alive();
+        if !gone {
+            // SAFETY: the test's own fake decrypt group, which the runtime's shutdown would wait for.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
         assert!(gone, "the dropped unseal left decrypt group {pgid} running");
         drop(rt);
     }

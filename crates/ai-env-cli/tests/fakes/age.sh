@@ -22,7 +22,8 @@
 #                  is granted slowly)
 #   FAKE_AGE_HANG  a decrypt never answers: what an unanswered dialog looks
 #                  like, for the deadline and the kill
-#   FAKE_AGE_WAIT_FILE  a decrypt blocks until this file exists (at most 30 s):
+#   FAKE_AGE_WAIT_FILE  a decrypt blocks until this file exists (12000 looks,
+#                  120 s or more, no less than the waits of the tests):
 #                  the proof that work overlaps the unseal
 #   FAKE_AGE_PIDFILE    a hanging decrypt writes its pid here and logs
 #                  `age TERM <pid>` to FAKE_AGE_LOG on SIGTERM, so a test can
@@ -103,10 +104,11 @@ if [ "$mode" = d ]; then
     trap '' TERM
   fi
   if [ -n "${FAKE_AGE_PIDFILE:-}" ]; then
-    printf '%s\n' "$$" > "$FAKE_AGE_PIDFILE"
     if [ -z "${FAKE_AGE_IGNORE_TERM:-}" ]; then
+      # Before the pid is written, as above.
       trap 'if [ -n "${FAKE_AGE_LOG:-}" ]; then printf "age TERM %s\n" "$$" >> "$FAKE_AGE_LOG"; fi; exit 143' TERM
     fi
+    printf '%s\n' "$$" > "$FAKE_AGE_PIDFILE"
   fi
   if [ -n "${FAKE_AGE_DELAY_MS:-}" ]; then
     # `sleep` takes a fraction on every shell the tests run on.
@@ -114,7 +116,7 @@ if [ "$mode" = d ]; then
   fi
   if [ -n "${FAKE_AGE_WAIT_FILE:-}" ]; then
     waited=0
-    while [ ! -e "$FAKE_AGE_WAIT_FILE" ] && [ "$waited" -lt 3000 ]; do
+    while [ ! -e "$FAKE_AGE_WAIT_FILE" ] && [ "$waited" -lt 12000 ]; do
       sleep 0.01
       waited=$((waited + 1))
     done

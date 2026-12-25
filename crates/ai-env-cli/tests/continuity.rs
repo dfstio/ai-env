@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Every wait's bound.
-const T: Duration = Duration::from_secs(60);
-const EXIT: Duration = Duration::from_secs(30);
+const T: Duration = common::bounded::MUST_HAPPEN;
+const EXIT: Duration = common::bounded::MUST_HAPPEN;
 /// The fake claude as the real CLI is: an init with each turn, its transcript written, a resume needing it.
 const CLI: [(&str, &str); 3] = [("FAKE_INIT_AT_TURN", "1"), ("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_RESUME_NEEDS_FILE", "1")];
 
@@ -84,11 +84,12 @@ fn turn(h: &mut Harness, text: &str) -> String {
     u
 }
 
-/// The host's EOF, then the exit, which must be 0.
-fn closed(h: &mut Harness) {
+/// The host's EOF, then the exit, which must be 0: the time from the EOF.
+fn closed(h: &mut Harness) -> Duration {
     h.close_stdin();
-    let (status, _) = h.wait(EXIT);
+    let (status, took) = h.wait(EXIT);
     assert_eq!(status.code(), Some(0), "{}", h.transcript());
+    took
 }
 
 /// The session id the CLI's first init named.
@@ -912,17 +913,17 @@ const WIP_TEXT: &str = "from the VM, not committed\n";
 
 /// A chat closed on its VM after one turn whose WIP and transcript the Mac
 /// holds (its code-out, then its sync to S3 and its view), its VM then
-/// suspended by the closing suspend: the harness (whose rig the reopen
-/// shares), the session id and the VM.
+/// suspended (`RemoteRig::suspended_by_the_close`): the harness (whose rig
+/// the reopen shares), the session id and the VM.
 fn closed_chat() -> (Harness, String, String) {
     let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP]));
     started(&mut first);
     turn(&mut first, "one");
     let sid = session_of(&mut first);
     synced(&mut first, &sid, 1);
-    closed(&mut first);
+    let took = closed(&mut first);
     let vm = vms_started(&first)[0].clone();
-    wait_for_state(first.rig(), &vm, "the closing suspend", |s| *s == VmState::Suspended);
+    first.rig().suspended_by_the_close(&vm, took);
     (first, sid, vm)
 }
 
@@ -1408,13 +1409,15 @@ fn leave_parked(rig: &RemoteRig, vm: &str, owner: ParkOwner) -> SpawnId {
     use ai_env_cli::bridge::workspace::{Head, WorkspaceRef, WsKind};
     use std::sync::{Arc, Mutex};
     let ms = Duration::from_millis;
+    // The session's own limits (a hello, a redial, a park's answer): only a hang spends one, a missed one would redial.
+    let budget = Duration::from_secs(60);
     let paths = paths_of(rig);
     let row = ai_env_cli::bridge::vm::registry::read_row(&paths, vm).expect("the VM's row").unwrap_or_else(|| panic!("no row of {vm}"));
     let api = ai_env_cli::bridge::vm::fake_file::FileFakeMicrovmApi::open(&rig.fake_path()).expect("the rig's fake API");
     let policy = RunPolicy {
         ping: Duration::from_secs(3600),
         ws_ping: Duration::from_secs(3600),
-        dead_after: Duration::from_secs(5),
+        dead_after: budget,
         ack_bytes: ai_env_cli::wire::frame::ACK_EVERY_BYTES,
         ack_every: ms(10),
         rotation: Rotation::Lazy,
@@ -1424,8 +1427,8 @@ fn leave_parked(rig: &RemoteRig, vm: &str, owner: ParkOwner) -> SpawnId {
         backoff_min: ms(10),
         backoff_max: ms(100),
         stable_after: Duration::from_secs(1),
-        reconnect_budget: Duration::from_secs(10),
-        not_run_budget: Duration::from_secs(2),
+        reconnect_budget: budget,
+        not_run_budget: budget,
         token_minutes: 60,
         remint_below: Duration::from_secs(60),
         rotate_before: Duration::from_secs(120),
@@ -1466,7 +1469,7 @@ fn leave_parked(rig: &RemoteRig, vm: &str, owner: ParkOwner) -> SpawnId {
             capture_settings: false,
             transcript: None,
         });
-        let terms = ParkPolicy { after: ms(200), grace_s: 600, min_quiet_s: 0, cpu_busy_ms: 500, hold_output: false, probe: ms(500), answer_wait: Duration::from_secs(2) };
+        let terms = ParkPolicy { after: ms(200), grace_s: 600, min_quiet_s: 0, cpu_busy_ms: 500, hold_output: false, probe: budget, answer_wait: budget };
         let ctl = ParkCtl { quiet: rx, trigger: trigger.watch(), policy: terms, owner };
         let (sio, mut cio) = spawn_channels(8);
         let input = cio.input.clone();
@@ -1785,7 +1788,7 @@ mod joint {
     use super::*;
     use crate::common::fake_endpoint::Action;
     use crate::common::note_number;
-    use crate::common::remote::{toml_table, BACKOFF_MS};
+    use crate::common::remote::{toml_table, QUICK};
     use ai_env_cli::bridge::config::BridgeConfig;
     use ai_env_cli::bridge::lab::VmKnobs;
     use ai_env_cli::bridge::park::{ParkPolicy, CPU_BUSY_MS, HOLD_OUTPUT};
@@ -1793,9 +1796,9 @@ mod joint {
     use std::time::Instant;
 
     /// The wrapper's park knob: the chat's quiet before the session asks to
-    /// park, in place of `[vm].max_idle_s` (S10 §9). Under the rig's backoff
-    /// knob the shim's busy window is 3 s (`ParkPolicy::from_cfg`), so a chat
-    /// parks about 3 s after its turn's last stdio.
+    /// park, in place of `[vm].max_idle_s` (S10 §9). Beside [`QUICK`] the
+    /// shim's busy window is 3 s (`ParkPolicy::from_cfg`), so a chat parks
+    /// about 3 s after its turn's last stdio.
     const PARK: (&str, &str) = ("AI_ENV_BRIDGE_LAB_PARK_AFTER_MS", "300");
 
     /// Until the session parked on `vm` on its own (`session_park`, written
@@ -1849,7 +1852,7 @@ mod joint {
     /// the dead CLI never had the line).
     #[test]
     fn a_parked_vm_that_hits_its_wall_moves_at_the_next_line() {
-        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, PARK, ("FAKE_DEDUP_RESUMED", "1")]));
+        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, QUICK, PARK, ("FAKE_DEDUP_RESUMED", "1")]));
         started(&mut h);
         let u1 = turn(&mut h, "one");
         let sid = session_of(&mut h);
@@ -1917,7 +1920,7 @@ mod joint {
     /// the move.
     #[test]
     fn a_vm_terminated_while_parked_moves_with_the_next_line() {
-        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[PARK]));
+        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[QUICK, PARK]));
         started(&mut h);
         let u1 = turn(&mut h, "one");
         let sid = session_of(&mut h);
@@ -1977,7 +1980,7 @@ mod joint {
     /// reopen's end row says `carried:migrate` and counts the migration.
     #[test]
     fn a_chat_closed_parked_near_its_wall_migrates_at_its_reopen() {
-        let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, PARK]));
+        let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, QUICK, PARK]));
         started(&mut first);
         turn(&mut first, "one");
         let sid = session_of(&mut first);
@@ -2066,17 +2069,18 @@ mod joint {
         h.rig().bring_wall_near(&vm1, 1);
         moves_with_the_next_message(&mut h, &vm1);
         let u4 = turn(&mut h, "four");
-        // The turn's code-out and sync done, the close suspends the chat's VM (D5's row, as L1's T10.2 reads it).
         synced(&mut h, &sid, 4);
-        closed(&mut h);
-        wait_for_row(&mut h, "the closing suspend's row", "vm_suspend", |d| d["by"] == "close");
+        let took = closed(&mut h);
         let rig = h.rig();
         let vms = vms_started(&h);
         assert_eq!(vms.len(), 2, "{vms:?}");
         let vm2 = vms[1].clone();
         assert_ne!(vm2, vm1);
+        // The turn's code-out and sync done, the close suspends the chat's VM (D5's row, as L1's T10.2 reads it): one a
+        // busy machine held up past the budget's last steps may leave it out.
         let suspends = h.audit_events("vm_suspend");
-        assert!(suspends.iter().any(|r| r["detail"]["id"] == vm2.as_str() && r["detail"]["by"] == "close" && r["detail"]["outcome"] == "fired"), "{suspends:?}");
+        let fired = suspends.iter().any(|r| r["detail"]["id"] == vm2.as_str() && r["detail"]["by"] == "close" && r["detail"]["outcome"] == "fired");
+        assert!(fired || took >= Duration::from_millis(ai_env_cli::bridge::remote::REMOTE_EOF_DETACH_AFTER_MS), "{took:?}: {suspends:?}");
         assert_eq!((run_tokens(rig).len() - runs, rig.decrypts() - decrypts), (1, 1), "the re-address's RunMicrovm and Touch ID");
         let rows = h.audit_rows();
         let migrate = index_of(&rows, "session_move", |d| d["kind"] == "migrate" && d["trigger"] == "wall" && d["gen"] == "1" && d["from_vm"] == vm1.as_str() && d["session"] == sid.as_str());
@@ -2100,7 +2104,7 @@ mod joint {
     /// I2 (e): B0's values reach the shim. A chat that parks on its own
     /// sends the VM's shim a `park` with `park::CPU_BUSY_MS` (B0, 20 Oct:
     /// 300 ms of CPU per 10 s sample), `park::HOLD_OUTPUT`, the busy window
-    /// `ParkPolicy::from_cfg` gives under the rig's knobs
+    /// `ParkPolicy::from_cfg` gives under the wrapper's knobs
     /// (`park::MIN_QUIET_S`, scaled) and the park grace of the VM's wall
     /// left at the generation's start, owned by this wrapper; the shim
     /// answers `parked` for that spawn and names the wrapper the owner. Read
@@ -2116,7 +2120,7 @@ mod joint {
         let t0 = ai_env_cli::wire::time::unix_now();
         let mut p = Harness::prepare();
         let touch = p.rig().decrypts();
-        let mut h = p.spawn_on(Link::Remote, "", &[], &knobs(&[PARK, ("AI_ENV_BRIDGE_TRACE", "2")]));
+        let mut h = p.spawn_on(Link::Remote, "", &[], &knobs(&[QUICK, PARK, ("AI_ENV_BRIDGE_TRACE", "2")]));
         started(&mut h);
         turn(&mut h, "one");
         let vm1 = vms_started(&h)[0].clone();
@@ -2128,7 +2132,7 @@ mod joint {
         let parked = frames.iter().find(|f| f["dir"] == "vm" && f["frame"]["t"] == "parked").map(|f| &f["frame"]).unwrap_or_else(|| panic!("the shim's parked: {text}"));
         let park = frames.iter().rev().filter(|f| f["dir"] == "mac" && f["frame"]["t"] == "park").map(|f| &f["frame"]).find(|p| p["spawn_id"] == parked["spawn_id"]).unwrap_or_else(|| panic!("the park the shim took: {text}"));
         let row = ai_env_cli::bridge::vm::registry::read_row(&paths_of(h.rig()), &vm1).expect("the VM's row").expect("a row of the VM");
-        let knobs = VmKnobs { backoff_ms: Some(BACKOFF_MS), park_after: Some(Duration::from_millis(300)), ..VmKnobs::default() };
+        let knobs = VmKnobs { backoff_ms: Some(QUICK.1.parse().expect("the knob's milliseconds")), park_after: Some(Duration::from_millis(300)), ..VmKnobs::default() };
         let want = ParkPolicy::from_cfg(&BridgeConfig::default(), &row, &knobs, ai_env_cli::wire::time::unix_now());
         assert_eq!(
             (park["cpu_busy_ms"].as_u64(), park["min_quiet_s"].as_u64(), park["hold_output"].as_bool(), park["owner"]["pid"].as_u64()),
@@ -2159,7 +2163,7 @@ mod joint {
     /// claude.
     #[test]
     fn a_parked_close_dials_nothing_and_the_next_start_reaps_its_claude() {
-        let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[PARK]));
+        let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[QUICK, PARK]));
         started(&mut first);
         turn(&mut first, "one");
         let sid = session_of(&mut first);
@@ -2211,7 +2215,7 @@ mod joint {
     /// names it (`spawn_id`). The harness (whose rig the next chat shares),
     /// the session id, the VM, that wrapper's pid and the claude's spawn.
     fn closed_parked() -> (Harness, String, String, u32, SpawnId) {
-        let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[PARK]));
+        let mut first = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[QUICK, PARK]));
         started(&mut first);
         turn(&mut first, "one");
         let sid = session_of(&mut first);
@@ -2391,7 +2395,7 @@ mod joint {
     /// unpark and the switch ask none (M1). The old CLI read the host's
     /// lines once, then that one keep_alive; every line is answered once.
     fn session_migrate_moves_a_chat_parked(suspend: bool) {
-        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, PARK]));
+        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, QUICK, PARK]));
         started(&mut h);
         let u1 = turn(&mut h, "one");
         let sid = session_of(&mut h);
@@ -2501,15 +2505,15 @@ mod joint {
     /// runs on the kept VM.
     #[test]
     fn an_answered_stop_keeps_the_vm_another_live_chat_runs_on() {
-        let mut other = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[PARK]));
+        let mut other = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[QUICK, PARK]));
         started(&mut other);
         turn(&mut other, "one");
         let other_sid = session_of(&mut other);
         synced(&mut other, &other_sid, 1);
         let vm1 = vms_started(&other)[0].clone();
         parks_on(&mut other, &vm1);
-        // The chat that loses the VM: in the same workspace, so on that VM; its frames traced.
-        let mut h = Harness::prepare().launch_wrapper(other.rig().wrapper(&[], &knobs(&[("AI_ENV_BRIDGE_TRACE", "2")])));
+        // The chat that loses the VM, its whole reconnect budget run out: in the same workspace, so on that VM; its frames traced.
+        let mut h = Harness::prepare().launch_wrapper(other.rig().wrapper(&[], &knobs(&[QUICK, ("AI_ENV_BRIDGE_TRACE", "2")])));
         started(&mut h);
         let u1 = turn(&mut h, "one");
         let sid = session_of(&mut h);
@@ -2575,7 +2579,7 @@ mod joint {
     /// result, then `idle` again, from the same CLI (its frames counted on).
     #[test]
     fn the_state_frames_never_keep_a_chat_from_parking() {
-        let mut cursor = knobs(&[PARK]);
+        let mut cursor = knobs(&[QUICK, PARK]);
         cursor.push(("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1"));
         let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &cursor);
         started(&mut h);

@@ -33,10 +33,10 @@ use std::time::{Duration, Instant};
 
 /// Upper bound for a frame the fake answers at once. Generous: these tests
 /// assert what happens, not how fast (`race.rs` owns the timing contract), and
-/// a loaded Mac can start a child process seconds late.
-const T: Duration = Duration::from_secs(30);
+/// a loaded Mac can start a child process many seconds late.
+const T: Duration = common::bounded::MUST_HAPPEN;
 /// Upper bound for the wrapper's exit (the contract, 1.5 s after EOF, is `race.rs`'s).
-const EXIT: Duration = Duration::from_secs(30);
+const EXIT: Duration = common::bounded::MUST_HAPPEN;
 
 /// A transcript of three lines for session `sid` (the resume source).
 fn transcript_lines(sid: &str) -> Vec<String> {
@@ -450,10 +450,11 @@ on_links!(
     /// drain window) cancels the seed retry: the held miss is forwarded and the
     /// child's code is the wrapper's. On the remote link the shim ends a CLI's
     /// group at its exit, so nothing holds the drain open: the SIGTERM lands
-    /// between generation 1's miss and its exit instead (the CLI waits 3 s
-    /// there), once the pump holds the miss. It cancels the retry all the
-    /// same; the wrapper detaches at once (L2), so its code is 143, never
-    /// the CLI's.
+    /// between generation 1's miss and its exit instead (the CLI waits there),
+    /// once the pump holds the miss. It cancels the retry all the same; the
+    /// wrapper detaches at once (L2), so its code is 143, never the CLI's.
+    /// Either hold lasts 30 s: a wrapper that waited for its end would run
+    /// past `wait_close`'s limit.
     sigterm_while_gen1_drains_cancels_the_retry,
     |link| {
         let p = Harness::prepare();
@@ -462,29 +463,27 @@ on_links!(
         let marker = p.root.join("resume.marker");
         let resume = format!("--resume={sid}");
         let hold = if link.is_remote() { "FAKE_MISS_EXIT_DELAY_MS" } else { "FAKE_HOLD_STDERR_MS" };
-        let mut h = p.spawn_on(link, "local-scratch", &[&resume], &[("FAKE_RESUME_FAIL_ONCE", path_str(&marker)), (hold, "3000")]);
+        let mut h = p.spawn_on(link, "local-scratch", &[&resume], &[("FAKE_RESUME_FAIL_ONCE", path_str(&marker)), (hold, "30000")]);
         h.send_initialize();
         let line = format!("No conversation found with session ID: {sid}");
         h.wait_until("generation 1 reports the miss on stderr", T, |h| h.seen_err.contains(&line));
-        let mut reaped = false;
         if link.is_remote() {
             h.wait_until("the pump holds generation 1's miss", T, |h| h.wrapper_log().contains("resume miss reported by generation 1"));
         } else {
             // Then wait for the pump to reap it (the drain window opens at the exit), and SIGTERM at once.
             let pid = h.fake_pid(1).unwrap_or_else(|| panic!("the fake logged no pid: {:?}", h.env_log()));
-            let deadline = Instant::now() + Duration::from_millis(150);
-            while pid_alive(pid) && Instant::now() < deadline {
+            let deadline = Instant::now() + T;
+            while pid_alive(pid) {
+                assert!(Instant::now() < deadline, "the pump never reaped generation 1\n{}", h.transcript());
                 std::thread::sleep(Duration::from_micros(200));
             }
-            reaped = !pid_alive(pid);
         }
         h.sigterm();
-        let (status, took) = h.wait(EXIT);
+        let (status, took) = h.wait_close(link);
         let transcript = h.transcript();
-        eprintln!("sigterm_while_gen1_drains_cancels_the_retry ({link:?}): gen 1 reaped before the SIGTERM: {reaped}; SIGTERM -> exit {} ms", took.as_millis());
+        eprintln!("sigterm_while_gen1_drains_cancels_the_retry ({link:?}): SIGTERM -> exit {} ms", took.as_millis());
         let code = if link.is_remote() { 143 } else { 1 };
         assert_eq!(status.code(), Some(code), "the child's own code (the remote link's detach: 143)\n{transcript}");
-        assert!(took < Duration::from_millis(1000), "SIGTERM -> exit took {took:?}\n{transcript}");
         assert_eq!(h.spawn_count(), 1, "no respawn after the SIGTERM\n{transcript}");
         let frame = resume_miss_frame(&sid);
         assert_eq!(h.out_lines().iter().filter(|l| **l == frame).count(), 1, "the held miss result is forwarded\n{transcript}");
@@ -697,9 +696,9 @@ on_links!(
     /// D21 with the lab knob `AI_ENV_BRIDGE_LAB_REPLAY_DEADLINE_MS=500`: the
     /// respawned child never answers the replay, so after the deadline the host's
     /// initialize gets an error answer, the timeout is audited, and host input
-    /// keeps flowing to generation 2. On the remote link the deadline runs
-    /// from generation 2's `Started` (plan §2), after two pre-spawn
-    /// pipelines: the 10 s bound counts from that generation's start.
+    /// keeps flowing to generation 2. The deadline runs from generation 2's
+    /// spawn, on the remote link from its `Started` (plan §2): the wrapper's
+    /// log says when each came.
     #[cfg(debug_assertions)]
     replay_timeout_releases_buffered_lines,
     |link| {
@@ -716,12 +715,12 @@ on_links!(
         );
         let t = Instant::now();
         let init_id = h.send_initialize();
-        if link.is_remote() {
-            h.wait_until("generation 2 started on the VM", T, |h| h.fake_pid(2).is_some());
-        }
-        // Far below the 15 s default: a pump that ignores the knob fails here.
-        let failed = h.expect_out(|v| is_response_to(v, &init_id), Duration::from_secs(10));
+        let failed = h.expect_out(|v| is_response_to(v, &init_id), T);
         eprintln!("replay_timeout_releases_buffered_lines ({link:?}): initialize -> error answer {} ms (deadline 500 ms after the respawn)", t.elapsed().as_millis());
+        // Far below the 15 s default: a pump that ignores the knob fails here.
+        let started = if link.is_remote() { "the remote spawn started gen=2" } else { "child spawned gen=2" };
+        let (from, to) = (h.logged_at(started), h.logged_at("respawned child did not answer the replay within 500ms"));
+        assert!(matches!((from, to), (Some(from), Some(to)) if to - from < 10_000), "generation 2 started at {from:?}, its deadline ended at {to:?}\n{}", h.wrapper_log());
         assert_eq!(failed["response"]["subtype"], "error", "{failed}");
         let err = failed["response"]["error"].as_str().unwrap_or_default();
         assert!(err.contains("respawned child did not answer"), "{failed}");

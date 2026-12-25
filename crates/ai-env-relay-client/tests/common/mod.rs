@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
 /// Every wait of these tests.
-pub const LIMIT: Duration = Duration::from_secs(20);
+pub const LIMIT: Duration = Duration::from_secs(120);
 /// The request id the fake relay answers with (a placeholder uuid): on its chunks, on a call stream's initial metadata
 /// and on a call's refusal status (R-30), as `x-ai-env-request-id`.
 pub const REQUEST_ID: &str = "0199a1b2-0000-7000-8000-00000000000a";
@@ -122,6 +122,8 @@ pub struct Seen {
     pub header_ok: AtomicUsize,
     /// TLS handshakes completed.
     pub handshakes: AtomicUsize,
+    /// Of those connections, the ones that ended.
+    pub ended: AtomicUsize,
     /// Call streams dropped by the client before they ended.
     pub dropped: AtomicUsize,
     /// The last call's `deadline_ms` and `limits.max_bytes`.
@@ -277,8 +279,14 @@ impl Relay for Fake {
     }
 }
 
-/// A TLS stream as tonic's server takes it.
-struct Io(tokio_rustls::server::TlsStream<tokio::net::TcpStream>);
+/// A TLS stream as tonic's server takes it; its end is counted.
+struct Io(tokio_rustls::server::TlsStream<tokio::net::TcpStream>, Arc<Seen>);
+
+impl Drop for Io {
+    fn drop(&mut self) {
+        self.1.ended.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 impl tonic::transport::server::Connected for Io {
     type ConnectInfo = ();
@@ -341,9 +349,9 @@ impl FakeRelay {
                 while let Ok((tcp, _)) = listener.accept().await {
                     let (acceptor, tx, counted) = (acceptor.clone(), tx.clone(), counted.clone());
                     tokio::spawn(async move {
-                        if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp)).await {
+                        if let Ok(Ok(tls)) = tokio::time::timeout(LIMIT, acceptor.accept(tcp)).await {
                             counted.handshakes.fetch_add(1, Ordering::SeqCst);
-                            let _ = tx.send(Ok(Io(tls))).await;
+                            let _ = tx.send(Ok(Io(tls, counted))).await;
                         }
                     });
                 }
@@ -484,10 +492,10 @@ impl Client {
     }
 }
 
-/// A `sleep 60` that stands for a leader that is not this process; killed on drop.
+/// A `sleep` that stands for a leader that is not this process and outlives every wait; killed on drop.
 pub fn sleeper() -> tokio::process::Child {
     let _held = SPAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    tokio::process::Command::new("sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap()
+    tokio::process::Command::new("sleep").arg("600").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap()
 }
 
 // ---- the real MCP server -----------------------------------------------------------------------

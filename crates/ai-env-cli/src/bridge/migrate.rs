@@ -495,8 +495,10 @@ mod tests {
         write_request(&paths, SID, &first).unwrap();
         let path = paths.session_migrate_request(SID);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let e = write_request(&paths, SID, &req(0, 4343)).unwrap_err();
-        assert!(e.to_string().contains("was asked 0 s ago (pid 4242): wait for it"), "{e}");
+        let e = write_request(&paths, SID, &req(0, 4343)).unwrap_err().to_string();
+        // Its age in whole seconds: the first write alone may have taken one.
+        let oldest = crate::wire::time::unix_now() - now;
+        assert!((0..=oldest).any(|s| e.contains(&format!("was asked {s} s ago (pid 4242): wait for it"))), "{e} (at most {oldest} s)");
         assert_eq!(take_request(&paths, SID).unwrap(), Some(first.clone()), "taken whole");
         assert!(!path.exists() && take_request(&paths, SID).unwrap().is_none(), "removed once taken");
         let stale = req(MIGRATE_REQUEST_FRESH.as_secs() + 5, 4444);

@@ -738,7 +738,7 @@ mod tests {
         // On a thread with a deadline: without O_NONBLOCK the open would block forever.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(copy_file(&pipe, &dst, &mut 100)).unwrap());
-        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("opening a FIFO must not block");
+        let got = rx.recv_timeout(crate::bridge::MUST_HAPPEN).expect("opening a FIFO must not block");
         assert!(matches!(got, Err(BridgeError::Config(m)) if m.contains("not a regular file")));
         assert_eq!(budget, 100);
         assert_eq!(tree(tmp.path()), vec!["link.jsonl", "pipe", "real.jsonl"], "neither the target nor a temp file is left");

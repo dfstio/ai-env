@@ -44,6 +44,9 @@ use std::time::{Duration, Instant};
 use temp_values::temp_secret;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// For what must happen: only a failing test waits this long.
+const WAIT: Duration = Duration::from_secs(120);
+
 // ---- fakes ------------------------------------------------------------------
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/claude-version.sh");
@@ -219,7 +222,7 @@ async fn try_http_with(addr: SocketAddr, method: &str, path: &str, extra: &str, 
     s.write_all(head.as_bytes()).await?;
     s.write_all(body).await?;
     let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut buf)).await.expect("response within 20 s")?;
+    tokio::time::timeout(WAIT, s.read_to_end(&mut buf)).await.expect("a whole response")?;
     Ok(split_response(&buf))
 }
 
@@ -647,7 +650,7 @@ async fn validate_answers_at_once_while_not_ready() {
     plant_vm_tree(t.path());
     std::fs::create_dir_all(t.path().join("root/.claude")).unwrap();
     let runs = t.path().join("claude-runs");
-    let claude = fake_claude(t.path(), &format!("SLEEP=5\nID_FILE={}\n", runs.display()));
+    let claude = fake_claude(t.path(), &format!("SLEEP=60\nID_FILE={}\n", runs.display()));
     let state = Arc::new(ShimState::with(claude, opts(Some(t.path()), HookSource::Log, 0), ProbeSpec::default(), Arc::new(TestSys)));
     state.set_bound();
     let addr = serve_hooks(state).await;
@@ -657,7 +660,7 @@ async fn validate_answers_at_once_while_not_ready() {
     assert_eq!(s, 503, "{b}");
     assert!(b.contains("V1: not ready") && b.contains("V2: skipped: not ready"), "{b}");
     assert!(b.contains("V4") && b.contains("/root/.claude"), "V4 still runs while not ready: {b}");
-    assert!(took < Duration::from_millis(900), "a not-ready 503 is immediate, not after a probe: {took:?}");
+    assert!(took < ai_env_cli::shim::health::CLAUDE_PROBE_TIMEOUT / 2, "a not-ready 503 is immediate, not after a probe: {took:?}");
     assert!(!runs.exists(), "no claude was started");
 }
 
@@ -904,7 +907,7 @@ async fn send_frame(w: &mut Ws, f: &Frame) {
 /// reset or an end without one.
 async fn next_frame(w: &mut Ws) -> Result<Frame, Option<u16>> {
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), w.next()).await.expect("a message within 10 s") {
+        match tokio::time::timeout(WAIT, w.next()).await.expect("a message") {
             Some(Ok(Message::Text(t))) => return Ok(Frame::from_json(t.as_str()).unwrap_or_else(|e| panic!("{e}"))),
             Some(Ok(Message::Close(f))) => {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async { while let Some(Ok(_)) = w.next().await {} }).await;
@@ -2507,12 +2510,23 @@ fn fake_git(dest: &Path, log: &Path) {
     std::fs::write(format!("{}.knobs", dest.display()), knobs).unwrap();
 }
 
-/// `<root>/slow-git`: the real git, `secs` late when its arguments name
-/// `sub`; run once first (macOS assesses a new executable at its first exec).
+/// `<root>/slow-git`: the real git, `secs` late when its arguments name `sub`.
 fn slow_git(root: &Path, sub: &str, secs: u32) -> PathBuf {
+    late_git(root, sub, &format!("sleep {secs}"))
+}
+
+/// `<root>/slow-git`: the real git, which waits for the file `<root>/go` when
+/// its arguments name `sub` (30 s at most: a failing test leaves no git behind).
+fn held_git(root: &Path, sub: &str) -> PathBuf {
+    late_git(root, sub, &format!("n=0; while [ ! -e '{}/go' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done", root.display()))
+}
+
+/// The real git, after `wait` when its arguments name `sub`; run once first
+/// (macOS assesses a new executable at its first exec).
+fn late_git(root: &Path, sub: &str, wait: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = root.join("slow-git");
-    std::fs::write(&path, format!("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = {sub} ]; then sleep {secs}; fi\ndone\nexec '{}' \"$@\"\n", git_real().display())).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = {sub} ]; then {wait}; fi\ndone\nexec '{}' \"$@\"\n", git_real().display())).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Command::new(&path).arg("--version").stdout(Stdio::null()).status().unwrap().success());
     path
@@ -3308,6 +3322,15 @@ async fn wait_workspace_idle(vm: &Vm) {
         }
         assert!(Instant::now() < until, "the workspace is still held: {view:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Until `/suspend`'s snapshot holds the workspace.
+async fn wait_snapshot(vm: &Vm) {
+    let until = Instant::now() + WAIT;
+    while vm.workspace_view().await.busy.as_deref() != Some("snapshot") {
+        assert!(Instant::now() < until, "the snapshot never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -4125,16 +4148,25 @@ async fn a_lost_parked_socket_uses_the_park_grace() {
     s.state.spawns.shutdown("test").await;
 }
 
+/// A shell script that runs until its TERM, and the mark its trap leaves
+/// then (`<home>/term`; a KILL leaves none).
+fn term_marker(home: &tempfile::TempDir) -> (PathBuf, String) {
+    let mark = std::fs::canonicalize(home.path()).unwrap().join("term");
+    let script = format!("trap \"echo term > '{}'; exit 0\" TERM; sleep 600 & wait", mark.display());
+    (mark, script)
+}
+
 /// The park grace freezes and thaws as every grace does: parked with 2 s,
 /// `/suspend` closes the socket and the grace starts frozen, so nothing
 /// ends the spawn while the VM is suspended; `/resume` thaws it and the
 /// whole grace then runs out (TERM).
 #[tokio::test]
 async fn the_park_grace_freezes_and_thaws() {
-    let (s, _home) = spawning_stack().await;
+    let (s, home) = spawning_stack().await;
+    let (mark, script) = term_marker(&home);
     let mut w = ws_hello_ok(s.app).await;
     let id = SpawnId::new_v7();
-    start(&mut w, &id, &["/bin/sleep", "60"], Some(60)).await;
+    start(&mut w, &id, &["/bin/sh", "-c", &script], Some(60)).await;
     assert!(parked(&park(&mut w, &park_frame(&id, 2, 0)).await, &id));
     let (answer, ()) = tokio::join!(hook(s.hooks, "suspend", b"{}"), async { while next_frame(&mut w).await.is_ok() {} });
     assert_eq!(answer.0, 200, "{}", answer.1);
@@ -4144,9 +4176,12 @@ async fn the_park_grace_freezes_and_thaws() {
     assert_eq!(s.state.spawns.live(), 1, "frozen: alive past its 2 s");
     let t = Instant::now();
     assert_eq!(hook(s.hooks, "resume", b"{}").await.0, 200);
-    wait_for(6, "the TERM after the thawed grace", || s.state.spawns.live() == 0).await;
+    let thawed = s.state.spawns.detail();
+    assert!(thawed.first().is_none_or(|d| !d.frozen && d.detach_left_s.is_some_and(|left| left <= 2)), "the 2 s it had left, no more: {thawed:?}");
+    wait_for(20, "the TERM after the thawed grace", || s.state.spawns.live() == 0).await;
     let took = t.elapsed();
-    assert!(took >= Duration::from_millis(1800) && took < Duration::from_millis(3800), "the whole grace after /resume, then TERM: {took:?}");
+    assert!(took >= Duration::from_millis(1800), "the whole grace after /resume: {took:?}");
+    assert!(mark.exists(), "then TERM, not only the KILL 2 s after it");
 }
 
 /// A park grace that runs out with no socket ends the spawn as a detach
@@ -4155,30 +4190,31 @@ async fn the_park_grace_freezes_and_thaws() {
 #[tokio::test]
 async fn an_expired_park_grace_sends_term() {
     let (s, home) = spawning_stack().await;
-    let mark = std::fs::canonicalize(home.path()).unwrap().join("term");
-    let script = format!("trap \"echo term > '{}'; exit 0\" TERM; sleep 600 & wait", mark.display());
+    let (mark, script) = term_marker(&home);
     let mut w = ws_hello_ok(s.app).await;
     let id = SpawnId::new_v7();
     start(&mut w, &id, &["/bin/sh", "-c", &script], Some(600)).await;
     assert!(parked(&park(&mut w, &park_frame(&id, 1, 0)).await, &id));
     let t = Instant::now();
     drop(w);
-    wait_for(6, "the TERM's mark", || mark.exists()).await;
+    // Far below its 600 s detach grace.
+    wait_for(20, "the TERM's mark", || mark.exists()).await;
     let took = t.elapsed();
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(3500), "its 1 s park grace, then TERM: {took:?}");
+    assert!(took >= Duration::from_millis(900), "its 1 s park grace, then TERM: {took:?}");
     wait_for(6, "the spawn's end", || s.state.spawns.live() == 0).await;
     wait_for(6, "its record released", || s.state.spawns.status(None).is_empty()).await;
 }
 
 /// A parked socket's idle timer is off: after `parked` its idle deadline
-/// is `PARKED_IDLE_MAX`, so it outlives several of its `idle_s`, and any
-/// inbound frame brings `idle_s` back (1001 then). The spawn, still parked
-/// (a ping is no frame for it), then lives its park grace. One `idle_s`
-/// second is 20 ms here (`AgentRegistry::set_idle_unit`): 30 are 600 ms.
+/// is `PARKED_IDLE_MAX`, so it outlives its `idle_s`, and any inbound frame
+/// brings `idle_s` back (1001 then). The spawn, still parked (a ping is no
+/// frame for it), then lives its park grace. One `idle_s` second is 50 ms
+/// here (`AgentRegistry::set_idle_unit`): 30 are 1.5 s, which the spawn's
+/// start must fit.
 #[tokio::test]
 async fn a_parked_sockets_idle_timer_is_off() {
     let (s, _home) = spawning_stack().await;
-    s.state.agents.set_idle_unit(Duration::from_millis(20));
+    s.state.agents.set_idle_unit(Duration::from_millis(50));
     let mut w = ws(s.app).await;
     send_frame(&mut w, &Frame::Hello { session_token: Secret::new(token().into()), client: ClientInfo { name: "shim_local".into(), version: "0.0.1".into(), host: "test@host".into() }, resume: vec![], idle_s: Some(30) }).await;
     assert!(matches!(next_frame(&mut w).await, Ok(Frame::HelloOk { .. })));
@@ -4189,7 +4225,7 @@ async fn a_parked_sockets_idle_timer_is_off() {
     ping(&mut w, 1).await;
     let quiet = Instant::now();
     assert_eq!(next_frame(&mut w).await, Err(Some(CLOSE_GOING_AWAY)), "idle_s again since the ping");
-    assert!(quiet.elapsed() < Duration::from_millis(1800), "{:?}", quiet.elapsed());
+    assert!(quiet.elapsed() < Duration::from_secs(15), "{:?}", quiet.elapsed());
     let d = wait_detail(&s, &id, 5, "the park grace", |d| d.detach_left_s.is_some()).await;
     assert!(d.parked == Some(PARK_OWNER) && d.detach_left_s.is_some_and(|left| (590..=600).contains(&left)), "{d:?}");
     s.state.spawns.shutdown("test").await;
@@ -4292,21 +4328,23 @@ async fn seed_state_reports_shallow_capped() {
 /// awaits: a hook client that goes while it runs (its request dropped, as
 /// S8's snapshot was with it, its helper killed before its ref) leaves it
 /// running, and the `refs/wip/*` ref is made all the same. The helper's git
-/// is slowed at the snapshot's `write-tree`, so the client goes mid-run.
+/// is held at the snapshot's `write-tree` until the client is gone.
 #[tokio::test]
 async fn the_suspend_work_finishes_when_the_hook_client_goes() {
-    let vm = Vm::with(|root| slow_git(root, "write-tree", 2)).await;
+    let vm = Vm::with(|root| held_git(root, "write-tree")).await;
     vm.clone_mac().await;
     let ws = vm.ws();
     write_file(&ws.join("a.txt"), "uncommitted at suspend\n");
     let mut c = tokio::net::TcpStream::connect(vm.s.hooks).await.unwrap();
     c.write_all(format!("POST {PREFIX}/suspend HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes()).await.unwrap();
-    let until = Instant::now() + Duration::from_secs(20);
-    while vm.workspace_view().await.busy.as_deref() != Some("snapshot") {
-        assert!(Instant::now() < until, "the snapshot never started");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    drop(c);
+    wait_snapshot(&vm).await;
+    // The shim drops the request at the client's end, and its side of the connection with it.
+    c.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(WAIT, c.read_to_end(&mut answer)).await.expect("the shim closes the connection");
+    assert!(answer.is_empty(), "the client went before any answer: {}", String::from_utf8_lossy(&answer));
+    assert_eq!(vm.workspace_view().await.busy.as_deref(), Some("snapshot"), "the snapshot runs on");
+    std::fs::write(vm.root.join("go"), "").unwrap();
     let until = Instant::now() + Duration::from_secs(30);
     let wip = loop {
         let refs = git(&ws, &["for-each-ref", "--format=%(refname)", "refs/wip/"]);
@@ -4322,32 +4360,27 @@ async fn the_suspend_work_finishes_when_the_hook_client_goes() {
 
 /// S10 (W3 #11), the order of `/suspend`: the sockets hear of it and close
 /// only once its snapshot and tail push are done (or past their bound):
-/// the `hook_suspend` event a socket gets comes after the `refs/wip/*` ref
-/// exists, the helper's git slowed 2 s at the snapshot's `write-tree`. (A
-/// socket closed first would let the Mac's suspend go on while the VM's
-/// snapshot still runs.)
+/// while the helper's git is held at the snapshot's `write-tree` a socket
+/// hears nothing, and the `hook_suspend` event it gets then comes after the
+/// `refs/wip/*` ref exists. (A socket closed first would let the Mac's
+/// suspend go on while the VM's snapshot still runs.)
 #[tokio::test]
 async fn suspend_closes_the_sockets_after_its_snapshot() {
-    let vm = Vm::with(|root| slow_git(root, "write-tree", 2)).await;
+    let vm = Vm::with(|root| held_git(root, "write-tree")).await;
     vm.clone_mac().await;
     let ws = vm.ws();
     write_file(&ws.join("a.txt"), "uncommitted at suspend\n");
     let mut w = ws_hello_ok(vm.s.app).await;
-    let started = Instant::now();
-    let (answer, (event, heard, wip)) = tokio::join!(hook(vm.s.hooks, "suspend", b"{}"), async {
-        let event = loop {
-            match tokio::time::timeout(Duration::from_secs(30), w.next()).await.expect("the suspend's event within 30 s") {
-                Some(Ok(Message::Text(t))) => break Frame::from_json(t.as_str()).unwrap_or_else(|e| panic!("{e}")),
-                Some(Ok(_)) => {}
-                other => panic!("the socket ended before the suspend's event: {other:?}"),
-            }
-        };
-        (event, started.elapsed(), git(&ws, &["for-each-ref", "--format=%(refname)", "refs/wip/"]))
+    let (answer, (event, wip)) = tokio::join!(hook(vm.s.hooks, "suspend", b"{}"), async {
+        wait_snapshot(&vm).await;
+        let early = tokio::time::timeout(Duration::from_millis(300), next_frame(&mut w)).await;
+        assert!(early.is_err(), "heard of the suspend while its snapshot ran: {early:?}");
+        std::fs::write(vm.root.join("go"), "").unwrap();
+        (next_frame(&mut w).await, git(&ws, &["for-each-ref", "--format=%(refname)", "refs/wip/"]))
     });
     assert_eq!(answer.0, 200, "{}", answer.1);
-    assert!(matches!(event, Frame::Event { kind: EventKind::HookSuspend, .. }), "{event:?}");
-    assert_eq!(wip.lines().count(), 1, "the snapshot's ref was there when the socket heard of the suspend ({heard:?} in): {wip:?}");
-    assert!(heard >= Duration::from_secs(2), "heard of only after the slowed snapshot: {heard:?}");
+    assert!(matches!(event, Ok(Frame::Event { kind: EventKind::HookSuspend, .. })), "{event:?}");
+    assert_eq!(wip.lines().count(), 1, "the snapshot's ref was there when the socket heard of the suspend: {wip:?}");
     wait_workspace_idle(&vm).await;
 }
 

@@ -75,12 +75,13 @@ use tokio::net::TcpStream;
 
 /// Largest request or response head read.
 const HEAD_MAX: usize = 64 * 1024;
-/// How long a head, an upstream connect or a hook's post may take.
-const STEP_LIMIT: Duration = Duration::from_secs(10);
+/// How long a head, an upstream connect or a hook's post may take: each must
+/// happen, so only a hang reaches it.
+pub const STEP_LIMIT: Duration = Duration::from_secs(60);
 /// How long the shim's answer head to a `/transcript/pull` may take: it
 /// answers once the pull is done, and a 64 MiB chat takes 9 to 14 s in a
 /// debug build on a loaded Mac.
-const PULL_HEAD_LIMIT: Duration = Duration::from_secs(60);
+const PULL_HEAD_LIMIT: Duration = Duration::from_secs(120);
 /// The runtime hooks' path (the shim's `hooks::PREFIX`; this file also builds without the `shim` feature).
 const HOOKS_PREFIX: &str = "/aws/lambda-microvms/runtime/v1";
 /// How often the hook bridge reads the fake's state for VMs that moved.

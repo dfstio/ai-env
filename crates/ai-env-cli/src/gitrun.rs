@@ -956,7 +956,8 @@ mod tests {
             let (flag, pidfile) = (Arc::clone(&flag), pidfile.clone());
             std::thread::spawn(move || {
                 let until = Instant::now() + Duration::from_secs(10);
-                while !pidfile.exists() && Instant::now() < until {
+                // The whole pid, not the file alone: the cancel may end the script between the two.
+                while !std::fs::read(&pidfile).is_ok_and(|pid| pid.ends_with(b"\n")) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 flag.store(true, Ordering::SeqCst);

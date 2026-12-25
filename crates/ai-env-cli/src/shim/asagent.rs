@@ -1614,32 +1614,51 @@ mod tests {
     /// own in its session, as each git run does (perl's setpgrp makes one).
     #[tokio::test]
     async fn a_helper_past_its_budget_has_its_group_and_session_ended() {
+        /// Far below the 300 s sleeps: an end that waited for one of them shows.
+        const LIMIT: Duration = Duration::from_secs(60);
         let (_t, dir) = home();
-        let (bg, own) = (dir.join("bg.pid"), dir.join("own.pid"));
+        let (bg, own, ready) = (dir.join("bg.pid"), dir.join("own.pid"), dir.join("ready"));
         let perl = Path::new("/usr/bin/perl").exists();
         let own_group = if perl {
-            format!("/usr/bin/perl -e 'setpgrp(0, 0); exec @ARGV' sleep 60 &\necho $! > '{}'\n", own.display())
+            format!("/usr/bin/perl -e 'setpgrp(0, 0); exec @ARGV' sleep 300 &\necho $! > '{}'\n", own.display())
         } else {
             eprintln!("no /usr/bin/perl to lead a group of its own: only the helper's group is checked");
             String::new()
         };
-        let state = shim(&dir, &format!("sleep 60 &\necho $! > '{}'\n{own_group}trap '' TERM\nwait\n", bg.display()));
-        let t = std::time::Instant::now();
-        let e = run_op::<SeedState>(&state, cmd("seed-state", Duration::from_secs(2)), None).await.unwrap_err();
+        let pid_in = |f: &Path| std::fs::read_to_string(f).unwrap().trim().parse::<i32>().unwrap();
+        let state = shim(&dir, &format!("sleep 300 &\necho $! > '{}'\n{own_group}trap '' TERM\n: > '{}'\nwait\n", bg.display(), ready.display()));
+        let budget = Duration::from_secs(20);
+        let before = Instant::now();
+        let mut proc = AgentProc::start(&state, cmd("seed-state", budget)).await.unwrap();
+        let from = proc.deadline() - budget;
+        assert!(before <= from && from <= Instant::now(), "the budget runs from the start");
+        // It passes once the helper has left both behind, however long a busy machine takes to start them.
+        let until = Instant::now() + Duration::from_secs(120);
+        // SAFETY: getpgid only reads.
+        while !(ready.exists() && (!perl || unsafe { libc::getpgid(pid_in(&own)) } == pid_in(&own))) {
+            assert!(Instant::now() < until, "the helper never started what it leaves behind");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        proc.deadline = Instant::now();
+        let t = Instant::now();
+        let e = tokio::time::timeout(LIMIT, finish_head::<SeedState>(proc)).await.expect("the end waits for no sleep").unwrap_err();
         assert!(matches!(e, AgentProcError::Timeout), "{e:?}");
-        assert!(t.elapsed() < Duration::from_secs(2) + KILL_AFTER + Duration::from_secs(2), "{:?}", t.elapsed());
         assert_eq!(e.refusal("seed-state").status(), 504);
         let pidfiles = if perl { vec![bg, own] } else { vec![bg] };
         for pidfile in pidfiles {
-            let pid: i32 = std::fs::read_to_string(&pidfile).expect("the helper started within its budget").trim().parse().unwrap();
-            let gone = (0..100).any(|_| {
+            let pid = pid_in(&pidfile);
+            // SAFETY: signal 0 only checks for existence.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(t.elapsed() < LIMIT, "{} went with the helper", pidfile.display());
                 std::thread::sleep(Duration::from_millis(20));
-                // SAFETY: signal 0 only checks for existence.
-                let rc = unsafe { libc::kill(pid, 0) };
-                rc == -1
-            });
-            assert!(gone, "{} went with the helper", pidfile.display());
+            }
         }
+        assert_eq!(state.spawns.helpers(), 0);
+        // A whole run keeps the budget it is given.
+        let state = shim(&dir, "exec sleep 300\n");
+        let run = run_op::<SeedState>(&state, cmd("seed-state", Duration::from_millis(100)), None);
+        let e = tokio::time::timeout(LIMIT, run).await.expect("the run ends at its budget").unwrap_err();
+        assert!(matches!(e, AgentProcError::Timeout), "{e:?}");
         assert_eq!(state.spawns.helpers(), 0);
     }
 
@@ -1778,21 +1797,45 @@ mod tests {
     /// A body that stalls is cut at the budget, which closes the helper's
     /// stdin, and the helper ends by itself on its EOF path within
     /// [`EOF_GRACE`] (here 50 ms of work after the EOF), before any TERM: what
-    /// it wrote goes with it (a temp file, F8's DATAPLANE-5). The answer is
-    /// still the 504.
+    /// it wrote goes with it (a temp file, F8's DATAPLANE-5), and it is reaped
+    /// at once. The answer is still the 504.
     #[tokio::test]
     async fn a_body_cut_at_its_budget_lets_the_helper_end_by_itself() {
         let (_t, dir) = home();
         let (tmp, done) = (dir.join(".ai-env-0123456789abcdef.tmp"), dir.join("eof-path-done"));
         let script = format!(": > '{tmp}'\ncat >/dev/null\nsleep 0.05\nrm -f '{tmp}'\ntouch '{done}'\nprintf '{{\"ok\":false,\"code\":\"bad_request\",\"message\":\"the body ended early\"}}\\n'\n", tmp = tmp.display(), done = done.display());
         let state = shim(&dir, &script);
-        let stalled = Body::from_stream(futures_util::stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"the first bytes")) }).chain(futures_util::stream::pending()));
+        // Nothing is ever sent on `open`: it goes with the body, when the feed is cut.
+        let (open, cut) = tokio::sync::oneshot::channel::<()>();
+        let stalled = Body::from_stream(futures_util::stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"the first bytes")) }).chain(futures_util::stream::once(async move {
+            let _open = open;
+            std::future::pending::<Result<Bytes, io::Error>>().await
+        })));
+        // A busy machine can need the whole grace for the helper's few small programs. This test has
+        // one thread: held from a fifth of the grace on until the helper is done, it sends no signal
+        // meanwhile, however long that takes. A TERM without the grace has gone out by then.
+        let hold = async {
+            let _ = cut.await;
+            tokio::time::sleep(EOF_GRACE / 5).await;
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !done.exists() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         let t = std::time::Instant::now();
-        let e = run_with_body::<SeedState>(&state, cmd("seed-apply", Duration::from_secs(1)), stalled).await.unwrap_err();
+        let mut run = std::pin::pin!(run_with_body::<SeedState>(&state, cmd("seed-apply", Duration::from_secs(1)), stalled));
+        let answer = tokio::select! {
+            biased;
+            answer = &mut run => answer,
+            () = hold => run.await,
+        };
+        let e = answer.unwrap_err();
         assert!(matches!(e, AgentProcError::Timeout), "{e:?}");
         assert_eq!(e.refusal("seed-apply").status(), 504);
         assert!(done.exists() && !tmp.exists(), "the helper ended by itself, its temp file removed: done {}, temp file {}", done.exists(), tmp.exists());
-        assert!(t.elapsed() < Duration::from_secs(1) + EOF_GRACE + Duration::from_secs(1), "{:?}", t.elapsed());
+        let since_done = std::fs::metadata(&done).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        assert!(since_done < KILL_AFTER, "reaped at once, not after a KILL's wait: {since_done:?}");
+        assert!(t.elapsed() < STREAM_BASE, "cut at its budget, not a transfer's time later: {:?}", t.elapsed());
         assert_eq!(state.spawns.helpers(), 0);
     }
 

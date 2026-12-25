@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sibling = || Some(child.clone());
         let settled = |v: &str| {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let until = std::time::Instant::now() + crate::bridge::MUST_HAPPEN;
             loop {
                 let r = auto_admit_with(&p, &cfg, &knobs, v, &sibling);
                 if r != AutoAdmit::Skipped("admitting") || std::time::Instant::now() > until {
@@ -1140,7 +1140,7 @@ pub(crate) mod tests {
         let old = crate::wire::time::rfc3339_utc(now - ADMIT_COOLDOWN.as_secs() - 60);
         let trigger = |v: &str| auto_admit_with(&p, &cfg, &knobs, v, &sibling);
         let settled = |v: &str| {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let until = std::time::Instant::now() + crate::bridge::MUST_HAPPEN;
             loop {
                 let r = trigger(v);
                 if r != AutoAdmit::Skipped("admitting") || std::time::Instant::now() > until {
@@ -1362,7 +1362,7 @@ pub(crate) mod tests {
             drop(held);
             let _ = tx.send(got);
         });
-        let got = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("lock_finished_at waited (on the flock, or on a FIFO without a writer)");
+        let got = rx.recv_timeout(crate::bridge::MUST_HAPPEN).expect("lock_finished_at waited (on the flock, or on a FIFO without a writer)");
         let want: [(&str, Option<u64>); 11] = [
             ("2.1.301", Some(123)),
             ("2.1.302", Some(7)),

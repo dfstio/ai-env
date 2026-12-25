@@ -2771,7 +2771,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(read_infra_state(&p).map_err(|e| e.to_string()));
         });
-        let got = rx.recv_timeout(Duration::from_secs(5)).expect("read_infra_state blocked on a FIFO");
+        let got = rx.recv_timeout(crate::bridge::MUST_HAPPEN).expect("read_infra_state blocked on a FIFO");
         assert!(got.as_ref().unwrap_err().contains("not a regular file"), "{got:?}");
         std::fs::remove_file(&state).unwrap();
         let real = d.path().join("real.toml");

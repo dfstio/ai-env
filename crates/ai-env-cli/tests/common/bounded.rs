@@ -13,6 +13,12 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// The limit of a wait for something that must happen (a frame, a file, a
+/// child's end). The wait ends at the event, so the limit only says how long
+/// a failing test hangs: a busy machine must not reach it, and no test takes
+/// it for a time it proves something with.
+pub const MUST_HAPPEN: Duration = Duration::from_secs(120);
+
 /// How often a running child is looked at in its first [`POLL_FINE_FOR`]:
 /// a short run's end is seen within a millisecond (a perf test times it).
 const POLL_FINE: Duration = Duration::from_millis(1);

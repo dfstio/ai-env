@@ -147,7 +147,10 @@ selectors="AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_SECURITY_TOKEN 
   AWS_EC2_METADATA_SERVICE_ENDPOINT AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE"
 tc='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ]'
 tail4() { printf '%s' "${1#"${1%????}"}"; }
-not_set="not set (fake_env of tests/common/aws_keys.rs gives it)"
+# need NAME: stops when the variable NAME, which fake_env of tests/common/aws_keys.rs sets, is unset or empty.
+need() {
+  eval "[ -n \"\${$1:-}\" ]" || { echo "fake ai-env: $1 is not set (fake_env of tests/common/aws_keys.rs sets it)" >&2; exit 1; }
+}
 # key_env <id>: what apply_key leaves for an aws child: the 14 credential selectors and every AWS_CONTAINER_* and
 # AWS_ENDPOINT_URL* name unset, the 7 pins set, the key <id> with the harness's secret.
 key_env() {
@@ -157,7 +160,8 @@ key_env() {
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
   AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true AWS_REGION=eu-central-1 AWS_DEFAULT_REGION=eu-central-1 AWS_PAGER=
   AWS_ACCESS_KEY_ID=$1
-  AWS_SECRET_ACCESS_KEY=${FAKE_SEALED_SECRET:?$not_set}
+  need FAKE_SEALED_SECRET
+  AWS_SECRET_ACCESS_KEY=$FAKE_SEALED_SECRET
   export AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_EC2_METADATA_DISABLED AWS_IGNORE_CONFIGURED_ENDPOINT_URLS \
     AWS_REGION AWS_DEFAULT_REGION AWS_PAGER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 }
@@ -644,12 +648,13 @@ if [ "${1:-}" = run ]; then
       case "$sealed" in
         *" empty") PULUMI_CONFIG_PASSPHRASE= ;;
         *" none") ;;
-        *) PULUMI_CONFIG_PASSPHRASE=${FAKE_PULUMI_PASSPHRASE:?$not_set} ;;
+        *) need FAKE_PULUMI_PASSPHRASE; PULUMI_CONFIG_PASSPHRASE=$FAKE_PULUMI_PASSPHRASE ;;
       esac
       case "$sealed" in *" none") ;; *) export PULUMI_CONFIG_PASSPHRASE ;; esac ;;
     *)
       AWS_ACCESS_KEY_ID=${sealed#FAKE-SEALED }
-      AWS_SECRET_ACCESS_KEY=${FAKE_SEALED_SECRET:?$not_set}
+      need FAKE_SEALED_SECRET
+      AWS_SECRET_ACCESS_KEY=$FAKE_SEALED_SECRET
       export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
       unset AI_ENV_BRIDGE_AS ;;
   esac

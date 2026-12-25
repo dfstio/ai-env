@@ -77,6 +77,19 @@ pub fn run(cmd: &mut Command) -> Output {
     finish(child, RUN_LIMIT, "ai-env")
 }
 
+/// `cmd`'s child gets SIGINT at its default, as at a terminal: a test run that is a shell's background job hands it
+/// down ignored, which `ai-env` keeps and a shell script cannot trap.
+pub fn default_sigint(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: runs in the forked child before exec; signal(3) is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        })
+    }
+}
+
 /// Wait for `child` for at most `limit`, draining its piped stdout and stderr
 /// on two threads meanwhile (a child that fills a pipe nobody reads blocks
 /// until it is killed). Past `limit` the child is killed and the test fails

@@ -49,7 +49,8 @@
 //! [`S3Action::NoContentEncoding`] makes the next GET answer without it.
 //! S11 (C4): every PUT (a PutObject or an UploadPart) is counted in flight
 //! from its head until its answer goes ([`FakeS3::max_in_flight`],
-//! [`FakeS3::flights`]).
+//! [`FakeS3::flights`]); [`S3Action::Gather`] holds the next ones until so
+//! many are in flight, however long a busy machine needs to send them.
 //! S12 (P, plans/s12-contracts.md §P12): DeleteObjects, a POST of the bucket
 //! itself with `delete` (a POST of a key with it stays 405), authenticated as
 //! every request (an unsigned `x-amz-*` header is 403 `AccessDenied`), then
@@ -90,6 +91,8 @@ const REGION: &str = "eu-central-1";
 const HEAD_MAX: usize = 64 * 1024;
 /// One connection's whole budget.
 const CONNECTION_LIMIT: Duration = Duration::from_secs(600);
+/// How long the first request of a [`S3Action::Gather`] waits for the others.
+const GATHER_LIMIT: Duration = Duration::from_secs(60);
 
 /// One object version or delete marker, as [`FakeS3::objects`] lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +162,10 @@ pub enum S3Action {
     /// answers as usual but without its `Content-Encoding` (a proxy that
     /// dropped it).
     NoContentEncoding,
+    /// Hold a PUT, or a DeleteObject of a key, until `n` of its kind were in
+    /// flight at once ([`GATHER_LIMIT`] at most), and 250 ms more (one too
+    /// many would come meanwhile), then answer as usual.
+    Gather { n: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +216,8 @@ struct State {
     /// S12 (P): the DeleteObjects of a key in flight now, and the most at once so far (beside S11's PUTs, never with them).
     deletes_in_flight: usize,
     max_deletes_in_flight: usize,
+    /// Until when [`S3Action::Gather`]s wait, from the first one's start.
+    gather_until: Option<tokio::time::Instant>,
 }
 
 impl State {
@@ -693,6 +702,21 @@ async fn serve(mut stream: TcpStream, shared: Shared) {
     let deleting = (req.method == "DELETE" && !key.is_empty() && req.param("uploadId").is_none()).then(|| DeleteInFlight::start(&shared));
     if let Some(S3Action::Delay(d)) = &action {
         tokio::time::sleep(*d).await;
+    }
+    if let Some(S3Action::Gather { n }) = &action {
+        let until = *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).gather_until.get_or_insert_with(|| tokio::time::Instant::now() + GATHER_LIMIT);
+        let most = || {
+            let st = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if deleting.is_some() {
+                st.max_deletes_in_flight
+            } else {
+                st.max_in_flight
+            }
+        };
+        while most() < *n && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let chunked = req.header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked"));
     let content_length = req.header("content-length").and_then(|v| v.parse::<u64>().ok());

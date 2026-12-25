@@ -5681,12 +5681,15 @@ mod tests {
             let _ = tx.send(Err(CliError::Cancelled));
         });
         let pgid = pid_rx.recv().unwrap();
+        let began = std::time::Instant::now();
         let answer = await_unseal(&|| Some(libc::SIGTERM), &kill, &rx);
+        let took = began.elapsed();
         // SAFETY: signal 0 only checks for existence.
         let alive = unsafe { libc::killpg(pgid, 0) } == 0;
         worker.join().unwrap();
         assert!(answer.is_none() && kill.cancelled(), "a stop wins, and marks the kill");
-        assert!(!alive, "the wait for Touch ID ended on a stop while the decrypt's group was alive");
+        // Alive only where the wait's own bound ran out first (a machine that stalled the decrypt).
+        assert!(!alive || took >= STOP_SETTLE, "the wait for Touch ID ended {took:?} after a stop while the decrypt's group was alive");
     }
 
     /// F21: the wait after a stop is bounded ([`STOP_SETTLE`]) for a decrypt
@@ -5836,15 +5839,15 @@ mod tests {
             drop(local);
             let mut remote = Signals::install(LinkKind::Remote).unwrap();
             raise(registry::DROP_TRANSPORT_SIGNAL);
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5), remote.recv()).await.unwrap(), HostSignal::DropTransport);
+            assert_eq!(tokio::time::timeout(crate::bridge::MUST_HAPPEN, remote.recv()).await.unwrap(), HostSignal::DropTransport);
             raise(registry::MIGRATE_SIGNAL);
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5), remote.recv()).await.unwrap(), HostSignal::Migrate);
+            assert_eq!(tokio::time::timeout(crate::bridge::MUST_HAPPEN, remote.recv()).await.unwrap(), HostSignal::Migrate);
             if crate::bridge::signals::ignored(libc::SIGHUP) {
                 eprintln!("SIGHUP was ignored when this run started: it stays ignored");
                 return;
             }
             raise(libc::SIGHUP);
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5), remote.recv()).await.unwrap(), HostSignal::Term, "a remote session's SIGHUP is a SIGTERM");
+            assert_eq!(tokio::time::timeout(crate::bridge::MUST_HAPPEN, remote.recv()).await.unwrap(), HostSignal::Term, "a remote session's SIGHUP is a SIGTERM");
         });
     }
 
@@ -5863,7 +5866,7 @@ mod tests {
         use std::cell::RefCell;
 
         /// Every wait's bound (timing is asserted where it is the point).
-        const T: Duration = Duration::from_secs(5);
+        const T: Duration = crate::bridge::MUST_HAPPEN;
         const INIT: &str = r#"{"type":"control_request","request_id":"i1","request":{"subtype":"initialize"}}"#;
         const SID: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 
@@ -5956,6 +5959,17 @@ mod tests {
 
             async fn next_signal(&mut self) -> Option<Sig> {
                 tokio::time::timeout(T, self.signal.recv()).await.expect("a signal within the bound")
+            }
+
+            /// The signal the pump sends as it reads the host, waiting for no timer: within a few turns of its task.
+            async fn signal_at_once(&mut self) -> Option<Sig> {
+                for _ in 0..50 {
+                    if let Ok(sig) = self.signal.try_recv() {
+                        return Some(sig);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                None
             }
         }
 
@@ -6131,6 +6145,23 @@ mod tests {
             tokio::time::timeout(T, task).await.expect("the pump finished within the bound").expect("the pump task")
         }
 
+        /// The pump's exit code, `None` once `budget` ran out since `closing` came (sent when the pump had read the
+        /// close, so its own hard stop is always due first). Both run in one task, the pump polled first: a machine
+        /// that stalls past the two still lets the hard stop end it.
+        async fn ended_within(budget: Duration, closing: tokio::sync::oneshot::Receiver<Instant>, pump: &mut Pump, io: HostIo) -> Option<i32> {
+            let over = async {
+                match closing.await {
+                    Ok(at) => tokio::time::sleep_until(at + budget).await,
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                code = pump.supervise_with(io) => Some(code),
+                () = over => None,
+            }
+        }
+
         /// The generation the pump started next.
         async fn far(hand: &Rc<RefCell<Hand>>) -> Far {
             let until = Instant::now() + T;
@@ -6210,7 +6241,7 @@ mod tests {
                 let task = supervise(pump, io);
                 let mut far = far(&hand).await;
                 let users: Vec<String> = (0..300).map(user).collect();
-                tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::time::timeout(T, async {
                     host.send(INIT).await;
                     for u in &users {
                         host.send(u).await;
@@ -6243,21 +6274,22 @@ mod tests {
             for answers in [true, false] {
                 let d = tempfile::tempdir().unwrap();
                 on_local(async {
-                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
-                    let task = supervise(pump, io);
-                    let mut far = far(&hand).await;
-                    host.send(INIT).await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    let eof_at = Instant::now();
-                    host.eof().await;
-                    assert_eq!(far.next_signal().await, Some(Sig::Term), "answers {answers}");
-                    assert!(eof_at.elapsed() < Duration::from_millis(800), "the cancel waited {:?} (the EOF ladder's TERM rung)", eof_at.elapsed());
-                    if answers {
-                        far.send(ChildEvent::SpawnFailed(SpawnFailure::stopped(StartStep::TouchId, None))).await;
-                    }
-                    let (code, pump) = ended(task).await;
-                    let took = eof_at.elapsed();
-                    assert!(took < Duration::from_millis(CLOSE_BUDGET_MS), "EOF to the end took {took:?}");
+                    let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    let (closing, close) = tokio::sync::oneshot::channel();
+                    let script = async {
+                        let mut far = far(&hand).await;
+                        host.send(INIT).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        host.eof().await;
+                        assert_eq!(far.signal_at_once().await, Some(Sig::Term), "answers {answers}: the cancel waited (the EOF ladder's TERM rung)");
+                        let _ = closing.send(Instant::now());
+                        if answers {
+                            far.send(ChildEvent::SpawnFailed(SpawnFailure::stopped(StartStep::TouchId, None))).await;
+                        }
+                        far
+                    };
+                    let (code, _far) = tokio::join!(ended_within(Duration::from_millis(CLOSE_BUDGET_MS), close, &mut pump, io), script);
+                    let code = code.expect("the pump ended within the close budget");
                     assert_eq!((code, pump.finish.map(|f| f.1)), (0, Some(EndReason::EofTerm)), "answers {answers}");
                     assert_eq!(pump.final_line, None, "a host that closed hears nothing");
                     assert!(!host.raw().iter().any(|l| l.starts_with(b"{\"type\":\"control_response\"")), "no spawn answered anything");
@@ -6274,18 +6306,20 @@ mod tests {
             for answers in [true, false] {
                 let d = tempfile::tempdir().unwrap();
                 on_local(async {
-                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
-                    let task = supervise(pump, io);
-                    let mut far = far(&hand).await;
-                    let term_at = Instant::now();
-                    host.signal(HostSignal::Term);
-                    assert_eq!(far.next_signal().await, Some(Sig::Term));
-                    if answers {
-                        far.send(ChildEvent::SpawnFailed(SpawnFailure::stopped(StartStep::TouchId, None))).await;
-                    }
-                    let (code, pump) = ended(task).await;
-                    let took = term_at.elapsed();
-                    assert!(took < Duration::from_millis(1000), "SIGTERM to the end took {took:?}");
+                    let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    let (closing, close) = tokio::sync::oneshot::channel();
+                    let script = async {
+                        let mut far = far(&hand).await;
+                        host.signal(HostSignal::Term);
+                        assert_eq!(far.signal_at_once().await, Some(Sig::Term), "answers {answers}");
+                        let _ = closing.send(Instant::now());
+                        if answers {
+                            far.send(ChildEvent::SpawnFailed(SpawnFailure::stopped(StartStep::TouchId, None))).await;
+                        }
+                        far
+                    };
+                    let (code, _far) = tokio::join!(ended_within(Duration::from_millis(1000), close, &mut pump, io), script);
+                    let code = code.expect("the pump ended within 1000 ms of the SIGTERM");
                     assert_eq!((code, pump.finish.map(|f| f.1)), (143, Some(EndReason::SigTerm)), "answers {answers}");
                     assert_eq!(pump.final_line.as_deref(), Some(Failure::Stopped.line().as_str()));
                 });
@@ -6357,21 +6391,24 @@ mod tests {
         fn with_the_link_down_at_eof_the_hard_stop_still_holds() {
             let d = tempfile::tempdir().unwrap();
             on_local(async {
-                let (pump, hand, host, io) = remote_pump(d.path(), &[]);
-                let task = supervise(pump, io);
-                let mut far = far(&hand).await;
-                far.started().await;
-                handshake(&host, &mut far, SID).await;
-                far.send(ChildEvent::Link(false)).await;
-                let eof_at = Instant::now();
-                host.eof().await;
-                assert_eq!(far.next_input().await, None, "stdin_eof at once");
-                assert_eq!(far.next_signal().await, Some(Sig::Kill), "no TERM from the Mac after EOF");
-                let kill = eof_at.elapsed();
-                assert!(kill >= Duration::from_millis(1150) && kill < Duration::from_millis(CLOSE_BUDGET_MS), "detach at {kill:?}");
-                let (code, pump) = ended(task).await;
-                let took = eof_at.elapsed();
-                assert!(took < Duration::from_millis(CLOSE_BUDGET_MS), "EOF to the end took {took:?}");
+                let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
+                let (closing, close) = tokio::sync::oneshot::channel();
+                let script = async {
+                    let mut far = far(&hand).await;
+                    far.started().await;
+                    handshake(&host, &mut far, SID).await;
+                    far.send(ChildEvent::Link(false)).await;
+                    let eof_at = Instant::now();
+                    host.eof().await;
+                    assert_eq!(far.next_input().await, None, "stdin_eof at once");
+                    let _ = closing.send(Instant::now());
+                    assert_eq!(far.next_signal().await, Some(Sig::Kill), "no TERM from the Mac after EOF");
+                    let kill = eof_at.elapsed();
+                    assert!(kill >= Duration::from_millis(1150), "detach at {kill:?}");
+                    far
+                };
+                let (code, _far) = tokio::join!(ended_within(Duration::from_millis(CLOSE_BUDGET_MS), close, &mut pump, io), script);
+                let code = code.expect("the pump ended within the close budget");
                 assert_eq!((code, pump.finish.map(|f| f.1)), (0, Some(EndReason::EofKill)));
             });
         }
@@ -6415,7 +6452,10 @@ mod tests {
         fn the_clis_own_exit_after_eof_keeps_its_code() {
             let d = tempfile::tempdir().unwrap();
             on_local(async {
-                let (pump, hand, host, io) = remote_pump(d.path(), &[]);
+                let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
+                // The detach and the hard stop far off (their +1.2 s and +1.4 s have their own test): a machine
+                // that stalls here reaches neither.
+                pump.timings = CloseTimings { eof_kill_after: T, eof_hard_stop: T, ..pump.timings };
                 let task = supervise(pump, io);
                 let mut far = far(&hand).await;
                 far.started().await;
@@ -6423,7 +6463,7 @@ mod tests {
                 host.eof().await;
                 assert_eq!(far.next_input().await, None);
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                assert!(far.signal.try_recv().is_err(), "no signal before +1.2 s");
+                assert!(far.signal.try_recv().is_err(), "no signal before the detach");
                 far.exit(3).await;
                 let (code, pump) = ended(task).await;
                 assert_eq!((code, pump.finish.map(|f| f.1)), (3, Some(EndReason::EofTerm)));
@@ -8737,7 +8777,9 @@ mod tests {
             let d = tempfile::tempdir().unwrap();
             on_local(async {
                 let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
-                pump.knobs.replay_deadline = Some(Duration::from_millis(200));
+                // Longer than a busy disk takes for the row's synced writes at a `Started`, which run in the window.
+                let window = Duration::from_millis(1500);
+                pump.knobs.replay_deadline = Some(window);
                 hand.borrow_mut().snap.vm = Some("microvm-1".into());
                 let task = supervise(pump, io);
                 let mut gen1 = far(&hand).await;
@@ -8754,7 +8796,8 @@ mod tests {
                 gen2.started().await;
                 gen2.send(gone("microvm-2")).await;
                 let mut gen3 = far(&hand).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // Past generation 2's window.
+                tokio::time::sleep(window + Duration::from_millis(200)).await;
                 assert!(!host.json().iter().any(|v| v["type"] == "control_response" && v["response"]["request_id"] == "x1"), "nothing answered the interrupt while generation 3's start was pending: {:?}", host.json());
                 moved_to(&hand, "microvm-3", MoveKind::Readdress, "none");
                 gen3.started().await;
@@ -10026,13 +10069,18 @@ mod tests {
                     handshake(&host, &mut far, SID).await;
                     host.send(&user(1)).await;
                     assert!(far.next_input().await.is_some());
+                    let a_at = Instant::now();
                     far.line(&title_line("Harbour-s12 A", SID)).await;
                     host.wait_for("A", |v| is_title(v, "Harbour-s12 A")).await;
                     assert_eq!(row_title(&paths, SID), named("Harbour-s12 A", "custom"), "the first title's write");
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     far.line(&title_line("Harbour-s12 B", SID)).await;
                     host.wait_for("B", |v| is_title(v, "Harbour-s12 B")).await;
-                    assert_eq!(row_title(&paths, SID), named("Harbour-s12 A", "custom"), "B within the second: not written now");
+                    let written = row_title(&paths, SID);
+                    // Certain only within the second (A's row write is synced: a busy disk may take that long).
+                    if a_at.elapsed() < title::TITLE_WRITE_EVERY {
+                        assert_eq!(written, named("Harbour-s12 A", "custom"), "B within the second: not written now");
+                    }
                     far.line(&result_for(1)).await;
                     host.wait_for("the result", |v| v["type"] == "result").await;
                     assert_eq!(row_title(&paths, SID), named("Harbour-s12 B", "custom"), "B rode on the result's row write");

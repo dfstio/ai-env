@@ -1026,7 +1026,7 @@ fn import_refuses_a_stdin_over_64_kib_set_twice_or_a_terminal_and_names_an_empty
     let _ = fs::remove_file(w.age_log());
     let (master, slave) = openpty();
     let child = w.cmd(&args, Who::Nobody).stdin(Stdio::from(slave)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let o = finish(child, Duration::from_secs(30), "worker import read a terminal instead of refusing it");
+    let o = finish(child, RUN_LIMIT, "worker import read a terminal instead of refusing it");
     drop(master);
     refused(
         &o,

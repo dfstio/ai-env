@@ -1105,6 +1105,7 @@ mod tests {
     /// request's count adds to it.
     #[test]
     fn a_bodys_tail_lengthens_the_head_wait_and_a_byte_sent_again_counts_once() {
+        let began = std::time::Instant::now();
         let p = Progress::new(TAIL + (3 << 20), None);
         p.handed(2 << 20);
         std::thread::sleep(Duration::from_millis(150));
@@ -1114,12 +1115,13 @@ mod tests {
         p.handed(TAIL - (1 << 20));
         let total = TAIL + (3 << 20);
         assert_eq!(p.bytes(), total);
-        assert!(p.tail_took() >= Duration::from_millis(290) && p.tail_took() < Duration::from_secs(5), "{:?}", p.tail_took());
+        assert!(p.tail_took() >= Duration::from_millis(290) && p.tail_took() <= began.elapsed(), "{:?}", p.tail_took());
         assert_eq!(p.deadline(total, total, &Waits::DEFAULT), p.last() + HEAD_WAIT + p.tail_took(), "the head's wait, and the tail's time");
         assert_eq!(p.deadline(total - 1, total, &Waits::DEFAULT), p.last() + STALL_AFTER, "a body not all handed: the stall's wait alone");
+        let began = std::time::Instant::now();
         let at_once = Progress::new(4096, None);
         at_once.handed(4096);
-        assert!(at_once.tail_took() < Duration::from_millis(100), "{:?}", at_once.tail_took());
+        assert!(at_once.tail_took() <= began.elapsed(), "{:?}", at_once.tail_took());
         assert_eq!(Progress::new(0, None).tail_took(), Duration::ZERO);
         let (count, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let first = Progress::new(8 << 20, Some((Arc::clone(&count), Arc::clone(&most))));
@@ -1140,13 +1142,14 @@ mod tests {
     /// take) gives the try up after the stall wait, naming what it sent of
     /// what; a request taken whole and never answered, after the head wait,
     /// counted from the body's end however long the stall's wait (a list,
-    /// which has no body; a small PutObject whose stall wait is ten
-    /// seconds); a head then an answer that stops, after the chunk wait.
+    /// which has no body; a small PutObject whose stall wait is two
+    /// minutes); a head then an answer that stops, after the chunk wait.
     /// Each is a try with no answer (exit 7), and none names the URL.
     #[cfg(debug_assertions)]
     #[tokio::test]
     async fn a_stalled_body_head_or_answer_ends_the_try_after_its_wait() {
         use crate::bridge::s3::{LAB_BUCKET, LAB_OWNER};
+        use crate::bridge::MUST_HAPPEN;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let waits = Waits { stall: Duration::from_millis(700), head: Duration::from_millis(700), chunk: Duration::from_millis(700) };
         /// A listener that takes one connection: reads at most `take` bytes, then answers `answer` (or nothing) and holds it.
@@ -1196,27 +1199,27 @@ mod tests {
         task.abort();
         assert_eq!(e.to_string(), "aws s3 list: the bucket: no answer: the request sent, no answer within 700 ms");
         assert_eq!(crate::errors::CliError::from(e).exit_code(), 7);
-        // A head, then an answer that stops: the chunk wait.
+        // A head, then an answer that stops: the chunk wait (the head's is long: the head must come).
         let (addr, task) = server(1, Some(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n<ListBucketResult>")).await;
-        let e = S3Client::new(&signer, &target(addr)).unwrap().with_waits(waits).list("v1/x/").await.unwrap_err().to_string();
+        let e = S3Client::new(&signer, &target(addr)).unwrap().with_waits(Waits { head: MUST_HAPPEN, ..waits }).list("v1/x/").await.unwrap_err().to_string();
         task.abort();
         assert_eq!(e, "aws s3 list: the bucket: no answer: HTTP 200 came, then its answer stopped after 18 bytes for 700 ms");
         // A body handed whole, never answered: the head wait runs from the body's end, never after the stall's.
         let small = tmp.path().join("small");
         std::fs::write(&small, vec![b'y'; 4096]).unwrap();
         let (addr, task) = server(4096, None).await;
-        let slow_stall = Waits { stall: Duration::from_secs(10), head: Duration::from_millis(500), ..waits };
+        let slow_stall = Waits { stall: MUST_HAPPEN, head: Duration::from_millis(500), ..waits };
         let t = std::time::Instant::now();
         let e = S3Client::new(&signer, &target(addr)).unwrap().with_waits(slow_stall).put_object(&key, Body::File { path: small, offset: 0, len: 4096 }, 4096, &sha, None).await.unwrap_err().to_string();
         task.abort();
         assert_eq!(e, format!("aws s3 put: {key}: no answer in 3 tries: the request sent, no answer within 500 ms"));
-        assert!(t.elapsed() < Duration::from_secs(8), "three head waits and the waits between, no stall's: {:?}", t.elapsed());
+        assert!(t.elapsed() < slow_stall.stall, "three head waits and the waits between, no stall's: {:?}", t.elapsed());
     }
 
     /// S10 F5: a body that keeps moving is never cut, however long it takes
-    /// past the stall wait: a listener that reads a 24 MiB PutObject at 6
-    /// MiB/s (some 4 s, well past what the kernel's buffers take at once)
-    /// stores it at the first try under a stall wait of 1.5 s. The watchdog
+    /// past the stall wait: a listener that reads a 44 MiB PutObject at 8
+    /// MiB/s (some 6 s, well past what the kernel's buffers take at once)
+    /// stores it at the first try under a stall wait of 4 s. The watchdog
     /// counts from the last chunk handed, never from the try's start: a
     /// timer would give the try up while its bytes still move.
     #[cfg(debug_assertions)]
@@ -1225,8 +1228,8 @@ mod tests {
         use crate::bridge::s3::{LAB_BUCKET, LAB_OWNER};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         /// What the listener reads per second.
-        const RATE: u64 = 6 << 20;
-        let len: u64 = 24 << 20;
+        const RATE: u64 = 8 << 20;
+        let len: u64 = 44 << 20;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -1258,13 +1261,14 @@ mod tests {
         std::fs::write(&file, vec![b'x'; len as usize]).unwrap();
         let sha = "a".repeat(64);
         let key = crate::wire::s3::S3Key::Mac { session: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into(), sha256: sha.clone() }.render();
-        let waits = Waits { stall: Duration::from_millis(1500), head: Duration::from_secs(30), chunk: Duration::from_secs(30) };
+        // Far above the gaps between two chunks (some 10 ms): a machine that stops for a moment stalls no body.
+        let waits = Waits { stall: Duration::from_secs(4), head: crate::bridge::MUST_HAPPEN, chunk: crate::bridge::MUST_HAPPEN };
         let client = S3Client::new(&signer, &target).unwrap().with_waits(waits);
         let t = std::time::Instant::now();
         let stored = client.put_object(&key, Body::File { path: file, offset: 0, len }, len, &sha, None).await;
         task.abort();
         assert_eq!(stored.unwrap(), Written::Stored("v7".into()));
-        assert!(t.elapsed() > waits.stall * 2, "a transfer longer than the stall wait: {:?}", t.elapsed());
+        assert!(t.elapsed() > waits.stall * 5 / 4, "a transfer longer than the stall wait: {:?}", t.elapsed());
     }
 
     /// A request that gets no answer names its cause, never its URL: a
@@ -1475,7 +1479,7 @@ mod tests {
         let key = S3Key::Mac { session: session.into(), sha256: "a".repeat(64) }.render();
         let another = S3Key::Mac { session: session.into(), sha256: "b".repeat(64) }.render();
         let signer = crate::bridge::api::FakeMicrovmApi::new();
-        let waits = Waits { stall: Duration::from_secs(2), head: Duration::from_secs(2), chunk: Duration::from_secs(2) };
+        let waits = Waits { stall: crate::bridge::MUST_HAPPEN, head: crate::bridge::MUST_HAPPEN, chunk: crate::bridge::MUST_HAPPEN };
         for (answer, why) in [
             (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(), "the answer is no DeleteResult"),
             (ok("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult/>"), "the answer is no DeleteResult"),

@@ -3,7 +3,7 @@
 //! `tests/fakes/relay-client.sh`, a copy with its knobs file, and a planted MCP config) names it last, gives a relay
 //! `claude` the config as its argv[1] and starts the fake with the session on fd 3. `/validate` checks the relay files
 //! when the tree holds them (V3, V4); the image's MANIFEST and Dockerfile bake them (V-R36, V-R37).
-use super::{bare_caps, fake_claude, hello_view, next_frame, opts, plant_vm_tree, send_frame, serve_app, serve_code, serve_hooks_at, spawn_refused, state_with, HookSource, ShimOpts, Stack};
+use super::{bare_caps, fake_claude, hello_view, next_frame, opts, plant_vm_tree, send_frame, serve_app, serve_code, serve_hooks_at, spawn_refused, state_with, HookSource, ShimOpts, Stack, WAIT};
 use ai_env_cli::wire::frame::{Deliver, Frame, SpawnErrCode, SpawnId, CAP_RELAY_V1};
 use ai_env_cli::wire::redact::Secret;
 use ai_env_cli::wire::relay::{RelaySpawn, MCP_CONFIG_JSON};
@@ -43,8 +43,8 @@ async fn a_relay_spawn_is_refused_where_no_relay_is_served() {
 /// planted file, and a stand-in claude printing its argv: the caps end `relay_v1` (and with either file missing, the
 /// same shim names none); the relay spawn of `["claude", "--print"]` prints `--mcp-config=<cfg> --print`; the fake's
 /// `.session` is the session JSON; `<root>/run/ai-env/relay` is 0750; after the spawn's exit the fake's `.term` exists
-/// within 2 s. Kills M-V9, M-V12, M-V16.
-#[tokio::test]
+/// (the contract: within 2 s; here: before the shim's KILL can end the fake in its place). Kills M-V9, M-V12, M-V16.
+#[tokio::test(flavor = "current_thread")]
 async fn a_relay_spawn_through_the_agent_starts_the_fake_client() {
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -58,9 +58,11 @@ async fn a_relay_spawn_through_the_agent_starts_the_fake_client() {
     std::fs::write(root.join("ai-env-relay-client.knobs"), "export RELAYFAKE_MODE='serve'\n").unwrap();
     let config = root.join("relay-mcp.json");
     std::fs::write(&config, format!("{MCP_CONFIG_JSON}\n")).unwrap();
-    // The stand-in claude: answers the probe, else prints its argv and waits a moment (its client starts beside it).
+    // The stand-in claude: answers the probe, else prints its argv and waits (60 s at most) for the last fact its client
+    // writes: the client's trap is set by then.
     let claude = root.join("claude");
-    std::fs::write(&claude, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.283 (Claude Code)'; exit 0; fi\necho \"$*\"\nsleep 1.5\n").unwrap();
+    let waits = format!("n=0\nwhile [ ! -e '{}/run/ai-env/relay/'$$.sock.session ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\n", vm.display());
+    std::fs::write(&claude, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.283 (Claude Code)'; exit 0; fi\necho \"$*\"\n{waits}")).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let o = ShimOpts { fs_root: Some(vm.clone()), home: home.clone(), relay_client: client.clone(), relay_mcp_config: config.clone(), ..opts(None, HookSource::Log, 0) };
     // The same shim with either relay file missing names no relay_v1 (M-V9: one blind to their presence would).
@@ -82,23 +84,22 @@ async fn a_relay_spawn_through_the_agent_starts_the_fake_client() {
         Ok(Frame::Spawned { spawn_id, pid, .. }) if spawn_id == id => pid,
         other => panic!("spawned, got {other:?}"),
     };
-    let (out, exit) = super::run_to_exit(&mut w, &id).await;
-    assert_eq!((String::from_utf8_lossy(&out).as_ref(), exit), (format!("--mcp-config={} --print\n", config.display()).as_str(), Some(0)));
     let sock = vm.join(format!("run/ai-env/relay/{pid}.sock"));
     let fact = |name: &str| PathBuf::from(format!("{}.{name}", sock.display()));
-    let until = Instant::now() + Duration::from_secs(5);
-    while !fact("session").exists() && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // The leader's death TERMs its client, and a KILL follows 1 s later. This test's thread is the shim's only one: held
+    // from the death on, it keeps the KILL back until the client's trap ran.
+    super::wait_for(WAIT.as_secs(), "the stand-in's end", || !s.state.spawns.status(None).iter().any(|sp| sp.alive)).await;
     assert_eq!(std::fs::read(fact("session")).unwrap(), session.as_slice(), "the fake's fd 3: the session JSON");
+    let until = Instant::now() + WAIT;
+    while !fact("term").exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fact("term").exists(), "the client was TERMed with its leader");
+    let (out, exit) = super::run_to_exit(&mut w, &id).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), exit), (format!("--mcp-config={} --print\n", config.display()).as_str(), Some(0)));
     assert_eq!(std::fs::read_to_string(fact("argv")).unwrap().lines().collect::<Vec<_>>(), ["serve", "--leader", &pid.to_string(), "--socket", sock.to_str().unwrap(), "--agent-uid", &super::uid_gid().0.to_string()]);
     let mode = std::fs::metadata(vm.join("run/ai-env/relay")).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o750);
-    let until = Instant::now() + Duration::from_secs(2);
-    while !fact("term").exists() && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(fact("term").exists(), "the client was TERMed with its leader");
 }
 
 /// `run_checks` on `root` (a native tree): each check's id, verdict and detail.

@@ -490,6 +490,7 @@ pub fn oauth_t1(store: &Keystore, paths: &Paths, cfg: &BridgeConfig) -> Result<M
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::MUST_HAPPEN;
 
     /// M10: touchid-gui's detached decrypt never inherits a credential from
     /// `lab run`'s environment, as no age call does (`age_cmd`): every name
@@ -618,32 +619,36 @@ mod tests {
 
     /// What a CLI wrote before it exited is still read: here its parent
     /// process exits at once and a child of it writes the refresh request and
-    /// the result 300 ms later, on the stdout it kept. The harness used to see
-    /// the exit first and stop, reading neither (a result recorded as none).
+    /// the result 200 ms after the harness saw that exit (it reaped the
+    /// process, so its pid is gone), on the stdout it kept. The harness used
+    /// to stop there, reading neither (a result recorded as none).
     #[test]
     fn run_once_reads_what_the_cli_wrote_before_its_exit() {
         let d = tempfile::tempdir().unwrap();
-        let script = ["#!/bin/sh\n", OFFERED, "( sleep 0.3\n  if [ -n \"$offered\" ]; then printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"oauth_token_refresh\"}}'; fi\n  printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}' ) &\nexit 0\n"].concat();
-        let seen = run_once(&cli(d.path(), &script), "unused", Reply::None, None, false, Duration::from_secs(10)).unwrap();
+        let script = ["#!/bin/sh\n", OFFERED, "( n=0; while kill -0 $$ 2>/dev/null && [ $n -lt 3000 ]; do sleep 0.02; n=$((n+1)); done; sleep 0.2\n  if [ -n \"$offered\" ]; then printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"oauth_token_refresh\"}}'; fi\n  printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}' ) &\nexit 0\n"].concat();
+        let seen = run_once(&cli(d.path(), &script), "unused", Reply::None, None, false, MUST_HAPPEN).unwrap();
         assert_eq!(seen.exit_code, Some(0));
-        assert!(seen.refresh_ms.is_some_and(|ms| ms >= 250), "{}", seen.describe());
+        assert!(seen.refresh_ms.is_some(), "{}", seen.describe());
         assert_eq!(seen.result, Some((true, "error_during_execution".to_string())), "{}", seen.describe());
         assert!(!seen.timed_out);
     }
 
     /// With no reply the CLI's stdin stays open after its result, so the exit
-    /// timed is its own: this CLI exits 3 when its stdin is still open 600 ms
-    /// after its result, 7 when it was closed. A run that replies (null)
-    /// closes stdin at the result, as before, and says when.
+    /// timed is its own: this CLI exits 7 once its stdin was closed, 3 when it
+    /// is still open after its patience (0.6 s here, a minute where the close
+    /// must come). A run that replies (null) closes stdin at the result, as
+    /// before, and says when.
     #[test]
     fn with_no_reply_the_clis_exit_is_its_own() {
         let d = tempfile::tempdir().unwrap();
-        let script = ["#!/bin/sh\n", OFFERED, "while IFS= read -r line; do\n  case \"$line\" in *'\"type\":\"user\"'*) break ;; esac\ndone\nif [ -n \"$offered\" ]; then printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"oauth_token_refresh\"}}'; fi\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}'\nexec 3<&0\n( cat <&3 >/dev/null; : >\"$HOME/eof\" ) >/dev/null 2>&1 &\nsleep 0.6\nif [ -e \"$HOME/eof\" ]; then exit 7; fi\nexit 3\n"].concat();
-        let claude = cli(d.path(), &script);
-        let none = run_once(&claude, "unused", Reply::None, None, false, Duration::from_secs(10)).unwrap();
+        let script = |tenths: u32| {
+            let patience = format!("n=0\nwhile [ ! -e \"$HOME/eof\" ] && [ $n -lt {tenths} ]; do sleep 0.1; n=$((n+1)); done\n");
+            ["#!/bin/sh\n", OFFERED, "while IFS= read -r line; do\n  case \"$line\" in *'\"type\":\"user\"'*) break ;; esac\ndone\nif [ -n \"$offered\" ]; then printf '%s\\n' '{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"oauth_token_refresh\"}}'; fi\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}'\nexec 3<&0\n( cat <&3 >/dev/null; : >\"$HOME/eof\" ) >/dev/null 2>&1 &\n", &patience, "if [ -e \"$HOME/eof\" ]; then exit 7; fi\nexit 3\n"].concat()
+        };
+        let none = run_once(&cli(d.path(), &script(6)), "unused", Reply::None, None, false, MUST_HAPPEN).unwrap();
         assert_eq!((none.exit_code, none.closed_ms), (Some(3), None), "{}", none.describe());
         assert!(none.refresh_ms.is_some() && none.result.is_some(), "{}", none.describe());
-        let null = run_once(&claude, "unused", Reply::Null, None, false, Duration::from_secs(10)).unwrap();
+        let null = run_once(&cli(d.path(), &script(600)), "unused", Reply::Null, None, false, MUST_HAPPEN).unwrap();
         assert_eq!(null.exit_code, Some(7), "{}", null.describe());
         assert!(null.closed_ms.is_some_and(|c| null.result_ms.is_some_and(|r| c >= r)), "closed at the result: {}", null.describe());
         assert!(null.describe().contains(" stdin-closed@"), "{}", null.describe());

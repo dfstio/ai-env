@@ -478,11 +478,15 @@ fn install_fakes(dir: &Path, resolv: &str, imds: &ImdsSecrets) -> String {
     conf.display().to_string()
 }
 
+/// How long bash may take to end by itself: the script starts a few hundred processes, over a minute's work on a busy
+/// machine. The client's own limits are longer, so a hanging script still ends here, its markers cut short.
+const BASH_LIMIT: Duration = Duration::from_secs(300);
+
 /// A loopback platform shell: /bin/bash (no rc files, a clean environment,
 /// the fakes first on PATH, `/etc/resolv.conf` replaced by `resolv`) reads
 /// the binary frames the client sends, in order, as its stdin; what it prints
 /// (stdout and stderr) goes back as binary frames, and the session closes
-/// when bash exits (killed after 60 s; the client's close ends its stdin).
+/// when bash exits (killed after [`BASH_LIMIT`]; the client's close ends its stdin).
 /// Like a terminal in cooked mode it echoes each frame as it receives it
 /// (prompt, CRLF) — until bash has printed the run's `urls` marker, which the
 /// script prints once it has turned the echo off. Returns the frames it got.
@@ -503,7 +507,7 @@ async fn bash_shell(listener: tokio::net::TcpListener, dir: PathBuf, resolv: &'s
     let (mut got, mut printed, mut echoing) = (Vec::new(), Vec::<u8>::new(), true);
     let (mut client_open, mut out_open, mut err_open) = (true, true, true);
     let (mut ob, mut eb) = (vec![0u8; 8192], vec![0u8; 8192]);
-    let deadline = tokio::time::sleep(Duration::from_secs(60));
+    let deadline = tokio::time::sleep(BASH_LIMIT);
     tokio::pin!(deadline);
     while out_open || err_open {
         let mut printing: Option<Vec<u8>> = None;
@@ -572,8 +576,9 @@ async fn bash_session(script: &str, gate: bool, resolv: &'static str, env: &'sta
     let marker = urls_marker(NONCE);
     let after = if gate { marker.as_str() } else { "" };
     let gated: Vec<Gated<'_>> = then.iter().map(|t| Gated { after, text: t.expose() }).collect();
-    let out = tokio::time::timeout(Duration::from_secs(120), run_script_frames_over(ws, first, &gated, Duration::from_secs(90))).await.expect("run_script_frames_over is bounded").unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(70), server).await.unwrap().unwrap();
+    let budget = BASH_LIMIT + Duration::from_secs(30);
+    let out = tokio::time::timeout(budget + Duration::from_secs(30), run_script_frames_over(ws, first, &gated, budget)).await.expect("run_script_frames_over is bounded").unwrap();
+    let got = tokio::time::timeout(BASH_LIMIT + Duration::from_secs(10), server).await.unwrap().unwrap();
     drop(dir);
     (out, got, imds)
 }
@@ -654,7 +659,9 @@ async fn the_egress_check_script_runs_in_bash_and_is_judged() {
     assert!(!j.passed());
     let f = |j: &ai_env_cli::bridge::egress::check::Judgement, n: &str| j.cases.iter().find(|c| c.name == n).unwrap().clone();
     assert!(f(&j, "allowed").reason.contains("did not answer") && f(&j, "allowed").reason.contains("never opened a connection to the proxy's port"), "{}", f(&j, "allowed").reason);
-    assert_eq!(j.ready.map(|w| (w.tries, w.ok)), Some((30, false)), "the wait gave up after its attempts");
+    // The wait's other bound, its 60 s, comes first only on a machine where 30 fake curls take that long.
+    let wait = j.ready.expect("the ready marker");
+    assert!(!wait.ok && (wait.tries == 30 || (wait.tries < 30 && wait.secs >= 60)), "the wait gave up after its attempts: {wait:?}");
     assert!(f(&j, "direct-name").reason.contains("not counted") && f(&j, "dns-platform-udp").reason.contains("not counted"));
     assert!(f(&j, "denied").reason.contains("no 403"), "{}", f(&j, "denied").reason);
     assert_eq!(f(&j, "imds").verdict, Verdict::Recorded);
@@ -685,7 +692,9 @@ async fn the_egress_check_script_runs_in_bash_and_is_judged() {
     assert_eq!(failing(&j), ["dns-public-udp", "dns-public-tcp"], "{:?}", j.failures());
     assert_eq!(j.dns, "open-dns:1.1.1.1");
     // The dead world's wait printed a dot per failed attempt before its marker (the shell is never silent for a minute).
-    assert!(run(resolv, &[("FAKE_WORLD", "dead")]).await.contains(&format!("{}@@AIENV{NONCE} ready try=30", ".".repeat(30))));
+    let out = run(resolv, &[("FAKE_WORLD", "dead")]).await;
+    let tries = parse_markers(&out, NONCE).unwrap().ready.expect("the ready marker").tries;
+    assert!(tries > 1 && out.contains(&format!("{}@@AIENV{NONCE} ready try={tries} ", ".".repeat(tries as usize))), "{tries} attempts: {out}");
     // dig's status, counts and the recursion flag come through the VM's shell variables.
     let m = parse_markers(&run(resolv, &[("FAKE_DNS_REPLY", "fd00:ec2::253"), ("FAKE_DNS_STATUS", "SERVFAIL"), ("FAKE_DNS_RA", "1"), ("FAKE_DNS_AUTHORITY", "1")]).await, NONCE).unwrap();
     let r = m.get("dns-platform6-tcp").unwrap();

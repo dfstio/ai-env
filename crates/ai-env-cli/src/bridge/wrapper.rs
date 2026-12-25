@@ -1494,10 +1494,11 @@ mod tests {
         let path = dir.path().join("bridge.toml");
         let texts = ["[aws]\n", "[aws]\nregion = \"eu-central-1\"\n", "[aws]\nregion = \"eu-central-1\"\nbudget_name = \"b\"\n"];
         std::fs::write(&path, texts[0]).unwrap();
-        // Squat this second's and the next second's backup names: the commit
-        // must pick a `-<n>` name and leave the squatters alone.
+        // Squat the backup names of every second the two commits may fall in
+        // (a busy disk takes its time over their syncs): the commit must pick
+        // a `-<n>` name and leave the squatters alone.
         let now = unix_now();
-        let squatters = [backup_path(&path, now), backup_path(&path, now + 1)];
+        let squatters: Vec<PathBuf> = (now..=now + crate::bridge::MUST_HAPPEN.as_secs()).map(|s| backup_path(&path, s)).collect();
         for s in &squatters {
             std::fs::write(s, "squatter").unwrap();
         }

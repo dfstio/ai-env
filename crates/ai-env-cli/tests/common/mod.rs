@@ -46,10 +46,10 @@ pub mod temp_values;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -743,7 +743,7 @@ impl Prepared {
     /// tempdir's rig, made here unless [`Prepared::rig`] made it:
     /// `AI_ENV_BRIDGE_MODE=remote` whatever `mode` says, the fake API, the
     /// agent-address knob at the routed endpoint and
-    /// `AI_ENV_BRIDGE_LAB_BACKOFF_MS=100`, with `envs` split by name
+    /// `AI_ENV_BRIDGE_LAB_BACKOFF_MS` at `remote::BACKOFF_MS`, with `envs` split by name
     /// (`remote::on_vm`): the fake claude's knobs to the VM side (its
     /// `vm-claude.knobs`), everything else to the wrapper.
     pub fn spawn_on(self, link: Link, mode: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> Harness {
@@ -807,6 +807,17 @@ struct ReaderCtl {
     paused: AtomicBool,
     /// Once set the thread drops its read end (the host is gone) and ends.
     close: AtomicBool,
+    /// While paused: the bytes the pipe holds unread.
+    unread: AtomicUsize,
+}
+
+/// The bytes the pipe `fd` holds unread.
+fn unread_in(fd: RawFd) -> usize {
+    let mut n: libc::c_int = 0;
+    // SAFETY: ioctl(2) FIONREAD on our own open pipe writes one int to `n`.
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) };
+    assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+    usize::try_from(n).expect("a count")
 }
 
 /// Send the complete lines of `pending` (from `scan` on for the newline
@@ -841,6 +852,7 @@ fn read_stdout(mut stream: ChildStdout, tx: &mpsc::Sender<Line>, ctl: &ReaderCtl
             return;
         }
         if ctl.paused.load(Ordering::SeqCst) {
+            ctl.unread.store(unread_in(fd), Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -905,7 +917,7 @@ pub struct Harness {
     err_eof: bool,
     /// Just before the spawn.
     pub started: Instant,
-    /// The last `close_stdin` / `sigterm` instant: what `wait` measures from.
+    /// Just before the last `close_stdin` / `sigterm`: what `wait` measures from.
     reference: Option<Instant>,
     exited: Option<(ExitStatus, Instant)>,
     counter: u64,
@@ -1023,10 +1035,12 @@ impl Harness {
         u
     }
 
-    /// Close the wrapper's stdin (the extension's `stdin.end()`); `wait` measures from here.
+    /// Close the wrapper's stdin (the extension's `stdin.end()`); `wait`
+    /// measures from just before it, so a lower limit holds however late this
+    /// thread runs on.
     pub fn close_stdin(&mut self) {
-        self.stdin = None;
         self.reference = Some(Instant::now());
+        self.stdin = None;
     }
 
     /// SIGTERM the wrapper; `wait` measures from here.
@@ -1041,6 +1055,20 @@ impl Harness {
     /// Stop reading the wrapper's stdout (the pipe fills; backpressure).
     pub fn pause_stdout(&self) {
         self.ctl.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// With the stdout paused: wait until the wrapper is stalled on it. Its
+    /// pipe holds the child's stream (past the few lines before it) and has
+    /// taken nothing more for 300 ms, in which the queues behind it fill too.
+    pub fn wait_stalled(&mut self) {
+        let (mut held, mut since) = (0, Instant::now());
+        self.wait_until("the wrapper's stdout stalled", bounded::MUST_HAPPEN, |h| {
+            let now = h.ctl.unread.load(Ordering::SeqCst);
+            if now != held {
+                (held, since) = (now, Instant::now());
+            }
+            held > 2048 && since.elapsed() >= Duration::from_millis(300)
+        });
     }
 
     pub fn resume_stdout(&self) {
@@ -1315,6 +1343,20 @@ impl Harness {
         std::fs::read_to_string(self.bridge().join("logs").join("wrapper.log")).unwrap_or_default()
     }
 
+    /// When the wrapper logged its first line holding `text`: that line's own
+    /// time stamp, in Unix milliseconds (`None`: no such line). A step's time
+    /// by the wrapper's clock, whenever the test comes to look.
+    #[must_use]
+    pub fn logged_at(&self, text: &str) -> Option<u64> {
+        let log = self.wrapper_log();
+        let line = log.lines().find(|l| l.contains(text))?;
+        let stamp = line.split(' ').next().unwrap_or_default();
+        let secs = ai_env_cli::wire::time::parse_rfc3339_utc(stamp);
+        let millis = stamp.get(20..23).and_then(|f| f.parse::<u64>().ok());
+        let (Some(secs), Some(millis)) = (secs, millis) else { panic!("a log line that starts with no time stamp: {line}") };
+        Some(secs * 1000 + millis)
+    }
+
     /// The fake's stdin log: (generation, line), in order.
     #[must_use]
     pub fn stdin_log(&self) -> Vec<(u32, String)> {
@@ -1354,10 +1396,21 @@ impl Harness {
         std::fs::read_to_string(self.root().join("env.log")).unwrap_or_default().lines().map(str::to_string).collect()
     }
 
-    /// How many fake processes ran (0 when none did).
+    /// How many fake processes ran (0 when none did). The fake empties the
+    /// file before it writes the number and its newline: one without them is
+    /// read again.
     #[must_use]
     pub fn spawn_count(&self) -> u32 {
-        std::fs::read_to_string(self.root().join("spawn.count")).map_or(0, |t| t.trim().parse().expect("spawn count"))
+        let path = self.root().join("spawn.count");
+        let deadline = Instant::now() + bounded::MUST_HAPPEN;
+        loop {
+            match std::fs::read_to_string(&path) {
+                Err(_) => return 0,
+                Ok(text) if text.ends_with('\n') => return text.trim().parse().expect("spawn count"),
+                Ok(text) => assert!(Instant::now() < deadline, "spawn.count was never written whole: {text:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// `<bridge>/state/scratch/<uuid>`.
@@ -1388,10 +1441,40 @@ impl Harness {
 
 /// How long the rig's shim may take to end what a session on the remote link
 /// left on the VM: its ladder after a final detach (TERM at +0.8 s, KILL at
-/// +1.2 s), then the group's own, with room for a loaded Mac.
+/// +1.2 s), then the group's own, with room for a loaded Mac. Below the 30 s
+/// a fake that ignores its EOF sleeps, or its own end would pass for the shim's.
 pub const VM_END: Duration = Duration::from_secs(20);
 
+/// The contract's budgets for a close: from the host's EOF, and from a
+/// SIGTERM, to the wrapper's exit (Cursor kills the wrapper 2 s after it
+/// ended its stdin).
+pub const EOF_BUDGET: Duration = Duration::from_millis(1500);
+pub const SIGTERM_BUDGET: Duration = Duration::from_millis(1000);
+
+/// The outer limit of such a close. A busy machine does not keep the budgets,
+/// so a test never holds what it measured against them: the ladder's own
+/// times lie inside them ([`ladder_inside_the_budgets`]), the test names the
+/// rung that ended its run, and this limit shows that nothing waited for what
+/// the ladder is there to cut, which lasts far longer (a fake that ignores
+/// its EOF sleeps 30 s).
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(15);
+
+/// The ladder `link` runs keeps the contract's budgets: its hard stops, which
+/// finish the pump whatever it still waits for, lie inside them.
+pub fn ladder_inside_the_budgets(link: Link) {
+    use ai_env_cli::bridge::remote::link::{CloseTimings, LinkKind};
+    let t = CloseTimings::of(if link.is_remote() { LinkKind::Remote } else { LinkKind::Local });
+    assert!(t.eof_hard_stop < EOF_BUDGET && t.sigterm_hard_stop < SIGTERM_BUDGET, "the ladder stops past the contract's budgets: {t:?}");
+}
+
 impl Harness {
+    /// The wrapper's exit after a close the contract gives a budget, checked
+    /// as [`CLOSE_LIMIT`] says: its status, and what it took (to print).
+    pub fn wait_close(&mut self, link: Link) -> (ExitStatus, Duration) {
+        ladder_inside_the_budgets(link);
+        self.wait(CLOSE_LIMIT)
+    }
+
     /// `Harness::prepare().spawn_on(link, mode, extra_args, envs)`.
     pub fn spawn_on(link: Link, mode: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> Harness {
         Prepared::new().spawn_on(link, mode, extra_args, envs)

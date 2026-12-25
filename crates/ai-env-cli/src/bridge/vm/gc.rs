@@ -1102,7 +1102,7 @@ mod p_tests {
             write_stamp(&stamp_paths, 5);
             let _ = done.send(());
         });
-        assert!(wrote.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "writing the stamp waited on a FIFO");
+        assert!(wrote.recv_timeout(crate::bridge::MUST_HAPPEN).is_ok(), "writing the stamp waited on a FIFO");
         assert!(std::fs::symlink_metadata(paths.gc_stamp()).unwrap().file_type().is_fifo(), "left as it was");
     }
 }

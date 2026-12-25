@@ -2702,7 +2702,7 @@ mod tests {
     use std::cell::Cell;
 
     /// Every wait's bound.
-    const T: Duration = Duration::from_secs(10);
+    const T: Duration = crate::bridge::MUST_HAPPEN;
 
     fn on_local<F: Future>(f: F) -> F::Output {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2815,6 +2815,17 @@ mod tests {
             }
         }
         all
+    }
+
+    /// Whether `flag` is set within a few turns of the runtime: "at once" is without waiting for any timer.
+    async fn set_at_once(flag: &Cell<bool>) -> bool {
+        for _ in 0..50 {
+            if flag.get() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        flag.get()
     }
 
     fn lines_of(events: &[ChildEvent]) -> Vec<Vec<u8>> {
@@ -2999,10 +3010,10 @@ mod tests {
                 let mut link = start(&mut links);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 assert!(!dropped.get(), "pending");
-                let at = std::time::Instant::now();
                 match sig {
                     Some(sig) => {
                         link.signal.send(sig).unwrap();
+                        assert!(set_at_once(&dropped).await, "the pipeline was dropped ({sig:?})");
                         match next(&mut link).await {
                             Some(ChildEvent::SpawnFailed(f)) => assert_eq!((f.code, f.cancelled, f.vm), (143, true, None), "{sig:?}"),
                             other => panic!("{other:?}"),
@@ -3011,11 +3022,10 @@ mod tests {
                     }
                     None => {
                         drop(link);
+                        assert!(set_at_once(&dropped).await, "the pipeline was dropped with its link");
                         links.close(T).await;
                     }
                 }
-                assert!(dropped.get(), "the pipeline was dropped ({sig:?})");
-                assert!(at.elapsed() < Duration::from_millis(500), "{:?}", at.elapsed());
             }
         });
     }
@@ -3048,7 +3058,12 @@ mod tests {
             });
             let mut links = remote_links(d.path(), vec![Gen::Session(Duration::ZERO, script)]);
             let mut link = start(&mut links);
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // The stop comes once the session runs: its note and its link state went through the adapter.
+            let until = tokio::time::Instant::now() + T;
+            while links.snapshot().unwrap().link_drops == 0 {
+                assert!(tokio::time::Instant::now() < until, "the session's link state never reached the adapter");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             link.signal.send(Sig::Term).unwrap();
             match next(&mut link).await {
                 Some(ChildEvent::SpawnFailed(f)) => assert_eq!((f.code, f.step, f.cancelled, f.vm.as_deref()), (143, StartStep::Spawn, true, Some("microvm-1"))),
@@ -3234,7 +3249,7 @@ mod tests {
                             if lens.iter().map(|(_, l)| l).sum::<usize>() + chunk.len() <= WINDOW {
                                 break;
                             }
-                            if tokio::time::timeout(Duration::from_secs(5), io.consumed.changed()).await.is_err() {
+                            if tokio::time::timeout(T, io.consumed.changed()).await.is_err() {
                                 return Err(BridgeError::Transport("the stdout window never opened again".into()));
                             }
                         }
@@ -3374,7 +3389,7 @@ mod tests {
             links.on_result();
             // The trigger fetches on a task of its own: its report comes
             // once that task ran (W4's trigger, not phase 0's stub).
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + T;
             let mut snap = links.snapshot().unwrap();
             while snap.fetch_runs == 0 && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3417,7 +3432,7 @@ mod tests {
     fn close_waits_for_the_session_within_its_budget() {
         let d = tempfile::tempdir().unwrap();
         on_local(async {
-            for (ends, budget) in [(true, Duration::from_secs(3)), (false, Duration::from_millis(300))] {
+            for (ends, budget) in [(true, T), (false, Duration::from_millis(300))] {
                 let script: Script = Box::new(move |mut io: SpawnIo| {
                     Box::pin(async move {
                         let _ = io.events.send(started_event(Some(AUTH_TIMERS.claude)));
@@ -3435,12 +3450,13 @@ mod tests {
                 link.signal.send(Sig::Kill).unwrap();
                 let at = std::time::Instant::now();
                 drop(link);
-                links.close(budget).await;
+                // The close's own timer is the earlier one and is polled first: a slow machine cannot turn them round.
+                tokio::time::timeout(budget + Duration::from_secs(2), links.close(budget)).await.expect("bounded by the budget");
                 let took = at.elapsed();
                 if ends {
-                    assert!(took >= Duration::from_millis(140) && took < Duration::from_secs(2), "waited {took:?} for the session's end");
+                    assert!(took >= Duration::from_millis(140) && took < budget, "waited {took:?} for the session's end");
                 } else {
-                    assert!(took >= Duration::from_millis(290) && took < Duration::from_secs(2), "bounded by the budget: {took:?}");
+                    assert!(took >= Duration::from_millis(290), "given its whole budget: {took:?}");
                 }
             }
         });
@@ -3463,12 +3479,10 @@ mod tests {
             }));
             let mut links = remote_links(d.path(), Vec::new());
             links.plan = Some(Rc::clone(&plan));
-            links.close(Duration::from_secs(3)).await;
+            links.close(T).await;
             assert!(done.get(), "the close waited for the plan's task");
             plan.keep(tokio::task::spawn_local(std::future::pending::<()>()));
-            let at = std::time::Instant::now();
-            links.close(Duration::from_millis(200)).await;
-            assert!(at.elapsed() < Duration::from_secs(2), "bounded by the budget: {:?}", at.elapsed());
+            tokio::time::timeout(Duration::from_secs(2), links.close(Duration::from_millis(200))).await.expect("bounded by the budget");
         });
     }
 
@@ -3489,13 +3503,9 @@ mod tests {
             let after = tokio::time::Instant::now();
             let deadline = plan.close_deadline().expect("the deadline, before the close's future is polled");
             assert!(deadline >= before + budget && deadline <= after + budget, "{deadline:?} is not now plus the budget ({:?} to {:?})", before + budget, after + budget);
-            let at = std::time::Instant::now();
-            close.await;
-            assert!(at.elapsed() < Duration::from_secs(2), "the close completes: {:?}", at.elapsed());
+            tokio::time::timeout(Duration::from_secs(2), close).await.expect("the close completes");
             let mut bare = remote_links(d.path(), Vec::new());
-            let at = std::time::Instant::now();
-            bare.close(budget).await;
-            assert!(at.elapsed() < Duration::from_secs(2), "a factory with no plan closes as before: {:?}", at.elapsed());
+            tokio::time::timeout(Duration::from_secs(2), bare.close(budget)).await.expect("a factory with no plan closes as before");
         });
     }
 
@@ -3760,8 +3770,7 @@ mod tests {
                     }
                     let exit = exited(Some(0), None);
                     let _ = io.events.send(SpawnEvent::Exit(exit));
-                    let r = tokio::time::timeout(Duration::from_secs(3), wait_marked(&io, 0, n)).await;
-                    said.set(Some(matches!(r, Ok(Ok(())))));
+                    said.set(Some(wait_marked(&io, 0, n).await.is_ok()));
                     Ok(SpawnOutcome { spawn_id: SpawnId::new_v7(), exit, parked_close: false })
                 })
             });
@@ -3863,6 +3872,15 @@ mod tests {
 
     // ---- S10 wave 1c (C3): park reports, the carry, migrations -----------------------------
 
+    /// The link's events up to and with its first `Parked(true)`: the park is counted from before it.
+    async fn until_parked(link: &mut ChildLink) -> Vec<ChildEvent> {
+        let mut all = Vec::new();
+        while !matches!(all.last(), Some(ChildEvent::Parked(true))) {
+            all.push(next(link).await.expect("the park, before the link's end"));
+        }
+        all
+    }
+
     /// §D: the session's park reports are counted into the snapshot
     /// (`RemoteSnapshot.park`) and told to the pump (`Parked(true)`,
     /// `Parked(false)`); a refusal is counted only; a close parked with no
@@ -3873,12 +3891,13 @@ mod tests {
     fn park_reports_are_counted_into_the_census_and_told_to_the_pump() {
         let d = tempfile::tempdir().unwrap();
         on_local(async {
-            let script: Script = Box::new(|io: SpawnIo| {
+            let (unpark_tx, unpark_rx) = tokio::sync::oneshot::channel::<()>();
+            let script: Script = Box::new(move |io: SpawnIo| {
                 Box::pin(async move {
                     let _ = io.events.send(started_event(Some(AUTH_TIMERS.claude)));
                     let _ = io.events.send(SpawnEvent::Park(ParkReport::Refused { reason: "busy" }));
                     let _ = io.events.send(SpawnEvent::Park(ParkReport::Parked { why: "idle", quiet_ms: 300_000 }));
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ = unpark_rx.await;
                     let _ = io.events.send(SpawnEvent::Park(ParkReport::Unparked { by: "user", vm_state: "suspended", ms: 1800 }));
                     let _ = io.events.send(SpawnEvent::Park(ParkReport::Parked { why: "prompt", quiet_ms: 300_000 }));
                     Ok(SpawnOutcome { spawn_id: SpawnId::new_v7(), exit: exited(Some(0), None), parked_close: true })
@@ -3886,7 +3905,10 @@ mod tests {
             });
             let mut links = remote_links(d.path(), vec![Gen::Session(Duration::ZERO, script)]);
             let mut link = start(&mut links);
-            let events = to_the_end(&mut link).await;
+            let mut events = until_parked(&mut link).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = unpark_tx.send(());
+            events.extend(to_the_end(&mut link).await);
             let kinds: Vec<&str> = events.iter().map(ChildEvent::kind).collect();
             assert_eq!(kinds, ["started", "parked", "parked", "parked", "stdout_eof", "stderr_eof", "exit"], "{events:?}");
             let parked: Vec<bool> = events.iter().filter_map(|e| if let ChildEvent::Parked(on) = e { Some(*on) } else { None }).collect();
@@ -3894,8 +3916,8 @@ mod tests {
             let snap = links.snapshot().unwrap();
             let p = &snap.park;
             assert_eq!((p.off, p.parks, p.refused, p.unparks, p.unpark_ms_max, p.unpark_resumed, p.close_parked), (None, 2, 1, 1, 1800, 1, true));
-            // The 30 ms the first park stayed open, less the link's lag in reading a report under load.
-            assert!(p.parked_ms >= 20, "{p:?}");
+            // The first park was open from before the pump heard of it until 30 ms after.
+            assert!(p.parked_ms >= 30, "{p:?}");
             let parts = snap.census_parts();
             let at = parts.iter().position(|p| p.starts_with("auth_timers:")).expect("auth_timers");
             let s10: Vec<&str> = parts[at + 1..].iter().map(String::as_str).filter(|p| !p.starts_with("parked_s:")).collect();
@@ -3940,11 +3962,12 @@ mod tests {
                     })
                 })
             };
-            let lost: Script = Box::new(|io: SpawnIo| {
+            let (lose_tx, lose_rx) = tokio::sync::oneshot::channel::<()>();
+            let lost: Script = Box::new(move |io: SpawnIo| {
                 Box::pin(async move {
                     let _ = io.events.send(started_event(Some(AUTH_TIMERS.claude)));
                     let _ = io.events.send(SpawnEvent::Park(ParkReport::Parked { why: "idle", quiet_ms: 300_000 }));
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = lose_rx.await;
                     Err(BridgeError::Terminated("microvm-1 is TERMINATED".into()))
                 })
             });
@@ -3954,14 +3977,15 @@ mod tests {
             let parts = links.snapshot().unwrap().census_parts();
             assert!(parts.contains(&"park:off(no_cap)".to_string()), "{parts:?}");
             let mut link = links.start(2, StartReq { why: StartWhy::First, credential: None }).unwrap();
+            let _ = until_parked(&mut link).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = lose_tx.send(());
             let events = to_the_end(&mut link).await;
             assert!(matches!(events.last(), Some(ChildEvent::Lost(_))), "{events:?}");
             let first = links.snapshot().unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
             let later = links.snapshot().unwrap();
-            // The 100 ms the park stayed open, less the link's lag in reading its report under load (a full run once
-            // read 29 of 30, and S11's gate 18 of 30 at a load average near 20): counted to the generation's end, and
-            // no further.
+            // Open from before the pump heard of it until 50 ms after: counted to the generation's end, and no further.
             assert!(first.park.parked_ms >= 50 && later.park.parked_ms == first.park.parked_ms, "the park counts to its generation's end: {:?}, then {:?}", first.park, later.park);
             assert!(later.census_parts().contains(&"park:1".to_string()), "{:?}", later.census_parts());
             let mut link = links.start(3, StartReq { why: StartWhy::First, credential: None }).unwrap();

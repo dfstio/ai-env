@@ -3170,11 +3170,12 @@ mod tests {
     use crate::bridge::egress::check::FAKE_SHELL_NOTE;
     use crate::bridge::lab::VmKnobs;
     use crate::bridge::probes::{verdict_e0, verdict_e1, verdict_in_vm_firewall};
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::{anthropic_token, echoes, random_part, temp_secret};
     use crate::wire::time::unix_now_ms;
     use futures_util::{SinkExt, StreamExt};
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
     use std::sync::Arc;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -3440,7 +3441,9 @@ mod tests {
     /// 8080 at `$V`: five connections, each carrying a whole `GET /health`
     /// whose answer it leaves unread, then a second whole one, after which
     /// the connection is reset, not closed: the request is queued for the
-    /// shim to read while its client's socket is already gone.
+    /// shim to read while its client's socket is already gone. Only an answer
+    /// that arrived and stayed unread makes it a reset: the script's pause
+    /// for it waits here until the server says that it answered.
     #[test]
     fn the_rst_abort_sends_a_whole_request_then_resets() {
         use std::io::{Read as _, Write as _};
@@ -3448,11 +3451,13 @@ mod tests {
         // (the VM's own address, the snapshot case), never to 127.0.0.1.
         let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let answered = tempfile::tempdir().unwrap();
+        let marks = answered.path().to_path_buf();
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..5 {
+            for i in 1..=5 {
                 let (mut tcp, _) = listener.accept().unwrap();
-                tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                tcp.set_read_timeout(Some(MUST_HAPPEN)).unwrap();
                 let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
                 while !got.windows(4).any(|w| w == b"\r\n\r\n") {
                     let n = tcp.read(&mut buf).unwrap();
@@ -3460,6 +3465,7 @@ mod tests {
                     got.extend_from_slice(&buf[..n]);
                 }
                 tcp.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+                std::fs::write(marks.join(i.to_string()), "").unwrap();
                 let ended = loop {
                     match tcp.read(&mut buf) {
                         Ok(0) => break "closed".to_string(),
@@ -3473,7 +3479,9 @@ mod tests {
         });
         let rst = FIREWALL_RST.replace("/8080\"", &format!("/{port}\""));
         assert_ne!(rst, FIREWALL_RST);
-        let text = run_bash(&[FIREWALL_COMMON, "V=::1\n", &rst].concat(), &[]);
+        let waits = rst.replace("; sleep 0.3;", "; until [ -e \"$1/$i\" ]; do sleep 0.01; done;");
+        assert_ne!(waits, rst);
+        let text = run_bash(&[FIREWALL_COMMON, "V=::1\n", &waits].concat(), &[answered.path().display().to_string()]);
         assert_eq!(markers(&text, "rst-8080"), ["5"], "{text}");
         let twice = "GET /health HTTP/1.1\r\nHost: vm\r\n\r\n".repeat(2);
         for (got, ended) in server.join().unwrap() {
@@ -3591,17 +3599,21 @@ mod tests {
         );
     }
 
-    /// A loopback `/agent` that answers every app `ping` with a `pong` until
-    /// `quiet_at`; from then on it closes the socket (`close`) or keeps
-    /// reading and answers nothing.
-    async fn pong_server(quiet_at: tokio::time::Instant, close: bool) -> std::net::SocketAddr {
+    /// A socket to a loopback `/agent` that answers every app `ping` with a
+    /// `pong` until `quiet_in` ms after the socket opened; from then on it
+    /// closes the socket (`close`) or keeps reading and answers nothing. And
+    /// when the socket opened (Unix ms): the times count from there, so a
+    /// slow dial takes nothing off them.
+    async fn pong_socket(quiet_in: i64, close: bool) -> (AgentConn, i64) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let quiet_at = Arc::new(AtomicI64::new(i64::MAX));
+        let quiet = quiet_at.clone();
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             while let Some(Ok(msg)) = ws.next().await {
-                if tokio::time::Instant::now() >= quiet_at {
+                if i64::try_from(unix_now_ms()).unwrap() >= quiet.load(Ordering::SeqCst) {
                     if close {
                         return;
                     }
@@ -3612,7 +3624,10 @@ mod tests {
                 }
             }
         });
-        addr
+        let conn = AgentConn::open(&AgentDial { local: Some(addr) }, &endpoint(), &Secret::new(temp_secret("endpoint-token"))).await.unwrap_or_else(|e| panic!("{e}"));
+        let opened = i64::try_from(unix_now_ms()).unwrap();
+        quiet_at.store(opened + quiet_in, Ordering::SeqCst);
+        (conn, opened)
     }
 
     /// e1 renders `survives` only when the shim's pongs kept arriving past
@@ -3621,17 +3636,20 @@ mod tests {
     /// `cut-at-expiry`.
     #[tokio::test]
     async fn e1_survives_only_while_pongs_arrive_past_the_expiry() {
-        let hold = |quiet_in: Duration, close: bool| async move {
-            let expiry_ms = i64::try_from(unix_now_ms()).unwrap() + 400;
-            let addr = pong_server(tokio::time::Instant::now() + quiet_in, close).await;
-            let mut conn = AgentConn::open(&AgentDial { local: Some(addr) }, &endpoint(), &Secret::new(temp_secret("endpoint-token"))).await.unwrap_or_else(|e| panic!("{e}"));
-            e1_hold(&mut conn, expiry_ms, Duration::from_millis(2500), Duration::from_millis(50), Duration::from_millis(700)).await
-        };
-        assert_eq!(hold(Duration::from_secs(60), false).await, (None, None), "pongs all along");
-        let (cut, silent) = hold(Duration::from_millis(400), false).await;
+        // The token expires 100 ms after its socket opened.
+        let every = Duration::from_millis(50);
+        // The machine's own pauses are no silence here, and one pong past the expiry is enough.
+        let (mut conn, opened) = pong_socket(60_000, false).await;
+        assert_eq!(e1_hold(&mut conn, opened + 100, Duration::from_secs(3), every, MUST_HAPPEN).await, (None, None), "pongs all along");
+        let (mut conn, opened) = pong_socket(100, false).await;
+        let (t, dead_after) = (Instant::now(), Duration::from_millis(700));
+        let (cut, silent) = e1_hold(&mut conn, opened + 100, MUST_HAPPEN, every, dead_after).await;
         assert!(cut.is_none() && silent.is_some_and(|s| s <= 0), "an open socket gone silent at the expiry: {cut:?} {silent:?}");
         assert_eq!(verdict_e1(cut, silent), "silent-at-expiry:0");
-        let (cut, silent) = hold(Duration::from_millis(400), true).await;
+        let idle = conn.activity().idle();
+        assert!(idle >= dead_after && t.elapsed() < MUST_HAPPEN, "found {dead_after:?} after the last pong ({idle:?}), not at the hold's end ({:?})", t.elapsed());
+        let (mut conn, opened) = pong_socket(100, true).await;
+        let (cut, silent) = e1_hold(&mut conn, opened + 100, MUST_HAPPEN, every, MUST_HAPPEN).await;
         assert!(cut.is_some() && silent.is_none(), "closed at the expiry: {cut:?} {silent:?}");
     }
 
@@ -3641,10 +3659,8 @@ mod tests {
     /// the in-loop check never fires), so it never renders `survives`.
     #[tokio::test]
     async fn e1_names_a_silence_from_before_the_expiry_that_the_hold_outlasted() {
-        let expiry_ms = i64::try_from(unix_now_ms()).unwrap() + 600;
-        let addr = pong_server(tokio::time::Instant::now() + Duration::from_millis(200), false).await;
-        let mut conn = AgentConn::open(&AgentDial { local: Some(addr) }, &endpoint(), &Secret::new(temp_secret("endpoint-token"))).await.unwrap_or_else(|e| panic!("{e}"));
-        let (cut, silent) = e1_hold(&mut conn, expiry_ms, Duration::from_millis(1500), Duration::from_millis(50), Duration::from_secs(5)).await;
+        let (mut conn, opened) = pong_socket(200, false).await;
+        let (cut, silent) = e1_hold(&mut conn, opened + 600, Duration::from_millis(1500), Duration::from_millis(50), Duration::from_secs(5)).await;
         assert!(cut.is_none() && silent.is_some_and(|s| s <= 0), "quiet from before the expiry, never dead within the hold: {cut:?} {silent:?}");
         assert_eq!(verdict_e1(cut, silent), "silent-at-expiry:0");
     }
@@ -3791,7 +3807,8 @@ mod tests {
         let tok = fake.create_auth_token(&vm.id, 60, APP_PORT).await.unwrap();
         let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(temp_secret("session-token")), vpc: false, shell: false };
         let ep = SuspendsAfterFirstGet { fake: &fake, id: vm.id.clone(), gets: AtomicU32::new(0) };
-        let (kept, note) = e5_http_phase(&fake, &ep, &target, &tok, Duration::from_millis(300), Duration::from_millis(100), Duration::from_millis(10)).await.unwrap();
+        // The second GET, 20 ms on, must come within the phase.
+        let (kept, note) = e5_http_phase(&fake, &ep, &target, &tok, Duration::from_secs(1), Duration::from_millis(20), Duration::from_millis(10)).await.unwrap();
         assert!(!kept && note.starts_with("http: SUSPENDED at +0 s") && note.contains("RUNNING at the end"), "{note}");
         assert!(ep.gets.load(Ordering::SeqCst) >= 2, "the next GET resumed it");
         assert_eq!(fake.get(&vm.id).await.unwrap().state, VmState::Running, "one read at the end would have said kept");
@@ -3813,10 +3830,10 @@ mod tests {
         let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(temp_secret("session-token")), vpc: false, shell: false };
         let phase = |ms: u64| e5_http_phase(&fake, &fake, &target, &tok, Duration::from_millis(ms), Duration::from_millis(100), Duration::from_millis(10));
         let get_timeout = || BridgeError::Sdk { op: "get_microvm", message: "dispatch failure: operation timeout".into() };
-        // The first two polls fail; every later one, and the final read, says RUNNING.
+        // The first two polls, 10 ms apart, fail; every later one, and the final read, says RUNNING.
         fake.fail_on("get", get_timeout(), false);
         fake.fail_on("get", BridgeError::Throttled("Rate exceeded".into()), false);
-        let (kept, note) = phase(300).await.unwrap_or_else(|e| panic!("{e}"));
+        let (kept, note) = phase(1_000).await.unwrap_or_else(|e| panic!("{e}"));
         assert!(kept && note.starts_with("http: RUNNING at all ") && note.ends_with(" polls (2 more failed, the last: aws throttled (after retries): Rate exceeded)"), "{note}");
         // A zero-length phase has only its final read: that read's error ends it.
         fake.fail_on("get", get_timeout(), false);
@@ -3910,7 +3927,7 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let _ = ws.next().await; // read the hello, answer nothing
-            tokio::time::sleep(Duration::from_secs(20)).await;
+            std::future::pending::<()>().await;
         });
         let target = AgentTarget {
             vm_id: "microvm-stall".into(),
@@ -3921,9 +3938,9 @@ mod tests {
         };
         let dial = AgentDial { local: Some(addr) };
         let token = Secret::new(temp_secret("endpoint-token"));
-        // The outer 5 s timeout fails the test if open_hello itself did not return.
-        let r = tokio::time::timeout(Duration::from_secs(5), open_hello(&dial, &target, &token, vec![], Some(3600), Duration::from_millis(150))).await;
-        let Ok(inner) = r else { panic!("open_hello did not return within 5 s — the hello was not bounded") };
+        // The outer timeout fails the test if open_hello itself did not return.
+        let r = tokio::time::timeout(MUST_HAPPEN, open_hello(&dial, &target, &token, vec![], Some(3600), Duration::from_millis(150))).await;
+        let Ok(inner) = r else { panic!("open_hello did not return — the hello was not bounded") };
         match inner {
             Err(BridgeError::Transport(m)) => assert!(m.contains("no hello_ok from microvm-stall"), "{m}"),
             Err(e) => panic!("expected a bounded transport error, got {e}"),

@@ -10,8 +10,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Every wait on the openssl CLI.
-const LIMIT: Duration = Duration::from_secs(30);
+/// Every wait on a child process.
+pub const LIMIT: Duration = Duration::from_secs(120);
 
 /// A certificate and its PKCS#8 key, both PEM.
 #[derive(Clone)]

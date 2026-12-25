@@ -65,7 +65,8 @@
 #   FAKE_STREAM_LINES         n: emit {"type":"stream_event","n":<i>} for i=1..n after the init frame
 #   FAKE_STREAM_PAD           bytes: each stream_event line also carries "pad":"xxx…" of that length
 #   FAKE_STREAM_BG=1          the stream_event lines are written by a background subshell
-#                             while the main loop keeps reading stdin (waited for at EOF)
+#                             while the main loop keeps reading stdin; the main loop's own next
+#                             frame, and the exit at EOF, wait for its end
 #   FAKE_EXIT_AFTER_STREAM=1  exit (FAKE_EXIT, default 0) right after the stream_event
 #                             lines, without waiting for stdin EOF
 #   FAKE_OAUTH_REFRESH=1      after the init frame, one oauth_token_refresh control_request (id o1)
@@ -680,6 +681,15 @@ stream() {
   done
 }
 
+# Wait for the background stream's end. The main loop calls it before it writes to stdout itself: a pipe keeps a line
+# whole only up to PIPE_BUF bytes (512 on macOS), so with two writers a longer line can land inside another's.
+end_stream() {
+  if [ -n "$streamer" ]; then
+    wait "$streamer"
+    streamer=""
+  fi
+}
+
 init_done=0
 # S12 (T): the CLI's session_title_changed for $1 (a JSON string's body), its uuid of kind 5000 at this turn.
 title_done=0
@@ -710,9 +720,7 @@ emit_init() {
       stream
     fi
     if [ "${FAKE_EXIT_AFTER_STREAM:-0}" = "1" ]; then
-      if [ -n "$streamer" ]; then
-        wait "$streamer"
-      fi
+      end_stream
       exit "${FAKE_EXIT:-0}"
     fi
   fi
@@ -725,6 +733,7 @@ on_control_request() {
   if [ -n "${FAKE_IGNORE_CONTROL_GEN:-}" ] && [ "$FAKE_IGNORE_CONTROL_GEN" = "$gen" ]; then
     return
   fi
+  end_stream
   id=$(printf '%s\n' "$1" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
   case "$1" in
     *'"subtype":"initialize"'*)
@@ -1237,6 +1246,7 @@ nl='
 # S10: how the last turn's tool fared: allow (a turn with no tool too), deny, error, interrupt or eof.
 outcome=allow
 on_user() {
+  end_stream
   clearing=0
   if [ -n "${FAKE_NEW_SESSION_AFTER:-}" ] && [ "$((turns + 1))" -eq $((FAKE_NEW_SESSION_AFTER + 1)) ]; then
     clearing=1
@@ -1385,9 +1395,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   line=""
 done
 
-if [ -n "$streamer" ]; then
-  wait "$streamer"
-fi
+end_stream
 # After stdin EOF: the last mirror frame, then the rest of the exit's delay.
 waited=0
 if [ -n "${FAKE_FINAL_MIRROR_MS:-}" ]; then

@@ -8,7 +8,7 @@
 //! fails. WM-J6 (R-155): the two token signers `relay allow` writes for this Mac, `mac` and `mac-sole`, loaded by that
 //! relay, split one chat's catalog. No key, token or certificate is committed: each is made at run time or comes from
 //! the run itself; every name is generic.
-use super::common::{stderr, stdout};
+use super::common::{stderr, stdout, RUN_LIMIT};
 use super::relay_mac::{Who, World};
 use crate::temp_values::key_seed;
 use ai_env_cli::bridge::relay::tls::ca_der_b64;
@@ -247,14 +247,14 @@ fn session_token() -> String {
     session::mint(&SigningKey::from_seed(&key_seed(7)).unwrap(), &claims, now).expect("W/M's mint")
 }
 
-/// `f` polled every 10 ms until it gives a value; a panic naming `what` after 20 s.
+/// `f` polled every 10 ms until it gives a value; a panic naming `what` after [`RUN_LIMIT`].
 async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + RUN_LIMIT;
     loop {
         if let Some(v) = f() {
             return v;
         }
-        assert!(tokio::time::Instant::now() < deadline, "{what}: not within 20 s");
+        assert!(tokio::time::Instant::now() < deadline, "{what}: not within {RUN_LIMIT:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -393,7 +393,7 @@ async fn serve_both_faces(w: &World, live: &Path, client: &ClientCert, point: &c
     let _ = stop.send(());
     serving.await.unwrap().expect("the worker stops");
     app.shutdown();
-    tokio::time::timeout(Duration::from_secs(10), running).await.expect("run stops").unwrap().expect("run ends cleanly");
+    tokio::time::timeout(RUN_LIMIT, running).await.expect("run stops").unwrap().expect("run ends cleanly");
 }
 
 /// A generic source of this name with one op, `get`, answering `{"ok":true}`.
@@ -531,5 +531,5 @@ async fn split_catalog(w: &World, live: &Path, client: &ClientCert) {
     let _ = stop.send(());
     serving.await.unwrap().expect("the worker stops");
     app.shutdown();
-    tokio::time::timeout(Duration::from_secs(10), running).await.expect("run stops").unwrap().expect("run ends cleanly");
+    tokio::time::timeout(RUN_LIMIT, running).await.expect("run stops").unwrap().expect("run ends cleanly");
 }

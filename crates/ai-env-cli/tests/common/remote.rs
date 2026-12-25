@@ -106,10 +106,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::{Duration, Instant};
 
 /// Every wait of the rig: one of its commands, a request through the endpoint.
-pub const LIMIT: Duration = Duration::from_secs(60);
+pub const LIMIT: Duration = super::bounded::MUST_HAPPEN;
 /// The lab knob of the remote link's wrapper and of the rig's commands: one
-/// second of the session's policy is this many ms.
-pub const BACKOFF_MS: u64 = 100;
+/// second of the session's policy is this many ms. Its budgets shrink with
+/// its waits (a VM's health has 15 of these seconds, its `/run` 30, a hello
+/// 45), and a start that uses one up fails: this leaves a busy machine room,
+/// and costs a start nothing (on the fakes it waits for no step).
+pub const BACKOFF_MS: u64 = 300;
+/// The same knob for a wrapper whose test waits until the policy's own time
+/// has passed (a park's quiet, a whole reconnect budget): a shorter wait, and
+/// budgets as short.
+pub const QUICK: (&str, &str) = ("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "100");
 /// The image version the green world's egress check is recorded for (the fake's one version).
 pub const IMAGE_VERSION: &str = "1.0";
 /// The real curl the VM's fake curl runs by default (`S3CURL_REAL`): the
@@ -761,9 +768,9 @@ fn vm_shim(rt: &tokio::runtime::Handle, root: &Path, dir: &str) -> std::io::Resu
     Ok((shim, VmRoutes { hooks, app, code }))
 }
 
-/// How long the endpoint waits for a hook's answer (its `STEP_LIMIT`):
-/// past it the platform's end no longer waits for the shim.
-const HOOK_POST_LIMIT: Duration = Duration::from_secs(10);
+/// How long the endpoint waits for a hook's answer: past it the platform's
+/// end no longer waits for the shim.
+const HOOK_POST_LIMIT: Duration = super::fake_endpoint::STEP_LIMIT;
 
 /// What a shim's hooks listener needs to record its `/terminate` answers ([`answering_terminate`]).
 #[derive(Clone)]
@@ -900,9 +907,9 @@ fn bounded(cmd: Command, stdin: Option<&[u8]>) -> Output {
 // ---- S8 wave 2 (W10): what the remote session's own tests add -----------------------------
 
 /// The rig's drop waits this long at most for the hooks the shim is owed
-/// and its workspace helpers ([`RemoteRig::settle_hooks`]): one hook post's
-/// step limit (10 s) holds a `/suspend` snapshot's 8 s, and a suspend may
-/// follow a resume (a code-out the close abandoned can wake the VM again).
+/// and its workspace helpers ([`RemoteRig::settle_hooks`]): a `/suspend`
+/// snapshot may take its own 8 s, and a suspend may follow a resume (a
+/// code-out the close abandoned can wake the VM again).
 pub const SETTLE_LIMIT: Duration = Duration::from_secs(20);
 
 /// What a hook tells the shim of its VM (the endpoint's view, `fake_endpoint::Told`).
@@ -1000,6 +1007,24 @@ impl Drop for LaneShare {
 }
 
 impl RemoteRig {
+    /// `vm` suspended once the wrapper that ran on it has ended, `took` after
+    /// its host's EOF: by that session's closing suspend or, where a busy
+    /// machine left the close no time for one (the close skips what its
+    /// budget cannot hold), by `ai-env vm suspend`, which costs a Touch ID.
+    /// A close that ended sooner than the budget's last steps had the time:
+    /// it left out a suspend it owed, and fails here.
+    pub fn suspended_by_the_close(&self, vm: &str, took: Duration) {
+        use ai_env_cli::bridge::api::VmState;
+        let state = || self.fake().vms.get(vm).map(|v| v.state.clone());
+        if state() == Some(VmState::Suspended) {
+            return;
+        }
+        let budget_used = Duration::from_millis(ai_env_cli::bridge::remote::REMOTE_EOF_DETACH_AFTER_MS);
+        assert!(took >= budget_used, "the close ended {took:?} after the host's EOF with {vm} still {:?}: no closing suspend", state());
+        let o = self.run(&["vm", "suspend", vm], None);
+        assert!(o.status.success(), "vm suspend {vm}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
     /// Until each VM's shim was told, and answered, every move the fake's
     /// state made for each VM the endpoint ran (a closing suspend's
     /// `SuspendMicrovm` is a `/suspend` and its snapshot): the last hook

@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ai_env_relay::files::{Poll, FETCHED_FILE, TLS_FILE};
 use ai_env_relay::lists::{Grant, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
@@ -298,7 +298,8 @@ impl Running {
 
 /// W's builder: the worker id, the relay under the run-time CA (`expect_relay_id` too), the worker's client
 /// certificate when it has one, a `FileSigner` of the seed's key, a `RecordingSource` over an `EchoSource` per name;
-/// the default `Tuning`.
+/// the default `Tuning`; a wall clock in step with tokio's paused one. The sleep check (WM-R17) compares the two: with
+/// the real clock, a machine that needs half a minute for (a) seems to have slept, and the worker dials again.
 fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -> Built {
     let dials = Arc::new(Mutex::new(Vec::new()));
     let dial = DuplexDial { app: relay.app.clone(), ip: ip.parse().unwrap(), public: relay.public.clone(), dials: dials.clone() };
@@ -313,7 +314,9 @@ fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -
         endpoint = endpoint.client_identity(client.cert_pem.as_bytes(), client.key_pem.as_bytes()).expect("its certificate and key");
     }
     let signer = FileSigner::from_key(test_key(seed));
-    let mut builder = Worker::builder().worker_id(id).relay(endpoint).signer(Arc::new(signer)).max_in_flight(64).max_queued(1024);
+    let start = Instant::now();
+    let wall = Arc::new(move || SystemTime::UNIX_EPOCH + Duration::from_secs(T0) + start.elapsed());
+    let mut builder = Worker::builder().worker_id(id).relay(endpoint).signer(Arc::new(signer)).max_in_flight(64).max_queued(1024).wall_clock(wall);
     let mut seen = Seen::new();
     for name in sources {
         let recorder = Arc::new(Mutex::new(Vec::new()));

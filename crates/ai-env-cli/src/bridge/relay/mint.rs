@@ -278,9 +278,11 @@ mod tests {
             assert_eq!(note_of(&MintOutcome::Skipped(quiet), None), None, "{quiet}");
         }
         let _mute = fake_agent(&p5, Script::Mute);
-        let t0 = std::time::Instant::now();
-        assert_eq!(word(&for_spawn(&cfg_of(&p5), &p5, &ws5, &row(Some(RELAY), None), &spawn, None, now).await), "no_agent", "no answer");
-        assert!(t0.elapsed() < MINT_BUDGET + Duration::from_millis(200), "within 2 s and 200 ms: {:?}", t0.elapsed());
+        // Within 2 s and 200 ms: the ask's own timer, MINT_BUDGET, ends it, and is polled before this later one, so a
+        // slow machine cannot turn the two round.
+        let (cfg5, row5) = (cfg_of(&p5), row(Some(RELAY), None));
+        let mute = tokio::time::timeout(2 * MINT_BUDGET, for_spawn(&cfg5, &p5, &ws5, &row5, &spawn, None, now)).await;
+        assert_eq!(word(&mute.expect("an agent that never answers ends the ask at its budget")), "no_agent", "no answer");
         // The workspace's grant wins over [relay].grant; its "" turns the token off.
         let (_t6, p6, ws6) = world("[relay]\ngrant = \"default\"\n\n[[workspace]]\npath = \"@W@\"\nrelay_grant = \"ws-grant\"\n", true);
         let agent6 = fake_agent(&p6, Script::Mint);

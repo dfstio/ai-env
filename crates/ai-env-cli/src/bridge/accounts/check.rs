@@ -922,6 +922,7 @@ fn audit_check(paths: &Paths, c: &Checked, turn: &Turn<'_>, tag: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::{echoes, random_part, setup_token};
 
     /// 2026-10-21T12:00:00Z, a Wednesday.
@@ -1173,7 +1174,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let claude = d.path().join("claude");
         let pids = d.path().join("pids");
-        std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\"}}'\ncat <&3 > \"{}/got\"\nenv > \"{}/env\"\nsleep 30 &\necho $! > \"{}\"\nwait\n", d.path().display(), d.path().display(), pids.display())).unwrap();
+        std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\"}}'\ncat <&3 > \"{}/got\"\nenv > \"{}/env\"\nsleep 300 &\necho $! > \"{}\"\nwait\n", d.path().display(), d.path().display(), pids.display())).unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = d.path().join("home");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -1181,8 +1182,9 @@ mod tests {
         let value = token.expose().to_string();
         let turn = Turn { claude: &claude, version: "2.1.305", model: "haiku", deliver: Deliver::Fd };
         let started = Instant::now();
-        let ran = runtime().unwrap().block_on(run_claude(&turn, &home, token, Duration::from_secs(2))).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(10), "ended at its bound: {:?}", started.elapsed());
+        // The bound is the time the script has for its files, some 50 ms of work.
+        let ran = runtime().unwrap().block_on(run_claude(&turn, &home, token, Duration::from_secs(4))).unwrap();
+        assert!(started.elapsed() < MUST_HAPPEN, "ended at its bound, not by itself after 300 s: {:?}", started.elapsed());
         assert!(ran.timed_out && ran.result.is_none() && ran.code.is_none(), "{ran:?}");
         assert!(matches!(judge(&ran), Outcome::Failed { why } if why == "no result within 60 s"));
         assert_eq!(std::fs::read_to_string(d.path().join("got")).unwrap(), value, "the token on fd 3");
@@ -1191,7 +1193,7 @@ mod tests {
         let child: i32 = std::fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
         // SAFETY: signal 0 only asks whether the pid exists.
         let alive = || unsafe { libc::kill(child, 0) } == 0;
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + MUST_HAPPEN;
         while alive() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1212,7 +1214,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         let token = crate::bridge::setup_token::parse_token(&setup_token("done")).unwrap();
         let turn = Turn { claude: &claude, version: "2.1.305", model: "haiku", deliver: Deliver::Env };
-        let ran = runtime().unwrap().block_on(run_claude(&turn, &home, token, Duration::from_secs(20))).unwrap();
+        let ran = runtime().unwrap().block_on(run_claude(&turn, &home, token, MUST_HAPPEN)).unwrap();
         assert_eq!(ran.code, Some(0));
         let Outcome::Checked(info) = judge(&ran) else { panic!("{ran:?}") };
         assert_eq!(info.five_hour.map(|w| w.utilization), Some(0.1));

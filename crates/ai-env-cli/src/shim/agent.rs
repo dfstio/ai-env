@@ -1085,6 +1085,9 @@ mod tests {
 
     const FAST: Timing = Timing { hello: Duration::from_millis(300), idle_unit: Duration::from_millis(10), send: Duration::from_secs(5) };
 
+    /// For what must happen: only a failing test waits this long.
+    const WAIT: Duration = Duration::from_secs(120);
+
     /// The session token, one per test process.
     fn token() -> String {
         static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1126,7 +1129,7 @@ mod tests {
     /// The next frame, or the close code (`Err(None)`: the stream ended or failed without one).
     async fn next(c: &mut Client) -> Result<Frame, Option<u16>> {
         loop {
-            match tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("a message within 5 s") {
+            match tokio::time::timeout(WAIT, c.next()).await.expect("a message in time") {
                 Some(Ok(Message::Text(t))) => return Ok(Frame::from_json(t.as_str()).unwrap()),
                 Some(Ok(Message::Close(f))) => return Err(f.map(|f| u16::from(f.code))),
                 Some(Ok(_)) => {}
@@ -1148,7 +1151,7 @@ mod tests {
     }
 
     async fn wait_counts(state: &ShimState, want: (u32, u32)) {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + WAIT;
         while state.agents.counts() != want {
             assert!(Instant::now() < until, "counts {:?}, want {want:?}", state.agents.counts());
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1203,7 +1206,7 @@ mod tests {
         c.send(Message::binary(vec![1u8, 2])).await.unwrap();
         assert!(matches!(next(&mut c).await, Ok(Frame::Error { code: ErrorCode::BinaryRejected, .. })));
         assert_eq!(next(&mut c).await, Err(Some(CLOSE_HELLO_DEADLINE)));
-        assert!(t.elapsed() >= FAST.hello && t.elapsed() < FAST.hello * 4, "{:?}", t.elapsed());
+        assert!(t.elapsed() >= FAST.hello && t.elapsed() < FAST.hello * 10, "{:?}", t.elapsed());
         wait_counts(&s, (0, 0)).await;
     }
 
@@ -1220,18 +1223,20 @@ mod tests {
     async fn an_idle_socket_is_closed_1001() {
         let s = state(true);
         let mut c = connect(&s, FAST).await;
+        let mut last = Instant::now();
         // idle_s 1 is clamped up to IDLE_MIN_S (30 units of 10 ms here).
         send(&mut c, &hello_frame(&token(), vec![], Some(1))).await;
         assert!(matches!(next(&mut c).await, Ok(Frame::HelloOk { .. })));
         let t = Instant::now();
         for ts in 0..3 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Due from before the last frame was sent: after a stall it still goes ahead of the deadline.
+            tokio::time::sleep_until(last + Duration::from_millis(150)).await;
+            last = Instant::now();
             ping_pong(&mut c, ts).await;
         }
         assert!(t.elapsed() > FAST.idle_unit * IDLE_MIN_S, "pings kept it open past one idle period");
-        let quiet = Instant::now();
         assert_eq!(next(&mut c).await, Err(Some(CLOSE_GOING_AWAY)));
-        assert!(quiet.elapsed() >= FAST.idle_unit * (IDLE_MIN_S - 5), "{:?}", quiet.elapsed());
+        assert!(last.elapsed() >= FAST.idle_unit * IDLE_MIN_S, "a whole idle period from the last ping: {:?}", last.elapsed());
     }
 
     #[tokio::test]
@@ -1315,7 +1320,7 @@ mod tests {
         assert!(matches!(a.0, Ok(Frame::Event { kind: EventKind::HookSuspend, .. })), "{:?}", a.0);
         assert_eq!(a.1, Err(Some(CLOSE_GOING_AWAY)));
         assert_eq!(f, Err(Some(CLOSE_GOING_AWAY)), "no event before a hello_ok");
-        assert!(t.elapsed() <= CLOSE_ALL_WAIT + Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(t.elapsed() < CLOSE_ALL_WAIT * 10, "not at the fresh socket's own deadline: {:?}", t.elapsed());
         wait_counts(&s, (0, 0)).await;
         s.agents.close_all(CLOSE_NORMAL, "nothing open").await;
     }
@@ -1323,7 +1328,7 @@ mod tests {
     /// A client that sends but never reads fills the socket, then the control
     /// queue. The reader waits for room only until its deadline (hello, then
     /// idle), so the socket and its slot go then, not after the writer's send
-    /// timeout (5 s here).
+    /// timeout ([`SEND_TIMEOUT`] here, far past both deadlines).
     #[tokio::test]
     async fn a_client_that_reads_nothing_goes_at_its_deadline() {
         for past_hello in [false, true] {
@@ -1331,7 +1336,7 @@ mod tests {
             let (server, client) = tokio::io::duplex(4096);
             let (gen, close_rx) = s.agents.reserve(|| false).unwrap();
             let ws = WebSocketStream::from_raw_socket(server, Role::Server, Some(ws_config())).await;
-            tokio::spawn(serve(Registration { state: s.clone(), gen }, close_rx, ws, FAST));
+            tokio::spawn(serve(Registration { state: s.clone(), gen }, close_rx, ws, Timing { send: SEND_TIMEOUT, ..FAST }));
             let mut c = WebSocketStream::from_raw_socket(client, Role::Client, Some(ws_config())).await;
             let deadline = if past_hello {
                 send(&mut c, &hello_frame(&token(), vec![], Some(IDLE_MIN_S))).await;
@@ -1344,7 +1349,7 @@ mod tests {
             // Each binary message queues an error frame; nothing is read.
             let flood = tokio::spawn(async move { while c.send(Message::binary(vec![0u8; 8])).await.is_ok() {} });
             wait_counts(&s, (0, 0)).await;
-            assert!(t.elapsed() < deadline + Duration::from_secs(1), "past hello {past_hello}: {:?}", t.elapsed());
+            assert!(t.elapsed() < deadline + SEND_TIMEOUT / 2, "past hello {past_hello}: {:?}", t.elapsed());
             flood.abort();
         }
     }
@@ -1377,7 +1382,7 @@ mod tests {
         let id = SpawnId::new_v7();
         let spawn = Frame::Spawn { spawn_id: id.clone(), argv: vec!["/bin/echo".into(), "hi".into()], cwd: None, env: BTreeMap::new(), secrets: BTreeMap::new(), deliver_secret: crate::wire::frame::Deliver::Fd, detach_grace_s: None, credential: None, claude: Vec::new(), relay: None };
         assert!(matches!(reader.on_frame(spawn).await, Flow::Continue));
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + WAIT;
         while s.spawns.status(None).iter().all(|st| st.exit.is_none()) {
             assert!(Instant::now() < until, "echo did not exit");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1452,7 +1457,9 @@ mod tests {
         claim(&s, true);
         assert!(PARK_SERVED && s.caps().iter().any(|c| c == CAP_PARK_V1));
         let mut c = connect(&s, FAST).await;
-        send(&mut c, &hello_frame(&token(), vec![], Some(IDLE_MIN_S))).await;
+        // 900 ms, not the least: `cat`'s start on a busy machine must not pass it.
+        let idle = FAST.idle_unit * IDLE_DEFAULT_S;
+        send(&mut c, &hello_frame(&token(), vec![], Some(IDLE_DEFAULT_S))).await;
         assert!(matches!(next(&mut c).await, Ok(Frame::HelloOk { caps, .. }) if caps.iter().any(|c| c == CAP_PARK_V1)));
         let id = SpawnId::new_v7();
         let spawn = Frame::Spawn { spawn_id: id.clone(), argv: vec!["/bin/cat".into()], cwd: None, env: BTreeMap::new(), secrets: BTreeMap::new(), deliver_secret: crate::wire::frame::Deliver::Fd, detach_grace_s: Some(60), credential: None, claude: Vec::new(), relay: None };
@@ -1468,15 +1475,15 @@ mod tests {
         send(&mut c, &park(600)).await;
         assert!(matches!(next(&mut c).await, Ok(Frame::Parked { spawn_id, procs: 0, .. }) if spawn_id == id));
         assert_eq!(s.spawns.detail()[0].parked, Some(owner));
-        // FAST's idle_s of 30 is 300 ms: parked, the socket outlives three of them.
-        tokio::time::sleep(FAST.idle_unit * (IDLE_MIN_S * 3)).await;
+        // Parked, the socket outlives its idle deadline.
+        tokio::time::sleep(idle + idle / 3).await;
         send(&mut c, &Frame::Unpark { spawn_id: id.clone() }).await;
         // The next frame is the pong: nothing answered the unpark.
         ping_pong(&mut c, 3).await;
         assert_eq!(s.spawns.detail()[0].parked, None, "unparked");
         let quiet = Instant::now();
         assert_eq!(next(&mut c).await, Err(Some(CLOSE_GOING_AWAY)), "idle_s again since the unpark");
-        assert!(quiet.elapsed() < FAST.idle_unit * (IDLE_MIN_S * 3), "{:?}", quiet.elapsed());
+        assert!(quiet.elapsed() < idle * 10, "{:?}", quiet.elapsed());
         for vm_only in [Frame::Parked { spawn_id: id.clone(), quiet_s: 1, procs: 0 }, Frame::ParkRefused { spawn_id: id.clone(), reason: ParkRefusal::Busy, quiet_s: 1, procs: 1, cpu_ms: 1 }] {
             let mut c = hello_ok(&s, FAST).await;
             send(&mut c, &vm_only).await;

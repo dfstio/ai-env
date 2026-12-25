@@ -40,9 +40,40 @@ use ai_env_cli::wire::workspace::{
 };
 use fake_s3::{FakeS3, S3Action};
 use sha2::{Digest, Sha256};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The system's allocator, counting the bytes allocated now and the most at once. What the system says a process holds
+/// (its resident set, its footprint) has the freed blocks in it that it has not taken back yet: under load that was 66
+/// MB to 1.1 GB for the same work.
+struct Counting;
+
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static MOST_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+// SAFETY: every call goes to `System` as it came; only the two counters are added. `realloc` is the trait's own (a new
+// block, a copy, the old one freed), which counts both blocks while both are there.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let block = unsafe { System.alloc(layout) };
+        if !block.is_null() {
+            let now = ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            MOST_ALLOCATED.fetch_max(now, Ordering::Relaxed);
+        }
+        block
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(block, layout) };
+        ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+}
 use std::sync::Mutex;
 
 const SID: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
@@ -448,12 +479,12 @@ mod stage {
     /// length: over 2 GiB of transcript (lines of 12 MiB, so each is
     /// scanned first in windows, then whole at its newline) the most bytes
     /// held at once is exactly what 16 MiB of the same lines hold — a chunk,
-    /// the scan's window and carry, the fingerprint's tail — and the
-    /// process's resident set stays far under the stream. The upload of such
-    /// a file is a stream of `MULTIPART_PART` ranges (`client::file_range`);
-    /// the live round trip is part B's. The slowest test of the binary: a
-    /// debug build hashes in software (about 23 MB/s, twice per byte), so
-    /// the 2 GiB take some minutes.
+    /// the scan's window and carry, the fingerprint's tail — and what a
+    /// process that does nothing else has allocated stays far under the
+    /// stream. The upload of such a file is a stream of `MULTIPART_PART` ranges
+    /// (`client::file_range`); the live round trip is part B's. The slowest
+    /// test of the binary: a debug build hashes in software (about 23 MB/s,
+    /// twice per byte), so the 2 GiB take some minutes.
     #[test]
     fn two_gib_in_bounded_memory() {
         use ai_env_cli::bridge::workspace::transcript::digest_stream;
@@ -479,6 +510,15 @@ mod stage {
                 Ok(n)
             }
         }
+        // This process has the peak of every test beside this one in it.
+        const ALONE: &str = "AI_ENV_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let args = ["--exact", "stage::two_gib_in_bounded_memory", "--nocapture"];
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(args).env(ALONE, "1").output().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         let rules = Rules::defaults();
         let (part, len) = (MULTIPART_PART, 12u64 << 20);
         let short = digest_stream(&rules, &mut Lines { left: 16 << 20, at: 0, line: len }, part).unwrap();
@@ -486,12 +526,10 @@ mod stage {
         assert_eq!((big.len, big.parts.len() as u64, big.hits.len()), (2 << 30, (2u64 << 30) / part, 0), "a sha256 per part, no finding");
         assert_eq!(big.peak, short.peak, "the working set does not grow with the stream (16 MiB to 2 GiB alike)");
         assert!((big.peak as u64) < (16 << 20), "bounded near one 8 MiB window: {} bytes held at once", big.peak);
-        // What the process holds, measured: far under the 2 GiB it read.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
-        let max_rss = u64::try_from(usage.ru_maxrss).unwrap(); // bytes on macOS, KiB on Linux
-        let bytes = if cfg!(target_os = "macos") { max_rss } else { max_rss * 1024 };
-        assert!(bytes < 1 << 30, "the process's resident set peaked at {bytes} bytes");
+        // The most this process had allocated, measured: far under the 2 GiB it read.
+        let bytes = MOST_ALLOCATED.load(Ordering::Relaxed);
+        println!("the process had {bytes} bytes allocated at its peak");
+        assert!(bytes < 64 << 20, "the process had {bytes} bytes allocated at its peak");
     }
 }
 
@@ -1160,11 +1198,12 @@ mod batch_purge {
         assert!(!w.s3.requests().iter().any(|r| r.method == "DELETE"), "no single");
         let m = markers(&w.s3);
         assert!(m.get(&keys[0]) == Some(&true) && m.get(&keys[1]) == Some(&false) && m.get(&keys[2]) == Some(&true), "round 1's deletes stand, the refused key current: {m:?}");
-        // (j) The bound: 40 singles, each held 250 ms by the fake, go DELETE_PARALLEL at a time, side by side.
+        // (j) The bound: 40 singles go DELETE_PARALLEL at a time, side by side: the fake holds the first of them until as
+        // many are in flight, and a moment more for one too many.
         let w = World::new(FakeS3::start());
         let keys = planted(&w, 40);
         w.s3.script_delete(vec![S3Action::Status { status: 400, code: "InvalidRequest" }]);
-        w.s3.script(vec![S3Action::Delay(Duration::from_millis(250)); 40]);
+        w.s3.script(vec![S3Action::Gather { n: DELETE_PARALLEL }; DELETE_PARALLEL]);
         let client = w.client();
         assert_eq!(w.rt().block_on(client.delete_keys(&keys)).unwrap(), Deleted { deleted: 40, failed: Vec::new(), one_by_one: true });
         assert_eq!(w.s3.max_deletes_in_flight(), DELETE_PARALLEL, "the singles in flight at once: 16, never more, and never one at a time");
@@ -2910,7 +2949,7 @@ fn a_live_migration_keeps_the_mirror_until_the_vms_view_is_in_hand() {
 /// Mac presigned with the fake API's lab key. The Mac never holds a remote
 /// chat's transcript: its projects directory keeps the chat's view.
 mod round_trip {
-    use super::common::{is_init, is_response_to, is_result_for, Harness, Link};
+    use super::common::{is_init, is_response_to, is_result_for, Harness, Link, VM_END};
     use ai_env_cli::bridge::config::Paths;
     use ai_env_cli::bridge::s3::manifest::{self, Manifest};
     use ai_env_cli::wire::s3::S3Key;
@@ -2920,7 +2959,7 @@ mod round_trip {
     use std::time::{Duration, Instant};
 
     /// Upper bound for a step of a session (the rig's commands are bounded the same way).
-    const T: Duration = Duration::from_secs(30);
+    const T: Duration = super::common::bounded::MUST_HAPPEN;
 
     /// The session's first `system/init` after `initialize` was answered: its session id.
     fn open(h: &mut Harness) -> String {
@@ -2944,11 +2983,12 @@ mod round_trip {
         });
     }
 
-    /// The host's EOF ends the session: exit 0.
-    fn closed(h: &mut Harness) {
+    /// The host's EOF ends the session: exit 0. How long that took.
+    fn closed(h: &mut Harness) -> Duration {
         h.close_stdin();
-        let (status, _) = h.wait(T);
+        let (status, took) = h.wait(T);
         assert_eq!(status.code(), Some(0), "{}", h.transcript());
+        took
     }
 
     /// The bridge root's manifest of `sid` (`state/transcripts/<sid>/manifest.toml`).
@@ -3073,16 +3113,19 @@ mod round_trip {
     fn s3_a_reopen_in_a_new_vm_restores_from_the_fake_s3() {
         // S12 (R1): needs the closing suspend to fire within the close's budget: alone in the lane.
         let _alone = super::common::remote::alone();
-        let knobs = [("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_FINAL_MIRROR_MS", "200"), ("FAKE_EXIT_DELAY_MS", "400")];
+        let knobs = [("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_FINAL_MIRROR_MS", "10")];
         let mut a = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs);
         let sid = open(&mut a);
         turn(&mut a, "remember the word lantern");
         synced(&mut a, &sid, 1);
         let committed = manifest_of(&a, &sid).committed;
-        closed(&mut a);
+        let took = closed(&mut a);
         let vm1 = a.audit_events("session_remote_start")[0]["detail"]["id"].as_str().expect("the first VM").to_string();
+        // A wrapper that left at its detach leaves the CLI writing for a moment.
+        a.wait_until("the CLI's end on the VM", VM_END, |h| h.rig().vm_spawns().iter().all(|s| !s.alive));
         let first = std::fs::read(vm_transcript(&a, &sid)).expect("the first VM's transcript");
         assert!(first.len() as u64 > committed, "the CLI wrote on after the last sync");
+        a.rig().suspended_by_the_close(&vm1, took);
         // The closing suspend's /suspend pushes the tail past the committed length.
         let tail = S3Key::Tail { session: sid.clone(), gen: 1, offset: committed }.render();
         let until = Instant::now() + T;
@@ -3388,27 +3431,34 @@ mod followups {
 
     /// F5 (pace, parts side by side): a multipart upload is judged by what
     /// the connections took, its parts in flight too, never by the parts S3
-    /// answered alone. Eight 1 MiB parts that the fake S3 reads at 256 KiB/s
-    /// each (2 MiB/s in all, over `MIN_RATE`) are answered after some 4 s:
-    /// by the answers, the first one's 1 MiB over those 4 s would be below 1
-    /// MB/s past the slack. Not `slow` (no warning), its rate its bytes over
-    /// its time, S3 holding the chat's bytes.
+    /// answered alone. Of eight parts side by side the last, one short line,
+    /// is answered first, after 2.5 s, while the fake S3 still reads the
+    /// seven others (1 MiB each, in some 3 s): by the answers, those few
+    /// bytes over 2.5 s would be below `MIN_RATE` past the slack of 2 s. Not
+    /// `slow` (no warning), its rate its bytes over its time, S3 holding the
+    /// chat's bytes.
     #[test]
     fn parts_side_by_side_are_paced_by_what_they_sent() {
+        use ai_env_cli::bridge::dataplane::MIN_RATE;
+        use ai_env_cli::wire::s3::MULTIPART_PARALLEL;
         let w = World::new(FakeS3::start());
         let part = 1u64 << 20;
-        let bytes: Vec<u8> = (0..8).flat_map(|i| line(&format!("turn {i}"), 1 << 20)).collect();
+        let bytes: Vec<u8> = (0..7).flat_map(|i| line(&format!("turn {i}"), 1 << 20)).chain(line("the last turn", 100)).collect();
         w.plant(&format!("{SID}.jsonl"), &bytes);
         let chat = s3stage::locate(&w.projects, &[SLUG], SID, s3stage::STAGE_MAX).unwrap().unwrap();
         let digests = s3stage::scan_chat(&Rules::defaults(), &chat, part).unwrap();
-        assert_eq!(digests[0].parts.len(), ai_env_cli::wire::s3::MULTIPART_PARALLEL, "as many parts as go side by side");
-        for n in 1..=8 {
-            w.s3.script_part(n, vec![S3Action::Throttle { per_s: 256 << 10 }]);
+        assert_eq!(digests[0].parts.len(), MULTIPART_PARALLEL, "as many parts as go side by side");
+        for n in 1..=7 {
+            w.s3.script_part(n, vec![S3Action::Throttle { per_s: 350 << 10 }]);
         }
+        w.s3.script_part(8, vec![S3Action::Delay(Duration::from_millis(2500))]);
         let client = w.client();
         let up = w.rt().block_on(s3stage::upload_chat(&client, &w.paths, SID, &chat, &digests, part, "2026-10-20T09:00:00.000Z", None)).unwrap();
-        assert!(up.ms > 3000 && up.sent == bytes.len() as u64 && up.parts == 8, "{up:?}");
-        assert!(!up.slow && up.rate() > ai_env_cli::bridge::dataplane::MIN_RATE, "{up:?}");
+        assert!(up.ms > 2500 && up.sent == bytes.len() as u64 && up.parts == 8, "{up:?}");
+        assert_eq!(w.s3.max_in_flight(), MULTIPART_PARALLEL, "side by side");
+        // The pace allows all these bytes some 9 s: a machine that took longer itself was below the rate.
+        assert!(!up.slow || up.ms > up.sent * 1000 / MIN_RATE + 2000, "{up:?}");
+        assert_eq!(up.rate(), up.sent * 1000 / up.ms);
         assert_eq!(w.s3.get(&up.key).as_deref(), Some(bytes.as_slice()));
     }
 
@@ -3946,7 +3996,7 @@ mod moved_chats {
     use std::time::Duration;
 
     /// Upper bound for a step of a session.
-    const T: Duration = Duration::from_secs(30);
+    const T: Duration = super::common::bounded::MUST_HAPPEN;
 
     /// A chat's turn on a first VM is synced (the manifest's committer that
     /// VM), and the chat closes; the VM keeps running (no closing suspend).
@@ -4178,10 +4228,10 @@ mod gzip_stage {
 
     /// C.3.4 step 6: the main goes alone, first; then the subtree's files go
     /// up `SUBTREE_PARALLEL` (8) at a time, gzip or identity alike (the fake
-    /// S3 holds each PutObject 300 ms, so those in flight overlap: never more
-    /// than 8); a file whose stored bytes need multipart goes alone, nothing
-    /// else in flight beside its parts. The manifest lists the files in the
-    /// chat's order.
+    /// S3 holds the first of them until 8 are in flight, and a moment more:
+    /// never a ninth); a file whose stored bytes need multipart goes alone,
+    /// nothing else in flight beside its parts. The manifest lists the files
+    /// in the chat's order.
     #[test]
     fn subtree_files_go_up_eight_at_a_time() {
         use ai_env_cli::bridge::s3::stage::SUBTREE_PARALLEL;
@@ -4196,7 +4246,8 @@ mod gzip_stage {
             let part = 1u64 << 20;
             let chat = s3stage::locate(&w.projects, &[SLUG], SID, s3stage::STAGE_MAX).unwrap().unwrap();
             let digests = s3stage::scan_chat(&Rules::defaults(), &chat, part).unwrap();
-            w.s3.script_put(vec![S3Action::Delay(Duration::from_millis(300)); 21]);
+            w.s3.script_put(vec![S3Action::Delay(Duration::from_millis(300))]);
+            w.s3.script_put(vec![S3Action::Gather { n: SUBTREE_PARALLEL }; SUBTREE_PARALLEL]);
             for n in 1..=2 {
                 w.s3.script_part(n, vec![S3Action::Delay(Duration::from_millis(300))]);
             }
@@ -4353,7 +4404,7 @@ mod gzip_stage {
     #[test]
     fn a_gzip_staged_chat_restores_byte_identical() {
         use super::common::{is_init, is_response_to, Link};
-        const T: Duration = Duration::from_secs(30);
+        const T: Duration = super::common::bounded::MUST_HAPPEN;
         let mut p = common::Harness::prepare();
         let sid = common::uuid(0xc4a1);
         let bytes = super::followups::rig_chat(&p, &sid, 2);

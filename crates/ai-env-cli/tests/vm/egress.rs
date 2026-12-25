@@ -3,7 +3,7 @@
 //! the RUNNING answer, on reuse, on adoption, and again in `vm gc` for every
 //! live row whose gate did not pass — or it is terminated (`policy`),
 //! audited `vm_egress_mismatch`, and the run fails with exit 9.
-use crate::common::{api as new_api, created_at, exit, fail_gets, fast, get_timeout, run_direct, Env, Spy, CONNECTOR};
+use crate::common::{api as new_api, created_at, exit, fail_gets, fast, get_timeout, patient, run_direct, Env, Spy, CONNECTOR};
 use ai_env_cli::bridge::api::{AuthToken, Call, FakeMicrovmApi, ImageInfo, ImageVersion, ManagedImage, MicrovmApi, RunSpec, VmInfo, VmState, VmSummary, FAKE_IMAGE_ARN};
 use ai_env_cli::bridge::egress::internet_egress_arn;
 use ai_env_cli::bridge::errors::{BridgeError, EgressMismatch};
@@ -307,7 +307,7 @@ async fn an_empty_run_echo_is_judged_by_get_microvm() {
     api.set_run_echo_empty(true);
     fail_gets(&api, get_timeout, 2);
     api.fail_on("get", BridgeError::VmNotFound("MicroVM not found".into()), false);
-    let id = started_id(&run(&env, &api, &vpc(&env)).await.unwrap());
+    let id = started_id(&select_vm_detailed(&api, &env.paths, &env.plan(&vpc(&env)), patient()).await.unwrap());
     assert_eq!(env.row(&id).egress_connectors, [CONNECTOR]);
     assert!(terminated(&api).is_empty());
     // A GetMicrovm that fails for good: nothing echoed, fail closed.

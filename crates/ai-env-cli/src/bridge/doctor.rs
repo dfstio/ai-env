@@ -2144,6 +2144,7 @@ pub fn rows(store: &Keystore) -> BridgeDoctor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::MUST_HAPPEN;
     use crate::temp_values::{anthropic_token, aws_key_id, aws_secret, echoes, random_part, temp_secret};
 
     /// The row follows what is at the path, the way `creds aws-set` judges
@@ -2349,7 +2350,7 @@ mod tests {
             if let Some(gb) = gb {
                 cmd.env("FAKE_AWS_QUOTA_GB", gb);
             }
-            run_capture_cmd(cmd, None, Duration::from_secs(10))
+            run_capture_cmd(cmd, None, MUST_HAPPEN)
         };
         let out = call(None, &quota_args());
         let (tag, t) = text(&row_microvm_quota(Some(out.as_deref().map_err(String::as_str)), 3, 2048));
@@ -2915,7 +2916,7 @@ mod tests {
         let call = |args: &[String]| {
             let mut c = Command::new("/bin/sh");
             c.arg(fake).args(args).env("FAKE_AWS_ANSWERS", answers.path()).env("FAKE_AWS_LOG", &log).env_remove("FAKE_AWS_FAIL").env_remove("FAKE_AWS_FAIL_OP").env_remove("FAKE_AWS_PIN_ALL");
-            run_capture_cmd(c, None, Duration::from_secs(10))
+            run_capture_cmd(c, None, MUST_HAPPEN)
         };
         std::fs::write(answers.path().join("ec2.describe-instances.1.json"), described("stopped", Some("10.42.0.10"))).unwrap();
         std::fs::write(answers.path().join("ec2.describe-instances.json"), described("running", Some("10.42.0.10"))).unwrap();
@@ -3141,12 +3142,12 @@ mod tests {
     #[test]
     fn capture_drains_a_full_stderr_pipe_and_a_full_stdout_pipe() {
         // 300 000 bytes on each pipe: far beyond the 64 KiB kernel buffer.
-        let c = capture(sh("head -c 300000 /dev/zero | tr '\\0' e >&2; head -c 300000 /dev/zero | tr '\\0' o; exit 0"), None, Duration::from_secs(10)).unwrap();
+        let c = capture(sh("head -c 300000 /dev/zero | tr '\\0' e >&2; head -c 300000 /dev/zero | tr '\\0' o; exit 0"), None, MUST_HAPPEN).unwrap();
         assert!(c.success);
         assert_eq!(c.stdout.len(), 300_000);
         assert_eq!(c.stderr.len(), 300_000);
         // The simplified helper reports success on stdout only.
-        let out = run_capture_cmd(sh("head -c 300000 /dev/zero | tr '\\0' e >&2; echo done"), None, Duration::from_secs(10)).unwrap();
+        let out = run_capture_cmd(sh("head -c 300000 /dev/zero | tr '\\0' e >&2; echo done"), None, MUST_HAPPEN).unwrap();
         assert_eq!(out, "done");
     }
 
@@ -3154,9 +3155,10 @@ mod tests {
     #[test]
     fn capture_times_out_and_kills() {
         let start = Instant::now();
-        let err = capture(sh("sleep 5"), None, Duration::from_millis(200)).unwrap_err();
+        // A capture that waited for the child to end by itself would take its 180 s.
+        let err = capture(sh("exec sleep 180"), None, Duration::from_millis(200)).unwrap_err();
         assert!(err.contains("timed out after 0.2s"), "{err}");
-        assert!(start.elapsed() < Duration::from_secs(2), "killed promptly: {:?}", start.elapsed());
+        assert!(start.elapsed() < MUST_HAPPEN, "killed promptly: {:?}", start.elapsed());
     }
 
     /// A crashed aws CLI prints a Python traceback: the error is its last
@@ -3179,12 +3181,12 @@ mod tests {
     fn capture_feeds_stdin_and_reports_failures() {
         let mut cat = Command::new("cat");
         cat.arg("-");
-        assert_eq!(run_capture_cmd(cat, Some(b"hi there"), Duration::from_secs(5)).unwrap(), "hi there");
-        let err = run_capture_cmd(sh("echo first >&2; echo second >&2; exit 3"), None, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(run_capture_cmd(cat, Some(b"hi there"), MUST_HAPPEN).unwrap(), "hi there");
+        let err = run_capture_cmd(sh("echo first >&2; echo second >&2; exit 3"), None, MUST_HAPPEN).unwrap_err();
         assert_eq!(err, "first");
-        let err = run_capture_cmd(sh("exit 4"), None, Duration::from_secs(5)).unwrap_err();
+        let err = run_capture_cmd(sh("exit 4"), None, MUST_HAPPEN).unwrap_err();
         assert_eq!(err, "/bin/sh: exit 4");
-        let err = run_capture_cmd(sh("printf 'Traceback (most recent call last):\\n  File \"x\", line 4\\n    import _awscrt\\nImportError: boom\\n' >&2; exit 1"), None, Duration::from_secs(5)).unwrap_err();
+        let err = run_capture_cmd(sh("printf 'Traceback (most recent call last):\\n  File \"x\", line 4\\n    import _awscrt\\nImportError: boom\\n' >&2; exit 1"), None, MUST_HAPPEN).unwrap_err();
         assert_eq!(err, "ImportError: boom", "a crashed Python CLI: its exception, not the traceback's header");
         assert!(run_capture("/nonexistent/program-xyz", &[], Duration::from_secs(1)).unwrap_err().starts_with("/nonexistent/program-xyz: "));
     }
@@ -3196,11 +3198,11 @@ mod tests {
         // Set on the command, not the process, so the test never touches the process env.
         let mut c = sh("printf %s \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\"");
         c.env("CLAUDE_CODE_OAUTH_TOKEN", &token);
-        assert_eq!(run_capture_cmd(c, None, Duration::from_secs(5)).unwrap(), token, "capture leaves env alone");
+        assert_eq!(run_capture_cmd(c, None, MUST_HAPPEN).unwrap(), token, "capture leaves env alone");
         let mut c = Command::new("/bin/sh");
         c.env("CLAUDE_CODE_OAUTH_TOKEN", &token).env_remove("CLAUDE_CODE_OAUTH_TOKEN");
         c.arg("-c").arg("printf %s \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\"");
-        assert_eq!(run_capture_cmd(c, None, Duration::from_secs(5)).unwrap(), "unset", "env_remove after env wins (what probe_cmd relies on)");
+        assert_eq!(run_capture_cmd(c, None, MUST_HAPPEN).unwrap(), "unset", "env_remove after env wins (what probe_cmd relies on)");
     }
 
     #[test]
@@ -3236,11 +3238,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn capture_bounds_the_wait_for_pipes_held_by_a_grandchild() {
-        // The shell exits at once; the backgrounded sleep keeps both pipes open.
+        // The shell exits at once, well within the deadline; the backgrounded sleep keeps both pipes open far past it.
+        let deadline = Duration::from_secs(2);
         let start = Instant::now();
-        let err = capture(sh("sleep 3 & echo hi"), None, Duration::from_millis(200)).unwrap_err();
+        let err = capture(sh("sleep 30 & echo hi"), None, deadline).unwrap_err();
         assert!(err.contains("output pipes stayed open"), "{err}");
-        assert!(start.elapsed() < Duration::from_secs(2), "bounded: {:?}", start.elapsed());
+        assert!(start.elapsed() < 8 * deadline, "bounded: {:?}", start.elapsed());
     }
 
     #[test]

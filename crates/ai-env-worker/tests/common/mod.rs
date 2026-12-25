@@ -7,12 +7,13 @@ pub mod fake_relay;
 pub mod sources;
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ai_env_worker::keys::SigningKey;
 use ai_env_worker::signer::{FileSigner, Signer};
 use ai_env_worker::{RelayEndpoint, Tuning, WorkerBuilder};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use tokio::time::Instant;
 
 /// Short timings: a test's waits are milliseconds.
 pub fn quick() -> Tuning {
@@ -63,7 +64,10 @@ pub fn endpoint(relay: &fake_relay::FakeRelay) -> RelayEndpoint {
         .dialer(relay.dialer())
 }
 
-/// A builder for `worker-a` against the fake, with short timings.
+/// A builder for `worker-a` against the fake, with short timings and a wall clock in step with tokio's: the
+/// real one runs on while a paused clock stands, and the worker would take that for a sleep (WM-R17).
 pub fn builder(relay: &fake_relay::FakeRelay) -> WorkerBuilder {
-    ai_env_worker::Worker::builder().worker_id("worker-a").relay(endpoint(relay)).signer(signer()).tuning(quick())
+    let start = Instant::now();
+    let wall = Arc::new(move || SystemTime::UNIX_EPOCH + start.elapsed());
+    ai_env_worker::Worker::builder().worker_id("worker-a").relay(endpoint(relay)).signer(signer()).tuning(quick()).wall_clock(wall)
 }

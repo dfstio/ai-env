@@ -1,6 +1,7 @@
 //! The worker runtime against a scripted relay (§WM-worker-mac.8.2, WM-T12 to WM-T30): TLS 1.3 under the
 //! test CA over `tokio::io::duplex`, the handshake, reconnects, calls and their output. Timings are short
-//! (`common::quick`): milliseconds, not seconds.
+//! (`common::quick`): milliseconds, not seconds. The tests of a time, a queue or an order run on tokio's
+//! paused clock, where the handshakes and the calls' own work take no time.
 
 mod common;
 
@@ -208,7 +209,7 @@ async fn the_handshake_signs_the_challenge_and_pushes_the_catalog() {
 }
 
 /// WM-T13.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_refused_handshake_waits_the_refused_floor() {
     let t = quick();
     let mut relay = FakeRelay::start(&pki().relay_a);
@@ -238,14 +239,14 @@ async fn a_refused_handshake_waits_the_refused_floor() {
     let closed = tunnel.close(wire::close::NORMAL, "the relay is shutting down").await;
     let _next = fresh.tunnel(WAIT).await;
     let gap = fresh.dials()[1].saturating_duration_since(closed);
-    assert!(gap < t.backoff_min.mul_f64(1.25) + Duration::from_millis(100), "NORMAL is transient: {gap:?}");
+    assert!(gap < t.backoff_min.mul_f64(1.25) + Duration::from_millis(1), "NORMAL is transient: {gap:?}");
     assert_eq!(fresh.connections(), 2);
     let _ = stop.send(());
     let _ = task.await;
 }
 
 /// WM-T14.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn reconnects_double_and_reset_after_a_stable_tunnel() {
     let t = Tuning {
         backoff_min: Duration::from_millis(100),
@@ -254,9 +255,9 @@ async fn reconnects_double_and_reset_after_a_stable_tunnel() {
         refused_floor: Duration::from_millis(1600),
         ..quick()
     };
-    // The gaps are measured from the fake's end of a tunnel to the next dial: transport and teardown add a
-    // little to the worker's own wait.
-    let slack = Duration::from_millis(100);
+    // The gaps are measured from the fake's end of a tunnel to the next dial: transport and teardown take no
+    // time, and a paused clock moves in whole milliseconds.
+    let slack = Duration::from_millis(1);
     let mut relay = FakeRelay::start(&pki().relay_a);
     let (stop, task) = spawn(builder(&relay).source(sources::echo()).tuning(t.clone()).build().expect("builds"));
     let mut ends = Vec::new();
@@ -282,7 +283,7 @@ async fn reconnects_double_and_reset_after_a_stable_tunnel() {
 }
 
 /// WM-T15.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn pings_get_their_pongs_and_a_silent_relay_is_left() {
     let t = Tuning { idle_timeout: Duration::from_millis(400), ..quick() };
     let mut relay = FakeRelay::start(&pki().relay_a);
@@ -295,8 +296,7 @@ async fn pings_get_their_pongs_and_a_silent_relay_is_left() {
         other => panic!("the first frame after the catalog: {other:?}"),
     }
     assert!(tunnel.ended(Duration::from_secs(3)).await, "the worker leaves a silent relay");
-    let silent_for = silent_from.elapsed();
-    assert!(silent_for >= Duration::from_millis(350) && silent_for < Duration::from_secs(2), "{silent_for:?}");
+    assert_eq!(silent_from.elapsed(), t.idle_timeout);
     let _again = relay.tunnel(WAIT).await;
     let _ = stop.send(());
     let _ = task.await;
@@ -349,7 +349,7 @@ async fn a_thousand_interleaved_calls_answer_their_own_requests() {
 }
 
 /// WM-T17.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn the_cap_queues_then_refuses_busy() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let sleeper = sources::sleeper(6);
@@ -381,7 +381,7 @@ async fn the_cap_queues_then_refuses_busy() {
     tunnel.send(invoke(&rid(4), "test-sleeper", "get", "{}", 300, (0, 0, 0))).await;
     let late = tunnel.call(&rid(4), WAIT).await;
     assert_eq!(code(&late), Some(4), "DEADLINE_EXCEEDED");
-    assert!(queued_at.elapsed() < Duration::from_secs(2));
+    assert_eq!(queued_at.elapsed(), Duration::from_millis(200), "the relay's 300 ms less the worker's margin (WM-R19)");
     assert_eq!(sleeper.calls().len(), 3, "it never started");
     assert!(sleeper.max_in_flight() <= 2);
     let _ = stop.send(());
@@ -389,7 +389,7 @@ async fn the_cap_queues_then_refuses_busy() {
 }
 
 /// WM-T18.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_deadline_cancels_the_source() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let sleeper = sources::sleeper(1);
@@ -402,14 +402,14 @@ async fn a_deadline_cancels_the_source() {
     assert_eq!(chunks.len(), 1);
     assert_eq!(code(&chunks), Some(4));
     assert_eq!(last(&chunks).error.as_ref().map(|e| e.message.as_str()), Some("deadline of 200 ms passed"));
-    assert!(took >= Duration::from_millis(100) && took <= Duration::from_millis(1000), "{took:?}");
+    assert_eq!(took, Duration::from_millis(100), "the relay's 200 ms less the worker's margin (WM-R19)");
     assert_eq!(sleeper.cancelled(), 1, "the source saw its cancel");
     let _ = stop.send(());
     let _ = task.await;
 }
 
 /// WM-T19.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_cancel_frame_cancels_the_call_and_answers_once() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let sleeper = sources::sleeper(1);
@@ -431,7 +431,7 @@ async fn a_cancel_frame_cancels_the_call_and_answers_once() {
 }
 
 /// WM-T20.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_dropped_tunnel_cancels_every_call() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let sleeper = sources::sleeper(5);
@@ -458,7 +458,7 @@ async fn a_dropped_tunnel_cancels_every_call() {
 }
 
 /// WM-T21.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn output_is_chunked_capped_and_flagged() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let text = sources::text("test-text", "x".repeat(200 * 1024));
@@ -694,7 +694,7 @@ async fn refused_invokes_never_reach_the_source() {
 }
 
 /// WM-T24.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_duplicate_request_id_is_dropped() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let source = Arc::new(
@@ -752,7 +752,7 @@ async fn errors_and_panics_become_final_chunks() {
 }
 
 /// WM-T26.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn frames_out_of_order_end_the_tunnel() {
     let t = quick();
     let mut relay = FakeRelay::start(&pki().relay_a);
@@ -847,7 +847,7 @@ async fn build_refuses_what_it_cannot_serve() {
 }
 
 /// WM-T28.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn shutdown_returns_and_cancels() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let sleeper = sources::sleeper(2);
@@ -936,7 +936,7 @@ async fn a_sleep_ends_the_tunnel() {
 }
 
 /// The fake's tunnels see a worker stop dialing once it is shut down, even mid-backoff.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn shutdown_during_a_backoff_dials_no_more() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     relay.script(&[Script::RefuseProof]);
@@ -952,7 +952,7 @@ async fn shutdown_during_a_backoff_dials_no_more() {
 
 /// A relay that sends while it reads nothing back fills the worker's outbound queue, then the frames waiting
 /// for room (WM-R34); one more ends the tunnel (transient), every call is cancelled, and the worker dials again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_relay_that_reads_nothing_back_is_left() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let (feed, fed) = mpsc::unbounded_channel();

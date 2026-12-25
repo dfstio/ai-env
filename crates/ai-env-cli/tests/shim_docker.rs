@@ -322,7 +322,8 @@ impl Container {
 
     /// `curl -s` inside as `user`: (status, body).
     fn curl(&self, user: &str, args: &[&str]) -> (u16, String) {
-        let mut cmd = vec!["curl", "-s", "-m", "10", "-w", "\n%{http_code}"];
+        // Longer than /validate may take: its claude probe alone has 30 s.
+        let mut cmd = vec!["curl", "-s", "-m", "60", "-w", "\n%{http_code}"];
         cmd.extend_from_slice(args);
         let out = self.exec_as(user, &cmd);
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -538,9 +539,12 @@ fn l1_with(fake: tempfile::TempDir, docker_args: &[&str], flags: &[(&str, &str)]
 #[test]
 #[ignore = "Docker: make test-docker"]
 fn l1_ready_503_then_200() {
-    let (c, _f) = l1("SLEEP=3\n", &[], &[]);
-    let seen = wait_ready(&c, 20);
-    assert_eq!(seen, vec![503, 200], "503 while the probe sleeps, then 200");
+    // The probe is held until the first answer is in.
+    let (c, _f) = l1("while [ ! -e /tmp/ai-env-probe-go ]; do sleep 0.1; done\n", &[], &[]);
+    let (s, body) = http(c.port(9000), "POST", &format!("{PREFIX}/ready"), "");
+    assert_eq!(s, 503, "503 while the probe runs: {body}");
+    c.sh("touch /tmp/ai-env-probe-go");
+    assert_eq!(wait_ready(&c, 20).last(), Some(&200), "then 200");
     c.wait_log(5, "claude probe ok");
 }
 
@@ -694,10 +698,14 @@ fn l1_stop_is_graceful() {
     let started = Instant::now();
     ok_stdout(&["stop", "-t", "30", &c.id]);
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(3), "docker stop took {took:?} (30 s means SIGTERM was not handled):\n{}", c.logs());
+    assert!(took < Duration::from_secs(15), "docker stop took {took:?} (30 s means SIGTERM was not handled):\n{}", c.logs());
     assert_eq!(ok_stdout(&["inspect", "-f", "{{.State.ExitCode}}", &c.id]), "0");
     let logs = c.logs();
     assert!(logs.contains("init: forwarding SIGTERM") && logs.contains("ai-env: shim stopped") && logs.contains("worker exited"), "{logs}");
+    // The shim's own share, on Docker's times of its lines: with no spawn, the stop waits for none (3 s, then 1 s).
+    let timed = c.timed_logs();
+    let took = logged_at(&timed, "init: worker exited") - logged_at(&timed, "init: forwarding SIGTERM");
+    assert!(took < 3.0, "the shim took {took:.2} s to stop:\n{logs}");
 }
 
 #[test]
@@ -830,8 +838,9 @@ fn agent_l1_ready_with(fake: tempfile::TempDir, flags: &[(&str, &str)]) -> (Cont
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-/// Every frame read and send of the raw client.
-const FRAME_WAIT: Duration = Duration::from_secs(30);
+/// Every frame read and send of the raw client: only a hang reaches it (the
+/// next frame may be a real claude's first answer).
+const FRAME_WAIT: Duration = Duration::from_secs(120);
 /// A spawn's whole answer (its frames until `spawned`, or until its exit).
 const SPAWN_WAIT: Duration = Duration::from_secs(120);
 
@@ -934,7 +943,7 @@ impl Agent {
         let (rt, ws) = (&self.rt, &mut self.ws);
         rt.block_on(async {
             loop {
-                match tokio::time::timeout(FRAME_WAIT, ws.next()).await.expect("a frame within 30 s") {
+                match tokio::time::timeout(FRAME_WAIT, ws.next()).await.expect("a frame in time") {
                     Some(Ok(Message::Text(t))) => return Ok(Frame::from_json(t.as_str()).unwrap_or_else(|e| panic!("{e}"))),
                     Some(Ok(Message::Close(f))) => return Err(f.map(|f| u16::from(f.code))),
                     Some(Ok(_)) => {}
@@ -1629,8 +1638,8 @@ fn l1_cwd_rule_holds_under_a_symlink_swap() {
 /// `/suspend` freezes a lost socket's detach grace: `sleep 30` with a 2 s
 /// grace outlives 4 s suspended, and is TERMed once the grace left at the
 /// freeze has run after `/resume`. The grace left is 2 s less the time from
-/// the loss to the freeze (a `docker port` call and a POST through Docker's
-/// proxy); every time is measured on the shim's own log lines.
+/// the loss to the freeze (a POST through Docker's proxy); every time is
+/// measured on the shim's own log lines.
 #[test]
 #[ignore = "Docker: make test-docker"]
 fn l1_suspend_freezes_the_detach_grace() {
@@ -1638,9 +1647,10 @@ fn l1_suspend_freezes_the_detach_grace() {
     let c = &vm.c;
     let mut a = vm.agent();
     let (id, pid) = a.spawn(&Spec { grace: Some(2), ..Spec::argv(&["sleep", "30"]) }).unwrap_or_else(|e| panic!("{e:?}"));
+    let hooks = c.port(9000);
     // No detach frame: a lost socket, whose grace starts.
     drop(a);
-    assert_eq!(http(c.port(9000), "POST", &format!("{PREFIX}/suspend"), "{}").0, 200);
+    assert_eq!(http(hooks, "POST", &format!("{PREFIX}/suspend"), "{}").0, 200);
     std::thread::sleep(Duration::from_secs(4));
     let timed = c.timed_logs();
     let (lost, frozen) = (logged_at(&timed, &format!("ai-env: spawn {id} lost connection")), logged_at(&timed, "ai-env: spawns frozen"));

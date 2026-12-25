@@ -1649,7 +1649,8 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
     &rest[..rest.find(b).unwrap_or(rest.len())]
 }
 
-/// The repo's ops.sh as infra.mk runs it, with 1 s polls, 5 s budgets and the stand-in as AI_ENV_CLI.
+/// The repo's ops.sh as infra.mk runs it, with 1 s polls, 60 s for a connector (a wait that must run out sets its own
+/// limit) and the stand-in as AI_ENV_CLI.
 fn ops5(t: &Path, bin: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("/bin/bash");
     isolate(&mut cmd, t).env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
@@ -1664,7 +1665,7 @@ fn ops5(t: &Path, bin: &Path, args: &[&str]) -> Command {
         .env("IMAGE_WAIT_POLL", "1")
         .env("VERSIONS_WARN", "40")
         .env("VERSIONS_QUOTA", "50")
-        .env("CONNECTOR_WAIT_TIMEOUT", "5")
+        .env("CONNECTOR_WAIT_TIMEOUT", "60")
         .env("CONNECTOR_WAIT_POLL", "1")
         .env("AI_ENV_CLI", bin.join("ai-env-stand-in"));
     cmd
@@ -2290,10 +2291,12 @@ fn connector_probe_measures_a_pending_connector_and_deletes_it_on_every_path() {
     assert_eq!(lines_of(&t.path().join("aws/deleted")), vec![name.clone()]);
     assert!(!t.path().join("aws/connectors").join(&name).exists() && t.path().join("aws/connectors").join(CONNECTOR).is_dir());
 
-    // A failed probe, a wait that times out, a connector that fails: deleted all the same (the EXIT trap).
+    // A failed probe, a wait that times out, a connector that fails: deleted all the same (the EXIT trap). The failed
+    // probe's connector stays PENDING: the poll its exit cuts off could still rewrite the fake's `states` (one word less
+    // per poll) under the delete.
     type Path3<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
     let failures: &[Path3] = &[
-        ("a failed probe", "PENDING ACTIVE", &[("FAKE_AIENV_LAB_RC", "3")], "ai-env lab run connector-pending failed (exit 3, above)"),
+        ("a failed probe", "PENDING", &[("FAKE_AIENV_LAB_RC", "3")], "ai-env lab run connector-pending failed (exit 3, above)"),
         ("a wait that times out", "PENDING", &[("CONNECTOR_WAIT_TIMEOUT", "2")], "still PENDING after"),
         ("a connector that fails", "PENDING FAILED", &[], "is FAILED after"),
     ];
@@ -2302,6 +2305,7 @@ fn connector_probe_measures_a_pending_connector_and_deletes_it_on_every_path() {
         let out = probe(t.path(), &bin, envs);
         let text = all(&out);
         assert!(!out.status.success() && text.contains(want), "{what}: {text}");
+        assert_eq!(text.contains("connector-probe: waiting for "), *what != "a failed probe", "a failed probe ends the run at once, {what}: {text}");
         let name = probe_name(&calls(t.path()));
         assert!(text.contains(&format!("connector-probe: deleted {name}")), "{what}: {text}");
         assert_eq!(lines_of(&t.path().join("aws/deleted")), vec![name.clone()], "{what}");
@@ -2311,7 +2315,7 @@ fn connector_probe_measures_a_pending_connector_and_deletes_it_on_every_path() {
     // Ctrl-C during the probe (SIGINT to the whole group): the background poll is stopped, the connector deleted.
     let (t, bin) = setup("PENDING");
     let mut cmd = ops5(t.path(), &bin, &["connector-probe"]);
-    cmd.env("CONNECTOR_WAIT_TIMEOUT", "120").env("FAKE_AIENV_LAB_SLEEP", "30");
+    default_sigint(&mut cmd).env("CONNECTOR_WAIT_TIMEOUT", "120").env("FAKE_AIENV_LAB_SLEEP", "30");
     let out = run_bounded(&mut cmd, |pid| {
         let start = Instant::now();
         while !calls(t.path()).iter().any(|c| c.starts_with("lab run connector-pending")) {
@@ -3108,7 +3112,7 @@ fn test_egress_removes_the_test_entry_on_every_exit() {
     let (t, bin) = setup();
     let marker = t.path().join("running");
     let mut cmd = test_egress(t.path(), &bin);
-    cmd.env("FAKE_CARGO_MARKER", &marker);
+    default_sigint(&mut cmd).env("FAKE_CARGO_MARKER", &marker);
     let out = run_bounded(&mut cmd, |pid| {
         let start = Instant::now();
         while !marker.exists() {

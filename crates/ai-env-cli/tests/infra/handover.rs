@@ -297,16 +297,16 @@ impl Session {
         Session { child, master, slave: Some(slave), tty, stdout, stderr }
     }
 
-    /// Poll `ready` for at most 30 s; a child that ended meanwhile, or the
-    /// deadline, fails the test with what it said.
+    /// Poll `ready` for at most [`RUN_LIMIT`]; a child that ended meanwhile, or
+    /// the deadline, fails the test with what it said.
     fn wait(&mut self, what: &str, ready: &dyn Fn(&Session) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + RUN_LIMIT;
         while !ready(self) {
             if let Some(status) = self.child.try_wait().unwrap() {
                 std::thread::sleep(Duration::from_millis(100));
                 panic!("waiting for {what}: ai-env ended ({status}); stderr:\n{}\nterminal:\n{}", text(&self.stderr.0), text(&self.tty.0));
             }
-            assert!(Instant::now() < deadline, "waiting for {what} for 30 s; stderr:\n{}\nterminal:\n{}", text(&self.stderr.0), text(&self.tty.0));
+            assert!(Instant::now() < deadline, "waiting for {what} for {RUN_LIMIT:?}; stderr:\n{}\nterminal:\n{}", text(&self.stderr.0), text(&self.tty.0));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -370,7 +370,7 @@ impl Session {
             ends.push(("stdout", ended));
         }
         for (what, ended) in ends {
-            ended.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{what} never ended"));
+            ended.recv_timeout(RUN_LIMIT).unwrap_or_else(|_| panic!("{what} never ended"));
         }
         let raw_tty = self.tty.0.lock().unwrap().clone();
         let stdout = self.stdout.as_ref().map(|(buf, _)| text(buf)).unwrap_or_default();

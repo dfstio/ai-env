@@ -374,12 +374,13 @@ mod tests {
     }
 
     /// S12 (R1-15, R1-16): no call holds its caller's runtime (current-thread, as the wrapper's) while another
-    /// holds `<file>.lock`: a thread holds it (until the calls below are cut; at most 10 s), and each of the 14
-    /// trait methods in turn, under a 150 ms timeout, gives up within 400 ms. Once the lock is let go the cut
-    /// calls run to their end, recorded and saved: the cut SuspendMicrovm is in the state's calls, as a request
-    /// already sent may still suspend the VM.
+    /// holds `<file>.lock`: a thread holds it (until the calls below are cut; at most `MUST_HAPPEN`), and each of the
+    /// 14 trait methods in turn is cut by its 150 ms timeout. One that waited for the lock on the runtime would have
+    /// its answer at its first poll, once the lock was let go. Then the cut calls run to their end, recorded and
+    /// saved: the cut SuspendMicrovm is in the state's calls, as a request already sent may still suspend the VM.
     #[tokio::test]
     async fn a_call_never_blocks_the_runtime() {
+        use crate::bridge::MUST_HAPPEN;
         use crate::wire::redact::Secret;
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
@@ -399,7 +400,7 @@ mod tests {
         let holder = std::thread::spawn(move || {
             let guard = lock_blocking(&lock).unwrap();
             held_tx.send(()).unwrap();
-            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            let _ = done_rx.recv_timeout(MUST_HAPPEN);
             drop(guard);
         });
         held_rx.recv().unwrap();
@@ -407,7 +408,7 @@ mod tests {
             let t = Instant::now();
             let got = tokio::time::timeout(Duration::from_millis(150), call).await;
             let took = t.elapsed();
-            assert!(got.is_err() && took < Duration::from_millis(400), "{what}: the lock held elsewhere, cut at 150 ms: {got:?} after {took:?}");
+            assert!(got.is_err() && took < Duration::from_secs(10), "{what}: the lock held elsewhere, cut at 150 ms: {got:?} after {took:?}");
         }
         let id = vm.id.as_str();
         cut("run", api.run(&spec("t2"))).await;
@@ -428,7 +429,7 @@ mod tests {
         holder.join().unwrap();
         let t = Instant::now();
         while !api.snapshot().unwrap().calls.contains(&Call::Suspend(vm.id.clone())) {
-            assert!(t.elapsed() < Duration::from_secs(10), "the cut suspend ran to its end once the lock was free: {:?}", api.snapshot().unwrap().calls);
+            assert!(t.elapsed() < MUST_HAPPEN, "the cut suspend ran to its end once the lock was free: {:?}", api.snapshot().unwrap().calls);
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }

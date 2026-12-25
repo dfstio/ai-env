@@ -35,8 +35,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Every wait's bound.
-pub const T: Duration = Duration::from_secs(60);
+/// Every wait's bound: a hang's end, never a limit a test proves.
+pub const T: Duration = common::bounded::MUST_HAPPEN;
 /// The S11 clock of every child: 2026-10-23T00:00:00Z.
 pub const NOW: &str = "1792713600";
 /// The six headers of every response (`panel::HEADERS`).
@@ -195,6 +195,8 @@ pub struct Panel {
     pub port: u16,
     pub bearer: String,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Told once `stderr` holds all the panel said.
+    stderr_end: mpsc::Receiver<()>,
     stdout_rest: mpsc::Receiver<String>,
 }
 
@@ -205,6 +207,7 @@ impl Panel {
         let mut child = cmd.spawn().expect("spawn ai-env panel serve");
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let (mut err, sink) = (child.stderr.take().unwrap(), Arc::clone(&stderr));
+        let (end_tx, stderr_end) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = err.read(&mut buf) {
@@ -213,6 +216,7 @@ impl Panel {
                 }
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
+            let _ = end_tx.send(());
         });
         let out = child.stdout.take().unwrap();
         let (first_tx, first_rx) = mpsc::channel();
@@ -232,7 +236,7 @@ impl Panel {
         let port: u16 = port.parse().unwrap_or_else(|_| panic!("the URL line's port: {line:?}"));
         assert_eq!(bearer.len(), 43, "a 43-character base64url bearer: {line:?}");
         assert!(bearer.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{line:?}");
-        Panel { child, port, bearer: bearer.to_string(), stderr, stdout_rest }
+        Panel { child, port, bearer: bearer.to_string(), stderr, stderr_end, stdout_rest }
     }
 
     pub fn pid(&self) -> u32 {
@@ -342,7 +346,7 @@ impl Panel {
             std::thread::sleep(Duration::from_millis(20));
         };
         let rest = self.stdout_rest.recv_timeout(T).unwrap_or_default();
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = self.stderr_end.recv_timeout(T);
         (status.code(), rest, self.stderr())
     }
 }

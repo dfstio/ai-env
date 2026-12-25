@@ -39,7 +39,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 /// Every wait of these tests.
-const LIMIT: Duration = Duration::from_secs(30);
+const LIMIT: Duration = common::bounded::MUST_HAPPEN;
+/// The session's own limits (a hello, a redial, a park's answer, the
+/// unpark's probe): only a hang spends one, a missed one would redial.
+const BUDGET: Duration = Duration::from_secs(60);
+/// What must wait for none of them, nor for a rung of [`stop_spawn`]'s, ends sooner than this.
+const AT_ONCE: Duration = Duration::from_secs(20);
 
 /// The wrapper every `park` names here (a pid and a start; the shim reports it back).
 const OWNER: ParkOwner = ParkOwner { pid: 51_234, started: 1_792_483_200 };
@@ -49,7 +54,7 @@ fn ms(n: u64) -> Duration {
 }
 
 async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(60), f).await.expect("the test ran past its limit")
+    tokio::time::timeout(Duration::from_secs(300), f).await.expect("the test ran past its limit")
 }
 
 /// One in-process shim (its app and hooks routers on loopback), the fake
@@ -111,7 +116,7 @@ fn policy() -> RunPolicy {
     RunPolicy {
         ping: Duration::from_secs(3600),
         ws_ping: Duration::from_secs(3600),
-        dead_after: Duration::from_secs(5),
+        dead_after: BUDGET,
         ack_bytes: ai_env_cli::wire::frame::ACK_EVERY_BYTES,
         ack_every: ms(10),
         rotation: Rotation::Lazy,
@@ -121,8 +126,8 @@ fn policy() -> RunPolicy {
         backoff_min: ms(10),
         backoff_max: ms(100),
         stable_after: Duration::from_secs(1),
-        reconnect_budget: Duration::from_secs(10),
-        not_run_budget: Duration::from_secs(2),
+        reconnect_budget: BUDGET,
+        not_run_budget: BUDGET,
         token_minutes: 60,
         remint_below: Duration::from_secs(60),
         rotate_before: Duration::from_secs(120),
@@ -131,9 +136,9 @@ fn policy() -> RunPolicy {
 }
 
 /// The park's terms: a quiet of 200 ms, a window of 0 (the turn's stdio a
-/// moment ago is no refusal here), a 500 ms probe, a 2 s answer wait.
+/// moment ago is no refusal here).
 fn terms() -> ParkPolicy {
-    ParkPolicy { after: ms(200), grace_s: 600, min_quiet_s: 0, cpu_busy_ms: 500, hold_output: false, probe: ms(500), answer_wait: Duration::from_secs(2) }
+    ParkPolicy { after: ms(200), grace_s: 600, min_quiet_s: 0, cpu_busy_ms: 500, hold_output: false, probe: BUDGET, answer_wait: BUDGET }
 }
 
 impl World {
@@ -275,6 +280,12 @@ async fn until_true(what: &str, f: impl Fn() -> bool) {
     }
 }
 
+/// The shim let the closed socket go (its own step, after the session heard
+/// the close): the spawn's grace runs, or is frozen with its VM.
+async fn detached_on_the_shim(w: &World) {
+    until_true("the shim detached the spawn", || w.spawns().iter().all(|d| d.detach_left_s.is_some())).await;
+}
+
 /// The host's line `text`: the pump's last host frame a `user` line, sent to the session.
 async fn type_line(input: &mpsc::Sender<SpawnInput>, pump: &Pump, text: &str) {
     pump.line(Verdict::Busy, Some("user"));
@@ -365,6 +376,7 @@ async fn redials_after_the_shim_closes_the_parked_socket() {
             until(&told, "parked with no socket", |t| t.notes.iter().any(|n| n.contains("stays parked until the next input"))).await;
             tokio::time::sleep(ms(300)).await;
             assert_eq!(w.endpoint.attempts().len(), dials, "nothing dialed while no input came");
+            detached_on_the_shim(&w).await;
             let d = w.spawns();
             assert!(d[0].parked == Some(OWNER) && d[0].detach_left_s.is_some_and(|left| left > 500), "its park grace, not the detach grace: {d:?}");
             type_line(&input, &pump, "again\n").await;
@@ -470,11 +482,12 @@ async fn eof_while_parked_with_no_socket_dials_nothing() {
             let (result, (), ()) = tokio::join!(run_spawn_parked(&env, Start::New(cat(&id)), sio, None, ctl), consume_into(&mut cio, &told), driver);
             let (at, calls, dials) = closed_at.lock().unwrap().expect("closed");
             let out: SpawnOutcome = result.unwrap();
-            assert!(at.elapsed() < Duration::from_secs(2), "at once: {:?} (suspended {suspended})", at.elapsed());
+            assert!(at.elapsed() < AT_ONCE, "at once: {:?} (suspended {suspended})", at.elapsed());
             assert_eq!((out.exit.status(), out.parked_close, out.spawn_id.clone()), (0, true, id.clone()), "suspended {suspended}");
             assert_eq!(w.endpoint.attempts().len(), dials, "no dial (suspended {suspended})");
             assert_eq!(w.api.snapshot().unwrap().calls.len(), calls, "no API call: no GetMicrovm, no ResumeMicrovm, no mint (suspended {suspended})");
             assert_eq!(w.state(), if suspended { VmState::Suspended } else { VmState::Running });
+            detached_on_the_shim(&w).await;
             let d = w.spawns();
             assert!(d.len() == 1 && d[0].parked == Some(OWNER) && d[0].status.alive && d[0].frozen == suspended, "its claude stays parked under its owner: {d:?}");
             assert!(told.lock().unwrap().notes.iter().any(|n| n.starts_with("closed while parked")), "{:?}", told.lock().unwrap().notes);
@@ -486,8 +499,9 @@ async fn eof_while_parked_with_no_socket_dials_nothing() {
 
 /// The reaper's tool on the claude a parked close left: `stop_spawn`
 /// dials (the endpoint's auto-resume wakes the VM), resumes the spawn
-/// (unparking it), sends TERM and takes its exit: the shim holds no spawn
-/// after it. Asked again, the spawn is gone already: `true` too.
+/// (unparking it), sends TERM and takes its exit, long before the KILL it
+/// sends at half its bound: the shim holds no spawn after it. Asked again,
+/// the spawn is gone already: `true` too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_spawn_ends_a_claude_a_parked_close_left() {
     bounded(async {
@@ -510,12 +524,12 @@ async fn stop_spawn_ends_a_claude_a_parked_close_left() {
         let (result, (), ()) = tokio::join!(run_spawn_parked(&env, Start::New(cat(&id)), sio, None, ctl), consume_into(&mut cio, &told), driver);
         assert!(result.unwrap().parked_close);
         let t = Instant::now();
-        let stopped = stop_spawn(&env, &id, Duration::from_secs(3)).await;
+        let stopped = stop_spawn(&env, &id, BUDGET).await;
         assert!(matches!(stopped, Ok(true)), "{stopped:?}");
-        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(t.elapsed() < AT_ONCE, "{:?}", t.elapsed());
         until_true("the shim released it", || w.spawns().is_empty()).await;
         assert_eq!(w.state(), VmState::Running, "the dial resumed the VM");
-        let again = stop_spawn(&env, &id, Duration::from_secs(3)).await;
+        let again = stop_spawn(&env, &id, BUDGET).await;
         assert!(matches!(again, Ok(true)), "gone already: {again:?}");
         w.finish().await;
     })

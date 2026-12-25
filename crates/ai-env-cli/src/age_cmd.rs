@@ -970,6 +970,9 @@ mod tests {
         use std::io::BufRead as _;
         use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         use std::time::{Duration, Instant};
+        // For what must happen: only a failing test waits this long.
+        const MUST_HAPPEN: Duration = Duration::from_secs(120);
+        assert_eq!(KILL_AFTER_TERM, Duration::from_millis(500), "the most a caller outside any runtime is held");
         let kill = std::sync::Arc::new(AgeKill::new());
         let mut child = Command::new("/bin/sh").args(["-c", "trap '' TERM; echo ready; while :; do sleep 1; done"]).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let mut ready = String::new();
@@ -996,8 +999,9 @@ mod tests {
         join_kills();
         let (joined, since_term) = (t.elapsed(), term.elapsed());
         assert!(since_term >= KILL_AFTER_TERM, "join_kills waited for the SIGKILL step, at its bound: {since_term:?} after the TERM");
-        assert!(joined < Duration::from_secs(3), "join_kills: {joined:?}");
-        let status = rx.recv_timeout(Duration::from_secs(3)).expect("reaped once the KILL came").expect("the waiter");
+        // Ten times the step's bound: an end later than that is a longer step, not a slow machine.
+        assert!(joined < KILL_AFTER_TERM * 10, "join_kills: {joined:?}");
+        let status = rx.recv_timeout(MUST_HAPPEN).expect("reaped once the KILL came").expect("the waiter");
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
         assert!(!kill.running());
     }

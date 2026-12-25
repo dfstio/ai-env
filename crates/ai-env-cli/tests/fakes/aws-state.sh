@@ -446,7 +446,8 @@ case "${1:-} ${2:-}" in
     if [ -f "$d/delete-states" ]; then
       cp "$d/delete-states" "$d/states"
     else
-      rm -rf "${d:?}"
+      # Moved away first: another call for it that still runs then finds no directory to write its states into.
+      mv "$d" "$S/gone.$$" && rm -rf "$S/gone.$$"
     fi
     printf '%s\n' "$json" ;;
   "ec2 describe-instances")
