@@ -376,8 +376,8 @@ URL credentials, plus rules for the baked Claude settings: no `bypassPermissions
 entries, no secret-named `env` keys; exit 9 names file, line and rule, never the matched text), and
 writes a deterministic zip plus `target/image/image.json` (its sha256 and S3 key). The image pins
 Claude Code by version, size and SHA-256 (`image/claude.lock`; `make claude-pin CLAUDE_VERSION=<v>`
-refreshes it from the release manifest, whose signature gpgv checks against the vendored release
-key in `crates/ai-env-cli/certs/`, fail-closed) and bakes a fresh, reviewed config subset — never
+refreshes it from the release manifest, whose signature gpgv checks against the release key under
+its pinned fingerprint, fail-closed) and bakes a fresh, reviewed config subset — never
 the Mac's own `~/.claude`. That claude is the image's fallback: the Cursor extension updates itself,
 often daily, and from S11 the VMs follow its Claude Code with no deploy (`ai-env claude update`,
 below); the deploy's preflight P10 notes a bundle that differs from the lock (`[-  ]`) and refuses
@@ -441,7 +441,11 @@ command; `[aws] credentials = "profile:<name>"` reads that one profile instead, 
 exit 1 under `ai-env as deployer` or `ai-env as ops`, which hide `~/.aws` from their commands) and
 never hands it to a child process. The region, the control-plane URL and the TLS policy (TLS 1.3 to
 the MicroVM endpoint, Amazon Root CA 1–4 only, proxy variables ignored) are pinned in code;
-`AWS_REGION`, `AWS_ENDPOINT_URL*`, `AWS_PROFILE` and `~/.aws/config` cannot move them.
+`AWS_REGION`, `AWS_ENDPOINT_URL*`, `AWS_PROFILE` and `~/.aws/config` cannot move them. No certificate
+is in the sources: the four roots come from the `webpki-roots` crate (Mozilla's list), picked by the
+SHA-256 of their public keys as Amazon Trust Services publishes them
+(`crates/ai-env-cli/src/bridge/tls.rs` names the page). This Mac's own trust store has no say in these
+connections.
 
 - `vm run` always passes an idle policy (`[vm] max_idle_s`, `suspended_s`, `auto_resume`), resolves
   the image version live (`active` = the latest SUCCESSFUL/ACTIVE), writes a pending row under
@@ -1998,14 +2002,15 @@ it, and release builds compile it out.
 
 **What changes.** Cursor's auto-update stays on, and ai-env follows it: a new Claude Code version in
 the Cursor extension reaches remote chats with no deploy. ai-env checks the new version first (its
-release signature against a vendored key, then the Docker tests), stages its Linux binary in S3
-through a VM that holds no credential, and the VMs fetch it from there. Until a version has passed
-both checks and is staged, chats run the newest version that has, or the image's own claude
-(`image/claude.lock`, 2.1.305), as before. Leave Cursor's Auto Update on: no ai-env row or line
-advises turning it off, and a version skew blocks nothing (the deploy's preflight P10 shows it as a
-note, `[-  ]`, and `ai-env infra pin --check-bundle` exits 3 with the note). S11 also brings a local
-control panel, a reader for the audit, a cost estimate rebuilt from the audit, new doctor rows, and a
-compressed `session stage`. Its image is 13.0: an older VM keeps running chats on the image's claude.
+release signature against the release key, pinned by its fingerprint, then the Docker tests),
+stages its Linux binary in S3 through a VM that holds no credential, and the VMs fetch it from there.
+Until a version has passed both checks and is staged, chats run the newest version that has, or the
+image's own claude (`image/claude.lock`, 2.1.305), as before. Leave Cursor's Auto Update on: no
+ai-env row or line advises turning it off, and a version skew blocks nothing (the deploy's preflight
+P10 shows it as a note, `[-  ]`, and `ai-env infra pin --check-bundle` exits 3 with the note). S11
+also brings a local control panel, a reader for the audit, a cost estimate rebuilt from the audit, new
+doctor rows, and a compressed `session stage`. Its image is 13.0: an older VM keeps running chats on
+the image's claude.
 
 **When Cursor updates the extension.** Nothing to do. What happens:
 
@@ -2022,7 +2027,7 @@ compressed `session stage`. Its image is 13.0: an older VM keeps running chats o
    and the lock says which (`skipped(no_docker)`, `skipped(no_cargo)`, `skipped(no_checkout)`,
    `skipped(no_image)`). In passthrough nothing starts it: run `ai-env claude admit`.
 3. The admission (no Touch ID, no AWS call): the release's `manifest.json` and its signature, checked
-   by `gpgv` against the vendored key alone; the Linux arm64 binary, downloaded and checked against the
+   by `gpgv` against the release key alone; the Linux arm64 binary, downloaded and checked against the
    signed size and SHA-256; its markers (texts the code relies on, the strings a move needs among
    them); then `make claude-admit-docker`, this checkout's claude-facing Docker tests run on that
    binary in `target/claude-admit` (the first build takes several GB and many minutes, a later one 2 to
@@ -2036,11 +2041,11 @@ compressed `session stage`. Its image is 13.0: an older VM keeps running chats o
    the first failing test, the attempt and when the next one may start (15 minutes after the later of
    the failure and the last automatic try's end, `state/claude/V.lock`'s `finished_at`, as the
    automatic admission counts them; `is due now` once that has passed, and still while that retry
-   runs: no view names a running admission), or that the attempts are spent. A refused signature,
-   binary or marker is never tried again by itself, and `--redo` runs whatever the count. A step that
-   may pass again (the network, gpgv missing) records nothing. The tests run on the working tree: no
-   edit in the checkout while an admission runs, or it fails (`failed(docker)`: tried again 15 minutes
-   later, or `--redo`).
+   runs: no view names a running admission), or that the attempts are spent. A refused release key,
+   signature, binary or marker is never tried again by itself, and `--redo` runs whatever the count. A
+   step that may pass again (the network, gpgv missing) records nothing. The tests run on the working
+   tree: no edit in the checkout while an admission runs, or it fails (`failed(docker)`: tried again 15
+   minutes later, or `--redo`).
 4. The stage (one Touch ID, the runtime key's): a stager VM (`--egress internet`, no credential, 900 s,
    purpose `claude-stage`) streams V's release from downloads.claude.ai into an S3 PUT the Mac presigned
    with the signed length, the SHA-256 and a new-only condition, so S3 takes no other bytes; the Mac
@@ -2081,11 +2086,11 @@ ai-env claude gc       # what gc would delete, from the records (without --yes n
 ```
 
 `ai-env claude admit [VERSION] [--redo]` admits (the installed bundle's version by default; no Touch
-ID; exit 9 when the signature, the binary or a marker refuses it, 1 when the Docker tests fail or a
-step may pass again). `ai-env claude stage [VERSION] [--force]` stages an admitted version (one Touch
-ID; exit 9 before it for a version not admitted, or at `[vm] max_concurrent`; an object S3 already
-holds, its `412`, counts as staged). `ai-env claude update [VERSION]` admits when needed, then stages
-(one Touch ID). `ai-env claude forget VERSION` deletes its S3 object (one Touch ID; none with
+ID; exit 9 when the release key, the signature, the binary or a marker refuses it, 1 when the Docker
+tests fail or a step may pass again). `ai-env claude stage [VERSION] [--force]` stages an admitted
+version (one Touch ID; exit 9 before it for a version not admitted, or at `[vm] max_concurrent`; an
+object S3 already holds, its `412`, counts as staged). `ai-env claude update [VERSION]` admits when
+needed, then stages (one Touch ID). `ai-env claude forget VERSION` deletes its S3 object (one Touch ID; none with
 `--local`, which leaves S3 as it is), its binary on this Mac and its record, and refuses a version a
 live Cursor window runs unless `--force`. `ai-env claude gc --yes` keeps in S3 the 3 newest staged
 versions, the bundle's and every live window's, deletes the others' objects (one Touch ID), and keeps
@@ -2106,16 +2111,38 @@ note as `[-  ]`. `make claude-pin CLAUDE_VERSION=V` moves the fallback (`ai-env 
 fetches and verifies the manifest first, fail-closed), which then needs a deploy; the image stays on
 2.1.305 until a reason to move it.
 
-**The vendored key.** `crates/ai-env-cli/certs/claude-code-release.asc`, fetched once from
-`https://downloads.claude.ai/keys/claude-code.asc`, and its dearmored `claude-code-release.gpg`, which
-is compiled into ai-env: `gpgv` (Homebrew's, never one found on PATH) gets a copy of it as its only
-keyring. `certs/README.md` records both files' SHA-256s and how the key was checked, and tests tie
-the compiled keyring to that record and the fingerprint, `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`,
-to the Makefile's `CLAUDE_GPG_FPR`. Only a good signature whose valid signer is that fingerprint
-passes; a bad, expired, revoked, unknown or missing signature, or any other answer, fails the
-admission closed. gpgv comes with GnuPG (`brew install gnupg`; the preflight's P4 names it). If
-Anthropic rotates the key, every admission fails until the key is vendored again (after checking the
-new one out of band, as `certs/README.md` says), and chats keep the newest admitted version.
+**The release key.** No key is in the sources, only its fingerprint,
+`31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`, which a test ties to the Makefile's `CLAUDE_GPG_FPR`.
+Each verification first fetches `https://downloads.claude.ai/keys/claude-code.asc` with the manifest's
+curl (`-q`, https only, a cleared environment, 60 s, at most 64 KiB), dearmors it in ai-env (one public
+key block, its checksum checked when present, nothing before or after it) and takes it only if its
+primary key's fingerprint is that one and nothing but that key's user ids and signatures follows it,
+none of them a revocation of the key. Any other key is refused before the manifest is fetched, and
+recorded as a bad signature is: `failed(signature)`, with `key` as its reason. A file that does not
+start with a whole key (a proxy's page, say) counts as a failed fetch and records nothing. `gpgv`
+(Homebrew's, never one found on PATH) gets that key as its only keyring, and only a good signature
+whose valid signer is that fingerprint passes; a bad, expired, revoked, unknown or missing signature,
+or any other answer, fails the admission closed. gpgv comes with GnuPG (`brew install gnupg`; the
+preflight's P4 names it).
+
+While the key is refused, every admission fails and chats keep the newest admitted version. The
+refusal says what is published, and what to do depends on it:
+
+- **Another key** (Anthropic rotated it): read its fingerprint at
+  https://code.claude.com/docs/en/setup (Binary integrity and code signing), never in the refusal,
+  which prints the fetched key's own. Put it into `wire::pin::RELEASE_KEY_FPR`, `CLAUDE_GPG_FPR` and
+  this section, then run `make test` (it names a copy left behind) and `make install` (the pin is
+  compiled in), and `--redo` the versions that failed. One that only the old key signed stays
+  `failed(signature)` (`no_pubkey`); an admitted version run with `--redo` fails the same way, and
+  chats lose it.
+- **The pinned key, revoked**: trust no release it signed. `ai-env claude forget V` takes a version
+  admitted under it away from the chats. Pin the key that replaces it as above, then move the image's
+  own claude, which the revoked key vouched for too, to a version the new key signed
+  (`make claude-pin` and a deploy).
+- **More than one version 4 key with its user ids** (a second key, a subkey, any other packet, text
+  after the key): no new pin clears it. It stays refused until a reviewed change to
+  `bridge::claude::release` takes it, because only one primary key signs the releases that ai-env
+  admits.
 
 **The panel.** `ai-env panel serve` serves a control panel in the foreground until Ctrl-C (or SIGTERM,
 SIGHUP; exit 0). It is off until `[panel] enabled = true` in bridge.toml (else exit 9), listens on
@@ -3624,9 +3651,9 @@ the diffs annoy you.
   receive-pack. The pre-push hook refuses a push of `refs/remotes/*` or `refs/ai-env/*` and fails
   closed without its binary (S9).
 - A claude binary reaches a VM only as S3's object under the length and SHA-256 its signed release
-  manifest names, once the release signature (the vendored key, gpgv, fail-closed) and the Docker
-  tests admitted it; a fresh VM holding no credential puts it there, the Mac never uploads it, and a
-  VM runs it only once its size, SHA-256 and version match (S11).
+  manifest names, once the release signature (the release key under its pinned fingerprint, gpgv,
+  fail-closed) and the Docker tests admitted it; a fresh VM holding no credential puts it there, the
+  Mac never uploads it, and a VM runs it only once its size, SHA-256 and version match (S11).
 - The panel listens on 127.0.0.1 only, behind a fresh bearer per run that is never written anywhere;
   it checks `Host`, `Origin` and `Sec-Fetch-Site`, sets no cookie, and every action asks its own
   Touch ID (S11).
@@ -3642,7 +3669,7 @@ the diffs annoy you.
 
 | crate | role |
 |---|---|
-| `crates/ai-env-age` | pure-Rust age *header* parser + tag matcher (`#![forbid(unsafe_code)]`, no crypto beyond SHA-256/HKDF-Extract, fuzz-tested, KAT-frozen against real age output; MSRV 1.88) |
+| `crates/ai-env-age` | pure-Rust age *header* parser + tag matcher (`#![forbid(unsafe_code)]`, no crypto beyond SHA-256/HKDF-Extract, fuzz-tested, held to known answers and, where the tests find age 1.4.0 or later, to its real output; MSRV 1.88) |
 | `crates/ai-env-cli` | one library (`ai_env_cli`) and two binaries: `ai-env` (the classic commands, the MicroVM-bridge operator commands behind the `bridge` feature, and the `shim` VM mode behind the `shim` feature) and `ai-env-claude` (the Cursor wrapper; `required-features = ["bridge"]`). Rust 1.94.1+ (the AWS SDK's MSRV); toolchain pinned to 1.98.1 |
 | `crates/ai-env-relay-proto` | S13: the relay's gRPC protocol (`relay.proto`) and its generated bindings, committed, so no protoc is needed to build (`make relay-proto` regenerates them); MSRV 1.88 |
 | `crates/ai-env-source` | S13: the `DataSource` trait and its types, generic, with no gRPC, HTTP or TLS crate; `testkit`: `EchoSource`, `ScriptedSource` and the conformance checks; MSRV 1.88 |

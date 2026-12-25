@@ -1152,7 +1152,7 @@ pub enum ClaudeCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Admit VERSION (default: the installed Cursor bundle's): the release manifest's signature (gpgv, the vendored key), the Linux binary's size and SHA-256, its markers, the Docker tests on it (make claude-admit-docker); no Touch ID; needs Docker and this checkout
+    /// Admit VERSION (default: the installed Cursor bundle's): the release manifest's signature (gpgv, the release key under its pinned fingerprint), the Linux binary's size and SHA-256, its markers, the Docker tests on it (make claude-admit-docker); no Touch ID; needs Docker and this checkout
     Admit {
         #[arg(value_parser = claude_version)]
         version: Option<String>,

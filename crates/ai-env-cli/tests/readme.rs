@@ -1381,6 +1381,9 @@ fn the_s11_section_states_what_the_code_does() {
     let gib = |n: u64| format!("{} GiB", n >> 30);
     let mut stated: Vec<String> = vec![
         format!("`{}`", ai_env_cli::wire::pin::RELEASE_KEY_FPR),
+        format!("`{}`", ai_env_cli::bridge::claude::release::RELEASE_KEY_URL),
+        ai_env_cli::bridge::claude::release::RELEASE_KEY_DOCS.to_string(),
+        format!("at most {} KiB", ai_env_cli::bridge::claude::release::RELEASE_KEY_MAX_BYTES >> 10),
         format!("`{skew}`"),
         format!("`{fallback}`"),
         "`[claude].auto_admit` is on (the default)".into(),

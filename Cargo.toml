@@ -58,7 +58,7 @@ nix = { version = "=0.30.1", features = ["process", "signal", "user", "fs"] }
 # --- bridge (Mac) only ---
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws-lc-rs"] }
 rustls-pki-types = "=1.15.1"
-webpki-roots = "=1.0.11"
+webpki-roots = "=1.0.11" # H2: where tls.rs takes the four Amazon roots from, by their public keys' hashes
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream"] }
 aws-config = { version = "=1.13.0", default-features = false, features = ["rt-tokio", "credentials-process", "default-https-client"] } # no `sso`: ai-env does not support SSO profiles (vm/client.rs `with_profile_hint`); before 1.8.15 it also pulled ring
 # no `rustls` feature: it selects the legacy hyper-0.14 client and duplicates hyper.
@@ -79,6 +79,8 @@ ai-env-worker = { path = "crates/ai-env-worker", default-features = false }
 # The joint tests' dev-dependencies only (I2: ai-env-cli's WM-J3 and WM-J4, ai-env-relay's WM-J2).
 ai-env-relay = { path = "crates/ai-env-relay" }
 ai-env-relay-client = { path = "crates/ai-env-relay-client" }
+# Also ai-env-cli's, under its bridge feature (H2: the SHA-1 of the release key's v4 fingerprint, on the aws-lc-rs
+# rustls already runs on), so this pin is the Mac's too; and ai-env-age's tests' (their run-time keys).
 aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["aws-lc-sys"] }
 dashmap = "=6.1.0"
 ipnet = "=2.12.2"

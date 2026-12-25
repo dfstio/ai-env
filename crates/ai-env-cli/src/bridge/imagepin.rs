@@ -5,7 +5,7 @@
 //! Cursor extension bundles, so a session behaves the same on both sides. The
 //! lock is the one place that version lives: `make claude-pin` has `ai-env
 //! claude manifest` fetch the 2 KB manifest and verify its signature
-//! (gpgv, the vendored release key, fail-closed), then hands it to
+//! (gpgv, the release key under its pinned fingerprint, fail-closed), then hands it to
 //! `--manifest`, which extracts the `linux-arm64` entry, validates every
 //! value through `wire::pin` (the shim's `/validate` parses the same file)
 //! and rewrites the lock atomically. `--check-bundle` is the part B

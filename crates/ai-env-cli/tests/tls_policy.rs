@@ -16,8 +16,17 @@
 //! process, while `dial_agent`'s immunity to the proxy rests on transport's
 //! own `TcpStream::connect` (no other file may dial: `make lint`), since the
 //! production path cannot be aimed at a local `s_server` (wss dials port 443
-//! and the lab knob forces `ws://`).
+//! and the lab knob forces `ws://`). H2: every client holds each of the four
+//! roots (a leaf that names one as its issuer but carries another key's
+//! signature is refused for that signature, not for an unknown issuer) and no
+//! other public root (such a leaf of another of Mozilla's comes from an
+//! unknown issuer), and none takes its roots from `SSL_CERT_FILE`, as the
+//! SDK's own default client does (a child process; the CA that file names is
+//! made at test time).
 use ai_env_cli::bridge::tls;
+use aws_sdk_lambdamicrovms::config::SharedHttpClient;
+use aws_sdk_lambdamicrovms::error::SdkError;
+use aws_sdk_lambdamicrovms::operation::list_microvms::ListMicrovmsError;
 use rustls::crypto::CryptoProvider;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -99,13 +108,33 @@ fn self_signed(dir: &Path) -> (PathBuf, PathBuf) {
     (key, cert)
 }
 
+/// `genpkey`'s arguments for a key of each kind the four roots have.
+const RSA: &[&str] = &["RSA", "-pkeyopt", "rsa_keygen_bits:2048"];
+const P256: &[&str] = &["EC", "-pkeyopt", "ec_paramgen_curve:P-256"];
+const P384: &[&str] = &["EC", "-pkeyopt", "ec_paramgen_curve:P-384"];
+
+/// H2: a CA made now, `C=US, O=<organization>, CN=<name>` (PrintableStrings,
+/// as the public roots': webpki compares names byte for byte), its key of the
+/// kind `algorithm` names, and [`self_signed`]'s leaf issued by it, all in
+/// `dir`: (the leaf's key, the leaf, the CA).
+fn ca_signed(dir: &Path, organization: &str, name: &str, algorithm: &[&str]) -> (PathBuf, PathBuf, PathBuf) {
+    let (ca_key, ca, cnf, leaf) = (dir.join("ca-key.pem"), dir.join("ca.pem"), dir.join("ca.cnf"), dir.join("leaf.pem"));
+    let text = format!("[req]\ndistinguished_name = dn\nx509_extensions = ca\nprompt = no\nstring_mask = nombstr\n[dn]\nC = US\nO = {organization}\nCN = {name}\n[ca]\nbasicConstraints = critical,CA:TRUE\n");
+    std::fs::write(&cnf, text).unwrap();
+    run_ok(Command::new(openssl()).args(["genpkey", "-algorithm"]).args(algorithm).arg("-out").arg(&ca_key));
+    run_ok(Command::new(openssl()).args(["req", "-x509", "-key"]).arg(&ca_key).arg("-out").arg(&ca).args(["-days", "1", "-config"]).arg(&cnf));
+    let (key, _) = self_signed(dir);
+    run_ok(Command::new(openssl()).args(["req", "-x509", "-key"]).arg(&key).arg("-CA").arg(&ca).arg("-CAkey").arg(&ca_key).arg("-out").arg(&leaf).args(["-days", "1", "-config"]).arg(dir.join("leaf.cnf")));
+    (key, leaf, ca)
+}
+
 /// A port nobody listens on right now (s_server binds it next; a lost race is retried).
 fn free_port() -> u16 {
     std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
 }
 
-/// `openssl s_server` on 127.0.0.1 with the self-signed pair and one protocol
-/// version (`-tls1_3` or `-tls1_2`); killed on drop.
+/// `openssl s_server` on 127.0.0.1 with one key, its certificate and one
+/// protocol version (`-tls1_3` or `-tls1_2`); killed on drop.
 struct Server {
     child: Child,
     port: u16,
@@ -120,17 +149,23 @@ impl Drop for Server {
 }
 
 impl Server {
+    /// With the self-signed pair.
     fn start(version: &str) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let (key, cert) = self_signed(dir.path());
+        Server::serve(version, dir, &key, &cert)
+    }
+
+    /// With `key` and `cert`, files of `dir`, which the server keeps.
+    fn serve(version: &str, dir: tempfile::TempDir, key: &Path, cert: &Path) -> Server {
         let log = dir.path().join("s_server.log");
         for _ in 0..5 {
             let port = free_port();
             let mut child = Command::new(openssl())
                 .args(["s_server", "-accept", &format!("127.0.0.1:{port}"), "-cert"])
-                .arg(&cert)
+                .arg(cert)
                 .arg("-key")
-                .arg(&key)
+                .arg(key)
                 .args([version, "-www", "-quiet"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -191,6 +226,10 @@ fn unknown_issuer() -> rustls::Error {
     rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
 }
 
+fn bad_signature() -> rustls::Error {
+    rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+}
+
 fn protocol_version_alert() -> rustls::Error {
     rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion)
 }
@@ -199,8 +238,12 @@ fn protocol_version_alert() -> rustls::Error {
 /// call): a TCP connect of its own (no proxy setting can apply), then the
 /// one connector.
 async fn ws_dial(port: u16) -> rustls::Error {
+    ws_dial_with(tls::ws_connector(), port).await
+}
+
+async fn ws_dial_with(connector: tokio_tungstenite::Connector, port: u16) -> rustls::Error {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let dial = tokio_tungstenite::client_async_tls_with_config(format!("wss://localhost:{port}/agent"), tcp, None, Some(tls::ws_connector()));
+    let dial = tokio_tungstenite::client_async_tls_with_config(format!("wss://localhost:{port}/agent"), tcp, None, Some(connector));
     match tokio::time::timeout(LIMIT, dial).await.expect("the WebSocket dial ends in time") {
         Ok(_) => panic!("the WebSocket connector accepted the listener on {port}"),
         Err(e) => tls_failure("the WebSocket dial", &e),
@@ -215,10 +258,10 @@ async fn reqwest_get(port: u16) -> rustls::Error {
     }
 }
 
-/// One `ListMicrovms` through the SDK with `tls::sdk_http_client()`, its
-/// endpoint the listener: static test credentials, no retry, nothing read
-/// from the environment or a profile.
-async fn sdk_call(port: u16) -> rustls::Error {
+/// One `ListMicrovms` through the SDK over `client`, its endpoint the
+/// listener: static test credentials, no retry, nothing read from the
+/// environment or a profile. The listener is no AWS endpoint: the error.
+async fn sdk_error(client: SharedHttpClient, port: u16) -> SdkError<ListMicrovmsError> {
     use aws_sdk_lambdamicrovms::config::retry::RetryConfig;
     use aws_sdk_lambdamicrovms::config::timeout::TimeoutConfig;
     use aws_sdk_lambdamicrovms::config::{BehaviorVersion, Credentials, Region};
@@ -229,13 +272,18 @@ async fn sdk_call(port: u16) -> rustls::Error {
         .credentials_provider(Credentials::new("tls-policy-test", "tls-policy-test", None, None, "tls_policy"))
         .retry_config(RetryConfig::disabled())
         .timeout_config(TimeoutConfig::builder().operation_timeout(LIMIT).build())
-        .http_client(tls::sdk_http_client())
+        .http_client(client)
         .build();
     let call = aws_sdk_lambdamicrovms::Client::from_conf(conf).list_microvms().send();
     match tokio::time::timeout(LIMIT + Duration::from_secs(5), call).await.expect("the SDK call ends in time") {
-        Ok(_) => panic!("the SDK client accepted the listener on {port}"),
-        Err(e) => tls_failure("the SDK call", &e),
+        Ok(_) => panic!("the listener on {port} answered as the service"),
+        Err(e) => e,
     }
+}
+
+/// [`sdk_error`] with `tls::sdk_http_client()`: its TLS error.
+async fn sdk_call(port: u16) -> rustls::Error {
+    tls_failure("the SDK call", &sdk_error(tls::sdk_http_client(), port).await)
 }
 
 /// Every client against both listeners: the self-signed one is refused by
@@ -272,6 +320,59 @@ async fn the_sdk_client_refuses_a_self_signed_listener() {
     let (ss, t12) = (Server::start("-tls1_3"), Server::start("-tls1_2"));
     assert_eq!(sdk_call(ss.port).await, unknown_issuer());
     assert_eq!(sdk_call(t12.port).await, unknown_issuer());
+}
+
+/// H2: each of the four roots is an anchor on every path. A leaf that names
+/// the root as its issuer, signed by another key of the root's kind, is
+/// refused for its signature: webpki looked the issuer up, found the root and
+/// tried its key. A client without that root would say `UnknownIssuer`.
+#[tokio::test]
+async fn every_client_holds_each_of_the_four_roots() {
+    for ((root, _), algorithm) in tls::AMAZON_ROOT_KEYS.into_iter().zip([RSA, RSA, P256, P384]) {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, leaf, _) = ca_signed(dir.path(), "Amazon", root, algorithm);
+        let server = Server::serve("-tls1_3", dir, &key, &leaf);
+        assert_eq!(ws_dial(server.port).await, bad_signature(), "WebSocket, {root}");
+        assert_eq!(reqwest_get(server.port).await, bad_signature(), "reqwest, {root}");
+        assert_eq!(sdk_call(server.port).await, bad_signature(), "SDK, {root}");
+    }
+}
+
+/// H2: and no other public root is one. Such a leaf of a root that Mozilla
+/// lists, that macOS trusts too and that is not Amazon's comes from an unknown
+/// issuer on every path. A client that held the whole list, or this machine's
+/// trust store, would find that root and try its key, as the control does
+/// (when it no longer does, webpki-roots dropped the root: take another).
+#[tokio::test]
+async fn no_client_holds_another_public_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, leaf, _) = ca_signed(dir.path(), "Internet Security Research Group", "ISRG Root X1", RSA);
+    let server = Server::serve("-tls1_3", dir, &key, &leaf);
+    assert_eq!(ws_dial(server.port).await, unknown_issuer(), "WebSocket");
+    assert_eq!(reqwest_get(server.port).await, unknown_issuer(), "reqwest");
+    assert_eq!(sdk_call(server.port).await, unknown_issuer(), "SDK");
+    let whole_list = rustls::ClientConfig::builder_with_provider(tls::crypto_provider())
+        .with_protocol_versions(tls::PROTOCOL_VERSIONS)
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
+        .with_no_client_auth();
+    let control = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(whole_list));
+    assert_eq!(ws_dial_with(control, server.port).await, bad_signature(), "the control: a client of Mozilla's whole list");
+}
+
+/// H2: no client takes its roots from the environment. In a fresh process
+/// whose `SSL_CERT_FILE` names a CA made now, the three clients refuse a leaf
+/// of that CA (`UnknownIssuer`), while the SDK's own default client, which
+/// loads its roots through rustls-native-certs (that file when it is named,
+/// else the platform's store), gets the listener's page. For the SDK's path
+/// this pins `TrustStore::empty()`: a default store holds those roots as well.
+#[test]
+fn ssl_cert_file_is_never_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, leaf, ca) = ca_signed(dir.path(), "tls policy", "tls policy test CA", P256);
+    let server = Server::serve("-tls1_3", dir, &key, &leaf);
+    let stdout = child(&format!("ssl-cert-file {}", server.port), &[("SSL_CERT_FILE", ca.to_str().unwrap())]);
+    assert!(stdout.contains("tls_policy child: only the SDK's own client trusts the CA of SSL_CERT_FILE"), "{stdout}");
 }
 
 /// This binary again, running only [`child_mode`] with `mode`, the
@@ -312,10 +413,10 @@ fn one_crypto_provider_aws_lc_rs() {
     assert!(stdout.contains("tls_policy child: the default provider is aws-lc-rs"), "{stdout}");
 }
 
-/// The child process of the two tests above (`AI_ENV_TLS_POLICY_CHILD` names
+/// The child process of the three tests above (`AI_ENV_TLS_POLICY_CHILD` names
 /// the mode); run directly it does nothing.
 #[tokio::test]
-#[ignore = "child mode of the_proxy_environment_is_ignored and one_crypto_provider_aws_lc_rs"]
+#[ignore = "child mode of ssl_cert_file_is_never_read, the_proxy_environment_is_ignored and one_crypto_provider_aws_lc_rs"]
 async fn child_mode() {
     let Ok(mode) = std::env::var(CHILD) else { return };
     match mode.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -337,6 +438,17 @@ async fn child_mode() {
             assert_eq!(format!("{:?}", installed.key_provider), "AwsLcRs", "{installed:?}");
             assert_eq!(format!("{installed:?}"), format!("{aws_lc:?}"), "aws-lc-rs's default provider, unchanged");
             println!("tls_policy child: the default provider is aws-lc-rs");
+        }
+        ["ssl-cert-file", port] => {
+            use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider};
+            let port = port.parse().unwrap();
+            assert_eq!(ws_dial(port).await, unknown_issuer(), "WebSocket");
+            assert_eq!(reqwest_get(port).await, unknown_issuer(), "reqwest");
+            assert_eq!(sdk_call(port).await, unknown_issuer(), "SDK");
+            let own = aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https();
+            let e = sdk_error(own, port).await;
+            assert_eq!(e.raw_response().map(|r| r.status().as_u16()), Some(200), "the SDK's own client: {e:?}");
+            println!("tls_policy child: only the SDK's own client trusts the CA of SSL_CERT_FILE");
         }
         other => panic!("unknown child mode {other:?}"),
     }

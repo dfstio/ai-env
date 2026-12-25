@@ -5,19 +5,24 @@
 #
 # argv must be exactly `--status-fd 1 --homedir <dir> --keyring <abs path>
 # <sig> <data>` (else exit 2, "fake gpgv: unexpected argv"), with <sig> and
-# <data> present (else exit 2). gpgv runs with a cleared environment: the
-# knobs come from `<this path>.knobs` only (every inherited FAKE_GPGV_* is
-# unset first).
+# <data> present and in <dir> (else exit 2). gpgv runs with a cleared
+# environment: the knobs come from `<this path>.knobs` only (every inherited
+# FAKE_GPGV_* is unset first).
+#
+# H2: <sig> and <data> must be the signature and the manifest the test's fake
+# curl served (FAKE_GPGV_SIG, FAKE_GPGV_DATA), else the signature is BAD; and
+# the fetched manifest.json beside <dir> is overwritten, so a caller that read
+# it again after the verdict would keep bytes nobody signed.
 #
 # Its keyring, as the real gpgv reads it: the --keyring file holds the
-# vendored release key, 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
-# (wire::pin::RELEASE_KEY_FPR), when its bytes are
-# certs/claude-code-release.gpg's (by `cksum`: VENDORED_CKSUM below, renewed
-# with that file), and no key otherwise. A signature by a key the keyring
-# lacks is never good, bad, expired or revoked: it is `ERRSIG <keyid> 1 10 00
-# <time> 9 -` and `NO_PUBKEY <keyid>`, and gpgv exits 2, whatever
-# FAKE_GPGV_VERIFY says. The vendored keyring holds that one key (no subkey),
-# so a signature by any other key reads `no_pubkey`, as with the real gpgv.
+# release key FAKE_GPGV_KEYRING_FPR when its bytes are exactly
+# FAKE_GPGV_KEYRING's (a file of the random bytes the test's fake curl served
+# armored as the release key, H2: no key is in the sources), and no key
+# otherwise. A signature by a key the keyring lacks is never good, bad,
+# expired or revoked: it is `ERRSIG <keyid> 1 10 00 <time> 9 -` and
+# `NO_PUBKEY <keyid>`, and gpgv exits 2, whatever FAKE_GPGV_VERIFY says. That
+# keyring holds the one key (no subkey), so a signature by any other key reads
+# `no_pubkey`, as with the real gpgv.
 # FAKE_GPGV_VERIFY decides the rest (status lines on stdout, gpgv's text on
 # stderr), FAKE_GPGV_PRIMARY being the signing key's primary fingerprint:
 #   good               GOODSIG and a VALIDSIG naming FAKE_GPGV_PRIMARY first
@@ -38,12 +43,18 @@
 #   no_pubkey          ERRSIG and NO_PUBKEY whatever the key (a keyring
 #                      without it); exit 2
 # (`subkey`, `expired` and `revoked` stand for what the release key may
-# become: the vendored one has no subkey, no expiry and no revocation.)
+# become: today's has no subkey, no expiry and no revocation. A fetched key
+# that comes with a subkey never reaches the real gpgv: ai-env refuses it
+# first, so `subkey` checks gpgv's status lines alone.)
 # Knobs:
-#   FAKE_GPGV_LOG      when set, each call's argv is appended here, one line
-#   FAKE_GPGV_VERIFY   one of the above
-#   FAKE_GPGV_PRIMARY  the signing key's primary fingerprint
-#   FAKE_GPGV_OTHER    the other signature's key (mixed)
+#   FAKE_GPGV_LOG          when set, each call's argv is appended here, one line
+#   FAKE_GPGV_VERIFY       one of the above
+#   FAKE_GPGV_PRIMARY      the signing key's primary fingerprint
+#   FAKE_GPGV_OTHER        the other signature's key (mixed)
+#   FAKE_GPGV_KEYRING      the bytes a --keyring must be to hold the release key
+#   FAKE_GPGV_KEYRING_FPR  that key's primary fingerprint
+#   FAKE_GPGV_SIG          the served signature
+#   FAKE_GPGV_DATA         the served manifest
 for v in $(env | sed -n 's/^\(FAKE_GPGV_[A-Za-z0-9_]*\)=.*/\1/p'); do
   unset "$v"
 done
@@ -70,12 +81,22 @@ if [ ! -f "$7" ] || [ ! -f "$8" ]; then
   echo "gpgv: can't open signed data or signature" >&2
   exit 2
 fi
-# The vendored keyring: its key's fingerprint, and `cksum < certs/claude-code-release.gpg`.
-VENDORED_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
-VENDORED_CKSUM='1426371610 1188'
+case "$7 $8" in
+  "$4"/*" $4"/*) ;;
+  *) echo "fake gpgv: unexpected argv" >&2; exit 2 ;;
+esac
+# What is judged: the served signature over the served manifest, and nothing else (H2).
+signed=
+if cmp -s "$7" "${FAKE_GPGV_SIG:-/nonexistent}" && cmp -s "$8" "${FAKE_GPGV_DATA:-/nonexistent}"; then
+  signed=yes
+fi
+if [ -f "$4/../manifest.json" ]; then
+  echo "overwritten by the fake gpgv" > "$4/../manifest.json"
+fi
+# The release key is held only by the keyring the test's curl served (H2).
 held=
-if [ "$(cksum < "$6" 2>/dev/null)" = "$VENDORED_CKSUM" ]; then
-  held=$VENDORED_FPR
+if [ -n "${FAKE_GPGV_KEYRING:-}" ] && [ -n "${FAKE_GPGV_KEYRING_FPR:-}" ] && cmp -s "$6" "$FAKE_GPGV_KEYRING"; then
+  held=$FAKE_GPGV_KEYRING_FPR
 fi
 primary=${FAKE_GPGV_PRIMARY:-}
 other=${FAKE_GPGV_OTHER:-}
@@ -137,6 +158,9 @@ signature() {
   esac
 }
 verify=${FAKE_GPGV_VERIFY:-bad}
+if [ -z "$signed" ]; then
+  verify=bad
+fi
 case "$verify" in
   good|subkey|expired|revoked)
     signature "$primary" "$verify" ;;

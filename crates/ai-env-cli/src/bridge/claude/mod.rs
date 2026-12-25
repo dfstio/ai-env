@@ -64,8 +64,8 @@ pub struct Record {
 pub struct SignatureRow {
     /// `ok` or `failed`.
     pub outcome: String,
-    /// `failed`: `manifest`, `version` or one of `status_ok`'s words (a failed fetch or a missing gpgv records
-    /// nothing).
+    /// `failed`: `key`, `manifest`, `version` or one of `status_ok`'s words (a failed fetch or a missing gpgv
+    /// records nothing).
     pub why: Option<String>,
     pub manifest_sha256: Option<String>,
     /// `ok`: VALIDSIG's primary fingerprint.

@@ -12,6 +12,8 @@
 mod common;
 #[path = "common/aws_keys.rs"]
 mod aws_keys;
+#[path = "common/release_key.rs"]
+mod release_key;
 #[path = "infra/scan.rs"]
 mod scan;
 #[path = "infra/pin.rs"]

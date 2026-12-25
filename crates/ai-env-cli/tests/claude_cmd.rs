@@ -9,7 +9,9 @@
 //! The world: a temp HOME with `bridge/` (bridge.toml naming the fake image),
 //! `bin/` (the fakes: `release-curl` is tests/fakes/curl.sh, `gpgv`,
 //! `admit-make`, `docker` first on PATH, a `cargo` that does nothing), the
-//! release files the fake curl serves, and `fake.json`, the file-backed fake
+//! release files the fake curl serves (H2: the release key too, random bytes
+//! armored at run time, which gpgv holds as the key only when handed exactly
+//! those: `common/release_key.rs`), and `fake.json`, the file-backed fake
 //! API. The release curl, gpgv and make run with a cleared or scrubbed
 //! environment: their knobs live in `<fake>.knobs`. The stager's VM answers
 //! `/health` from the fake's state; its `POST /claude/relay` reaches a
@@ -19,12 +21,15 @@
 #![cfg(all(feature = "bridge", feature = "shim"))]
 
 mod common;
+#[path = "common/release_key.rs"]
+mod release_key;
 
 use ai_env_cli::bridge::api::{Call, FakeState, FAKE_IMAGE_ARN};
 use ai_env_cli::bridge::claude::{AdmissionRow, Phase, Record, SignatureRow, StagingRow};
 use ai_env_cli::bridge::config::Paths;
 use ai_env_cli::wire::pin::RELEASE_KEY_FPR;
 use ai_env_cli::bridge::claude::admit::VersionLock;
+use ai_env_cli::bridge::claude::release::PUBLIC_KEY_BLOCK;
 use ai_env_cli::wire::workspace::{ClaudeRelay, APP_PORT};
 use common::fake_endpoint::FakeEndpoint;
 use common::fake_s3::FakeS3;
@@ -102,6 +107,8 @@ impl W {
         let cargo = root.join("bin/cargo");
         std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The release key the fake curl serves, and the keyring gpgv must be handed to hold it.
+        release_key::serve(&root.join("release"), &w.keyring());
         // The fakes' knobs: curl serves the release dir, gpgv verifies by the release key, make passes.
         w.curl_knobs(&[]);
         w.gpgv_knobs(&[("FAKE_GPGV_VERIFY", "good")]);
@@ -119,6 +126,12 @@ impl W {
 
     fn log(&self, name: &str) -> PathBuf {
         self.root().join(format!("{name}.log"))
+    }
+
+    /// The bytes of the release key the fake curl serves (armored there): gpgv holds the key only when its
+    /// `--keyring` is these.
+    fn keyring(&self) -> PathBuf {
+        self.root().join("release-keyring.gpg")
     }
 
     fn lines(&self, name: &str) -> Vec<String> {
@@ -151,8 +164,9 @@ impl W {
     }
 
     fn gpgv_knobs(&self, extra: &[(&str, &str)]) {
-        let log = self.log("gpgv").display().to_string();
-        let mut k = vec![("FAKE_GPGV_PRIMARY", RELEASE_KEY_FPR), ("FAKE_GPGV_LOG", log.as_str())];
+        let served = |name: &str| self.root().join("release").join(name).display().to_string();
+        let (log, keyring, sig, data) = (self.log("gpgv").display().to_string(), self.keyring().display().to_string(), served("manifest.json.sig"), served("manifest.json"));
+        let mut k = vec![("FAKE_GPGV_PRIMARY", RELEASE_KEY_FPR), ("FAKE_GPGV_LOG", log.as_str()), ("FAKE_GPGV_KEYRING", keyring.as_str()), ("FAKE_GPGV_KEYRING_FPR", RELEASE_KEY_FPR), ("FAKE_GPGV_SIG", sig.as_str()), ("FAKE_GPGV_DATA", data.as_str())];
         k.extend_from_slice(extra);
         common::write_knobs(&PathBuf::from(format!("{}.knobs", self.bin("gpgv").display())), &k);
     }
@@ -443,15 +457,19 @@ fn the_release_curl_is_q_with_a_cleared_env() {
     });
     assert!(out.status.success(), "{}", all(&out));
     let curl = w.lines("curl");
-    assert_eq!(curl.len(), 2, "{curl:?}");
+    assert_eq!(curl.len(), 3, "the release key, the manifest, its signature: {curl:?}");
     let m = w.root().join("m");
-    for (line, file) in curl.iter().zip(["manifest.json", "manifest.json.sig"]) {
+    // H2: the key first, by the same curl, capped at the key's size.
+    let key = ai_env_cli::bridge::claude::release::RELEASE_KEY_MAX_BYTES;
+    assert!(curl[0].starts_with(&format!("-q --proto =https --tlsv1.2 -fsSL --max-time 60 --max-filesize {key} -o ")), "{}", curl[0]);
+    assert!(curl[0].ends_with(&format!(" {}", ai_env_cli::bridge::claude::release::RELEASE_KEY_URL)) && !curl[0].contains(&m.display().to_string()), "{}", curl[0]);
+    for (line, file) in curl[1..].iter().zip(["manifest.json", "manifest.json.sig"]) {
         assert!(line.starts_with("-q --proto =https --tlsv1.2 -fsSL --max-time 60 --max-filesize 1048576 -o "), "{line}");
         assert!(line.ends_with(&format!(" https://downloads.claude.ai/claude-code-releases/{V}/{file}")), "{line}");
         assert!(!line.contains(&m.display().to_string()), "fetched into a temp dir first, never straight into --out: {line}");
     }
     // Only PATH and LC_ALL: no HOME (its .curlrc), no proxy, no CURL_HOME, no knob, nothing of the parent's.
-    assert_eq!(w.lines("curl-env"), ["LC_ALL PATH", "LC_ALL PATH"]);
+    assert_eq!(w.lines("curl-env"), ["LC_ALL PATH", "LC_ALL PATH", "LC_ALL PATH"]);
 }
 
 /// A full admission: the signed manifest (its files kept 0600 as evidence), the binary (0755, its size and sha256
@@ -488,10 +506,10 @@ fn admit_records_signed_downloaded_admitted() {
     assert_eq!(mode(&p.claude_bin(V)), 0o755, "the container's uid 1000 runs it through the bind mount");
     assert_eq!((mode(&p.claude_bin_dir(V).join("manifest.json")), mode(&p.claude_bin_dir(V).join("manifest.json.sig"))), (0o600, 0o600));
     assert_eq!(std::fs::read_to_string(p.claude_bin_dir(V).join("manifest.json")).unwrap(), manifest(V, &bytes));
-    // The download: --max-filesize the signed size, 900 s.
+    // The download (after the key, the manifest and its signature): --max-filesize the signed size, 900 s.
     let curl = w.lines("curl");
-    assert_eq!(curl.len(), 3, "{curl:?}");
-    assert!(curl[2].starts_with(&format!("-q --proto =https --tlsv1.2 -fsSL --max-time 900 --max-filesize {} -o ", bytes.len())) && curl[2].ends_with(&format!("/{V}/linux-arm64/claude")), "{curl:?}");
+    assert_eq!(curl.len(), 4, "{curl:?}");
+    assert!(curl[3].starts_with(&format!("-q --proto =https --tlsv1.2 -fsSL --max-time 900 --max-filesize {} -o ", bytes.len())) && curl[3].ends_with(&format!("/{V}/linux-arm64/claude")), "{curl:?}");
     // make: the checkout, the target, the binary, its version and sha256.
     let repo = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
     let make = w.lines("make");
@@ -521,11 +539,11 @@ fn admit_records_signed_downloaded_admitted() {
     assert!(text(&out.stdout).starts_with("{\n  \"outcome\""), "outcome first: {}", all(&out));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!((doc["outcome"].as_str(), doc["phase"].as_str(), doc["sha256"].as_str()), (Some("admitted"), Some("admitted"), Some(sha(&bytes).as_str())));
-    assert_eq!((w.lines("curl").len(), w.lines("make").len(), w.audit("claude_admit").len()), (3, 1, 1));
+    assert_eq!((w.lines("curl").len(), w.lines("make").len(), w.audit("claude_admit").len()), (4, 1, 1));
 }
 
 /// A refused signature is recorded and refused (exit 9) until --redo; a missing signature (a fetch that may pass
-/// again) records nothing (exit 1). Neither downloads the binary nor runs make. A good signature by a key the vendored
+/// again) records nothing (exit 1). Neither downloads the binary nor runs make. A good signature by a key the release
 /// keyring lacks is gpgv's NO_PUBKEY (`no_pubkey`), as the real gpgv reports it.
 #[test]
 fn admit_fails_closed_on_a_bad_or_missing_signature() {
@@ -546,18 +564,46 @@ fn admit_fails_closed_on_a_bad_or_missing_signature() {
         assert!(text(&out.stderr).contains(&format!("claude {V}: the release manifest's signature is not the release key's ({word}): not admitted")), "{verify}: {}", all(&out));
         let r = w.record(V).unwrap();
         assert_eq!((r.phase().word(), r.signature.unwrap().why), ("failed(signature)".to_string(), Some(word.to_string())), "{verify}");
-        assert_eq!(w.lines("curl").len(), 2, "{verify}: no download");
+        assert_eq!(w.lines("curl").len(), 3, "{verify}: no download");
         assert!(w.lines("make").is_empty(), "{verify}: no Docker tests");
         // Recorded: shown, exit 1, until --redo.
         w.gpgv_knobs(&[("FAKE_GPGV_VERIFY", "good")]);
         let again = w.ai(&["claude", "admit", V]);
         assert_eq!(again.status.code(), Some(1), "{}", all(&again));
         assert!(text(&again.stderr).contains("admission failed at signature") && text(&again.stderr).contains("--redo"), "{}", all(&again));
-        assert_eq!(w.lines("curl").len(), 2, "{verify}: nothing fetched without --redo");
+        assert_eq!(w.lines("curl").len(), 3, "{verify}: nothing fetched without --redo");
         let redo = w.ai(&["claude", "admit", V, "--redo"]);
         assert!(redo.status.success(), "{verify}: {}", all(&redo));
         assert_eq!(w.record(V).unwrap().phase(), Phase::Admitted);
     }
+}
+
+/// H2: a published key file that holds a second key is refused as the release key's fault (exit 9), before the
+/// manifest is fetched and gpgv run, and recorded as a refused signature is: `failed(signature)` with `key` as its
+/// reason, which stands until --redo even once the key stands alone again.
+#[test]
+fn admit_refuses_and_records_a_second_release_key() {
+    let w = W::new();
+    w.serve(V, &claude_bytes(V), true, None);
+    let served = w.root().join("release").join(release_key::file_name());
+    let alone = std::fs::read_to_string(&served).unwrap();
+    std::fs::write(&served, format!("{alone}{}", release_key::armor(PUBLIC_KEY_BLOCK, &release_key::random(64)))).unwrap();
+    let out = w.ai(&["claude", "admit", V]);
+    assert_eq!(out.status.code(), Some(9), "{}", all(&out));
+    assert!(text(&out.stderr).contains("the armored public key is not alone in its file: line ") && text(&out.stderr).contains("not admitted"), "{}", all(&out));
+    let r = w.record(V).unwrap();
+    assert_eq!((r.phase().word(), r.auto_retry(), r.signature.unwrap().why), ("failed(signature)".to_string(), false, Some("key".to_string())));
+    let detail = &w.audit("claude_admit")[0]["detail"];
+    assert_eq!((detail["outcome"].as_str(), detail["step"].as_str(), detail["why"].as_str()), (Some("failed"), Some("signature"), Some("key")));
+    assert_eq!((w.lines("curl").len(), w.lines("gpgv").len()), (1, 0), "the key alone was fetched");
+    std::fs::write(&served, alone).unwrap();
+    let again = w.ai(&["claude", "admit", V]);
+    assert_eq!(again.status.code(), Some(1), "{}", all(&again));
+    assert!(text(&again.stderr).contains("admission failed at signature (key)") && text(&again.stderr).contains("--redo"), "{}", all(&again));
+    assert_eq!(w.lines("curl").len(), 1, "nothing fetched without --redo");
+    let redo = w.ai(&["claude", "admit", V, "--redo"]);
+    assert!(redo.status.success(), "{}", all(&redo));
+    assert_eq!(w.record(V).unwrap().phase(), Phase::Admitted);
 }
 
 /// Bytes that are not the signed manifest's (another sha256, here a flipped byte) are refused (exit 9,
@@ -711,16 +757,16 @@ fn admit_auto_retries_a_docker_failure_until_its_tries_are_spent() {
     // --auto within the failure's cooldown: nothing fetched or run; its lock says the record stands.
     let out = w.ai(&["claude", "admit", V, "--auto"]);
     assert_eq!(out.status.code(), Some(0), "{}", all(&out));
-    assert_eq!((w.lines("curl").len(), w.lines("make").len()), (3, 1), "within the cooldown");
+    assert_eq!((w.lines("curl").len(), w.lines("make").len()), (4, 1), "within the cooldown");
     assert!(std::fs::read_to_string(p.claude_lock(V)).unwrap().ends_with("\noutcome=failed(docker)\n"));
-    // Past it: run again, the manifest and its signature fetched and verified anew, the kept binary (the signed
-    // bytes) not fetched again; counted, audited with `auto`, until 3 are recorded.
+    // Past it: run again, the key, the manifest and its signature fetched and verified anew, the kept binary (the
+    // signed bytes) not fetched again; counted, audited with `auto`, until 3 are recorded.
     for attempt in [2u32, 3] {
         backdate(&w);
         let curl = w.lines("curl").len();
         let out = w.ai(&["claude", "admit", V, "--auto"]);
         assert_eq!(out.status.code(), Some(0), "{}", all(&out));
-        assert_eq!((w.lines("make").len(), w.lines("curl").len()), (attempt as usize, curl + 2), "attempt {attempt}");
+        assert_eq!((w.lines("make").len(), w.lines("curl").len()), (attempt as usize, curl + 3), "attempt {attempt}");
         let r = w.record(V).unwrap();
         let adm = r.admission.clone().unwrap();
         assert_eq!((r.phase().word(), adm.docker_failures, adm.auto, adm.docker_test.as_deref()), ("failed(docker)".to_string(), attempt, true, Some("l2_x")));
@@ -816,8 +862,8 @@ fn admit_auto_retry_tests_only_bytes_it_verified() {
     let out = w.ai(&["claude", "admit", V, "--auto"]);
     assert_eq!(out.status.code(), Some(0), "{}", all(&out));
     let curl = w.lines("curl");
-    assert_eq!(curl.len(), 6, "the manifest, its signature and the binary, again: {curl:?}");
-    assert!(curl[5].ends_with(&format!("/{V}/linux-arm64/claude")), "{curl:?}");
+    assert_eq!(curl.len(), 8, "the key, the manifest, its signature and the binary, again: {curl:?}");
+    assert!(curl[7].ends_with(&format!("/{V}/linux-arm64/claude")), "{curl:?}");
     assert_eq!(std::fs::read(p.claude_bin(V)).unwrap(), bytes, "the signed bytes");
     let make = w.lines("make");
     assert_eq!(make.len(), 2);
@@ -873,7 +919,7 @@ fn admit_auto_retry_tests_only_bytes_it_verified() {
     assert_eq!(w.ai(&["claude", "admit", V]).status.code(), Some(9));
     backdate(&w);
     assert_eq!(w.ai(&["claude", "admit", V, "--auto"]).status.code(), Some(0));
-    assert_eq!((w.lines("curl").len(), w.lines("make").len()), (3, 0), "nothing fetched again, no Docker test");
+    assert_eq!((w.lines("curl").len(), w.lines("make").len()), (4, 0), "nothing fetched again, no Docker test");
     assert!(std::fs::read_to_string(w.paths().claude_lock(V)).unwrap().ends_with("\noutcome=failed(markers)\n"));
 }
 
@@ -1027,8 +1073,11 @@ fn admit_refuses_while_another_holds_the_lock() {
     assert!(text(&out.stderr).contains(&format!("another admission or staging of claude {V} is running: wait for it (ai-env claude status)")), "{}", all(&out));
     assert_eq!(w.record(V), None);
     assert!(w.lines("curl").is_empty());
-    drop(held);
-    assert!(w.ai(&["claude", "admit", V]).status.success(), "the lock released");
+    // Unlocked, not only closed: a child another test forked meanwhile has a copy of the descriptor until it execs.
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
+    let out = w.ai(&["claude", "admit", V]);
+    assert!(out.status.success(), "the lock released: {}", all(&out));
 }
 
 /// `ai-env claude manifest` writes the two files (0644) only once verified; refused, nothing (exit 9); under the

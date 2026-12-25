@@ -4,43 +4,84 @@
 //! provider, and proxy environment variables ignored. Nothing else in the
 //! crate may build a `ClientConfig` or touch `aws_smithy_http_client`
 //! (`make lint` greps for both).
+//!
+//! No certificate is in the sources (H2). The four roots come from the
+//! `webpki-roots` crate (Mozilla's list, at the version Cargo.lock holds):
+//! the anchors whose public keys hash to [`AMAZON_ROOT_KEYS`]. Nothing else
+//! of that list is trusted, and this machine's own trust store is never read.
+//! A `webpki-roots` without one of the four fails the unit tests, so a root
+//! leaves this policy by a reviewed change, never at a dial.
 use aws_sdk_lambdamicrovms::config::SharedHttpClient;
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::CertificateDer;
+use rustls_pki_types::TrustAnchor;
 use std::sync::{Arc, OnceLock};
 
-/// Embedded roots (from https://www.amazontrust.com/repository/, verified
-/// against webpki-roots by `tls_roots_match_webpki`).
-pub const AMAZON_ROOT_CA_PEMS: [&str; 4] = [
-    include_str!("../../certs/AmazonRootCA1.pem"),
-    include_str!("../../certs/AmazonRootCA2.pem"),
-    include_str!("../../certs/AmazonRootCA3.pem"),
-    include_str!("../../certs/AmazonRootCA4.pem"),
+/// Amazon's four roots, each with the SHA-256 of its public key (the whole
+/// SubjectPublicKeyInfo) as https://www.amazontrust.com/repository/ publishes
+/// it, in the column "SHA-256 hash of subject public key information". That
+/// page advises against pinning, and whoever pins all the same to pin the
+/// public key of the root.
+pub const AMAZON_ROOT_KEYS: [(&str, &str); 4] = [
+    ("Amazon Root CA 1", "fbe3018031f9586bcbf41727e417b7d1c45c2f47f93be372a17b96b50757d5a2"),
+    ("Amazon Root CA 2", "7f4296fc5b6a4e3b35d3c369623e364ab1af381d8fa7121533c9d6c633ea2461"),
+    ("Amazon Root CA 3", "36abc32656acfc645c61b71613c4bf21c787f5cabbee48348d58597803d7abc9"),
+    ("Amazon Root CA 4", "f7ecded5c66047d28ed6466b543c40e0743abe81d109254dcf845d4c2c7853c5"),
 ];
 
 /// TLS 1.3 floor — the endpoint negotiates it; 1.2 is never offered.
 pub const PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
-fn pem_to_der(pem: &str) -> CertificateDer<'static> {
-    use base64::Engine;
-    let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).map(str::trim).collect();
-    let der = base64::engine::general_purpose::STANDARD.decode(b64).expect("embedded PEM is valid base64");
-    CertificateDer::from(der)
+const INTEGER: u8 = 0x02;
+const BIT_STRING: u8 = 0x03;
+const SEQUENCE: u8 = 0x30;
+const EXPLICIT_0: u8 = 0xa0;
+
+/// One DER element: `tag`, the length of `content` in as few octets as it takes, `content`.
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match u16::try_from(content.len()).expect("a trust anchor's parts are under 64 KiB").to_be_bytes() {
+        [0, n] if n < 0x80 => out.push(n),
+        [0, n] => out.extend([0x81, n]),
+        [hi, lo] => out.extend([0x82, hi, lo]),
+    }
+    out.extend_from_slice(content);
+    out
 }
 
+/// SHA-256 of `anchor`'s public key, as [`AMAZON_ROOT_KEYS`] writes it (an anchor holds the content of its
+/// SubjectPublicKeyInfo, without the outer SEQUENCE).
+fn key_sha256(anchor: &TrustAnchor<'_>) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(der(SEQUENCE, &anchor.subject_public_key_info)))
+}
+
+/// The trust anchors of [`AMAZON_ROOT_KEYS`], in its order.
 #[must_use]
-pub fn amazon_roots() -> Vec<CertificateDer<'static>> {
-    AMAZON_ROOT_CA_PEMS.iter().map(|p| pem_to_der(p)).collect()
+pub fn amazon_roots() -> Vec<TrustAnchor<'static>> {
+    let find = |name: &str, key: &str| webpki_roots::TLS_SERVER_ROOTS.iter().find(|a| key_sha256(a) == key).unwrap_or_else(|| panic!("webpki-roots holds no {name}"));
+    AMAZON_ROOT_KEYS.iter().map(|(name, key)| find(name, key).clone()).collect()
 }
 
 #[must_use]
 pub fn root_store() -> RootCertStore {
-    let mut store = RootCertStore::empty();
-    for der in amazon_roots() {
-        store.add(der).expect("embedded Amazon root certificate parses");
-    }
-    store
+    RootCertStore { roots: amazon_roots() }
+}
+
+/// `anchor` as a certificate, the one form the SDK's trust store takes: version 3, serial number 1, the anchor's
+/// subject and public key, and every other field empty. Reading a trusted certificate back, webpki checks its form
+/// (its two signature algorithms must be equal: here both are empty), keeps the subject and the key (and name
+/// constraints, which none of the four has) and verifies neither its signature nor its dates: a root is trusted for
+/// being in the store, not for what it says of itself.
+fn anchor_pem(anchor: &TrustAnchor<'_>) -> String {
+    let empty = der(SEQUENCE, &[]);
+    let version = der(EXPLICIT_0, &der(INTEGER, &[2]));
+    let serial = der(INTEGER, &[1]);
+    let (subject, key) = (der(SEQUENCE, &anchor.subject), der(SEQUENCE, &anchor.subject_public_key_info));
+    // The signature's algorithm, the issuer and the validity: empty.
+    let tbs = der(SEQUENCE, &[&version, &serial, &empty, &empty, &empty, &subject, &key].map(Vec::as_slice).concat());
+    let certificate = der(SEQUENCE, &[tbs, empty, der(BIT_STRING, &[0])].concat());
+    ai_env_worker::certs::pem("CERTIFICATE", &certificate)
 }
 
 /// aws-lc-rs, installed once as the process default (shared with reqwest and
@@ -118,7 +159,7 @@ pub fn lab_http_client(addr: std::net::SocketAddr, host: &str) -> Result<reqwest
 
 /// The AWS SDK's HTTP client under the same policy, for `api::sdk_config()`:
 /// rustls on aws-lc-rs, a trust store that starts EMPTY (never the platform
-/// store) and holds only the four embedded Amazon roots, and the proxy
+/// store) and holds only the four Amazon roots, and the proxy
 /// configuration pinned to disabled. The SDK's own default client
 /// (`aws-smithy-runtime`'s `default-https-client`) would instead load the
 /// native roots and honour `HTTPS_PROXY`/`NO_PROXY`.
@@ -138,8 +179,8 @@ pub fn sdk_http_client() -> SharedHttpClient {
     // Same aws-lc-rs process default as the WS/reqwest path (idempotent).
     let _ = crypto_provider();
     let mut trust = TrustStore::empty();
-    for pem in AMAZON_ROOT_CA_PEMS {
-        trust.add_pem_certificate(pem.as_bytes());
+    for root in amazon_roots() {
+        trust.add_pem_certificate(anchor_pem(&root));
     }
     let context = TlsContext::builder().with_trust_store(trust).build().expect("a TLS context from PEM bytes cannot fail to build");
     // `Builder::build_https` has no proxy setter and the SDK's default path installs
@@ -196,28 +237,40 @@ mod tests {
         assert!(refused.is_err(), "https_only: plaintext is refused before any connection");
     }
 
+    /// Each published key hash is one anchor of webpki-roots and no other, the root of that name; the four, in their
+    /// order, are the whole store. When this fails at an update of webpki-roots, Mozilla dropped or changed one of
+    /// them: review [`AMAZON_ROOT_KEYS`] against Amazon's page before taking the update.
     #[test]
-    fn four_roots_parse() {
-        assert_eq!(amazon_roots().len(), 4);
-        assert_eq!(root_store().roots.len(), 4);
+    fn the_four_roots_are_the_keys_amazon_publishes() {
+        let roots = root_store().roots;
+        assert_eq!(roots.len(), 4);
+        for (root, (name, key)) in roots.iter().zip(AMAZON_ROOT_KEYS) {
+            assert_eq!(key_sha256(root), key, "{name}");
+            assert_eq!(webpki_roots::TLS_SERVER_ROOTS.iter().filter(|a| key_sha256(a) == key).count(), 1, "{name}");
+            assert!(root.subject.ends_with(name.as_bytes()), "{name}: the subject's last attribute is its common name");
+        }
     }
 
+    /// The certificates the SDK's client is given, read back as it reads them (PEM, then a rustls root store), are
+    /// the same four anchors: subject, public key and no name constraints.
     #[test]
-    fn tls_roots_match_webpki() {
-        let ours = root_store();
-        for (i, anchor) in ours.roots.iter().enumerate() {
-            let hit = webpki_roots::TLS_SERVER_ROOTS.iter().find(|w| {
-                w.subject_public_key_info.as_ref() == anchor.subject_public_key_info.as_ref()
-                    && w.subject.as_ref() == anchor.subject.as_ref()
-            });
-            assert!(hit.is_some(), "embedded root {} is not in webpki-roots", i + 1);
-            let label = format!("Amazon Root CA {}", i + 1);
-            let subject = anchor.subject.as_ref();
-            assert!(
-                subject.windows(label.len()).any(|w| w == label.as_bytes()),
-                "root {} subject does not contain {label:?}",
-                i + 1
-            );
+    fn the_sdks_certificates_are_the_same_anchors() {
+        use rustls_pki_types::pem::PemObject as _;
+        let mut store = RootCertStore::empty();
+        for root in amazon_roots() {
+            for certificate in rustls_pki_types::CertificateDer::pem_slice_iter(anchor_pem(&root).as_bytes()) {
+                store.add(certificate.unwrap()).unwrap();
+            }
+        }
+        assert_eq!(store.roots, amazon_roots());
+    }
+
+    /// Each form of a DER length, at its bounds.
+    #[test]
+    fn der_lengths_are_minimal() {
+        for (n, head) in [(0, &[0x30, 0][..]), (0x7f, &[0x30, 0x7f]), (0x80, &[0x30, 0x81, 0x80]), (0xff, &[0x30, 0x81, 0xff]), (0x100, &[0x30, 0x82, 1, 0]), (0xffff, &[0x30, 0x82, 0xff, 0xff])] {
+            let element = der(SEQUENCE, &vec![0; n]);
+            assert!(element.starts_with(head) && element.len() == head.len() + n, "{n}");
         }
     }
 
@@ -268,7 +321,7 @@ mod tests {
         assert_eq!(meta.name(), "hyper");
         assert_eq!(meta.version().as_deref(), Some("1.x"));
         // `Client::from_conf` validates the base config, which builds the connector once:
-        // that is where the embedded PEMs are parsed into the rustls root store (a bad
+        // that is where the roots' PEMs are parsed into the rustls root store (a bad
         // PEM panics here). Offline: nothing is dialed.
         let conf = aws_sdk_lambdamicrovms::Config::builder()
             .behavior_version_latest()

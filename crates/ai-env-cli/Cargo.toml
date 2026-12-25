@@ -265,6 +265,8 @@ bridge = [
     "dep:reqwest",
     "dep:rustls",
     "dep:rustls-pki-types",
+    # H2: the release key's v4 fingerprint (SHA-1, claude/release.rs); in the graph already, through rustls
+    "dep:aws-lc-rs",
     "dep:webpki-roots",
     # S13 (M): the relay's shared formats (keys, session tokens, the lists, the agent's protocol, the
     # certificates); never the worker runtime (`make check-features`, B-11)
@@ -319,6 +321,7 @@ ai-env-worker = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true } # H2: SHA-1 of the release key's v4 fingerprint (rustls's own crypto)
 webpki-roots = { workspace = true, optional = true }
 # shim
 axum = { workspace = true, optional = true }

@@ -177,7 +177,7 @@ chat already running). `ai-env wrapper uninstall` and `ai-env wrapper install`
 change where every later Cursor chat runs: they are the user's to run, never yours.
 
 **Claude Code versions.** Cursor updates its Claude Code extension by itself, and the VMs follow it
-with no deploy: ai-env admits a new version (its release signature against a vendored key, then
+with no deploy: ai-env admits a new version (its release signature against the pinned key, then
 Docker tests), stages it in S3, and VMs fetch it; until then chats run an older admitted version or
 the image's own claude (a chat's census row says which: `claude_src:`). Never suggest turning
 Cursor's Auto Update off. `ai-env claude status` shows each version's phase (no AWS, no Touch ID).

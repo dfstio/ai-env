@@ -11,8 +11,8 @@ pub const RELEASE_BASE: &str = "https://downloads.claude.ai/claude-code-releases
 /// The only platform the image runs on.
 pub const PLATFORM: &str = "linux-arm64";
 
-/// S11 (A.1): the primary-key fingerprint of Anthropic's Claude Code release key (`CLAUDE_GPG_FPR`, Makefile:83;
-/// the vendored `certs/claude-code-release.gpg`): an admitted manifest's VALIDSIG ends in it.
+/// S11 (A.1): the primary-key fingerprint of Anthropic's Claude Code release key (the Makefile's `CLAUDE_GPG_FPR`):
+/// an admitted manifest's VALIDSIG ends in it. The key itself is fetched (H2: `bridge::claude::release`).
 pub const RELEASE_KEY_FPR: &str = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE";
 
 /// `<RELEASE_BASE>/<version>/manifest.json`.

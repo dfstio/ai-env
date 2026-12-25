@@ -4,9 +4,9 @@
 //! (`make claude-admit-docker`), each step recorded (`state/claude/<v>.toml`,
 //! through `Record::update` only). A missing precondition (Docker, cargo,
 //! this checkout, the local image), a failed fetch or a missing gpgv record
-//! nothing and may pass again; a refused signature, bytes that are not the
-//! signed manifest's or a missing marker are refusals (exit 9) that stay
-//! until `--redo`. `--auto` is the wrapper's detached child (D5): quiet, its
+//! nothing and may pass again; a refused release key or signature, bytes that
+//! are not the signed manifest's or a missing marker are refusals (exit 9) that
+//! stay until `--redo`. `--auto` is the wrapper's detached child (D5): quiet, its
 //! lock adopted from fd 3, its outcome written into the lock, never a
 //! non-zero exit. A failed Docker run (`failed(docker)`, exit 1) is counted
 //! in the record with the make log's excerpt (`docker_excerpt`); `--auto`
@@ -624,7 +624,7 @@ pub fn prune_local(paths: &Paths, own: Option<&str>) -> Vec<String> {
 /// `version` admitted: §3.3's steps in order, each failure stopping it and naming its step in the record. The
 /// errors carry the exits of the table (LD-29): 1 a failure that may pass again (the lock, a precondition, the
 /// fetch, gpgv, the download, the Docker tests, a failed record shown, a lab run without its knobs), 9 a refusal
-/// (the signature, the bytes, a marker).
+/// (the release key, the signature, the bytes, a marker).
 pub fn admit(paths: &Paths, cfg: &BridgeConfig, knobs: &VmKnobs, version: &str, opts: AdmitOpts) -> Result<Record, CliError> {
     let started = Instant::now();
     if !crate::wire::pin::is_version(version) {

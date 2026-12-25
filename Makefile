@@ -91,9 +91,12 @@ LOCAL_IMAGE  ?= ai-env-agent:local
 # s3-preflight P3: free disk inside the Docker VM (KiB) for the image build (the ~240 MB claude download, the layers,
 # the build cache).
 DOCKER_FREE_MIN_KB ?= 4194304
-# The Claude Code release key's primary fingerprint (S11): the vendored crates/ai-env-cli/certs/claude-code-release.gpg,
-# which wire::pin::RELEASE_KEY_FPR and certs/README.md equal (a test ties the three). claude-pin and ai-env claude admit
-# verify every release manifest with gpgv against that key alone, fail-closed.
+# The Claude Code release key's primary fingerprint (S11): wire::pin::RELEASE_KEY_FPR's value (a test ties the two). The
+# binary checks its compiled RELEASE_KEY_FPR, never this variable: overriding it changes nothing. No key is in the
+# repository (H2): claude-pin and ai-env claude admit fetch it for every verification from
+# https://downloads.claude.ai/keys/claude-code.asc (bridge::claude::release), take it only when its primary key's
+# fingerprint is RELEASE_KEY_FPR and no subkey comes with it, and verify every release manifest with gpgv against that
+# key alone, fail-closed.
 CLAUDE_GPG_FPR ?= 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
 CLAUDE_RELEASES := https://downloads.claude.ai/claude-code-releases
 
@@ -545,12 +548,13 @@ lint-negative: ## T0.5: clippy must REJECT examples/tls_lint_negative.rs with on
 
 # ---- S3 image: pin, stage, scan, zip, local build, Docker tests ---------------------
 
-# Fails closed (S11): `ai-env claude manifest` fetches the version's manifest.json and its signature (curl with a
-# cleared environment) and writes them only when gpgv verifies the signature against the vendored release key alone
-# (GOODSIG and a VALIDSIG whose last field, the primary key's fingerprint, is CLAUDE_GPG_FPR); no gpg branch, no
-# unverified pin. `infra pin --expect-version` refuses a manifest of another version. VMs follow the Cursor bundle's
-# claude with no deploy (ai-env claude status): the lock is the image's fallback.
-claude-pin: ## Pin Claude Code CLAUDE_VERSION=<v> into image/claude.lock, the image's fallback claude, from its release manifest (gpgv against the vendored release key, fail-closed)
+# Fails closed (S11): `ai-env claude manifest` fetches the release key (H2: taken only under wire::pin::RELEASE_KEY_FPR,
+# CLAUDE_GPG_FPR's value; a test ties them), the version's manifest.json and its signature (curl with a cleared
+# environment) and writes them only when gpgv verifies the signature against that release key alone (GOODSIG and a
+# VALIDSIG whose last field, the primary key's fingerprint, is RELEASE_KEY_FPR); no gpg branch, no unverified pin.
+# `infra pin --expect-version` refuses a manifest of another version. VMs follow the Cursor bundle's claude with no
+# deploy (ai-env claude status): the lock is the image's fallback.
+claude-pin: ## Pin Claude Code CLAUDE_VERSION=<v> into image/claude.lock, the image's fallback claude, from its release manifest (gpgv against the release key under wire::pin::RELEASE_KEY_FPR, fail-closed)
 	@test -n "$(CLAUDE_VERSION)" || { echo "usage: make claude-pin CLAUDE_VERSION=<version>   (ai-env infra pin --bundle-version prints the installed Cursor bundle; VMs follow it with no deploy: ai-env claude status)"; exit 2; }
 	@set -euo pipefail; d="$(IMAGE_OUT)/claude-pin/$(CLAUDE_VERSION)"; mkdir -p "$$d"; rm -f "$$d/manifest.json" "$$d/manifest.json.sig"; \
 	  $(AI_ENV) claude manifest $(CLAUDE_VERSION) --out "$$d"; \

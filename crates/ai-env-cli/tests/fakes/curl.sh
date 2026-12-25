@@ -9,7 +9,9 @@
 #                                      is not there is a 404 (exit 22, like -f)
 #                                      (S11: also the release's claude binary,
 #                                      served the same way by its last
-#                                      component)
+#                                      component; H2: also the release key,
+#                                      claude-code.asc, which the tests write
+#                                      there at run time)
 #   --max-filesize N                   S11: as curl with the server's
 #                                      Content-Length: a served file over N
 #                                      bytes is refused before the transfer,

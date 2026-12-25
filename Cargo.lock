@@ -44,6 +44,7 @@ dependencies = [
  "ai-env-relay-client",
  "ai-env-worker",
  "aws-config",
+ "aws-lc-rs",
  "aws-sdk-lambdamicrovms",
  "aws-sigv4",
  "aws-smithy-http-client",

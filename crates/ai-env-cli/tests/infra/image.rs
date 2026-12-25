@@ -562,21 +562,26 @@ fn knobs_for(fake: &Path, vars: &[(&str, &str)]) {
 
 /// A temp tree for claude-pin: the release curl (`tests/fakes/curl.sh` as `release-curl`) and gpgv
 /// (`tests/fakes/gpgv.sh`), their knobs in their `.knobs` files (`gpgv`'s: `FAKE_GPGV_*`), the served release
-/// files, `img/claude.lock` holding the repo's lock, and a curl and a gpg that must not run (logged failures).
+/// files (H2: the release key too, random bytes armored at run time, which gpgv holds as the key only when handed
+/// exactly those), `img/claude.lock` holding the repo's lock, and a curl and a gpg that must not run (logged
+/// failures).
 fn pin_tree(manifest_version: &str, with_sig: bool, gpgv: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let bin = bin_with(t.path(), &[("curl.sh", "release-curl"), ("gpgv.sh", "gpgv"), ("logged.sh", "curl"), ("logged.sh", "gpg")]);
     let rel = t.path().join("release");
     std::fs::create_dir_all(&rel).unwrap();
+    let keyring = t.path().join("release-keyring.gpg");
+    crate::release_key::serve(&rel, &keyring);
     std::fs::write(rel.join("manifest.json"), release_manifest(manifest_version)).unwrap();
     if with_sig {
         std::fs::write(rel.join("manifest.json.sig"), "fake detached signature\n").unwrap();
     }
     let (dir, curl_log) = (rel.display().to_string(), t.path().join("curl.log").display().to_string());
     knobs_for(&bin.join("release-curl"), &[("FAKE_CURL_DIR", &dir), ("FAKE_CURL_LOG", &curl_log)]);
-    let gpgv_log = t.path().join("gpgv.log").display().to_string();
+    let (gpgv_log, keyring, fpr) = (t.path().join("gpgv.log").display().to_string(), keyring.display().to_string(), release_fpr());
+    let (sig, data) = (rel.join("manifest.json.sig").display().to_string(), rel.join("manifest.json").display().to_string());
     let mut g = gpgv.to_vec();
-    g.push(("FAKE_GPGV_LOG", &gpgv_log));
+    g.extend_from_slice(&[("FAKE_GPGV_LOG", &gpgv_log), ("FAKE_GPGV_KEYRING", &keyring), ("FAKE_GPGV_KEYRING_FPR", &fpr), ("FAKE_GPGV_SIG", &sig), ("FAKE_GPGV_DATA", &data)]);
     knobs_for(&bin.join("gpgv"), &g);
     std::fs::create_dir_all(t.path().join("img")).unwrap();
     std::fs::copy(Path::new(REPO).join("image/claude.lock"), t.path().join("img/claude.lock")).unwrap();
@@ -598,10 +603,10 @@ fn claude_pin(t: &Path, tools: &Path) -> Output {
         .bounded()
 }
 
-/// claude-pin (S11) fails closed: a bad signature, one by a key the vendored keyring lacks (alone or beside the
+/// claude-pin (S11) fails closed: a bad signature, one by a key the release keyring lacks (alone or beside the
 /// release key's revoked one: gpgv's NO_PUBKEY), a revoked or an expired key's, a key gpgv lacks, a missing signature
-/// or a signed manifest of another version write no lock and leave no manifest behind; neither a curl nor a gpg of
-/// PATH ever runs (no gpg branch, no "NOT verified" pin).
+/// or release key, or a signed manifest of another version write no lock and leave no manifest behind; neither a curl
+/// nor a gpg of PATH ever runs (no gpg branch, no "NOT verified" pin).
 #[test]
 fn claude_pin_fails_closed_without_a_good_signature() {
     let lock_before = std::fs::read_to_string(Path::new(REPO).join("image/claude.lock")).unwrap();
@@ -611,17 +616,21 @@ fn claude_pin_fails_closed_without_a_good_signature() {
     // (what, gpgv's knobs, a .sig served, the manifest's version, the refusal)
     let refused: &[(&str, Envs, bool, &str, &str)] = &[
         ("a BAD signature", &[("FAKE_GPGV_VERIFY", "bad"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], true, CLAUDE_VERSION, "is not the release key's (bad)"),
-        ("a good signature by a key the vendored keyring lacks", &[("FAKE_GPGV_VERIFY", "good"), ("FAKE_GPGV_PRIMARY", other)], true, CLAUDE_VERSION, "is not the release key's (no_pubkey)"),
-        ("the release key's revoked signature beside one by a key the vendored keyring lacks", &[("FAKE_GPGV_VERIFY", "mixed"), ("FAKE_GPGV_PRIMARY", fpr.as_str()), ("FAKE_GPGV_OTHER", other)], true, CLAUDE_VERSION, "(no_pubkey)"),
+        ("a good signature by a key the release keyring lacks", &[("FAKE_GPGV_VERIFY", "good"), ("FAKE_GPGV_PRIMARY", other)], true, CLAUDE_VERSION, "is not the release key's (no_pubkey)"),
+        ("the release key's revoked signature beside one by a key the release keyring lacks", &[("FAKE_GPGV_VERIFY", "mixed"), ("FAKE_GPGV_PRIMARY", fpr.as_str()), ("FAKE_GPGV_OTHER", other)], true, CLAUDE_VERSION, "(no_pubkey)"),
         ("the same, the other key's first", &[("FAKE_GPGV_VERIFY", "mixed-other-first"), ("FAKE_GPGV_PRIMARY", fpr.as_str()), ("FAKE_GPGV_OTHER", other)], true, CLAUDE_VERSION, "(no_pubkey)"),
         ("a revoked key", &[("FAKE_GPGV_VERIFY", "revoked"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], true, CLAUDE_VERSION, "(revoked)"),
         ("an expired key", &[("FAKE_GPGV_VERIFY", "expired"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], true, CLAUDE_VERSION, "(expired)"),
         ("a key gpgv lacks", &[("FAKE_GPGV_VERIFY", "no_pubkey"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], true, CLAUDE_VERSION, "(no_pubkey)"),
         ("no manifest.json.sig", &[("FAKE_GPGV_VERIFY", "good"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], false, CLAUDE_VERSION, "manifest.json.sig: curl exit 22"),
+        ("no release key", &[("FAKE_GPGV_VERIFY", "good"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], true, CLAUDE_VERSION, "claude-code.asc: curl exit 22"),
         ("a signed manifest of another version", &[("FAKE_GPGV_VERIFY", "good"), ("FAKE_GPGV_PRIMARY", fpr.as_str())], true, "2.1.282", "the signed manifest is for version 2.1.282, not 2.1.283"),
     ];
     for (what, gpgv, with_sig, version, want) in refused {
         let (t, bin) = pin_tree(version, *with_sig, gpgv);
+        if *what == "no release key" {
+            std::fs::remove_file(t.path().join("release").join(crate::release_key::file_name())).unwrap();
+        }
         let out = claude_pin(t.path(), &bin);
         let all = all(&out);
         assert!(!out.status.success(), "{what}: pinned anyway: {all}");
@@ -633,9 +642,10 @@ fn claude_pin_fails_closed_without_a_good_signature() {
     }
 }
 
-/// claude-pin (S11) writes the lock once gpgv verified the manifest against the vendored key alone: the primary key's
-/// signature or a subkey's (VALIDSIG naming the primary last). The release curl ran `-q` first, https only, into the
-/// pin's directory; gpgv got the embedded keyring by an absolute path in a temp home, never PATH's or a user's.
+/// claude-pin (S11) writes the lock once gpgv verified the manifest against the release key alone: the primary key's
+/// signature or a subkey's (VALIDSIG naming the primary last). The release curl ran `-q` first, https only, the key
+/// first (H2), into a temp dir; gpgv got the served keyring, dearmored, by an absolute path in a temp home, never
+/// PATH's or a user's.
 #[test]
 fn claude_pin_writes_the_lock_on_a_good_signature() {
     let fpr = release_fpr();
@@ -650,8 +660,11 @@ fn claude_pin_writes_the_lock_on_a_good_signature() {
         assert_eq!(read(&d.join("manifest.json")), release_manifest(CLAUDE_VERSION), "{verify}: the verified manifest is kept");
         assert_eq!(std::fs::metadata(d.join("manifest.json.sig")).unwrap().permissions().mode() & 0o777, 0o644);
         let curl = lines_of(&t.path().join("curl.log"));
-        assert_eq!(curl.len(), 2, "{verify}: the manifest and its signature: {curl:?}");
-        for (line, file) in curl.iter().zip(["manifest.json", "manifest.json.sig"]) {
+        assert_eq!(curl.len(), 3, "{verify}: the release key, the manifest and its signature: {curl:?}");
+        let key = ai_env_cli::bridge::claude::release::RELEASE_KEY_MAX_BYTES;
+        assert!(curl[0].starts_with(&format!("-q --proto =https --tlsv1.2 -fsSL --max-time 60 --max-filesize {key} -o ")), "{}", curl[0]);
+        assert!(curl[0].ends_with(&format!(" {}", ai_env_cli::bridge::claude::release::RELEASE_KEY_URL)), "{}", curl[0]);
+        for (line, file) in curl[1..].iter().zip(["manifest.json", "manifest.json.sig"]) {
             assert!(line.starts_with("-q --proto =https --tlsv1.2 -fsSL --max-time 60 --max-filesize 1048576 -o "), "{line}");
             assert!(line.ends_with(&format!(" https://downloads.claude.ai/claude-code-releases/{CLAUDE_VERSION}/{file}")), "{line}");
         }
