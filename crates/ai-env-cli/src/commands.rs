@@ -281,12 +281,12 @@ pub fn info(store: &Keystore, file: &Path, json: bool) -> Result<()> {
     let resolved = select::resolve_for_decrypt(store, None, &cont).ok();
     let meta = resolved.as_deref().and_then(|k| store.load_meta(k));
 
-    // The resolved key's public point, to label ONLY the stanza that actually
+    // The resolved key's recipient, to label ONLY the stanza that actually
     // matches it (a file can carry stanzas for several different SE keys).
-    let resolved_point =
-        resolved.as_deref().and_then(|k| store.tag_point_of(k).ok().flatten());
+    let resolved_recipient =
+        resolved.as_deref().and_then(|k| store.tag_recipient_of(k).ok().flatten());
     let stanza_is_resolved = |s: &ai_env_age::Stanza| -> bool {
-        resolved_point.as_ref().is_some_and(|point| s.matches_point(point))
+        resolved_recipient.as_ref().is_some_and(|recipient| s.matches(recipient))
     };
 
     if json {
@@ -605,6 +605,15 @@ pub fn keys_add_recipient(
     let recipient = trimmed.to_ascii_lowercase();
     let decoded = ai_env_age::decode_recipient(&recipient)
         .map_err(|e| CliError::Msg(format!("not a valid age recipient: {e}")))?;
+    // Refused before anything is written: age seals no file to a classic and
+    // a post-quantum recipient together, and every key here is a classic one.
+    if matches!(decoded, ai_env_age::Recipient::TagPq(_) | ai_env_age::Recipient::Pq(_)) {
+        bail!(
+            "that is a post-quantum recipient, and no key of this ai-env is post-quantum yet: \
+             age seals no file to both kinds — ask for a classic recipient (age1tag1…, age1se1… \
+             or age1…); key {name:?} is unchanged"
+        );
+    }
 
     let path = store.recipients_path(name);
     let existing = fs::read_to_string(&path)
@@ -636,7 +645,9 @@ pub fn keys_add_recipient(
         let mut collides_with: Option<String> = None;
         if let Some(point) = decoded.p256_point() {
             for (other, _) in store.keys() {
-                if other != name && store.tag_point_of(&other)?.as_ref() == Some(point) {
+                if other != name
+                    && store.tag_recipient_of(&other)?.and_then(|r| r.p256_point()) == Some(point)
+                {
                     collides_with = Some(other);
                     break;
                 }

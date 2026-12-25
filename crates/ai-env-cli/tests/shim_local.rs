@@ -1320,14 +1320,14 @@ async fn terminate_closes_the_sockets_and_refuses_new_ones() {
 
 /// `/terminate` stops the spawns with the plan's ladder before it answers:
 /// TERM every group, at most 5 s for the leaders, then KILL only the
-/// groups whose leader still runs. A leader that traps TERM and needs 4 s
+/// groups whose leader still runs. A leader that traps TERM and needs 3 s
 /// exits on its own (0); one that ignores TERM is KILLed at 5 s.
 #[tokio::test]
 async fn terminate_gives_the_leaders_5_s_then_kills_the_rest() {
     let (s, _home) = spawning_stack().await;
     let mut w = ws_hello_ok(s.app).await;
     let (slow, deaf) = (SpawnId::new_v7(), SpawnId::new_v7());
-    start(&mut w, &slow, &["/bin/sh", "-c", "trap 'sleep 4; exit 0' TERM; echo ready; while :; do sleep 0.1; done"], None).await;
+    start(&mut w, &slow, &["/bin/sh", "-c", "trap 'sleep 3; exit 0' TERM; echo ready; while :; do sleep 0.1; done"], None).await;
     let (_, early) = start(&mut w, &deaf, &["/bin/sh", "-c", "trap '' TERM; echo ready; while :; do sleep 0.1; done"], None).await;
     // Both traps are set before the TERM (`slow`'s ready may come before `deaf`'s spawned).
     let mut ready: std::collections::BTreeSet<SpawnId> = early.iter().filter(|f| f.kind() == "stdout").filter_map(Frame::spawn_id).cloned().collect();

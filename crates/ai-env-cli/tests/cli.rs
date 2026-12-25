@@ -11,8 +11,8 @@
 mod age_material;
 
 use age_material::{
-    age_file, mlkem768p256tagv2_stanza, mlkem768x25519_stanza, p256tag_stanza, p256tagv2_stanza, pq_recipient,
-    stand_in_identity, stand_in_point, tag_recipient, x25519_recipient,
+    age_file, bech32, mlkem768p256tagv2_stanza, mlkem768x25519_stanza, p256tag_stanza, p256tagv2_stanza,
+    pq_recipient, stand_in_identity, stand_in_point, tag_recipient, tagpq_recipient, x25519_recipient,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -621,6 +621,59 @@ fn keys_add_recipient_rejects_junk_and_unknown_key() {
         &["keys", "add-recipient", "nosuchkey", &x25519_recipient()],
     );
     assert_eq!(out.status.code(), Some(4));
+}
+
+/// C4a: no key of this ai-env is post-quantum yet, and age seals no file to a
+/// classic and a post-quantum recipient together: both hybrid kinds are
+/// refused before recipients.txt is written and before age seals the probe.
+#[test]
+fn keys_add_recipient_refuses_post_quantum_recipients() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fake_keystore(&keystore);
+    let path = keystore.join("keys/testkey/recipients.txt");
+    let before = fs::read_to_string(&path).unwrap();
+
+    for recipient in [tagpq_recipient(), pq_recipient()] {
+        let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", &recipient]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("that is a post-quantum recipient") && err.contains("ask for a classic recipient"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before, "recipients.txt must be untouched");
+    }
+    let log = shim.argv_log();
+    assert!(log.lines().all(|l| l == "age --version"), "only the version probe ran: {log}");
+}
+
+/// `keys add-recipient` with another local key's enclave recipient, also in
+/// its `age1se1…` form, names that key: files sealed from then on match both.
+/// Any other tagged recipient is the other party's hardware.
+#[test]
+fn keys_add_recipient_names_the_local_key_a_recipient_belongs_to() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    fake_keystore(&keystore);
+    let other = stand_in_point();
+    let key_dir = keystore.join("keys/otherkey");
+    fs::create_dir_all(&key_dir).unwrap();
+    fs::write(key_dir.join("identity.txt"), format!("{}\n", stand_in_identity("AGE-PLUGIN-SE-1"))).unwrap();
+    fs::write(key_dir.join("recipients.txt"), format!("{}\n{}\n", x25519_recipient(), tag_recipient(&other))).unwrap();
+
+    let warning = "WARNING: this is key \"otherkey\"'s Secure Enclave recipient";
+    let note = "does not affect this keystore's key resolution";
+    for (recipient, collides) in [
+        (tag_recipient(&other), true),
+        (bech32("age1se", &other), true),
+        (tag_recipient(&stand_in_point()), false),
+        (bech32("age1se", &stand_in_point()), false),
+    ] {
+        let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "add-recipient", "testkey", &recipient]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!((said.contains(warning), said.contains(note)), (collides, !collides), "{said}");
+    }
 }
 
 // ---- v5.2 audit-fix regressions ---------------------------------------------

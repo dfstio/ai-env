@@ -99,6 +99,13 @@ pub fn pq_recipient() -> String {
     bech32("age1pq", &random_bytes(1216))
 }
 
+/// A stand-in tagged post-quantum recipient (`age1tagpq1…`, 1249 bytes: an
+/// ML-KEM-768 key's size of random bytes, then an uncompressed point's, as
+/// age-plugin-se's `--pq` keys have it).
+pub fn tagpq_recipient() -> String {
+    bech32("age1tagpq", &[random_bytes(1184), stand_in_share()].concat())
+}
+
 /// A stand-in identity line: `prefix` (`AGE-SECRET-KEY-1`,
 /// `AGE-SECRET-KEY-PQ-1` or `AGE-PLUGIN-SE-1`), then 58 random characters of
 /// age's upper-case bech32 alphabet. Its shape is all the shimmed age-keygen
@@ -168,7 +175,8 @@ pub fn stanza(type_name: &str, args: &[&[u8]], body_len: usize) -> String {
     }
 }
 
-/// A stand-in uncompressed ephemeral share (65 bytes: 0x04, then random).
+/// A stand-in uncompressed point, an ephemeral share's form (65 bytes: 0x04,
+/// then random).
 fn stand_in_share() -> Vec<u8> {
     [&[0x04][..], &random_bytes(64)].concat()
 }

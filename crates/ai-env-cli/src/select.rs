@@ -8,7 +8,7 @@ use crate::config;
 use crate::container::Container;
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
-use ai_env_age::{match_recipients, parse, Header, MatchResult, StanzaKind};
+use ai_env_age::{match_recipients, parse, Header, MatchResult, Recipient, StanzaKind};
 use std::path::Path;
 
 /// Which key opens this container? Exit 4 (`NoKey`) when none — decided here,
@@ -28,15 +28,15 @@ pub fn resolve_for_decrypt(
     }
     let header = parse(&container.data)?;
     let keys = store.keys();
-    let mut points: Vec<[u8; 33]> = Vec::new();
+    let mut recipients: Vec<Recipient> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
     for (name, _) in &keys {
-        if let Some(point) = store.tag_point_of(name)? {
-            points.push(point);
+        if let Some(recipient) = store.tag_recipient_of(name)? {
+            recipients.push(recipient);
             names.push(name);
         }
     }
-    match match_recipients(&header, &points) {
+    match match_recipients(&header, &recipients) {
         MatchResult::One(i) => Ok(names[i].to_string()),
         MatchResult::None => Err(CliError::NoKey(no_key_advice(&header))),
         MatchResult::Ambiguous(indices) => {

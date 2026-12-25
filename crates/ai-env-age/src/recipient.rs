@@ -1,32 +1,69 @@
 //! Bech32 (BIP-173, classic constant 1) decoding for age recipient strings.
 //!
 //! Hand-rolled (~80 lines) instead of pulling the `bech32` crate: we only
-//! ever *decode*, and only three HRPs. Checksum-verified, mixed-case
-//! rejected. tests/vectors.rs checks it against BIP 173 known answers,
-//! age-keygen's real X25519 recipient (layer 2) and the archived recipients
-//! of age-plugin-se's enclave keys (layer 3).
+//! ever *decode*, and only five HRPs (`age1tag`, `age1se`, `age1tagpq`,
+//! `age1pq`, `age`). Checksum-verified, mixed-case rejected; without BIP
+//! 173's limit of 90 characters, as age's post-quantum recipients have about
+//! 2000. tests/vectors.rs checks it against BIP 173 known answers,
+//! age-keygen's real recipients (layer 2) and the archived recipients of
+//! age-plugin-se's enclave keys (layer 3).
 use crate::ParseError;
 
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-/// A decoded age recipient ai-env can reason about.
+/// The longest string decoded. An `age1tagpq1…` recipient has 2015
+/// characters, an `age1pq1…` one 1959.
+const MAX_CHARS: usize = 2100;
+
+/// An ML-KEM-768 encapsulation key: what both hybrid recipients start with.
+pub(crate) const MLKEM768_KEY_BYTES: usize = 1184;
+
+/// A decoded age recipient ai-env can reason about. The two hybrids are
+/// boxed, so that a classic one stays small.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recipient {
     /// `age1tag1…` — tagged Secure-Enclave/P-256 recipient (33-byte compressed point).
     Tag([u8; 33]),
     /// `age1se1…` — legacy age-plugin-se recipient (33-byte compressed point).
     Se([u8; 33]),
+    /// `age1tagpq1…` — tagged post-quantum hybrid (`age-plugin-se keygen
+    /// --pq`): a 1184-byte ML-KEM-768 encapsulation key, then a 65-byte
+    /// uncompressed P-256 point.
+    TagPq(Box<[u8; 1249]>),
+    /// `age1pq1…` — native post-quantum hybrid (age-keygen 1.4.0's default):
+    /// a 1184-byte ML-KEM-768 encapsulation key, then a 32-byte X25519 key.
+    Pq(Box<[u8; 1216]>),
     /// `age1…` — native X25519 recipient (32 bytes).
     X25519([u8; 32]),
 }
 
 impl Recipient {
-    /// The compressed P-256 point for tagged kinds (what tag derivations use).
+    /// The compressed P-256 point of the tagged kinds (what the classic tag
+    /// derivations use). A `TagPq` answers with that of its P-256 half: the
+    /// point its key's classic `age1tag1…` recipient holds.
     #[must_use]
-    pub fn p256_point(&self) -> Option<&[u8; 33]> {
+    pub fn p256_point(&self) -> Option<[u8; 33]> {
         match self {
-            Recipient::Tag(p) | Recipient::Se(p) => Some(p),
-            Recipient::X25519(_) => None,
+            Recipient::Tag(p) | Recipient::Se(p) => Some(*p),
+            Recipient::TagPq(key) => {
+                // 0x04 ‖ x ‖ y -> 0x02 or 0x03 (y even or odd) ‖ x (SEC 1, 2.3.3).
+                let half = &key[MLKEM768_KEY_BYTES..];
+                let mut point = [0u8; 33];
+                point[0] = 0x02 | (half[64] & 1);
+                point[1..].copy_from_slice(&half[1..33]);
+                Some(point)
+            }
+            Recipient::Pq(_) | Recipient::X25519(_) => None,
+        }
+    }
+
+    /// The raw public key bytes the string encodes.
+    pub(crate) fn key(&self) -> &[u8] {
+        match self {
+            Recipient::Tag(p) | Recipient::Se(p) => p,
+            Recipient::TagPq(key) => key.as_slice(),
+            Recipient::Pq(key) => key.as_slice(),
+            Recipient::X25519(key) => key,
         }
     }
 }
@@ -62,7 +99,7 @@ fn bech32_decode(s: &str) -> Result<(String, Vec<u8>), ParseError> {
     }
     let s = s.to_ascii_lowercase();
     let pos = s.rfind('1').ok_or(ParseError::Malformed("bech32: no separator"))?;
-    if pos == 0 || pos + 7 > s.len() || s.len() > 1024 {
+    if pos == 0 || pos + 7 > s.len() || s.len() > MAX_CHARS {
         return Err(ParseError::Malformed("bech32: bad layout"));
     }
     let (hrp, data_part) = (&s[..pos], &s[pos + 1..]);
@@ -98,7 +135,8 @@ fn bech32_decode(s: &str) -> Result<(String, Vec<u8>), ParseError> {
     Ok((hrp.to_owned(), out))
 }
 
-/// Decode an age recipient string (`age1…`, `age1se1…`, `age1tag1…`).
+/// Decode an age recipient string (`age1…`, `age1se1…`, `age1tag1…`,
+/// `age1tagpq1…`, `age1pq1…`).
 pub fn decode_recipient(s: &str) -> Result<Recipient, ParseError> {
     let (hrp, bytes) = bech32_decode(s.trim())?;
     match hrp.as_str() {
@@ -111,6 +149,21 @@ pub fn decode_recipient(s: &str) -> Result<Recipient, ParseError> {
                 return Err(ParseError::Malformed("recipient: not a compressed P-256 point"));
             }
             Ok(if hrp == "age1tag" { Recipient::Tag(point) } else { Recipient::Se(point) })
+        }
+        "age1tagpq" => {
+            let key: Box<[u8; 1249]> = bytes
+                .try_into()
+                .map_err(|_| ParseError::Malformed("recipient: expected 1249 bytes"))?;
+            if key[MLKEM768_KEY_BYTES] != 0x04 {
+                return Err(ParseError::Malformed("recipient: not an uncompressed P-256 point"));
+            }
+            Ok(Recipient::TagPq(key))
+        }
+        "age1pq" => {
+            let key: Box<[u8; 1216]> = bytes
+                .try_into()
+                .map_err(|_| ParseError::Malformed("recipient: expected 1216 bytes"))?;
+            Ok(Recipient::Pq(key))
         }
         "age" => {
             let key: [u8; 32] = bytes

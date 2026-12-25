@@ -3,16 +3,17 @@
 //!
 //! * Known answers: each tag rule over obviously non-secret counting bytes, against values computed
 //!   independently in Python from age v1.4.0's `tag/tag.go` and the plugins' `piv-p256` format (the script is
-//!   beside them). They freeze the derivations (gate G3, and C1's v2 tags): if `p256tag_tag` or `tag_v2` ever
-//!   computes anything else, e.g. because someone "fixes" the HKDF argument order, these fail loudly instead of
-//!   ai-env silently resolving no keys. The tests' bech32 encoder, which makes every recipient here, is pinned
-//!   the same way against BIP 173's reference implementation.
+//!   beside them). They freeze the derivations (gate G3, C1's v2 tags, C4a's legacy hybrid tag): if `p256tag_tag`,
+//!   `mlkem768p256tag_tag` or `tag_v2` ever computes anything else, e.g. because someone "fixes" the HKDF argument
+//!   order, these fail loudly instead of ai-env silently resolving no keys. The tests' bech32 encoder, which makes
+//!   every recipient here, is pinned the same way against BIP 173's reference implementation.
 //! * Layer 1 (always): headers made here from fresh recipients and random parts of each kind's size: the stanza
 //!   table, each kind's args, matching, and mixed and malformed headers.
 //! * Layer 2 (an age and age-keygen of 1.4.0 or newer on PATH): files the real age writes to throwaway recipients
 //!   made here and by age-keygen; our tag rules must reproduce its tags, and the crate's decoder takes
-//!   age-keygen's X25519 recipient. Without such an age these tests print a skip line on stderr (past libtest's
-//!   capture, so every `cargo test` log shows it) and pass, unless AI_ENV_AGE_REQUIRED=1 makes that a failure.
+//!   age-keygen's recipients, X25519 and post-quantum. Without such an age these tests print a skip line on stderr
+//!   (past libtest's capture, so every `cargo test` log shows it) and pass, unless AI_ENV_AGE_REQUIRED=1 makes that
+//!   a failure.
 //! * Layer 3 (AI_ENV_AGE_FIXTURES=DIR): the real age files kept outside git (those committed under testdata/
 //!   until C1: age 1.3.2 and age-plugin-se 0.2.1, Aug 2026; and the age 1.4.0 ones of Dec 2026, never
 //!   committed), with a manifest of what they must yield (DIR/manifest.txt, its format in its header) and
@@ -23,12 +24,12 @@
 mod common;
 
 use ai_env_age::{
-    decode_recipient, is_age, match_recipients, p256tag_tag, parse, piv_p256_tag, tag_v2, Header,
-    MatchResult, Recipient, Stanza, StanzaKind, MAGIC_LINE, MLKEM768P256TAGV2_SALT, P256TAGV2_SALT,
+    decode_recipient, is_age, match_recipients, mlkem768p256tag_tag, p256tag_tag, parse, piv_p256_tag, tag_v2, Header,
+    MatchResult, ParseError, Recipient, Stanza, StanzaKind, MAGIC_LINE, MLKEM768P256TAGV2_SALT, P256TAGV2_SALT,
 };
 use common::{
-    age_file, b64, bech32, bech32_decode, hybrid_enc, hybrid_recipient, mlkem768p256tag_to, mlkem768p256tagv2_to,
-    mlkem768x25519, p256_point, p256tag_to, p256tagv2_to, pattern, piv_p256_to, random_bytes,
+    age_file, b64, bech32, bech32_decode, hybrid_enc, hybrid_recipient, mlkem768_public, mlkem768p256tag_to,
+    mlkem768p256tagv2_to, mlkem768x25519, p256_point, p256tag_to, p256tagv2_to, pattern, piv_p256_to, random_bytes,
     reference_mlkem768p256tag, reference_mlkem768p256tagv2, reference_p256tag, reference_p256tagv2,
     reference_piv_p256, scrypt, ssh_ed25519, ssh_rsa, tagged, x25519, x25519_public, Made,
 };
@@ -41,6 +42,37 @@ use std::process::{Command, Stdio};
 /// A fresh `age1tag1…` recipient's compressed point.
 fn point() -> [u8; 33] {
     p256_point().0
+}
+
+/// The `age1tag1…` recipients of `points`.
+fn tags<const N: usize>(points: [[u8; 33]; N]) -> [Recipient; N] {
+    points.map(Recipient::Tag)
+}
+
+/// The `age1tagpq1…` recipient of a 1249-byte `hybrid` key, decoded from its string.
+fn tagpq(hybrid: &[u8]) -> Recipient {
+    decode_recipient(&bech32("age1tagpq", hybrid)).unwrap()
+}
+
+/// Another hybrid key with `hybrid`'s P-256 half: a fresh ML-KEM-768 encapsulation key, then the same point.
+fn with_same_half(hybrid: &[u8]) -> Vec<u8> {
+    [&mlkem768_public()[..], &hybrid[1184..]].concat()
+}
+
+/// A fresh `age1pq1…` recipient's 1216 bytes: an ML-KEM-768 encapsulation key, then an X25519 key.
+fn pq_key() -> Vec<u8> {
+    [&mlkem768_public()[..], &x25519_public()[..]].concat()
+}
+
+/// A fresh recipient of each kind.
+fn one_of_each() -> [Recipient; 5] {
+    [
+        Recipient::Tag(point()),
+        Recipient::Se(point()),
+        tagpq(&hybrid_recipient().0),
+        decode_recipient(&bech32("age1pq", &pq_key())).unwrap(),
+        Recipient::X25519(x25519_public()),
+    ]
 }
 
 /// The one-stanza header of `made`.
@@ -80,7 +112,8 @@ fn compress(point: &[u8]) -> [u8; 33] {
 
 /// Bait: stanzas of the post-quantum `type_name` whose tags are what the classic rules (`p256tag`, `p256tagv2`
 /// over each stanza's own enc, and the static `piv-p256`) give `point`. A matcher that read a post-quantum stanza
-/// with a classic rule would take each for `point`'s; only the kind says none is.
+/// with a classic rule would take each for `point`'s, or for the hybrid key's whose P-256 half `point` is; only the
+/// kind says none is.
 fn classic_bait(type_name: &str, point: &[u8; 33]) -> Vec<Made> {
     let (v1, v2, piv) = (hybrid_enc(), hybrid_enc(), hybrid_enc());
     vec![
@@ -90,9 +123,12 @@ fn classic_bait(type_name: &str, point: &[u8; 33]) -> Vec<Made> {
     ]
 }
 
-/// `bait` (from [`classic_bait`]) in one header: each stanza reads back as written, a classic rule gives its tag
-/// for `point`, and still nothing matches `point`.
-fn assert_bait_never_matches(bait: &[Made], kind: StanzaKind, point: &[u8; 33]) {
+/// `bait` (from [`classic_bait`], for the P-256 half of the 1249-byte `hybrid`) in one header: each stanza reads back
+/// as written, a classic rule gives its tag for that half, and still nothing matches: not the half's classic
+/// recipients, and not `hybrid` itself.
+fn assert_bait_never_matches(bait: &[Made], kind: StanzaKind, hybrid: &[u8]) {
+    let point = &compress(&hybrid[1184..]);
+    let candidates = [Recipient::Tag(*point), Recipient::Se(*point), tagpq(hybrid)];
     let header = parse(&age_file(&bait.iter().map(|m| m.text.as_str()).collect::<Vec<_>>())).unwrap();
     assert_eq!(header.stanzas.len(), bait.len());
     for (s, m) in header.stanzas.iter().zip(bait) {
@@ -100,9 +136,11 @@ fn assert_bait_never_matches(bait: &[Made], kind: StanzaKind, point: &[u8; 33]) 
         assert_eq!((s.kind, Some(tag), Some(&enc)), (kind, m.tag, m.enc.as_ref()), "{}", s.type_name);
         let classic = [p256tag_tag(&enc, point), tag_v2(P256TAGV2_SALT, &enc, point), piv_p256_tag(point)];
         assert!(classic.contains(&tag), "bait: a classic rule gives this tag for the point");
-        assert!(!s.matches_point(point), "{}: a post-quantum stanza is never read with a classic rule", s.type_name);
+        for c in &candidates {
+            assert!(!s.matches(c), "{}: a post-quantum stanza is never read with a classic rule", s.type_name);
+        }
     }
-    assert_eq!(match_recipients(&header, &[*point]), MatchResult::None);
+    assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
 }
 
 // ---- known answers ------------------------------------------------------------------------------------------
@@ -140,13 +178,14 @@ fn kat_inputs() -> ([u8; 33], Vec<u8>, Vec<u8>, Vec<u8>) {
 //     print(reversed4(b"age-encryption.org/p256tag", enc + sha256(point)[:4]))                    # de3c46cf
 //     print(reversed4(b"age-encryption.org/p256tagv2", enc + sha256(point)))                      # 6d9e11de
 //     print(reversed4(b"age-encryption.org/mlkem768p256tagv2", enc_pq + sha256(hybrid)))          # f9215f91
+//     print(reversed4(b"age-encryption.org/mlkem768p256tag", enc_pq + sha256(hybrid[1184:])[:4])) # 9062882a
 const KAT_P256TAG: &str = "cc2cecfc";
 const KAT_P256TAGV2: &str = "4e73169b";
 const KAT_MLKEM768P256TAG: &str = "aad6e50a";
 const KAT_MLKEM768P256TAGV2: &str = "90793d0b";
 const KAT_PIV_P256: &str = "20cd858a";
-/// What the reversed HKDF argument order gives for p256tag, p256tagv2 and mlkem768p256tagv2 (above).
-const REVERSED_ORDER: [&str; 3] = ["de3c46cf", "6d9e11de", "f9215f91"];
+/// What the reversed HKDF argument order gives for p256tag, p256tagv2, mlkem768p256tagv2 and mlkem768p256tag (above).
+const REVERSED_ORDER: [&str; 4] = ["de3c46cf", "6d9e11de", "f9215f91", "9062882a"];
 
 /// Gate G3: `p256tag` is HKDF-Extract(salt, enc ‖ SHA-256(recipient)[..4])[..4] with the RFC argument order,
 /// `Hkdf::extract(Some(salt), ikm)` in Rust.
@@ -168,13 +207,15 @@ fn p256tagv2_kat() {
     assert_ne!(hex::encode(tag_v2(MLKEM768P256TAGV2_SALT, &enc, &point)), KAT_P256TAGV2, "the hybrid's salt");
 }
 
-/// C1: the legacy hybrid tag (`mlkem768p256tag`), over the recipient's P-256 half and a 4-byte hash. ai-env-age
-/// never computes it (it matches no post-quantum stanza): this pins the tests' reference, which layer 1's
-/// legacy stanzas are made with.
+/// C1, C4a: the legacy hybrid tag (`mlkem768p256tag`, what age 1.3 writes) is `p256tag`'s rule under the hybrid's
+/// salt, over the recipient's P-256 half alone: a 4-byte hash of its 65-byte uncompressed point.
 #[test]
 fn mlkem768p256tag_kat() {
     let (_, _, hybrid, enc) = kat_inputs();
-    assert_eq!(hex::encode(reference_mlkem768p256tag(&enc, &hybrid)), KAT_MLKEM768P256TAG);
+    let got = hex::encode(mlkem768p256tag_tag(&enc, &hybrid[1184..]));
+    assert_eq!(got, KAT_MLKEM768P256TAG, "mlkem768p256tag_tag (the reversed HKDF argument order: {})", REVERSED_ORDER[3]);
+    assert_eq!(hex::encode(reference_mlkem768p256tag(&enc, &hybrid)), KAT_MLKEM768P256TAG, "the tests' reference");
+    assert_ne!(hex::encode(mlkem768p256tag_tag(&enc, &hybrid)), KAT_MLKEM768P256TAG, "the P-256 half, not the whole recipient");
 }
 
 /// C1: `mlkem768p256tagv2` (age 1.4.0, `age1tagpq1…`) hashes the whole 1249-byte recipient, its ML-KEM-768
@@ -208,18 +249,23 @@ fn piv_p256_kat() {
 //     print(kat("age1se", pattern(33, 0x03)))        # (66, '832e2511')
 //     print(kat("age", pattern(32, 0x00)))           # (62, '2bf4d970')
 //     print(kat("age1tagpq", pattern(1249, 0x00)))   # (2015, '1cd114e4'): over 90 characters, as age allows
+//     print(kat("age1tagpq", pattern(1249, 0x64)))   # (2015, '9577aeef'): byte 1184, its point's first, is 0x04
+//     print(kat("age1pq", pattern(1216, 0x00)))      # (1959, 'e3f0c3c7')
 //
 /// (hrp, the input's length and first byte, the encoding's length, its SHA-256's first 4 bytes)
-const KAT_BECH32: [(&str, usize, u8, usize, &str); 4] = [
+const KAT_BECH32: [(&str, usize, u8, usize, &str); 6] = [
     ("age1tag", 33, 0x02, 67, "6daa40e3"),
     ("age1se", 33, 0x03, 66, "832e2511"),
     ("age", 32, 0x00, 62, "2bf4d970"),
     ("age1tagpq", 1249, 0x00, 2015, "1cd114e4"),
+    ("age1tagpq", 1249, 0x64, 2015, "9577aeef"),
+    ("age1pq", 1216, 0x00, 1959, "e3f0c3c7"),
 ];
 
 /// The tests' bech32 encodes as BIP 173's reference does, and both decoders read it back: the tests' own, and the
-/// crate's for the three kinds ai-env takes (a post-quantum `age1tagpq1…` one it refuses, for now). So a
-/// transcription error the encoder and `decode_recipient` might share cannot hide in their round trip.
+/// crate's for each of its five kinds (the first `age1tagpq1…` one it refuses: its P-256 half starts with 0xa0, so
+/// it is no uncompressed point). So a transcription error the encoder and `decode_recipient` might share cannot hide
+/// in their round trip.
 #[test]
 fn bech32_kat() {
     for (hrp, n, first, len, kat) in KAT_BECH32 {
@@ -229,27 +275,97 @@ fn bech32_kat() {
         assert_eq!((encoded.len(), hex::encode(&digest.as_ref()[..4])), (len, kat.to_owned()), "{hrp}");
         assert_eq!(bech32_decode(&encoded), (hrp.to_owned(), data.clone()), "{hrp}: the tests' decoder");
         let want = match hrp {
-            "age1tag" => Some(Recipient::Tag(data.as_slice().try_into().unwrap())),
-            "age1se" => Some(Recipient::Se(data.as_slice().try_into().unwrap())),
-            "age" => Some(Recipient::X25519(data.as_slice().try_into().unwrap())),
-            _ => None,
+            "age1tag" => Ok(Recipient::Tag(data.try_into().unwrap())),
+            "age1se" => Ok(Recipient::Se(data.try_into().unwrap())),
+            "age1tagpq" if data[1184] == 0x04 => Ok(Recipient::TagPq(data.try_into().unwrap())),
+            "age1tagpq" => Err(ParseError::Malformed("recipient: not an uncompressed P-256 point")),
+            "age1pq" => Ok(Recipient::Pq(data.try_into().unwrap())),
+            "age" => Ok(Recipient::X25519(data.try_into().unwrap())),
+            _ => unreachable!("{hrp}"),
         };
-        assert_eq!(decode_recipient(&encoded).ok(), want, "{hrp}: ai_env_age::decode_recipient");
+        assert_eq!(decode_recipient(&encoded), want, "{hrp}: ai_env_age::decode_recipient");
     }
 }
 
 // ---- layer 1: headers made here -------------------------------------------------------------------------------
 
-/// A recipient decodes to its kind's key: `age1tag1…` and `age1se1…` to the compressed point, `age1…` to the
-/// X25519 key.
+/// A recipient decodes to its kind's key: `age1tag1…` and `age1se1…` to the compressed point, `age1tagpq1…` to an
+/// ML-KEM-768 key and an uncompressed point, `age1pq1…` to an ML-KEM-768 and an X25519 key, `age1…` to the X25519
+/// key.
 #[test]
 fn recipients_decode_to_their_keys() {
     let p = point();
     assert!(p[0] == 0x02 || p[0] == 0x03);
     assert_eq!(decode_recipient(&bech32("age1tag", &p)).unwrap(), Recipient::Tag(p));
     assert_eq!(decode_recipient(&bech32("age1se", &p)).unwrap(), Recipient::Se(p));
+    let (hybrid, _) = hybrid_recipient();
+    assert_eq!(decode_recipient(&bech32("age1tagpq", &hybrid)).unwrap(), Recipient::TagPq(hybrid.try_into().unwrap()));
+    let pq = pq_key();
+    assert_eq!(decode_recipient(&bech32("age1pq", &pq)).unwrap(), Recipient::Pq(pq.try_into().unwrap()));
     let x = x25519_public();
     assert_eq!(decode_recipient(&bech32("age", &x)).unwrap(), Recipient::X25519(x));
+}
+
+/// C4a: the tagged kinds have a compressed P-256 point, a hybrid's being that of its P-256 half: aws-lc-rs's
+/// compressed form of the same key, for a y of either parity. The other kinds have none.
+#[test]
+fn a_hybrid_recipient_has_its_p256_halfs_compressed_point() {
+    let mut parities = [false; 2];
+    while parities != [true; 2] {
+        let (hybrid, own) = hybrid_recipient();
+        assert_eq!(tagpq(&hybrid).p256_point(), Some(own));
+        parities[usize::from(own[0] & 1)] = true;
+    }
+    let p = point();
+    assert_eq!([Recipient::Tag(p).p256_point(), Recipient::Se(p).p256_point()], [Some(p); 2]);
+    let [_, _, _, pq, x25519] = one_of_each();
+    assert_eq!([pq.p256_point(), x25519.p256_point()], [None; 2]);
+}
+
+/// C4a: a hybrid recipient one byte short or long is refused, so is an `age1tagpq1…` one whose P-256 half does not
+/// start with 0x04, and a key under another kind's prefix.
+#[test]
+fn malformed_hybrid_recipients_are_refused() {
+    let refused = |why: &'static str| Err(ParseError::Malformed(why));
+    let ((hybrid, _), pq) = (hybrid_recipient(), pq_key());
+    for (hrp, key, why) in [
+        ("age1tagpq", &hybrid, "recipient: expected 1249 bytes"),
+        ("age1pq", &pq, "recipient: expected 1216 bytes"),
+    ] {
+        assert!(decode_recipient(&bech32(hrp, key)).is_ok(), "{hrp}: the key as made");
+        for wrong in [&key[..key.len() - 1], &[&key[..], &[0x04]].concat(), &[]] {
+            assert_eq!(decode_recipient(&bech32(hrp, wrong)), refused(why), "{hrp}: {} bytes", wrong.len());
+        }
+    }
+    for first in (0..=0xffu8).filter(|&b| b != 0x04) {
+        let mut key = hybrid.clone();
+        key[1184] = first;
+        let why = "recipient: not an uncompressed P-256 point";
+        assert_eq!(decode_recipient(&bech32("age1tagpq", &key)), refused(why), "{first:#04x}");
+    }
+    for (hrp, key, why) in [
+        ("age1tagpq", &pq, "recipient: expected 1249 bytes"),
+        ("age1pq", &hybrid, "recipient: expected 1216 bytes"),
+        ("age1tag", &hybrid, "recipient: expected 33 bytes"),
+        ("age1se", &hybrid, "recipient: expected 33 bytes"),
+        ("age", &pq, "recipient: expected 32 bytes"),
+        ("age1pqtag", &hybrid, "unknown recipient type"),
+    ] {
+        assert_eq!(decode_recipient(&bech32(hrp, key)), refused(why), "{} bytes under {hrp}", key.len());
+    }
+}
+
+/// C4a: the decoder reads up to 2100 characters. A string of exactly that length is decoded, its checksum verified,
+/// and refused for its key's size; one of 2101 is refused for its length.
+#[test]
+fn recipients_of_up_to_2100_characters_are_decoded() {
+    let (longest, too_long) = (bech32("age1tagpq", &random_bytes(1302)), bech32("age1tagpq", &random_bytes(1303)));
+    assert_eq!((longest.len(), too_long.len()), (2100, 2101));
+    assert_eq!(decode_recipient(&longest), Err(ParseError::Malformed("recipient: expected 1249 bytes")));
+    let typo = if longest.ends_with('q') { 'p' } else { 'q' };
+    let damaged = format!("{}{typo}", &longest[..2099]);
+    assert_eq!(decode_recipient(&damaged), Err(ParseError::Malformed("bech32: bad checksum")));
+    assert_eq!(decode_recipient(&too_long), Err(ParseError::Malformed("bech32: bad layout")));
 }
 
 /// A `p256tag` stanza (age 1.3, age-plugin-se) reads back as written, and the crate's rule gives its tag: the
@@ -270,9 +386,9 @@ fn p256tag_stanza_selects_the_right_key() {
     assert_eq!(p256tag_tag(&enc, &mine), tag);
     assert_ne!(tag_v2(P256TAGV2_SALT, &enc, &mine), tag, "a v1 stanza is never read with the v2 rule");
 
-    assert_eq!(match_recipients(&header, &[mine]), MatchResult::One(0));
-    assert_eq!(match_recipients(&header, &[foreign]), MatchResult::None);
-    assert_eq!(match_recipients(&header, &[foreign, mine]), MatchResult::One(1));
+    assert_eq!(match_recipients(&header, &tags([mine])), MatchResult::One(0));
+    assert_eq!(match_recipients(&header, &tags([foreign])), MatchResult::None);
+    assert_eq!(match_recipients(&header, &tags([foreign, mine])), MatchResult::One(1));
 }
 
 /// A key and its recovery identity: `p256tag` beside `X25519`, which carries no tag; matching works via p256tag.
@@ -282,19 +398,20 @@ fn dual_recipient_file_matches_and_ignores_x25519() {
     let header = parse(&age_file(&[p256tag_to(&mine).text, x25519().text])).unwrap();
     assert_eq!(kinds(&header), [StanzaKind::P256Tag, StanzaKind::X25519]);
     assert_eq!((header.stanzas[1].tag4(), header.stanzas[1].enc()), (None, None));
-    assert_eq!(match_recipients(&header, &[mine]), MatchResult::One(0));
+    assert_eq!(match_recipients(&header, &tags([mine])), MatchResult::One(0));
 }
 
 #[test]
 fn foreign_file_matches_nothing() {
     let (mine, foreign) = (point(), point());
     let header = header_of(&p256tag_to(&foreign));
-    assert_eq!(match_recipients(&header, &[mine]), MatchResult::None);
-    assert_eq!(match_recipients(&header, &[foreign]), MatchResult::One(0));
+    assert_eq!(match_recipients(&header, &tags([mine])), MatchResult::None);
+    assert_eq!(match_recipients(&header, &tags([foreign])), MatchResult::One(0));
 }
 
 /// Each kind's stanza as made here reads back as written, all in one header: its kind, its tag and its enc
-/// where its kind has them. Only the classic tagged kinds match a point.
+/// where its kind has them. The classic tagged kinds match the classic recipient they were made for, the hybrid
+/// ones the hybrid recipient, and nothing matches the other's or an untagged kind.
 #[test]
 fn each_kind_reads_back_as_written() {
     let p = point();
@@ -318,9 +435,16 @@ fn each_kind_reads_back_as_written() {
         assert_eq!((s.tag4(), s.enc()), (m.tag, m.enc.clone()), "{}", s.type_name);
         assert_eq!(s.kind.is_tagged(), m.tag.is_some(), "{}", s.type_name);
     }
-    let by_p: Vec<bool> = header.stanzas.iter().map(|s| s.matches_point(&p)).collect();
-    assert_eq!(by_p, [true, true, true, false, false, false, false, false, false, false]);
-    assert_eq!(match_recipients(&header, &[point(), p]), MatchResult::One(1));
+    let matched_by = |r: &Recipient| -> Vec<bool> { header.stanzas.iter().map(|s| s.matches(r)).collect() };
+    for classic in [Recipient::Tag(p), Recipient::Se(p)] {
+        assert_eq!(matched_by(&classic), [true, true, true, false, false, false, false, false, false, false]);
+    }
+    assert_eq!(matched_by(&tagpq(&hybrid)), [false, false, false, true, true, false, false, false, false, false]);
+    for other in one_of_each() {
+        assert_eq!(matched_by(&other), [false; 10], "{other:?}");
+    }
+    assert_eq!(match_recipients(&header, &tags([point(), p])), MatchResult::One(1));
+    assert_eq!(match_recipients(&header, &[tagpq(&hybrid), Recipient::Tag(point())]), MatchResult::One(0));
 }
 
 /// Per file: one recipient, two files (two ephemeral shares) -> two tags (linkable all the same, by the 4-byte
@@ -356,13 +480,13 @@ fn p256tagv2_stanza_matches_its_recipient_only() {
     assert_ne!(p256tag_tag(&enc, &v2), tag, "the v1 rule");
     assert_ne!(tag_v2(MLKEM768P256TAGV2_SALT, &enc, &v2), tag, "the hybrid's salt");
 
-    assert!(stanza.matches_point(&v2));
-    assert!(!stanza.matches_point(&v1));
-    assert_eq!(match_recipients(&header, &[v2]), MatchResult::One(0));
-    assert_eq!(match_recipients(&header, &[v1, foreign]), MatchResult::None);
-    assert_eq!(match_recipients(&header, &[foreign, v2, v1]), MatchResult::One(1));
+    assert!(stanza.matches(&Recipient::Tag(v2)));
+    assert!(!stanza.matches(&Recipient::Tag(v1)));
+    assert_eq!(match_recipients(&header, &tags([v2])), MatchResult::One(0));
+    assert_eq!(match_recipients(&header, &tags([v1, foreign])), MatchResult::None);
+    assert_eq!(match_recipients(&header, &tags([foreign, v2, v1])), MatchResult::One(1));
     // One recipient listed twice is one recipient, not an ambiguity.
-    assert_eq!(match_recipients(&header, &[v2, v2]), MatchResult::One(0));
+    assert_eq!(match_recipients(&header, &tags([v2, v2])), MatchResult::One(0));
 }
 
 /// C1: the native post-quantum recipient (`age1pq1…`, age-keygen 1.4.0's default) writes `mlkem768x25519`:
@@ -380,16 +504,17 @@ fn mlkem768x25519_is_classified_unlabeled_and_never_matched() {
     assert_eq!(stanza.enc().map(|e| e.len()), Some(1120));
     assert_eq!(stanza.tag4(), None, "unlabeled by design");
     assert!(!stanza.kind.is_tagged());
-    let candidates = [point(), point(), point()];
-    assert!(candidates.iter().all(|c| !stanza.matches_point(c)));
+    let candidates = one_of_each();
+    assert!(candidates.iter().all(|c| !stanza.matches(c)));
     assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
 }
 
-/// C1: the tagged hybrid (`age1tagpq1…`) as age 1.4.0 writes it. Its tag is the v2 rule over the WHOLE
-/// 1249-byte recipient with the hybrid's salt; no classic point matches it, not even the hybrid key's own
-/// P-256 half, and not even when its tag is what a classic rule gives that half (bait).
+/// C1, C4a: the tagged hybrid (`age1tagpq1…`) as age 1.4.0 writes it. Its tag is the v2 rule over the WHOLE
+/// 1249-byte recipient with the hybrid's salt, and only that recipient matches it: not another hybrid, one with the
+/// same P-256 half included, and no classic one, not even the hybrid key's own P-256 half, and not even when the tag
+/// is what a classic rule gives that half (bait).
 #[test]
-fn mlkem768p256tagv2_is_classified_and_never_matched() {
+fn mlkem768p256tagv2_stanza_matches_its_recipient_only() {
     let (hybrid, own) = hybrid_recipient();
     assert_eq!((hybrid.len(), hybrid[1184]), (1249, 0x04), "the encapsulation key, then the uncompressed point");
     assert_eq!(compress(&hybrid[1184..]), own, "compress: aws-lc-rs's compressed form of the same key");
@@ -407,17 +532,24 @@ fn mlkem768p256tagv2_is_classified_and_never_matched() {
     assert_ne!(tag_v2(P256TAGV2_SALT, &enc, &hybrid), tag, "the hybrid's salt");
     assert_ne!(tag_v2(MLKEM768P256TAGV2_SALT, &enc, &hybrid[1184..]), tag, "the whole recipient, not its P-256 half");
 
-    let candidates = [own, point(), point()];
-    assert!(candidates.iter().all(|c| !stanza.matches_point(c)));
+    let mine = tagpq(&hybrid);
+    assert!(stanza.matches(&mine));
+    let mut candidates = vec![Recipient::Tag(own), Recipient::Se(own), tagpq(&with_same_half(&hybrid))];
+    candidates.extend(one_of_each());
+    assert!(candidates.iter().all(|c| !stanza.matches(c)));
     assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
-    assert_bait_never_matches(&classic_bait("mlkem768p256tagv2", &own), StanzaKind::MlKem768P256TagV2, &own);
+    candidates.push(mine);
+    assert_eq!(match_recipients(&header, &candidates), MatchResult::One(candidates.len() - 1));
+    assert_bait_never_matches(&classic_bait("mlkem768p256tagv2", &own), StanzaKind::MlKem768P256TagV2, &hybrid);
 }
 
-/// C1, synthetic (age 1.4.0 writes only v2): a legacy `mlkem768p256tag` stanza (upstream `Tag()`: salt
-/// "age-encryption.org/mlkem768p256tag", over the P-256 half only, the hash cut to 4 bytes) is classified with
-/// its 1153-byte enc and never matched, not even with a classic rule's tag for its own P-256 half (bait).
+/// C1, C4a, synthetic (age 1.3 writes it, age 1.4.0 only v2): a legacy `mlkem768p256tag` stanza (upstream `Tag()`:
+/// salt "age-encryption.org/mlkem768p256tag", over the P-256 half only, the hash cut to 4 bytes) is classified with
+/// its 1153-byte enc and matched by its hybrid recipient. No other hybrid matches it (but see
+/// [`hybrids_with_one_p256_half_are_told_apart_by_the_v2_tag_alone`]) and no classic recipient, not even its own
+/// P-256 half, nor with a classic rule's tag for that half (bait).
 #[test]
-fn legacy_mlkem768p256tag_is_classified_and_never_matched() {
+fn legacy_mlkem768p256tag_stanza_matches_its_recipient_only() {
     let (hybrid, own) = hybrid_recipient();
     let made = mlkem768p256tag_to(&hybrid);
     let header = header_of(&made);
@@ -428,16 +560,146 @@ fn legacy_mlkem768p256tag_is_classified_and_never_matched() {
     );
     assert_eq!(stanza.tag4(), made.tag);
     assert_eq!(stanza.enc(), made.enc, "arg 1, 1153 bytes");
-    assert_eq!(stanza.enc().map(|e| e.len()), Some(1153));
-    let candidates = [own, point(), point()];
-    assert!(candidates.iter().all(|c| !stanza.matches_point(c)));
+    let (tag, enc) = (stanza.tag4().unwrap(), stanza.enc().unwrap());
+    assert_eq!(enc.len(), 1153);
+    assert_eq!(mlkem768p256tag_tag(&enc, &hybrid[1184..]), tag);
+    assert_ne!(tag_v2(MLKEM768P256TAGV2_SALT, &enc, &hybrid), tag, "a legacy stanza is never read with the v2 rule");
+    let mine = tagpq(&hybrid);
+    assert!(stanza.matches(&mine));
+    let mut candidates = vec![Recipient::Tag(own), Recipient::Se(own)];
+    candidates.extend(one_of_each());
+    assert!(candidates.iter().all(|c| !stanza.matches(c)));
     assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
-    assert_bait_never_matches(&classic_bait("mlkem768p256tag", &own), StanzaKind::MlKem768P256Tag, &own);
+    candidates.push(mine);
+    assert_eq!(match_recipients(&header, &candidates), MatchResult::One(candidates.len() - 1));
+    assert_bait_never_matches(&classic_bait("mlkem768p256tag", &own), StanzaKind::MlKem768P256Tag, &hybrid);
 }
 
-/// C1, synthetic (age refuses to mix classic and post-quantum recipients): v1, v2 and native post-quantum
-/// stanzas in one header. Each stanza is read by its own kind's rule, and only the two tagged classic ones
-/// match.
+/// C4a: age-plugin-se's `--pq` identity holds a P-256 key too and names its classic recipient in the identity file
+/// (`# public key: age1tag1…`), so a file sealed to that one opens with the same key: each classic kind for a hybrid
+/// key's P-256 half is matched by the hybrid recipient, and by no other. The half's own classic recipient is another
+/// public key: a list with both is `Ambiguous`.
+#[test]
+fn a_classic_stanza_of_its_p256_half_matches_a_hybrid_recipient() {
+    let (hybrid, half) = hybrid_recipient();
+    let (mine, other) = (tagpq(&hybrid), tagpq(&hybrid_recipient().0));
+    for made in [p256tag_to(&half), p256tagv2_to(&half), piv_p256_to(&half)] {
+        let header = header_of(&made);
+        let stanza = &header.stanzas[0];
+        assert!(stanza.matches(&mine) && !stanza.matches(&other), "{}", stanza.type_name);
+        assert_eq!(match_recipients(&header, &[other.clone(), mine.clone()]), MatchResult::One(1), "{}", stanza.type_name);
+        let both = [Recipient::Tag(half), other.clone(), mine.clone()];
+        assert_eq!(match_recipients(&header, &both), MatchResult::Ambiguous(vec![0, 2]), "{}", stanza.type_name);
+    }
+}
+
+/// C4a: two hybrid recipients that share a P-256 half but not the ML-KEM-768 key. The v2 tag covers the whole
+/// recipient: only the right one matches. The legacy tag and the classic kinds cover the P-256 half alone, so both
+/// match and the answer is `Ambiguous`, not a guess.
+#[test]
+fn hybrids_with_one_p256_half_are_told_apart_by_the_v2_tag_alone() {
+    let (first, half) = hybrid_recipient();
+    let second = with_same_half(&first);
+    let both = [tagpq(&first), tagpq(&second)];
+    assert_ne!(both[0], both[1]);
+    assert_eq!([both[0].p256_point(), both[1].p256_point()], [Some(half); 2]);
+    let answer = |made: &Made| match_recipients(&header_of(made), &both);
+    assert_eq!(answer(&mlkem768p256tagv2_to(&first)), MatchResult::One(0));
+    assert_eq!(answer(&mlkem768p256tagv2_to(&second)), MatchResult::One(1));
+    for made in [
+        mlkem768p256tag_to(&first),
+        mlkem768p256tag_to(&second),
+        p256tag_to(&half),
+        p256tagv2_to(&half),
+        piv_p256_to(&half),
+    ] {
+        assert_eq!(answer(&made), MatchResult::Ambiguous(vec![0, 1]), "{}", made.text);
+    }
+}
+
+/// C4a: every tagged kind with every rule's tag, over the stanza's own enc, for one hybrid key and its P-256 half. A
+/// stanza is read by its own kind's rule alone: the hybrid recipient matches where kind and rule agree, the half's
+/// classic recipients where they agree on a classic one.
+#[test]
+fn a_tag_is_read_by_its_kinds_own_rule_alone() {
+    let (hybrid, half) = hybrid_recipient();
+    let (mine, classic) = (tagpq(&hybrid), [Recipient::Tag(half), Recipient::Se(half)]);
+    let kinds = ["p256tag", "p256tagv2", "piv-p256", "mlkem768p256tag", "mlkem768p256tagv2"];
+    for kind in kinds {
+        let is_hybrid = kind.starts_with("mlkem768");
+        for rule in kinds {
+            let enc = if is_hybrid { hybrid_enc() } else { p256_point().1.to_vec() };
+            let tag = match rule {
+                "p256tag" => reference_p256tag(&enc, &half),
+                "p256tagv2" => reference_p256tagv2(&enc, &half),
+                "piv-p256" => reference_piv_p256(&half),
+                "mlkem768p256tag" => reference_mlkem768p256tag(&enc, &hybrid),
+                _ => reference_mlkem768p256tagv2(&enc, &hybrid),
+            };
+            let header = header_of(&tagged(kind, tag, enc));
+            let stanza = &header.stanzas[0];
+            assert_eq!(stanza.tag4(), Some(tag), "{kind}");
+            assert_eq!(stanza.matches(&mine), kind == rule, "{kind} with {rule}'s tag: the hybrid recipient");
+            for c in &classic {
+                assert_eq!(stanza.matches(c), kind == rule && !is_hybrid, "{kind} with {rule}'s tag: {c:?}");
+            }
+        }
+    }
+}
+
+/// C4a: a keystore of classic and hybrid keys, an X25519 and an `age1pq1…` recipient beside them. Each tagged stanza
+/// finds its own key alone; an untagged one, and one for a key that is not there, finds none.
+#[test]
+fn a_mixed_keystore_finds_each_stanzas_own_key() {
+    let ((tag, se), (first, _), (second, _)) = ((point(), point()), hybrid_recipient(), hybrid_recipient());
+    let [_, _, _, pq, x] = one_of_each();
+    let keys = [x, Recipient::Tag(tag), tagpq(&first), pq, Recipient::Se(se), tagpq(&second)];
+    for (made, key) in [
+        (p256tag_to(&tag), 1),
+        (p256tagv2_to(&tag), 1),
+        (mlkem768p256tagv2_to(&first), 2),
+        (mlkem768p256tag_to(&first), 2),
+        (piv_p256_to(&se), 4),
+        (mlkem768p256tagv2_to(&second), 5),
+        (mlkem768p256tag_to(&second), 5),
+    ] {
+        assert_eq!(match_recipients(&header_of(&made), &keys), MatchResult::One(key), "{}", made.text);
+    }
+    let (absent, _) = hybrid_recipient();
+    for made in [
+        p256tag_to(&point()),
+        p256tagv2_to(&point()),
+        piv_p256_to(&point()),
+        mlkem768p256tag_to(&absent),
+        mlkem768p256tagv2_to(&absent),
+        mlkem768x25519(),
+        x25519(),
+        scrypt(),
+        ssh_ed25519(),
+        ssh_rsa(),
+    ] {
+        assert_eq!(match_recipients(&header_of(&made), &keys), MatchResult::None, "{}", made.text);
+    }
+}
+
+/// C4a: one public key listed twice is one recipient, not an ambiguity: the same recipient again, and a point once as
+/// `age1tag1…` and once as `age1se1…`. The first one's index is the answer.
+#[test]
+fn a_recipient_listed_twice_is_one_recipient() {
+    let ((hybrid, _), p, other) = (hybrid_recipient(), point(), point());
+    let mine = tagpq(&hybrid);
+    for made in [mlkem768p256tagv2_to(&hybrid), mlkem768p256tag_to(&hybrid)] {
+        let twice = [Recipient::Tag(other), mine.clone(), mine.clone()];
+        assert_eq!(match_recipients(&header_of(&made), &twice), MatchResult::One(1), "{}", made.text);
+    }
+    for made in [p256tag_to(&p), p256tagv2_to(&p), piv_p256_to(&p)] {
+        let twice = [Recipient::Tag(p), mine.clone(), Recipient::Se(p)];
+        assert_eq!(match_recipients(&header_of(&made), &twice), MatchResult::One(0), "{}", made.text);
+    }
+}
+
+/// C1, C4a, synthetic (age refuses to mix classic and post-quantum recipients): v1, v2, native post-quantum and
+/// hybrid stanzas in one header. Each stanza is read by its own kind's rule, and only its own recipient matches it.
 #[test]
 fn mixed_v1_v2_and_post_quantum_header() {
     let (v1, v2, foreign) = (point(), point(), point());
@@ -456,13 +718,17 @@ fn mixed_v1_v2_and_post_quantum_header() {
         assert_eq!((s.tag4(), s.enc()), (m.tag, m.enc.clone()), "{}", s.type_name);
     }
 
-    let by_v1: Vec<bool> = header.stanzas.iter().map(|s| s.matches_point(&v1)).collect();
-    let by_v2: Vec<bool> = header.stanzas.iter().map(|s| s.matches_point(&v2)).collect();
-    assert_eq!((by_v1, by_v2), (vec![true, false, false, false], vec![false, true, false, false]));
-    assert_eq!(match_recipients(&header, &[foreign, v1]), MatchResult::One(1));
-    assert_eq!(match_recipients(&header, &[v2, foreign]), MatchResult::One(0));
-    assert_eq!(match_recipients(&header, &[v2, foreign, v1]), MatchResult::Ambiguous(vec![2, 0]));
-    assert_eq!(match_recipients(&header, &[foreign]), MatchResult::None);
+    let matched_by = |r: &Recipient| -> Vec<bool> { header.stanzas.iter().map(|s| s.matches(r)).collect() };
+    assert_eq!(matched_by(&Recipient::Tag(v1)), [true, false, false, false]);
+    assert_eq!(matched_by(&Recipient::Tag(v2)), [false, true, false, false]);
+    assert_eq!(matched_by(&tagpq(&hybrid)), [false, false, false, true]);
+    assert_eq!(match_recipients(&header, &tags([foreign, v1])), MatchResult::One(1));
+    assert_eq!(match_recipients(&header, &tags([v2, foreign])), MatchResult::One(0));
+    assert_eq!(match_recipients(&header, &tags([v2, foreign, v1])), MatchResult::Ambiguous(vec![2, 0]));
+    assert_eq!(match_recipients(&header, &tags([foreign])), MatchResult::None);
+    let [classic, other] = tags([v2, foreign]);
+    assert_eq!(match_recipients(&header, &[other.clone(), tagpq(&hybrid)]), MatchResult::One(1));
+    assert_eq!(match_recipients(&header, &[tagpq(&hybrid), other, classic]), MatchResult::Ambiguous(vec![2, 0]));
 }
 
 /// C1: a tag only for tagged kinds (an `X25519` share or an unknown type's arg that happens to decode to 4
@@ -480,17 +746,18 @@ fn tags_and_encs_are_read_per_kind() {
     let tags: Vec<Option<[u8; 4]>> = header.stanzas.iter().map(Stanza::tag4).collect();
     assert_eq!(tags, [None, None, Some([0; 4]), Some([0; 4])]);
     assert!(header.stanzas.iter().all(|s| s.enc().is_none()), "no enc of its kind's size");
-    let any = point();
-    assert!(header.stanzas.iter().all(|s| !s.matches_point(&any)));
+    let any = one_of_each();
+    assert!(header.stanzas.iter().all(|s| any.iter().all(|r| !s.matches(r))));
 }
 
 /// C1: age's own SSH stanzas (`age -R` with an `ssh-ed25519 AAAA…` or `ssh-rsa AAAA…` public key) are known
 /// kinds, not `Other`. Their arg 0 is the SSH key's tag, never read: no tag, no enc, and no enclave key matches
-/// them, not even when it equals a candidate's static `piv-p256` tag.
+/// them, not even when it equals a candidate's static `piv-p256` tag, or that of a hybrid candidate's P-256 half.
 #[test]
 fn ssh_stanzas_are_known_and_never_matched() {
-    let candidates = [point(), point(), point()];
-    let piv = b64(&reference_piv_p256(&candidates[0]));
+    let (hybrid, half) = hybrid_recipient();
+    let candidates = [Recipient::Tag(half), Recipient::Se(half), tagpq(&hybrid)];
+    let piv = b64(&reference_piv_p256(&half));
     let share = b64(&x25519_public());
     let header = parse(&synthetic(&[
         &format!("-> ssh-ed25519 {piv} {share}\n{share}\n"),
@@ -501,12 +768,12 @@ fn ssh_stanzas_are_known_and_never_matched() {
     for s in &header.stanzas {
         assert!(!s.kind.is_tagged(), "{}", s.type_name);
         assert_eq!((s.tag4(), s.enc()), (None, None), "{}", s.type_name);
-        assert!(candidates.iter().all(|c| !s.matches_point(c)), "{}", s.type_name);
+        assert!(candidates.iter().all(|c| !s.matches(c)), "{}", s.type_name);
     }
     assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
-    // The same tag in a `piv-p256` stanza matches: only the kind differs.
+    // The same tag in a `piv-p256` stanza matches each: only the kind differs.
     let piv_header = parse(&synthetic(&[&format!("-> piv-p256 {piv} {}\n\n", b64(&point()))])).unwrap();
-    assert_eq!(match_recipients(&piv_header, &candidates), MatchResult::One(0));
+    assert!(candidates.iter().all(|c| piv_header.stanzas[0].matches(c)));
 }
 
 /// C1: the args are exact (C2SP: an identity MUST reject a tagged stanza without exactly two, an
@@ -516,7 +783,7 @@ fn ssh_stanzas_are_known_and_never_matched() {
 fn a_stanza_without_its_kinds_args_yields_no_tag_and_no_enc() {
     let (v1, v2, foreign) = (point(), point(), point());
     let (hybrid, _) = hybrid_recipient();
-    let (made_v1, made_v2) = (p256tag_to(&v1), p256tagv2_to(&v2));
+    let (made_v1, made_v2, made_hybrid) = (p256tag_to(&v1), p256tagv2_to(&v2), mlkem768p256tagv2_to(&hybrid));
     // A stanza with its first line rewritten.
     let edited = |made: &Made, edit: &dyn Fn(&str) -> String| {
         let (first, body) = made.text.split_once('\n').unwrap();
@@ -531,7 +798,7 @@ fn a_stanza_without_its_kinds_args_yields_no_tag_and_no_enc() {
         edited(&made_v1, &add),
         edited(&made_v2, &add),
         edited(&made_v2, &drop_tag),
-        edited(&mlkem768p256tagv2_to(&hybrid), &add),
+        edited(&made_hybrid, &add),
         edited(&mlkem768x25519(), &add),
     ];
     let header = parse(&age_file(&blocks)).unwrap();
@@ -549,13 +816,14 @@ fn a_stanza_without_its_kinds_args_yields_no_tag_and_no_enc() {
     for s in &header.stanzas {
         assert_eq!((s.tag4(), s.enc()), (None, None), "{} with {} args", s.type_name, s.args.len());
     }
-    let candidates = [v1, v2, foreign];
-    assert!(header.stanzas.iter().all(|s| candidates.iter().all(|c| !s.matches_point(c))));
+    let candidates = [Recipient::Tag(v1), Recipient::Tag(v2), Recipient::Tag(foreign), tagpq(&hybrid)];
+    assert!(header.stanzas.iter().all(|s| candidates.iter().all(|c| !s.matches(c))));
     assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
     // The same stanzas as written do match: only the arg count differs.
-    let intact = parse(&age_file(&[&made_v1.text, &made_v2.text])).unwrap();
-    assert_eq!(match_recipients(&intact, &[foreign, v2]), MatchResult::One(1));
-    assert_eq!(match_recipients(&intact, &[v1]), MatchResult::One(0));
+    let intact = parse(&age_file(&[&made_v1.text, &made_v2.text, &made_hybrid.text])).unwrap();
+    assert_eq!(match_recipients(&intact, &tags([foreign, v2])), MatchResult::One(1));
+    assert_eq!(match_recipients(&intact, &tags([v1])), MatchResult::One(0));
+    assert_eq!(match_recipients(&intact, &[tagpq(&hybrid)]), MatchResult::One(0));
 }
 
 // ---- layer 2: the real age --------------------------------------------------------------------------------------
@@ -668,11 +936,11 @@ impl RealAge {
 
 /// C1, layer 2: age writes `p256tagv2` for a fresh `age1tag1…` recipient, alone and beside a native X25519 one
 /// (a key and its recovery identity: age-keygen's classic recipient, which the crate decodes as X25519). Our rule
-/// reproduces its tag, and only that recipient's point matches.
+/// reproduces its tag, and only that recipient matches, or (C4a) the hybrid one whose P-256 half it is.
 #[test]
 fn real_age_p256tagv2_tags_are_reproduced() {
     let Some(age) = RealAge::find("real_age_p256tagv2_tags_are_reproduced") else { return };
-    let (mine, other) = (point(), point());
+    let ((hybrid, mine), other) = (hybrid_recipient(), point());
     let tag_recipient = bech32("age1tag", &mine);
     let x25519 = age.keygen("x25519-identity.txt", &["-pq=false"]);
     let (hrp, key) = bech32_decode(&x25519);
@@ -692,8 +960,10 @@ fn real_age_p256tagv2_tags_are_reproduced() {
         assert_eq!(tag_v2(P256TAGV2_SALT, &enc, &mine), tag, "{name}: our p256tagv2 rule gives age {}'s tag", age.dotted());
         assert_eq!(reference_p256tagv2(&enc, &mine), tag, "{name}: so does the tests' reference");
         assert_ne!(p256tag_tag(&enc, &mine), tag, "{name}: not the v1 rule");
-        assert_eq!(match_recipients(&header, &[other, mine]), MatchResult::One(1), "{name}");
-        assert_eq!(match_recipients(&header, &[other]), MatchResult::None, "{name}");
+        assert_eq!(match_recipients(&header, &tags([other, mine])), MatchResult::One(1), "{name}");
+        assert_eq!(match_recipients(&header, &tags([other])), MatchResult::None, "{name}");
+        assert_eq!(match_recipients(&header, &[tagpq(&hybrid), Recipient::Tag(other)]), MatchResult::One(0), "{name}");
+        assert_eq!(match_recipients(&header, &one_of_each()), MatchResult::None, "{name}");
         if let Some(x) = header.stanzas.get(1) {
             assert_eq!((x.kind, x.tag4(), x.enc()), (StanzaKind::X25519, None, None), "{name}: unlabeled");
         }
@@ -701,8 +971,8 @@ fn real_age_p256tagv2_tags_are_reproduced() {
 }
 
 /// C1, layer 2: age writes `mlkem768p256tagv2` for a fresh `age1tagpq1…` recipient (an ML-KEM-768 key and a
-/// P-256 point). Our v2 rule over the whole 1249-byte recipient reproduces its tag; no classic point matches it,
-/// not even the recipient's own P-256 half.
+/// P-256 point). Our v2 rule over the whole 1249-byte recipient reproduces its tag. C4a: that recipient alone matches
+/// the file: no other hybrid, one with the same P-256 half included, and no classic one, its own P-256 half included.
 #[test]
 fn real_age_mlkem768p256tagv2_tag_is_reproduced() {
     let Some(age) = RealAge::find("real_age_mlkem768p256tagv2_tag_is_reproduced") else { return };
@@ -717,29 +987,33 @@ fn real_age_mlkem768p256tagv2_tag_is_reproduced() {
     assert_eq!(reference_mlkem768p256tagv2(&enc, &hybrid), tag, "so does the tests' reference");
     assert_ne!(tag_v2(MLKEM768P256TAGV2_SALT, &enc, &hybrid[1184..]), tag, "the whole recipient, not its P-256 half");
     assert_ne!(tag_v2(P256TAGV2_SALT, &enc, &hybrid), tag, "the hybrid's salt");
-    let candidates = [own, point()];
-    assert!(candidates.iter().all(|c| !stanza.matches_point(c)));
+    let mut candidates = vec![Recipient::Tag(own), Recipient::Se(own), tagpq(&with_same_half(&hybrid))];
+    candidates.extend(one_of_each());
+    assert!(candidates.iter().all(|c| !stanza.matches(c)));
     assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
+    candidates.push(tagpq(&hybrid));
+    assert_eq!(match_recipients(&header, &candidates), MatchResult::One(candidates.len() - 1));
 }
 
 /// C1, layer 2: age-keygen's default recipient (`age1pq1…`: ML-KEM-768 and X25519 keys, 1216 bytes), which the
-/// crate's decoder refuses (ai-env has no post-quantum keys yet), gets an `mlkem768x25519` stanza: one 1120-byte
-/// arg, no tag, never matched.
+/// crate decodes (C4a), gets an `mlkem768x25519` stanza: one 1120-byte arg, no tag, never matched, not by that
+/// recipient either.
 #[test]
 fn real_age_mlkem768x25519_is_unlabeled() {
     let Some(age) = RealAge::find("real_age_mlkem768x25519_is_unlabeled") else { return };
     let recipient = age.keygen("pq-identity.txt", &[]);
     let (hrp, key) = bech32_decode(&recipient);
     assert_eq!((hrp.as_str(), key.len()), ("age1pq", 1216), "age-keygen {}'s default recipient", age.dotted());
-    assert!(decode_recipient(&recipient).is_err(), "ai_env_age::decode_recipient takes no post-quantum recipient");
+    let mine = Recipient::Pq(key.try_into().unwrap());
+    assert_eq!(decode_recipient(&recipient).as_ref(), Ok(&mine), "ai_env_age::decode_recipient of age-keygen's");
     let header = parse(&age.encrypt("pq.age", &[recipient])).unwrap();
     age.assert_types(&header, &["mlkem768x25519"], "an age1pq1 recipient");
     let stanza = &header.stanzas[0];
     assert_eq!((stanza.kind, stanza.args.len()), (StanzaKind::MlKem768X25519, 1));
     assert_eq!(stanza.enc().map(|e| e.len()), Some(1120), "arg 0");
     assert_eq!(stanza.tag4(), None, "unlabeled by design");
-    let candidates = [point(), point()];
-    assert_eq!(match_recipients(&header, &candidates), MatchResult::None);
+    assert_eq!(match_recipients(&header, &[mine]), MatchResult::None);
+    assert_eq!(match_recipients(&header, &one_of_each()), MatchResult::None);
 }
 
 // ---- layer 3: the archived real files ----------------------------------------------------------------------------
@@ -845,7 +1119,11 @@ fn archived_real_fixtures() {
                     "p256tag" => p256tag_tag(&enc, &point()),
                     "p256tagv2" => tag_v2(P256TAGV2_SALT, &enc, key),
                     "mlkem768p256tagv2" => tag_v2(MLKEM768P256TAGV2_SALT, &enc, key),
-                    "mlkem768p256tag" => reference_mlkem768p256tag(&enc, key),
+                    "mlkem768p256tag" => {
+                        let tag = mlkem768p256tag_tag(&enc, &key[1184..]);
+                        assert_eq!(reference_mlkem768p256tag(&enc, key), tag, "{at}: the tests' reference");
+                        tag
+                    }
                     other => panic!("{at}: unknown rule {other}"),
                 };
                 assert_eq!(hex::encode(got), *tag, "{at}");
@@ -855,12 +1133,9 @@ fn archived_real_fixtures() {
                     Some(i) if i + 2 == rest.len() => (&rest[..i], rest[i + 1]),
                     _ => panic!("{at}: expected NAME... => RESULT"),
                 };
-                let points: Vec<[u8; 33]> = names
+                let candidates: Vec<Recipient> = names
                     .iter()
-                    .map(|name| match decode_recipient(&recipient(name).text) {
-                        Ok(Recipient::Tag(point)) => point,
-                        other => panic!("{at}: {name} is not an age1tag1 recipient: {other:?}"),
-                    })
+                    .map(|name| decode_recipient(&recipient(name).text).unwrap_or_else(|e| panic!("{at}: {name}: {e}")))
                     .collect();
                 let want = match result.split_once(':') {
                     None if result == "none" => MatchResult::None,
@@ -868,7 +1143,7 @@ fn archived_real_fixtures() {
                     Some(("ambiguous", list)) => MatchResult::Ambiguous(list.split(',').map(|i| i.parse().unwrap()).collect()),
                     _ => panic!("{at}: unknown result {result}"),
                 };
-                assert_eq!(match_recipients(archived_header(&files, file, &at), &points), want, "{at}");
+                assert_eq!(match_recipients(archived_header(&files, file, &at), &candidates), want, "{at}");
             }
             _ => panic!("{at}: not a manifest line"),
         }
@@ -885,23 +1160,27 @@ fn archived_real_fixtures() {
 
 /// What every archived recipient and stanza must hold beyond the manifest's lines, whatever the archive holds (what
 /// the real files' old tests checked of each). Returns how many checks ran.
-/// * Each recipient decodes with `decode_recipient` as with the tests' bech32: `age1tag1…` and `age1se1…` to their
-///   point, `age1…` to its X25519 key; any other kind is refused (no post-quantum one yet). A hybrid `age1tagpq1…`
-///   key ends with an uncompressed point (0x04 at 1184).
+/// * Each recipient decodes with `decode_recipient` as with the tests' bech32, to its kind and bytes; any other kind
+///   is refused. A hybrid `age1tagpq1…` key ends with an uncompressed point (0x04 at 1184).
 /// * A classic tagged stanza's enc is an uncompressed point (0x04), a hybrid's ends with one (0x04 at 1088).
 /// * Each tag comes from exactly one (rule, recipient) pair of every rule over every archived recipient, and the
 ///   rule is its kind's own: a `p256tag` file is never read with the v2 rule, a hybrid's tag never comes from the
 ///   classic salt or from its P-256 half alone.
-/// * A classic tagged stanza matches the one point its rule named; a post-quantum one matches none, not even its
-///   recipient's own P-256 half.
+/// * Of every archived recipient, and every hybrid's P-256 half as a classic one, a tagged stanza matches the one its
+///   rule named, and a classic stanza of a hybrid's P-256 half that hybrid too. An untagged stanza matches none.
 fn archived_invariants(files: &[(String, Header)], recipients: &[Archived]) -> usize {
     let mut checks = 0;
     // Every classic point (an age1tag1 or age1se1 recipient's, or a hybrid key's own P-256 half, compressed), and
     // every hybrid key.
     let mut points: Vec<(String, [u8; 33])> = Vec::new();
     let mut hybrids: Vec<(&str, &[u8])> = Vec::new();
+    // Every recipient the stanzas are matched with, by the same names.
+    let mut candidates: Vec<(String, Recipient)> = Vec::new();
     for r in recipients {
         let decoded = decode_recipient(&r.text);
+        if let Ok(decoded) = &decoded {
+            candidates.push((r.name.clone(), decoded.clone()));
+        }
         match r.hrp.as_str() {
             "age1tag" | "age1se" => {
                 let point: [u8; 33] = r.bytes.as_slice().try_into().unwrap_or_else(|_| panic!("{}: not 33 bytes", r.name));
@@ -913,15 +1192,21 @@ fn archived_invariants(files: &[(String, Header)], recipients: &[Archived]) -> u
                 let key: [u8; 32] = r.bytes.as_slice().try_into().unwrap_or_else(|_| panic!("{}: not 32 bytes", r.name));
                 assert_eq!(decoded, Ok(Recipient::X25519(key)), "{}: decode_recipient", r.name);
             }
-            hrp => {
-                assert!(decoded.is_err(), "{}: decode_recipient takes no {hrp}1… recipient", r.name);
-                if hrp == "age1tagpq" {
-                    let marker = (r.bytes.len(), r.bytes.get(1184).copied());
-                    assert_eq!(marker, (1249, Some(0x04)), "{}: an ML-KEM-768 key, then an uncompressed point", r.name);
-                    points.push((format!("{}'s P-256 half", r.name), compress(&r.bytes[1184..])));
-                    hybrids.push((&r.name, &r.bytes));
-                }
+            "age1tagpq" => {
+                let marker = (r.bytes.len(), r.bytes.get(1184).copied());
+                assert_eq!(marker, (1249, Some(0x04)), "{}: an ML-KEM-768 key, then an uncompressed point", r.name);
+                let want = Recipient::TagPq(r.bytes.clone().try_into().unwrap());
+                assert_eq!(decoded, Ok(want), "{}: decode_recipient", r.name);
+                let half = (format!("{}'s P-256 half", r.name), compress(&r.bytes[1184..]));
+                candidates.push((half.0.clone(), Recipient::Tag(half.1)));
+                points.push(half);
+                hybrids.push((&r.name, &r.bytes));
             }
+            "age1pq" => {
+                let key = r.bytes.clone().try_into().unwrap_or_else(|_| panic!("{}: not 1216 bytes", r.name));
+                assert_eq!(decoded, Ok(Recipient::Pq(key)), "{}: decode_recipient", r.name);
+            }
+            hrp => assert!(decoded.is_err(), "{}: decode_recipient takes no {hrp}1… recipient", r.name),
         }
         checks += 1;
     }
@@ -940,7 +1225,12 @@ fn archived_invariants(files: &[(String, Header)], recipients: &[Archived]) -> u
                 assert_eq!((e.len(), e[start]), (len, 0x04), "{at}: an uncompressed ephemeral point at {start}");
                 checks += 1;
             }
-            let Some(tag) = s.tag4() else { continue };
+            let matched: Vec<&str> = candidates.iter().filter(|(_, r)| s.matches(r)).map(|(name, _)| name.as_str()).collect();
+            let Some(tag) = s.tag4() else {
+                assert!(matched.is_empty(), "{at}: no tag, but {matched:?} match");
+                checks += 1;
+                continue;
+            };
             // Every (rule, recipient) pair that gives this tag.
             let mut hits: Vec<(&str, String)> = Vec::new();
             for (name, p) in &points {
@@ -964,7 +1254,7 @@ fn archived_invariants(files: &[(String, Header)], recipients: &[Archived]) -> u
                     if tag_v2(MLKEM768P256TAGV2_SALT, e, h) == tag {
                         hits.push(("mlkem768p256tagv2", name.to_string()));
                     }
-                    if reference_mlkem768p256tag(e, h) == tag {
+                    if mlkem768p256tag_tag(e, &h[1184..]) == tag {
                         hits.push(("mlkem768p256tag", name.to_string()));
                     }
                     if tag_v2(P256TAGV2_SALT, e, h) == tag {
@@ -978,10 +1268,10 @@ fn archived_invariants(files: &[(String, Header)], recipients: &[Archived]) -> u
             // The tagged kinds' rules carry their type's name.
             let own = s.type_name.as_str();
             assert!(hits.len() == 1 && hits[0].0 == own, "{at}: tag {} comes from {hits:?}, not from its own rule alone", hex::encode(tag));
-            let matched: Vec<&str> = points.iter().filter(|(_, p)| s.matches_point(p)).map(|(name, _)| name.as_str()).collect();
-            let classic = matches!(s.kind, StanzaKind::P256Tag | StanzaKind::P256TagV2 | StanzaKind::PivP256);
-            let want: Vec<&str> = if classic { vec![hits[0].1.as_str()] } else { vec![] };
-            assert_eq!(matched, want, "{at}: the archived points it matches");
+            // The recipient the rule named; before it (as listed above) the hybrid whose P-256 half it is.
+            let named = hits[0].1.as_str();
+            let want: Vec<&str> = named.strip_suffix("'s P-256 half").into_iter().chain([named]).collect();
+            assert_eq!(matched, want, "{at}: the archived recipients it matches");
             checks += 2;
         }
     }
@@ -989,13 +1279,14 @@ fn archived_invariants(files: &[(String, Header)], recipients: &[Archived]) -> u
 }
 
 /// Not a fixture: tests/common's bech32 round-trips through the crate's decoder and its own, without the
-/// 90-character limit, so layer 2's long recipients are what age expects.
+/// 90-character limit, so layer 2's long recipients are what age expects. The two decoders agree on them.
 #[test]
 fn bech32_round_trips() {
     let (hybrid, _) = hybrid_recipient();
     let long = bech32("age1tagpq", &hybrid);
     assert!(long.starts_with("age1tagpq1") && long.len() > 1990, "{}", long.len());
-    assert_eq!(bech32_decode(&long), ("age1tagpq".to_owned(), hybrid));
+    assert_eq!(bech32_decode(&long), ("age1tagpq".to_owned(), hybrid.clone()));
+    assert_eq!(decode_recipient(&long), Ok(Recipient::TagPq(hybrid.try_into().unwrap())));
     let p = point();
     assert_eq!(bech32_decode(&bech32("age1tag", &p)), ("age1tag".to_owned(), p.to_vec()));
     assert!(decode_recipient(&bech32("age1tag", &p[..32])).is_err(), "32 bytes are no point");

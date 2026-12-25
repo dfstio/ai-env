@@ -136,14 +136,12 @@ impl Keystore {
             .collect())
     }
 
-    /// The key's tagged (SE) recipient as a compressed P-256 point — what the
-    /// decrypt-side tag matcher works on.
-    pub fn tag_point_of(&self, name: &str) -> Result<Option<[u8; 33]>> {
+    /// The key's tagged (SE) recipient — what the decrypt-side tag matcher
+    /// works on. A classic one: no key of this ai-env is post-quantum yet.
+    pub fn tag_recipient_of(&self, name: &str) -> Result<Option<Recipient>> {
         for line in self.recipients_of(name)? {
-            if let Ok(recipient) = decode_recipient(&line) {
-                if let Some(point) = recipient.p256_point() {
-                    return Ok(Some(*point));
-                }
+            if let Ok(recipient @ (Recipient::Tag(_) | Recipient::Se(_))) = decode_recipient(&line) {
+                return Ok(Some(recipient));
             }
         }
         Ok(None)
