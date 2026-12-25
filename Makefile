@@ -747,7 +747,7 @@ gates: ## (ops: one Touch ID, none under ai-env as; G7 simulates the deployer) R
 # the wrapper's own switches (the kill switch, the mode, the VM pin, the mirror root), works in a directory of its own
 # under ACCEPT_DIR, removes it on every exit (ACCEPT_DIR too once empty, target/s8 too when the run made it) and stops
 # the target with one "acceptance: STEP: ..." line. The fixture repositories are built at run time with no user
-# or system git config (no hook, no signing), the tripwire's value with printf. S8 operators: the steps run as ai-env-ops
+# or system git config (no hook, no signing), the tripwire's key id random. S8 operators: the steps run as ai-env-ops
 # (infra/infra.mk's TIER: credentials/ops.env's one Touch ID first, so doctor's AWS rows run); then the two Touch IDs
 # of the runtime key come last (vm smoke, vm list). Under make -i a failed step would be ignored, the next ones would
 # run (the Touch IDs among them) and the last line would say ok, and under make -p acceptance-run's make, the runner's,
@@ -804,7 +804,7 @@ acceptance-run:
 	  rows=$$("$$ai" wrapper census --json) || fail "ai-env wrapper census failed"; row=$$(grep -F "\"pid\":$$pid," <<<"$$rows" | tail -1); \
 	  grep -qF '"route":"local"' <<<"$$row" && grep -qF '"reason":"outside_roots"' <<<"$$row" || fail "the census row of pid $$pid is not route local, reason outside_roots: $${row:-none}"; \
 	  echo "acceptance: outside-roots: ok (a remote-mode session from / exec'd the stand-in claude; census route local, reason outside_roots)"
-	@$(call ACCEPT_SH,planted-key) key=$$(printf '%s%s' AKIA "$$(printf 'Q7ZT%.0s' 1 2 3 4)"); printf 'aws_access_key_id = %s\n' "$$key" > "$$a/deploy.conf"; \
+	@$(call ACCEPT_SH,planted-key) key=AKIA$$(openssl rand -hex 8 | tr 0-9a-f A-P); printf 'aws_access_key_id = %s\n' "$$key" > "$$a/deploy.conf"; \
 	  repo "$$a" > /dev/null || fail "git could not make the fixture repository $$a"; \
 	  out=$$("$$ai" box seed "$$a" --dry-run 2>&1); rc=$$?; \
 	  ! grep -qF "$${key#AKIA}" <<<"$$out" || fail "box seed --dry-run shows the planted value"; \
@@ -829,7 +829,7 @@ acceptance-run:
 	  test "$${unseals:-0}" = 0 || fail "$$unseals credential_unseal audit row(s) of pid $$pid: a credential was unsealed"; \
 	  rows=$$("$$ai" wrapper census --json) || fail "ai-env wrapper census failed"; row=$$(grep -F "\"pid\":$$pid," <<<"$$rows" | grep -F '"end":' | tail -1); \
 	  grep -qF 'step:precheck' <<<"$$row" && ! grep -qF 'touchid=' <<<"$$row" || fail "the census end row of pid $$pid shows no refusal at the precheck before any Touch ID: $${row:-none}"; \
-	  printf '[aws]\nimage_arn = "arn:aws:lambda:eu-central-1:%s:microvm-image:ai-env-acceptance"\n\n[egress]\nrequire = true\n' "$$(printf '%s%s' 123456 789012)" > "$$a/require.toml" || fail "cannot write $$a/require.toml"; \
+	  printf '[aws]\nimage_arn = "arn:aws:lambda:eu-central-1:%012d:microvm-image:ai-env-acceptance"\n\n[egress]\nrequire = true\n' "$$((RANDOM * 32768 + RANDOM))" > "$$a/require.toml" || fail "cannot write $$a/require.toml"; \
 	  (exec env AI_ENV_BRIDGE_CONFIG="$$a/require.toml" "$$ai" vm run) < /dev/null > "$$a/run.out" 2>&1 & pid=$$!; wait $$pid; rc=$$?; \
 	  test $$rc -eq 9 && grep -qF 'egress connector required' "$$a/run.out" || fail "(h) ai-env vm run without --egress under [egress].require = true exited $$rc, not 9 naming the egress connector: $$(cat "$$a/run.out")"; \
 	  vmrows=$$(tail -n +$$((seen + 1)) "$$bridge/audit.jsonl" 2>/dev/null | grep -F "\"pid\":$$pid," | grep -cF '"event":"vm_' || true); \

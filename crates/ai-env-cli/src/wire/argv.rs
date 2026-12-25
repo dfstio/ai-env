@@ -711,11 +711,11 @@ mod tests {
     /// and loses `--add-dir=` and the debug flags.
     #[test]
     fn the_joined_forms_of_2_1_303() {
-        let id = "123ce858-087d-4061-a4e0-dafc20958256";
+        let id = crate::temp_values::random_uuid();
         let resume = format!("--resume={id}");
         let chat = v(&["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--max-thinking-tokens=31999", "--permission-prompt-tool=stdio", &resume, "--setting-sources=user,project,local", "--permission-mode=acceptEdits", "--include-partial-messages", "--add-dir=/Users/mike/other", "--debug", "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages"]);
         let Route::Remote(s) = classify(&chat) else { panic!("not a session: {chat:?}") };
-        assert_eq!((s.resume.as_deref(), s.permission_mode.as_deref(), s.setting_sources.as_deref()), (Some(id), Some("acceptEdits"), Some("user,project,local")));
+        assert_eq!((s.resume.as_deref(), s.permission_mode.as_deref(), s.setting_sources.as_deref()), (Some(id.as_str()), Some("acceptEdits"), Some("user,project,local")));
         assert_eq!((s.add_dirs.clone(), s.model.as_deref(), s.thinking_disabled, s.debug), (v(&["/Users/mike/other"]), None, false, true));
         let remote = sanitise(&chat, SanitiseOpts { mirror: false, ..SanitiseOpts::default() }).unwrap();
         assert_eq!(remote, v(&["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--max-thinking-tokens=31999", "--permission-prompt-tool=stdio", &resume, "--setting-sources=user,project,local", "--permission-mode=acceptEdits", "--include-partial-messages", "--enable-auth-status", "--no-chrome", "--replay-user-messages"]));

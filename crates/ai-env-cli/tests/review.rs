@@ -10,6 +10,7 @@
 mod common;
 
 use common::bounded::run_within;
+use common::temp_values::{aws_key_id, db_url, echoes, github_token, temp_secret};
 use common::{git_calls, git_real, install_fake_git};
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -21,11 +22,6 @@ use std::time::Duration;
 const LIMIT: Duration = Duration::from_secs(120);
 /// The binary under test: what `box hook-install` names in the hook (canonical).
 const AI_ENV: &str = env!("CARGO_BIN_EXE_ai-env");
-
-/// A runtime-built AWS key id shape (never a literal in the source).
-fn key_id() -> String {
-    format!("{}{}", "AKIA", "Z3".repeat(8))
-}
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -204,7 +200,7 @@ fn the_default_base_is_every_remote_but_box() {
     assert_eq!(ids(&v), [c1.as_str()], "the box ref's commit is reviewed");
     assert_eq!(v["repo"], repo.display().to_string());
     // A key in a commit the box ref holds: a finding at its commit and line, never the key.
-    let key = key_id();
+    let key = aws_key_id();
     w.write(&repo, "deploy.conf", &format!("region: x\nkey: {key}\n"));
     let c2 = w.commit(&repo, "configure the deploy");
     w.git(&repo, &["update-ref", "refs/remotes/box/main", &c2]);
@@ -542,7 +538,7 @@ fn cargo_rules_and_the_dotenv_rule_name_their_keys() {
     let fork = "git+https://example.invalid/fork/serde-evil?rev=1#0123456789abcdef0123456789abcdef01234567";
     w.write(&repo, "Cargo.lock", &lock(&sum_b, &format!("\n[[package]]\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"{fork}\"\n")));
     w.write(&repo, ".cargo/config.toml", "[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\nregistry = \"sparse+https://mirror.example.invalid/index/\"\n");
-    let pw = format!("pw{}", "Z".repeat(10));
+    let pw = temp_secret("pw");
     w.write(&repo, "deploy/.env", &format!("DB_PASSWORD={pw}\n"));
     w.write(&repo, "deploy/prod.env", "AI_ENV=1\nciphertext\n");
     w.write(&repo, ".env.example", "DB_PASSWORD=\n");
@@ -575,7 +571,7 @@ fn cargo_rules_and_the_dotenv_rule_name_their_keys() {
 fn subjects_are_shown_safely_and_bad_input_is_exit_1() {
     let w = World::new();
     let (repo, _origin, _) = w.pushed("app");
-    let key = key_id();
+    let key = aws_key_id();
     let c1 = w.commit(&repo, &format!("rotate {key}"));
     let c2 = w.commit(&repo, "colour \u{1b}[31mred\u{7} done");
     let o = w.ai_env(&repo, &["box", "review", "HEAD"], None);
@@ -682,7 +678,7 @@ fn the_hook_reviews_each_push_against_the_remote() {
     let o = w.git_out(&repo, &["push", "origin", "main"]);
     assert!(o.status.success(), "{}", both(&o));
     assert!(both(&o).contains("box review --pre-push: ") && both(&o).contains("1 ref(s) to the remote origin: 1 commit(s) it lacks"), "{}", both(&o));
-    w.write(&repo, "deploy.conf", &format!("key: {}\n", key_id()));
+    w.write(&repo, "deploy.conf", &format!("key: {}\n", aws_key_id()));
     let c2 = w.commit(&repo, "deploy key");
     let o = w.git_out(&repo, &["push", "origin", "main"]);
     assert!(!o.status.success());
@@ -812,10 +808,8 @@ fn pre_push_to_a_bare_url_never_prints_or_audits_it() {
     let repo = w.repo("app");
     w.write(&repo, "a.txt", "a\n");
     let c0 = w.commit(&repo, "clean");
-    let token = format!("{}{}", "ghp_", "Q".repeat(36));
-    // The scheme's separator apart: this file's own text never reads as credentials (`url-credentials`).
-    let sep = "://";
-    let url = format!("https{sep}ai-env-user:{token}@example.invalid/o/r.git");
+    let token = github_token();
+    let url = db_url("https", "ai-env-user", &token, "example.invalid/o/r.git");
     let other = "https://example.invalid/other.git";
     let never = [token.as_str(), "example.invalid", "ai-env-user", url.as_str()];
     let pushed = format!("refs/heads/main {c0} refs/heads/main {}\n", "0".repeat(40));
@@ -837,7 +831,7 @@ fn pre_push_to_a_bare_url_never_prints_or_audits_it() {
         check(&o, remote);
     }
     // With a finding, the refusal's lines too.
-    w.write(&repo, "deploy.conf", &format!("key: {}\n", key_id()));
+    w.write(&repo, "deploy.conf", &format!("key: {}\n", aws_key_id()));
     let c1 = w.commit(&repo, "key");
     let pushed = format!("refs/heads/main {c1} refs/heads/main {c0}\n");
     let o = w.ai_env(&repo, &["box", "review", "--pre-push", &url, &url], Some(pushed.as_bytes()));
@@ -1051,7 +1045,7 @@ fn a_file_behind_a_link_the_remote_holds_is_reviewed_under_its_name() {
     std::fs::remove_file(repo.join("lock-link")).unwrap();
     std::os::unix::fs::symlink("locks/other.toml", repo.join("lock-link")).unwrap();
     let c6 = w.commit(&repo, "the other lock");
-    let pw = format!("pw{}", "Z".repeat(10));
+    let pw = temp_secret("pw");
     w.write(&repo, "secrets.txt", &format!("DB_PASSWORD={pw}\n"));
     let c7 = w.commit(&repo, "the password");
     w.write(&repo, "cfg/notes.md", "more notes\n");
@@ -1126,7 +1120,7 @@ fn a_closed_stdout_never_passes_a_finding() {
     let url = origin.to_str().unwrap();
     let (code, err) = w.ai_env_closed_stdout(&repo, &["box", "review", "--pre-push", "origin", url], Some(refs.as_bytes()));
     assert_eq!(code, Some(0), "a clean push: {err}");
-    w.write(&repo, "deploy.conf", &format!("key: {}\n", key_id()));
+    w.write(&repo, "deploy.conf", &format!("key: {}\n", aws_key_id()));
     let keyed = w.commit(&repo, "deploy key");
     let (code, err) = w.ai_env_closed_stdout(&repo, &["box", "review", "HEAD"], None);
     assert_eq!(code, Some(9), "a finding, its report unwritten: {err}");
@@ -1247,14 +1241,14 @@ fn an_unreadable_settings_file_is_a_finding_under_trust() {
 fn a_token_as_a_settings_key_is_never_printed() {
     let w = World::new();
     let (repo, _origin, _) = w.pushed("app");
-    let token = format!("{}{}", "ghp_", "Ab1".repeat(12));
+    let token = github_token();
     w.write(&repo, ".claude/settings.json", &format!("{{\"x\": {{\"{token}\": \"bypassPermissions\"}}}}\n"));
     w.commit(&repo, "a key");
     let o = w.ai_env(&repo, &["box", "review", "HEAD"], None);
     assert_eq!(o.status.code(), Some(9), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     assert!(out.contains("rule github-pat") && out.contains("rule bypass-permissions"), "{out}");
-    assert!(!out.contains(&token) && !text(&o.stderr).contains(&token) && !out.contains(&token[..20]), "{out}");
+    assert!(!echoes(&out, &token[4..]) && !echoes(&text(&o.stderr), &token[4..]), "{out}");
 }
 
 /// Two push URLs (S9 phase 4, RVH-6): git moves `refs/remotes/<remote>/*`
@@ -1265,7 +1259,7 @@ fn a_token_as_a_settings_key_is_never_printed() {
 fn a_second_push_url_is_reviewed_against_what_it_holds() {
     let w = World::new();
     let (repo, origin, _) = w.pushed("app");
-    w.write(&repo, "deploy.conf", &format!("key: {}\n", key_id()));
+    w.write(&repo, "deploy.conf", &format!("key: {}\n", aws_key_id()));
     w.commit(&repo, "an old key");
     w.git(&repo, &["push", "-q", "--no-verify", "origin", "main"]);
     let second = w.bare("second.git");
@@ -1319,7 +1313,7 @@ fn a_tracked_git_config_the_repository_includes_is_watched() {
 fn a_replace_ref_never_hides_a_blob() {
     let w = World::new();
     let (repo, _origin, _) = w.pushed("app");
-    w.write(&repo, "deploy.conf", &format!("key: {}\n", key_id()));
+    w.write(&repo, "deploy.conf", &format!("key: {}\n", aws_key_id()));
     let c = w.commit(&repo, "deploy key");
     let keyed = w.git(&repo, &["rev-parse", "HEAD:deploy.conf"]);
     w.write(&w.root, "clean.conf", "key: none\n");
@@ -1359,7 +1353,7 @@ fn a_hook_sharing_its_stdin_still_reviews_the_push() {
     let o = w.git_out(&repo, &["push", "origin", "main"]);
     assert!(o.status.success(), "{}", both(&o));
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), format!("refs/heads/main {clean} refs/heads/main {c0}\n"), "the hook's own reader got git's lines");
-    w.write(&repo, "deploy.conf", &format!("key: {}\n", key_id()));
+    w.write(&repo, "deploy.conf", &format!("key: {}\n", aws_key_id()));
     w.commit(&repo, "deploy key");
     let o = w.git_out(&repo, &["push", "origin", "main"]);
     assert!(!o.status.success() && both(&o).contains("rule aws-access-key-id"), "{}", both(&o));

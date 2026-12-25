@@ -1,13 +1,14 @@
 //! `ai-env creds setup-token | status | forget` (S7) through the binary, on
 //! the `creds aws-set` harness: the fake age (hex "encryption", so "nothing
 //! in the clear on disk" is testable, and one `age -d` log line per Touch
-//! ID), a fake keystore key, one temp tree. Every token is built at run time
-//! with a per-test tail, and every test ends by checking that its random
+//! ID), a fake keystore key, one temp tree. Every token is a random one with
+//! a per-test tail, and every test ends by checking that its random
 //! part, and every 16-byte piece of it, is nowhere on disk in the clear and
 //! in no output of a run that held it. Assertion messages print lengths, or
 //! text the scrubber has masked, never a value.
 use super::common::*;
-use super::creds::{assert_nowhere, assert_unprinted, audit_rows, expected_env, key_json, mode, piped, test_key, wait_bounded, Env, TestKey, KEY, USER};
+use super::creds::{assert_nowhere, assert_unprinted, audit_rows, expected_env, key_json, mode, piped, wait_bounded, Env, KEY, USER};
+use super::temp_values::{anthropic_token, aws_key, random_part, setup_token, AwsKey};
 use ai_env_cli::container;
 use std::fs;
 use std::io::Write as _;
@@ -20,16 +21,6 @@ const PREFIX: &str = "sk-ant-oat01-";
 /// What `creds setup-token --stdin` says on stderr once the token is sealed.
 const STDIN_REMINDER: &str = "now clear the clipboard if the token came from it (pbcopy </dev/null), and any file or shell history line that holds it\n";
 
-/// A token of the setup-token shape, ending in `tail`.
-fn token(tail: &str) -> String {
-    format!("{PREFIX}{}{tail}", "Rr7_".repeat(20))
-}
-
-/// The part of `t` after its kind prefix: what must never be seen.
-fn random_part(t: &str) -> &str {
-    &t[PREFIX.len()..]
-}
-
 /// `creds setup-token --stdin <extra>` with `t` on the pipe.
 fn seal(env: &Env, t: &str, extra: &[&str]) -> Output {
     let mut args = vec!["setup-token", "--stdin"];
@@ -38,7 +29,7 @@ fn seal(env: &Env, t: &str, extra: &[&str]) -> Output {
 }
 
 /// `creds aws-set` with `key` on the pipe.
-fn aws_set(env: &Env, key: &TestKey) -> Output {
+fn aws_set(env: &Env, key: &AwsKey) -> Output {
     piped(&mut env.creds(&["aws-set"]), key_json(USER, key, "Active").as_bytes())
 }
 
@@ -103,7 +94,7 @@ fn opened(env: &Env, container: &Path) -> String {
 fn setup_token_seals_without_the_token_anywhere_in_the_clear() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let t = token("Aa");
+    let t = setup_token("Aa");
     let out = seal(&env, &t, &[]);
     ok(&out);
     assert_unprinted(&out, random_part(&t), "the token");
@@ -137,7 +128,7 @@ fn setup_token_seals_without_the_token_anywhere_in_the_clear() {
     }
     assert_nowhere(env.root(), random_part(&t), "the token");
 
-    let t2 = token("Bb");
+    let t2 = setup_token("Bb");
     let out = seal(&env, &t2, &[]);
     ok(&out);
     assert_unprinted(&out, random_part(&t2), "the second token");
@@ -162,7 +153,7 @@ fn setup_token_seals_without_the_token_anywhere_in_the_clear() {
 fn setup_token_stdin_takes_the_whole_pipe_as_one_line() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let t = token("Sp");
+    let t = setup_token("Sp");
     let (head, tail) = t.split_at(PREFIX.len() + 40);
     for (input, what) in [(format!("{head}\n{tail}\n"), "a token wrapped over two lines"), (format!("{t}\nthe next line\n"), "a line after the token")] {
         let out = piped(&mut env.creds(&["setup-token", "--stdin", "--no-combined"]), input.as_bytes());
@@ -192,13 +183,13 @@ fn setup_token_stdin_takes_the_whole_pipe_as_one_line() {
 fn combined_env_joins_the_runtime_key_and_the_token() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let key = test_key("CMB1");
+    let key = aws_key("CMB1");
     let out = aws_set(&env, &key);
     ok(&out);
     assert_unprinted(&out, &key.secret, "the runtime secret");
     assert_eq!(stderr(&out), "", "no token yet: aws-set says nothing of combined.env");
     assert!(!combined(&env).exists());
-    let t = token("Cc");
+    let t = setup_token("Cc");
     let before = decrypts(&env);
     let out = seal(&env, &t, &[]);
     ok(&out);
@@ -206,7 +197,7 @@ fn combined_env_joins_the_runtime_key_and_the_token() {
     assert_unprinted(&out, &key.secret, "the runtime secret");
     assert_eq!(decrypts(&env), before + 1, "one Touch ID: the runtime key");
     assert!(stdout(&out).ends_with(&format!("rebuilt {}: a credentialed command asks for Touch ID once\n", combined(&env).display())), "{}", shown(&stdout(&out)));
-    let both = |k: &TestKey, t: &str| format!("{}CLAUDE_CODE_OAUTH_TOKEN={t}\n", expected_env(k));
+    let both = |k: &AwsKey, t: &str| format!("{}CLAUDE_CODE_OAUTH_TOKEN={t}\n", expected_env(k));
     let text = fs::read_to_string(combined(&env)).unwrap();
     assert_same(&env.open(&text), &both(&key, &t), "combined.env's plaintext");
     assert_eq!(mode(&combined(&env)), 0o600);
@@ -219,7 +210,7 @@ fn combined_env_joins_the_runtime_key_and_the_token() {
     let rebuilt = combined_rows(&env);
     assert_eq!((rebuilt.len(), rebuilt[0]["detail"]["by"].as_str(), rebuilt[0]["detail"]["outcome"].as_str()), (1, Some("setup-token"), Some("built")));
 
-    let key2 = test_key("CMB2");
+    let key2 = aws_key("CMB2");
     let before = decrypts(&env);
     let out = aws_set(&env, &key2);
     ok(&out);
@@ -246,17 +237,17 @@ fn combined_env_joins_the_runtime_key_and_the_token() {
 fn a_dismissed_unseal_removes_the_out_of_date_combined_env() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let key = test_key("DSM1");
+    let key = aws_key("DSM1");
     let out = aws_set(&env, &key);
     ok(&out);
     assert_unprinted(&out, &key.secret, "the first runtime secret");
-    let t = token("Dd");
+    let t = setup_token("Dd");
     let out = seal(&env, &t, &[]);
     ok(&out);
     assert_unprinted(&out, random_part(&t), "the token");
     assert_unprinted(&out, &key.secret, "the first runtime secret");
     assert!(combined(&env).exists());
-    let key2 = test_key("DSM2");
+    let key2 = aws_key("DSM2");
     let out = piped(env.creds(&["aws-set"]).env("FAKE_AGE_FAIL", "cancel"), key_json(USER, &key2, "Active").as_bytes());
     ok(&out);
     assert_unprinted(&out, &key2.secret, "the new runtime secret");
@@ -322,11 +313,11 @@ fn interrupted_at_the_prompt(env: &Env, cmd: &mut Command, input: &str) -> (Outp
 fn an_interrupted_rebuild_leaves_no_out_of_date_combined_env() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let key = test_key("INT1");
+    let key = aws_key("INT1");
     let out = aws_set(&env, &key);
     ok(&out);
     assert_unprinted(&out, &key.secret, "the first runtime secret");
-    let (t1, t2) = (token("Ii"), token("Jj"));
+    let (t1, t2) = (setup_token("Ii"), setup_token("Jj"));
     let out = seal(&env, &t1, &[]);
     ok(&out);
     assert_unprinted(&out, random_part(&t1), "the first token");
@@ -354,7 +345,7 @@ fn an_interrupted_rebuild_leaves_no_out_of_date_combined_env() {
     assert_unprinted(&out, random_part(&t2), "the new token");
     assert_unprinted(&out, &key.secret, "the first runtime secret");
     assert!(combined(&env).exists(), "rebuilt for the next case");
-    let key2 = test_key("INT2");
+    let key2 = aws_key("INT2");
     let (out, present) = interrupted_at_the_prompt(&env, &mut env.creds(&["aws-set"]), &key_json(USER, &key2, "Active"));
     assert!(!present, "creds aws-set: the out-of-date combined.env was on disk while Touch ID was asked for");
     assert!(!out.status.success() && !combined(&env).exists(), "exit {:?}", out.status.code());
@@ -381,12 +372,12 @@ fn setup_token_refuses_before_writing_anything() {
     assert_eq!(out.status.code(), Some(5), "{}", shown(&stderr(&out)));
     assert!(stderr(&out).contains("does not exist: run `ai-env keygen"), "{}", shown(&stderr(&out)));
     env.keystore(KEY, true);
-    let api = format!("sk-ant-api03-{}", "Q7".repeat(30));
+    let api = anthropic_token("api03", 60);
     for (input, code, says) in [(api.as_str(), 9, "an Anthropic API key"), ("two words in it", 1, "whitespace"), ("", 1, "no token was given")] {
         let out = piped(&mut env.creds(&["setup-token", "--stdin"]), format!("{input}\n").as_bytes());
         assert_eq!(out.status.code(), Some(code), "{says}: {}", shown(&stderr(&out)));
         assert!(stderr(&out).contains(says), "{}", shown(&stderr(&out)));
-        assert_unprinted(&out, &api[13..], "the refused API key");
+        assert_unprinted(&out, random_part(&api), "the refused API key");
     }
     let out = run(env.creds(&["setup-token", "--from-env"]).env_remove("CLAUDE_CODE_OAUTH_TOKEN"));
     assert_eq!(out.status.code(), Some(2), "{}", shown(&stderr(&out)));
@@ -412,7 +403,7 @@ fn setup_token_refuses_before_writing_anything() {
     assert!(stderr(&out).contains("--stdin reads a pipe and stdin is a terminal"), "{}", shown(&stderr(&out)));
     assert!(!token_env(&env).exists(), "nothing sealed");
     assert!(!audit_rows(&env).iter().any(|r| r["event"] == "creds_setup_token"));
-    assert_nowhere(env.root(), &api[13..], "the refused API key");
+    assert_nowhere(env.root(), random_part(&api), "the refused API key");
 }
 
 /// `--from-env` reads CLAUDE_CODE_OAUTH_TOKEN; without a flag the token is
@@ -422,14 +413,14 @@ fn setup_token_refuses_before_writing_anything() {
 fn setup_token_reads_the_environment_or_a_hidden_paste() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let t = token("Ee");
+    let t = setup_token("Ee");
     let out = run(env.creds(&["setup-token", "--from-env", "--no-combined"]).env("CLAUDE_CODE_OAUTH_TOKEN", &t));
     ok(&out);
     assert_unprinted(&out, random_part(&t), "the first token");
     assert!(stderr(&out).contains("now unset CLAUDE_CODE_OAUTH_TOKEN"), "{}", shown(&stderr(&out)));
     assert_same(&opened(&env, &token_env(&env)), &format!("CLAUDE_CODE_OAUTH_TOKEN={t}\n"), "the first seal");
     assert_eq!(seal_rows(&env)[0]["detail"]["source"], "env");
-    let t2 = token("Ff");
+    let t2 = setup_token("Ff");
     let out = piped(&mut env.creds(&["setup-token", "--no-combined"]), format!("{t2}\n").as_bytes());
     ok(&out);
     let err = stderr(&out);
@@ -453,13 +444,13 @@ fn status_needs_no_touch_id_and_forget_lists_before_it_deletes() {
     use ai_env_cli::bridge::vm::registry::{write_row, RowStatus, VmRow};
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let key = test_key("STS1");
+    let key = aws_key("STS1");
     let out = aws_set(&env, &key);
     ok(&out);
     assert_unprinted(&out, &key.secret, "the runtime secret");
-    let t = token("Gg");
+    let t = setup_token("Gg");
     let mut outs = vec![seal(&env, &t, &[])];
-    let t2 = token("Hh");
+    let t2 = setup_token("Hh");
     outs.push(seal(&env, &t2, &[]));
     outs.iter().for_each(ok);
     let before = decrypts(&env);
@@ -564,7 +555,7 @@ fn forget_deletes_a_backup_of_combined_env_too() {
 fn status_shows_the_gate_preconditions_and_a_refusal() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let t = token("Kk");
+    let t = setup_token("Kk");
     let mut outs = vec![seal(&env, &t, &[])];
     ok(&outs[0]);
     let out = run(&mut env.creds(&["status"]));

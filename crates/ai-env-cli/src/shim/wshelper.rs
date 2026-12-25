@@ -3342,6 +3342,7 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, random_part};
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
@@ -4593,8 +4594,8 @@ mod tests {
     }
 
     /// S9, F4: a VM ref whose name the scrubber masks part of (the
-    /// setup-token's shape, built at run time: a branch, a snapshot ref, the
-    /// branch checked out) never leaves the VM by name. The code-out lists
+    /// setup-token's shape: a branch, a snapshot ref, the branch checked
+    /// out) never leaves the VM by name. The code-out lists
     /// each at its commit under a stand-in of its namespace, numbered in name
     /// order, as it names the branch checked out; the Mac's scrubber masks
     /// every stand-in, so its screen hides and counts them as before. The
@@ -4607,7 +4608,7 @@ mod tests {
         let (seed, body) = clone_body(&w.mac(), Some("main"));
         apply(&w, &query(SeedMode::Clone, Some("main"), None), &body, None).unwrap();
         let ws = w.ws();
-        let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+        let token = anthropic_token("oat01", 80);
         let masked = |text: &str| text.replace(&token, "<TOKEN>");
         let commit = agent_commit(&ws, &[("agent.txt", "the agent's\n")]);
         git(&ws, &["branch", &format!("x-{token}")]);
@@ -4619,7 +4620,7 @@ mod tests {
         let m = &out.manifest;
         m.check().unwrap();
         let json = serde_json::to_string(m).unwrap();
-        assert!(!json.contains(&token[7..]), "a name that looks like a credential left the VM: {}", masked(&json));
+        assert!(!echoes(&json, random_part(&token)), "a name that looks like a credential left the VM: {}", masked(&json));
         let snapshot = m.wip_ref.clone().expect("the helper's own snapshot");
         assert!(wip_key(&snapshot).is_some_and(|(t, _)| t.starts_with("20")), "{snapshot}");
         let listed: BTreeMap<String, String> = m.refs.iter().map(|(k, v)| (masked(k), v.clone())).collect();
@@ -4645,14 +4646,14 @@ mod tests {
         let again = w.ctx.codeout(WS, true, 1 << 20, &mut Cursor::new(haves.into_bytes())).unwrap();
         let m = &again.manifest;
         m.check().unwrap();
-        assert!(!serde_json::to_string(m).unwrap().contains(&token[7..]), "the snapshot taken goes by its stand-in");
+        assert!(!echoes(&serde_json::to_string(m).unwrap(), random_part(&token)), "the snapshot taken goes by its stand-in");
         assert_eq!((m.wip_ref.as_deref().map(masked).as_deref(), m.refs.get("refs/wip/token=hidden-4")), (Some("refs/wip/token=hidden-4"), Some(&theirs)));
         assert_eq!(git(&ws, &["for-each-ref", "--format=%(refname)", "refs/wip/"]).lines().count(), 3, "the helper made no snapshot of its own");
     }
 
     /// S9, F4: `/suspend`'s snapshot never names an agent's `refs/wip/*`
-    /// whose name the scrubber masks part of (the setup-token's shape, built
-    /// at run time), though it sorts newest and holds the checkout's tree on
+    /// whose name the scrubber masks part of (the setup-token's shape),
+    /// though it sorts newest and holds the checkout's tree on
     /// its parents: the reply leaves the VM by name (the shim logs it and
     /// keeps it for its health). With no other snapshot of that state the
     /// helper makes its own, which a second snapshot of the unchanged
@@ -4665,14 +4666,14 @@ mod tests {
         let ws = w.ws();
         write(&ws.join("a.txt"), "edited\n");
         write(&ws.join("new.txt"), "the agent's\n");
-        let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+        let token = anthropic_token("oat01", 80);
         // The checkout's state as the helper commits it: its worktree's tree on HEAD (the index is HEAD's).
         let (theirs, index) = wip_of(&ws).expect("a dirty checkout");
         assert_eq!(index, None);
         git(&ws, &["update-ref", &format!("refs/wip/zz-{token}-9"), &theirs]);
         let snap = w.ctx.snapshot(WS, Duration::from_secs(30)).unwrap();
         let made = snap.wip_ref.clone().unwrap_or_else(|| panic!("a snapshot: {snap:?}"));
-        assert!(!made.contains(&token[7..]), "a name that looks like a credential left the VM: {}", made.replace(&token, "<TOKEN>"));
+        assert!(!echoes(&made, random_part(&token)), "a name that looks like a credential left the VM: {}", made.replace(&token, "<TOKEN>"));
         assert!(wip_key(&made).is_some_and(|(t, _)| t.starts_with("20")), "the helper's own: {made}");
         assert_eq!(git(&ws, &["rev-parse", &format!("{made}^{{tree}}")]), git(&ws, &["rev-parse", &format!("{theirs}^{{tree}}")]));
         let again = w.ctx.snapshot(WS, Duration::from_secs(30)).unwrap();

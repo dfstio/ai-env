@@ -49,7 +49,8 @@ pub fn ai_env(tmp: &Path, args: &[&str]) -> Command {
 /// test): HOME, the bridge directory and the keystore under `tmp`, no bridge
 /// config, none of the developer's variables [`ai_env`] removes, and none of
 /// an outer make's state (a `make test` above cargo would pass its -i/-k/-n
-/// and command-line variables down through MAKEFLAGS); stdin null.
+/// and command-line variables down through MAKEFLAGS); the values the fake aws,
+/// pulumi and ai-env take from the harness (`aws_keys::fake_env`); stdin null.
 pub fn isolate<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
     // Removed first, as in `ai_env`.
     for (k, _) in std::env::vars_os() {
@@ -62,6 +63,7 @@ pub fn isolate<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
         .env("AI_ENV_BRIDGE_DIR", tmp.join("bridge"))
         .env("AI_ENV_DIR", tmp.join("keys"))
         .env_remove("AI_ENV_BRIDGE_CONFIG")
+        .envs(super::aws_keys::fake_env())
         .stdin(Stdio::null());
     for k in ["MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"] {
         cmd.env_remove(k);

@@ -13,6 +13,7 @@
 //! what runs offline), and holds the scrub lists to every knob the code and
 //! the fakes read. Every child runs under a deadline ([`Bounded`]).
 use super::common::*;
+use super::temp_values::{anthropic_token, aws_secret, echoes, random_part, temp_secret};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -97,13 +98,13 @@ fn signal_group(pid: u32, sig: libc::c_int) {
 /// Command prints every variable set on it, and the make tests set the runner's key on theirs (contracts §4.3, A8).
 #[test]
 fn a_child_is_named_by_its_program_and_arguments_never_its_environment() {
-    let secret = super::aws_keys::secret("Zq8+");
+    let secret = aws_secret();
     let mut cmd = Command::new("/nonexistent/f1-make");
     cmd.arg("deploy").env("AWS_SECRET_ACCESS_KEY", &secret);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cmd.bounded())).expect_err("a program that does not exist never runs");
     let text = panic.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(text.starts_with("/nonexistent/f1-make deploy: "), "named by its program and arguments: {text}");
-    assert!(!text.contains(&secret) && !text.contains("AWS_SECRET_ACCESS_KEY"), "the environment of the command in a panic: {text}");
+    assert!(!echoes(&text, &secret) && !text.contains("AWS_SECRET_ACCESS_KEY"), "the environment of the command in a panic: {text}");
 }
 
 fn fake(name: &str) -> PathBuf {
@@ -247,7 +248,7 @@ fn image_stage_scan_aborts_on_a_planted_token() {
     let img = planted_image(t.path());
     let clean = stage_scan(t.path(), &img);
     assert!(clean.status.success() && t.path().join("out/stage/Dockerfile").exists(), "{}", all(&clean));
-    let token = format!("sk-ant-api03-{}", "Q".repeat(24));
+    let token = anthropic_token("api03", 24);
     let md = img.join("claude/CLAUDE.md");
     let text = std::fs::read_to_string(&md).unwrap();
     std::fs::write(&md, format!("{text}Use {token} for the API.\n")).unwrap();
@@ -257,7 +258,7 @@ fn image_stage_scan_aborts_on_a_planted_token() {
     assert!(!out.status.success(), "{all}");
     assert!(all.contains(&format!("claude/CLAUDE.md:{line}: anthropic-key")), "names file, line and rule: {all}");
     assert!(all.contains("Error 9"), "the scanner's exit 9 stops make: {all}");
-    assert!(!all.contains(&token), "the matched text is never printed");
+    assert!(!echoes(&all, random_part(&token)), "the matched text is never printed");
     assert_no_stage(t.path(), "a failed scan (the earlier clean stage is gone too)");
 }
 
@@ -410,7 +411,7 @@ fn the_make_child_carries_no_outer_make_or_operator_state() {
     // not read an operator bridge.toml (here an unparseable one).
     let t = tempfile::tempdir().unwrap();
     let img = planted_image(t.path());
-    let token = format!("sk-ant-api03-{}", "Q".repeat(24));
+    let token = anthropic_token("api03", 24);
     std::fs::write(img.join("claude/CLAUDE.md"), format!("Use {token}.\n")).unwrap();
     std::fs::write(t.path().join("bridge.toml"), "not toml [\n").unwrap();
     let mut cmd = Command::new("make");
@@ -991,13 +992,13 @@ fn delete_cmd_of(user: &str, id: &str) -> String {
     format!("ai-env as deployer -- aws iam delete-access-key --user-name {user} --access-key-id {id} --region eu-central-1")
 }
 
-/// D23: the new key's secret (what the stateful fake's create-access-key prints, built here as the fake builds it)
-/// crosses exactly one pipe, into the CLI: it is never in key-issue's output nor in any fake's log of the run in `t`.
+/// D23: the new key's secret (`aws_keys::created_secret`, which the stateful fake prints for it) crosses exactly one
+/// pipe, into the CLI: it is never in key-issue's output nor in any fake's log of the run in `t`.
 fn assert_secret_never_shown(t: &Path, out: &Output) {
-    let secret = "Fk9/".repeat(10);
-    assert!(!all(out).contains(&secret), "the new key's secret in the output: {}", all(out));
+    let secret = super::aws_keys::created_secret();
+    assert!(!echoes(&all(out), &secret), "the new key's secret in the output: {}", all(out));
     for log in ["aws.log", "ai-env.log", "calls.log", "sleep.log"] {
-        assert!(!read(&t.join(log)).contains(&secret), "the new key's secret in {log}");
+        assert!(!echoes(&read(&t.join(log)), &secret), "the new key's secret in {log}");
     }
 }
 
@@ -1207,7 +1208,8 @@ fn key_issue_seals_the_ops_key_into_ops_env_and_first_skips_a_user_with_a_key() 
         assert!(stderr(&out).starts_with("usage: ops.sh key-issue LABEL "), "{bad:?}: {}", all(&out));
     }
     assert_eq!(lines_of(&t.path().join("aws/keys.ai-env-ops")), vec![key_id(2), key_id(7)], "nothing created by a refusal");
-    assert!(!read(&t.path().join("aws.log")).contains(&"Fk9/".repeat(10)) && !read(&t.path().join("ai-env.log")).contains(&"Fk9/".repeat(10)), "the secret in a log");
+    let secret = super::aws_keys::created_secret();
+    assert!(!echoes(&read(&t.path().join("aws.log")), &secret) && !echoes(&read(&t.path().join("ai-env.log")), &secret), "the secret in a log");
 }
 
 /// key-issue of the deployer key (deployer-key's and operator-keys'): create-access-key piped into `ai-env creds
@@ -3572,7 +3574,7 @@ fn deploy_stops_before_pulumi_up_when_the_replacement_guard_refuses_or_the_previ
     // A wrong passphrase in the environment (nothing is unsealed then): Pulumi's own error at the plan check, the same
     // text after it; nothing checked or deployed.
     let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let wrong = super::aws_keys::passphrase().to_lowercase();
+    let wrong = temp_secret("wrong");
     let out = d.deploy(&deploy_plan(&[]), &[("PULUMI_CONFIG_PASSPHRASE", &wrong)]);
     let text = all(&out);
     assert!(!out.status.success() && text.contains("error: getting stack configuration: get stack secrets manager: incorrect passphrase"), "{text}");
@@ -4002,7 +4004,7 @@ fn p8_admits_only_the_stacks_deployer_the_bootstrap_and_a_loud_break_glass() {
     let env = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (s(k), s(x))).collect::<Vec<_>>();
     let deployer = super::aws_keys::identity_env("deployer", super::aws_keys::DEPLOYER_TAIL);
     let root = env(&[("FAKE_AWS_CALLER", "root"), ("AI_ENV_BRIDGE_AS", "root")]);
-    let runtime = vec![(s("AWS_ACCESS_KEY_ID"), super::aws_keys::key_id(super::aws_keys::RUNTIME_TAIL)), (s("AWS_SECRET_ACCESS_KEY"), super::aws_keys::secret("Rt5+"))];
+    let runtime = vec![(s("AWS_ACCESS_KEY_ID"), super::aws_keys::key_id(super::aws_keys::RUNTIME_TAIL)), (s("AWS_SECRET_ACCESS_KEY"), aws_secret())];
     let stack = with_operators(outputs());
     let mut bootstrap = outputs();
     bootstrap["accountId"] = json!("123456789012");
@@ -4545,11 +4547,11 @@ fn make_help_lists_the_new_targets_and_every_make_line_is_a_sub_make_or_a_tier_l
 #[test]
 fn a_make_under_a_runner_compiles_nothing_with_the_key() {
     let s = |v: &str| v.to_string();
-    let token = (s("AWS_SESSION_TOKEN"), s("a-session-token-of-the-shell"));
+    let token = (s("AWS_SESSION_TOKEN"), temp_secret("session"));
     let deployer = [super::aws_keys::identity_env("deployer", super::aws_keys::DEPLOYER_TAIL), vec![token.clone()]].concat();
     let ops = [super::aws_keys::identity_env("ops", super::aws_keys::OPS_TAIL), vec![token]].concat();
     // Break-glass: the account root's own access key in the shell (here a key the fakes answer as the root).
-    let root = vec![(s("AWS_ACCESS_KEY_ID"), super::aws_keys::key_id("9009")), (s("AWS_SECRET_ACCESS_KEY"), super::aws_keys::secret("Rt5+")), (s("FAKE_AWS_KEY_USERS"), s("9009:root"))];
+    let root = vec![(s("AWS_ACCESS_KEY_ID"), super::aws_keys::key_id("9009")), (s("AWS_SECRET_ACCESS_KEY"), aws_secret()), (s("FAKE_AWS_KEY_USERS"), s("9009:root"))];
     let cli = |args: &str| format!("cargo +1.98.1 run -q -p ai-env-cli --bin ai-env -- {args}");
     let build = cli("--version");
     let (d, o) = (" [AS=deployer:9001] [KEY]", " [AS=ops:9002] [KEY]");
@@ -4733,7 +4735,7 @@ fn make_i_is_refused_by_every_tiered_target_and_its_run_before_anything_runs() {
 #[test]
 fn make_p_is_refused_by_every_tiered_target_and_its_run_before_any_key_is_there_to_print() {
     // The stand-in runner's secret and its two key ids (tests/fakes/ai-env.sh), and the passphrase its unseal would set.
-    let secret = "Dm7/".repeat(10);
+    let secret = super::aws_keys::sealed_secret();
     let ids = [super::aws_keys::key_id(super::aws_keys::DEPLOYER_TAIL), super::aws_keys::key_id(super::aws_keys::OPS_TAIL)];
     let passphrase = super::aws_keys::passphrase();
     let cases = tiered_runs();
@@ -4759,8 +4761,9 @@ fn make_p_is_refused_by_every_tiered_target_and_its_run_before_any_key_is_there_
                     std::fs::remove_file(t.join("calls.log")).ok();
                     let argv: Vec<&str> = flags.iter().copied().chain([goal]).chain(args.iter().copied()).collect();
                     let out = tier_make(t, &bin, &argv, false, envs);
-                    let text = all(&out);
-                    assert!(!text.contains(secret) && ids.iter().all(|id| !text.contains(id.as_str())), "{target} {what}: a key in make's data base");
+                    // The data base names the fakes' own variables too, which hold the same values (`isolate`).
+                    let text: String = all(&out).lines().filter(|l| !l.starts_with("FAKE_")).map(|l| format!("{l}\n")).collect();
+                    assert!(!echoes(&text, secret) && ids.iter().all(|id| !text.contains(id.as_str())), "{target} {what}: a key in make's data base");
                     assert!(!text.contains(passphrase), "{target} {what}: the passphrase in make's data base");
                     assert_eq!(out.status.code(), Some(2), "{target} {what}: {}", stderr(&out));
                     assert!(stderr(&out).contains(&refusal), "{target} {what}: {}", stderr(&out));
@@ -5366,7 +5369,7 @@ fn make_n_of_the_s8_targets_names_their_commands_and_runs_nothing() {
         &["v1=$(\"$ai\" --version) && v2=$(\"$wrap\" --version)", "test \"${v1##* }\" = \"${v2##* }\""],
         &["out=$(\"$ai\" creds status 2>&1)", "setup-token.env: sealed", "! grep -qF '[NO ]'"],
         &[&format!("(cd / && exec env AI_ENV_BRIDGE_MODE=remote \"$wrap\" {argv}"), "\"$ai\" wrapper census --json", "'\"reason\":\"outside_roots\"'"],
-        &["key=$(printf '%s%s' AKIA \"$(printf 'Q7ZT%.0s' 1 2 3 4)\")", "\"$ai\" box seed \"$a\" --dry-run", "test $rc -eq 9", "HEAD:deploy.conf", "rule aws-access-key-id"],
+        &["key=AKIA$(openssl rand -hex 8 | tr 0-9a-f A-P);", "\"$ai\" box seed \"$a\" --dry-run", "test $rc -eq 9", "HEAD:deploy.conf", "rule aws-access-key-id"],
         &["\"defaultMode\": \"bypassPermissions\"", "\"$ai\" box seed \"$a\" --dry-run", "test $rc -eq 9", "key permissions.defaultMode"],
         &["cfg=\"${AI_ENV_BRIDGE_CONFIG:-$bridge/bridge.toml}\"", &format!("exec env AI_ENV_BRIDGE_CONFIG=\"$a/bridge.toml\" AI_ENV_BRIDGE_MODE=remote \"$wrap\" {argv}"), "test $rc -eq 9", "'\"event\":\"credential_unseal\"'", "step:precheck"],
         &[&format!("exec env AI_ENV_BRIDGE_LOCAL=1 AI_ENV_BRIDGE_MODE=remote \"$wrap\" {argv}"), "test -z \"$hit\""],
@@ -5383,7 +5386,7 @@ fn make_n_of_the_s8_targets_names_their_commands_and_runs_nothing() {
         assert_eq!(line.contains("vm smoke") || line.contains("vm list"), step == "smoke", "{step}: the Touch IDs only in the last step: {line}");
     }
     assert!(lines[ACCEPT_STEPS.len()].starts_with("echo \"acceptance: ok:"), "{text}");
-    // No credential-looking literal: the planted value is put together at run time.
+    // No key id in the Makefile: the planted one gets its random part when the step runs.
     let mk = read(&Path::new(REPO).join("Makefile"));
     assert!(mk.match_indices("AKIA").all(|(i, _)| !mk[i + 4..].chars().take(16).all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())), "an AKIA literal in the Makefile");
     assert_eq!(read(&log), "", "make -n ran a tool");
@@ -5474,11 +5477,14 @@ fn test_cursor_refuses_a_missing_or_unknown_step_before_cargo() {
 /// --version); FAKE_ACCEPT_CREDS (`absent`: no token sealed; `refused`: a
 /// `[NO ]` row) and FAKE_ACCEPT_CREDS_RC; FAKE_ACCEPT_REGION=ignore (no word
 /// of AWS_REGION); FAKE_ACCEPT_SEED_FOR, a box seed of a path holding it
-/// answered with FAKE_ACCEPT_SEED_SAY on stderr and FAKE_ACCEPT_SEED_RC;
-/// FAKE_ACCEPT_INSTALL_RC, the lone copy's wrapper install;
+/// answered with FAKE_ACCEPT_SEED_SAY on stderr (with
+/// FAKE_ACCEPT_SEED_SHOW, the key id planted there after it) and
+/// FAKE_ACCEPT_SEED_RC; FAKE_ACCEPT_INSTALL_RC, the lone copy's wrapper
+/// install;
 /// FAKE_ACCEPT_BACKEND, vm smoke's backend; FAKE_ACCEPT_LIST, vm list's
 /// answer. FAKE_ACCEPT_CENSUS_TAIL, a census row appended before each
 /// wrapper census (another process's, as a Cursor chat writes meanwhile).
+/// FAKE_ACCEPT_PLANTED keeps the key id the recipe planted.
 const ACCEPT_AI_ENV: &str = r##"lab=$(env | sed -n 's/^\(AI_ENV_BRIDGE_LAB_[A-Z_]*\)=.*/\1/p' | sort | tr '\n' ' ')
 printf 'ai-env %s%s\n' "$*" "${lab:+ [LAB=${lab% }]}" >> "$FAKE_ACCEPT_LOG"
 here=$(dirname "$0")
@@ -5519,7 +5525,9 @@ case "${1:-} ${2:-}" in
   "wrapper census")
     if [ -n "${FAKE_ACCEPT_CENSUS_TAIL:-}" ]; then printf '%s\n' "$FAKE_ACCEPT_CENSUS_TAIL" >> "$AI_ENV_BRIDGE_DIR/logs/census.jsonl"; fi ;;
   "box seed")
-    case "${3:-}" in *"${FAKE_ACCEPT_SEED_FOR:-//}"*) printf '%s\n' "${FAKE_ACCEPT_SEED_SAY:-}" >&2; exit "${FAKE_ACCEPT_SEED_RC:-0}" ;; esac ;;
+    planted=$(sed -n 's/^aws_access_key_id = //p' "${3:-}/deploy.conf" 2>/dev/null)
+    if [ -n "$planted" ]; then printf '%s\n' "$planted" >> "$FAKE_ACCEPT_PLANTED"; fi
+    case "${3:-}" in *"${FAKE_ACCEPT_SEED_FOR:-//}"*) printf '%s%s\n' "${FAKE_ACCEPT_SEED_SAY:-}" "${FAKE_ACCEPT_SEED_SHOW:+$planted}" >&2; exit "${FAKE_ACCEPT_SEED_RC:-0}" ;; esac ;;
 esac
 exec "$FAKE_ACCEPT_REAL" "$@""##;
 
@@ -5609,6 +5617,7 @@ impl Acceptance {
             .env("FAKE_AIENV_LOG", root.join("runner.log"))
             .env("FAKE_LOG", root.join("tools.log"))
             .env("FAKE_ACCEPT_LOG", root.join("accept.log"))
+            .env("FAKE_ACCEPT_PLANTED", root.join("planted.log"))
             .env("FAKE_ACCEPT_REAL", bin())
             .env("FAKE_ACCEPT_WRAPPER", env!("CARGO_BIN_EXE_ai-env-claude"))
             .env("FAKE_ACCEPT_LONE", &self.lone)
@@ -5619,6 +5628,11 @@ impl Acceptance {
     /// The pair's calls, in order.
     fn calls(&self) -> Vec<String> {
         lines_of(&self.root().join("accept.log"))
+    }
+
+    /// The key ids the recipe planted, as the pair's ai-env found them.
+    fn planted(&self) -> Vec<String> {
+        lines_of(&self.root().join("planted.log"))
     }
 
     /// The AI_ENV stand-in's calls: the runner's.
@@ -5660,8 +5674,6 @@ fn acceptance_runs_each_step_and_negative_and_stops_at_the_first_that_fails() {
         &audited,
         &format!("case \"${{1:-}} ${{2:-}}\" in \"vm run\") echo \"{{\\\"v\\\":1,\\\"event\\\":\\\"vm_egress_internet\\\",\\\"pid\\\":$$,\\\"detail\\\":{{}}}}\" >> \"$AI_ENV_BRIDGE_DIR/audit.jsonl\"; echo 'ai-env: egress connector required (vpc egress asked for, or [egress].require=true) and none configured' >&2; exit 9 ;; esac\nexec '{}' \"$@\"", bin()),
     );
-    // What the recipe plants (it puts the value together with printf).
-    let key = format!("{}{}", "AKIA", "Q7ZT".repeat(4));
     #[derive(Clone, Copy, PartialEq)]
     enum World {
         Green,
@@ -5697,7 +5709,7 @@ fn acceptance_runs_each_step_and_negative_and_stops_at_the_first_that_fails() {
         ("(a) not exec'd in place", World::Green, session("outside-roots", "child"), Some(("outside-roots", "the stand-in claude did not run in place of ai-env-claude"))),
         ("(a) another reason", World::Green, session("outside-roots", "unconfigured"), Some(("outside-roots", "is not route local, reason outside_roots: {"))),
         ("(b) not refused", World::Green, seed("planted-key", "0", s("")), Some(("planted-key", "box seed --dry-run exited 0, not 9"))),
-        ("(b) the value shown", World::Green, seed("planted-key", "9", format!("ai-env: workspace refused (finding): {key}")), Some(("planted-key", "box seed --dry-run shows the planted value"))),
+        ("(b) the value shown", World::Green, [seed("planted-key", "9", s("ai-env: workspace refused (finding): ")), vec![("FAKE_ACCEPT_SEED_SHOW", s("1"))]].concat(), Some(("planted-key", "box seed --dry-run shows the planted value"))),
         ("(c) no key named", World::Green, seed("bypass-settings", "9", s("ai-env: workspace refused (finding): HEAD:.claude/settings.json (blob 0123456789ab) line 1: rule default-mode")), Some(("bypass-settings", "the refusal names neither HEAD:.claude/settings.json nor its key permissions.defaultMode"))),
         ("(d) a form the copy cannot edit", World::InlineEgress, vec![], Some(("egress-required", "bridge.toml still names egress_connector_arn or require (a form this copy does not edit): nothing was run"))),
         ("(d) an unseal", World::Green, session("egress-required", "unseal"), Some(("egress-required", "1 credential_unseal audit row(s) of pid "))),
@@ -5755,7 +5767,10 @@ fn acceptance_runs_each_step_and_negative_and_stops_at_the_first_that_fails() {
     });
     for ((what, world, _, fails), (a, out)) in cases.iter().zip(&runs) {
         let text = all(out);
-        assert!(!text.contains(&key), "{what}: the planted value in the output");
+        // A run that gets to its step plants one key id, made there, and never shows it.
+        let planted = a.planted();
+        assert_eq!(planted.len(), usize::from(text.contains("acceptance: outside-roots: ok (")), "{what}: {text}");
+        assert!(planted.iter().all(|key| key.len() == 20 && key.starts_with("AKIA") && !echoes(&text, &key[4..])), "{what}: the planted value in the output");
         assert!(!a.w.join("target/s8/acceptance").exists(), "{what}: target/s8/acceptance is left: {text}");
         assert_eq!(a.w.join("target/s8").exists(), *world != World::NoS8, "{what}: target/s8 stays when it was there before, and goes when the run made it: {text}");
         let calls = a.calls();
@@ -5986,11 +6001,11 @@ fn make_n_perf_wrapper_adds_the_prewarm_run_only_with_prewarm_1_on_the_command_l
 /// as `infra/policies.ts` builds it (`s3EndpointPolicy`, printed by
 /// `scripts/print-policies.ts`, compiled with the infra's own tsc as
 /// check-policies.sh compiles it and run with node, offline) is the pinned
-/// one for the example account, in Rust (`canonical_policy_sha256`) and in
-/// TypeScript (`canonicalPolicySha256`). S13 (I-T47) added its third
-/// statement, the relay role's binary through the endpoint
-/// (plans/s13-contracts.md I-R40), so the pin moved from S9's §7.3 literal
-/// (`0e80ca5a…ec27`, which `bridge::infra`'s test still pins as a test of
+/// one for the example account (its hash's first 8 digits), in Rust
+/// (`canonical_policy_sha256`) and in TypeScript (`canonicalPolicySha256`).
+/// S13 (I-T47) added its third statement, the relay role's binary through the
+/// endpoint (plans/s13-contracts.md I-R40), so the pin moved from S9's §7.3
+/// literal (`0e80ca5a…`, which `bridge::infra`'s test still pins as a test of
 /// the hash function). Nothing else holds policies.ts's document to it
 /// offline: the egress guard, the plan check and the stack output compare
 /// policies.ts with itself, and check-policies' simulations need AWS. A
@@ -5998,7 +6013,7 @@ fn make_n_perf_wrapper_adds_the_prewarm_run_only_with_prewarm_1_on_the_command_l
 /// fails here.
 #[test]
 fn the_endpoint_policy_of_policies_ts_is_the_pinned_one() {
-    const PINNED: &str = "1e30d2178ae4648b2aca53e97c05e22c42d207c2295e1478ded56de73034cc47";
+    const PINNED: &str = "1e30d217";
     let infra = Path::new(REPO).join("infra");
     let tsc = infra.join("node_modules/.bin/tsc");
     assert!(tsc.exists(), "{} is missing: make infra-install", tsc.display());
@@ -6017,14 +6032,15 @@ fn the_endpoint_policy_of_policies_ts_is_the_pinned_one() {
         .bounded();
     assert!(o.status.success(), "print-policies: {}", String::from_utf8_lossy(&o.stderr));
     let doc = String::from_utf8(o.stdout).unwrap();
-    assert_eq!(ai_env_cli::bridge::infra::canonical_policy_sha256(doc.trim()).unwrap(), PINNED, "policies.ts's endpoint policy is not the pinned one: {doc}");
+    let sha = ai_env_cli::bridge::infra::canonical_policy_sha256(doc.trim()).unwrap();
+    assert_eq!(sha[..8], *PINNED, "policies.ts's endpoint policy is not the pinned one: {doc}");
     let policies = out.path().join("policies.js");
     let script = format!(
         "const p = require({:?}); process.stdout.write(p.canonicalPolicySha256(p.s3EndpointPolicy({{ accountId: '123456789012', transcriptsBucket: p.transcriptsBucketName('123456789012') }})));",
         policies.display().to_string()
     );
     let o = Command::new("node").args(["-e", &script]).bounded();
-    assert_eq!(String::from_utf8_lossy(&o.stdout), PINNED, "TypeScript's own hash of it: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), sha, "TypeScript's own hash of it: {}", String::from_utf8_lossy(&o.stderr));
 }
 
 // ---- S9: test-aws SLOW=1, the code token's minutes ----

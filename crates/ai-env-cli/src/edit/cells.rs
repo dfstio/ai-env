@@ -246,10 +246,11 @@ mod tests {
     #[test]
     fn roundtrip_and_aad_binding() {
         let prekey = Prekey::new().unwrap();
-        let cell = SealedCell::seal(&prekey, "API_KEY", 3, b"sk-live-42").unwrap();
+        let value = crate::temp_values::temp_secret("value");
+        let cell = SealedCell::seal(&prekey, "API_KEY", 3, value.as_bytes()).unwrap();
         let mut out = [0u8; 64];
         let n = cell.open(&prekey, "API_KEY", &mut out).unwrap();
-        assert_eq!(&out[..n], b"sk-live-42");
+        assert_eq!(&out[..n], value.as_bytes());
 
         // Wrong slot name must fail (AAD + subkey binding).
         assert!(cell.open(&prekey, "OTHER", &mut out).is_err());

@@ -2354,6 +2354,7 @@ fn sweep_passes(mut scan: impl FnMut() -> Vec<u32>, mut kill: impl FnMut(u32) ->
 mod tests {
     use super::*;
     use crate::shim::childproc::CWD_MAX_BYTES;
+    use crate::temp_values::{echoes, relay_token, temp_secret};
     use crate::wire::chunk::decode;
     use crate::wire::frame::STDOUT_WINDOW_BYTES;
     use crate::wire::redact::Secret;
@@ -2793,8 +2794,7 @@ mod tests {
     /// leader lives and, once the leader died, while a process of its group
     /// lives on (here a member that ignores the group's TERM until its KILL):
     /// that process may hold the secret, as `/health/detail`'s `group_alive`
-    /// says. After the group's KILL it counts no more. The secret is built at
-    /// run time.
+    /// says. After the group's KILL it counts no more.
     #[tokio::test]
     async fn a_dead_leaders_live_group_still_counts_as_a_holder() {
         let home = tempfile::tempdir().unwrap();
@@ -2802,7 +2802,7 @@ mod tests {
         let mut c = Client::new(&m, 1);
         let member = "trap '' TERM; echo ready; while :; do sleep 0.05; done";
         let mut r = req(&["sh", "-c", &format!("sh -c \"{member}\" & read -r line; exit 0")]);
-        r.secrets.insert("X".into(), Secret::new(format!("{}-{}", "dummy", "value-of-the-holders-test")));
+        r.secrets.insert("X".into(), Secret::new(temp_secret("dummy")));
         let (id, _) = start(&m, 1, r).await;
         assert!(c.until(WAIT, |c| c.out == b"ready\n").await, "the member's trap is set");
         assert_eq!(m.credential_holders(), 1, "its leader lives");
@@ -2981,10 +2981,10 @@ mod tests {
     async fn a_secret_arrives_on_fd_3_or_in_env_and_never_in_a_log_line() {
         let home = tempfile::tempdir().unwrap();
         let m = manager(home.path());
-        let dummy = format!("{}-{}", "dummy", "value-of-the-test-secret");
+        let dummy = temp_secret("dummy");
         let mut r = req(&["sh", "-c", "cat <&3; echo; echo $X_FILE_DESCRIPTOR"]);
         r.secrets.insert("X".into(), Secret::new(dummy.clone()));
-        assert!(!format!("{r:?}").contains(&dummy));
+        assert!(!echoes(&format!("{r:?}"), &dummy));
         let mut c = Client::new(&m, 1);
         let (id, _) = start(&m, 1, r).await;
         assert!(c.until(WAIT, |c| c.exit.is_some()).await);
@@ -2998,7 +2998,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&e.out), format!("{dummy}\n"));
         let log = LOG.lock().unwrap().join("\n");
         assert!(log.contains(&format!("ai-env: spawn {id} pid=")) && log.contains("secret=fd3"), "{log}");
-        assert!(!log.contains(&dummy), "{log}");
+        assert!(!echoes(&log, &dummy), "{log}");
     }
 
     #[tokio::test]
@@ -3192,6 +3192,7 @@ mod tests {
     async fn bad_requests_are_refused_by_name_and_never_echo_values() {
         let home = tempfile::tempdir().unwrap();
         let m = manager(home.path());
+        let secret = temp_secret("hidden");
         let with = |f: &dyn Fn(&mut SpawnRequest)| {
             let mut r = req(&["true", "argument-text"]);
             f(&mut r);
@@ -3211,8 +3212,8 @@ mod tests {
             (with(&|r| r.env = (0..=ENV_MAX_ENTRIES).map(|i| (format!("V{i}"), "env-value-text".to_string())).collect()), SpawnErrCode::BadRequest, "entries"),
             (
                 with(&|r| {
-                    r.secrets.insert("A".into(), Secret::new("secret-value-text".into()));
-                    r.secrets.insert("B".into(), Secret::new("secret-value-text".into()));
+                    r.secrets.insert("A".into(), Secret::new(secret.clone()));
+                    r.secrets.insert("B".into(), Secret::new(secret.clone()));
                 }),
                 SpawnErrCode::BadRequest,
                 "at most one",
@@ -3220,7 +3221,7 @@ mod tests {
             (with(&|r| _ = r.secrets.insert("A".into(), Secret::new("s".repeat(SECRET_FD_MAX_BYTES + 1)))), SpawnErrCode::BadRequest, "on fd 3"),
             (
                 with(&|r| {
-                    r.secrets.insert("A".into(), Secret::new("secret-value-text".into()));
+                    r.secrets.insert("A".into(), Secret::new(secret.clone()));
                     r.env.insert("A_FILE_DESCRIPTOR".into(), "7".into());
                 }),
                 SpawnErrCode::BadRequest,
@@ -3233,9 +3234,10 @@ mod tests {
             let (code, message) = refused(&m, r).await;
             assert_eq!(code, want, "{message}");
             assert!(message.contains(needle) || (needle == "/nonexistent/claude" && message.contains("cannot start claude")), "{needle}: {message}");
-            for hidden in ["argument-text", "env-value-text", "secret-value-text"] {
+            for hidden in ["argument-text", "env-value-text"] {
                 assert!(!message.contains(hidden), "{message}");
             }
+            assert!(!echoes(&message, &secret), "{message}");
         }
         let script = home.path().join("not-executable");
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
@@ -3243,9 +3245,10 @@ mod tests {
         assert_eq!(code, SpawnErrCode::Exec, "{message}");
         assert!(message.contains("Permission denied"), "{message}");
         let log = LOG.lock().unwrap().join("\n");
-        for hidden in ["argument-text", "env-value-text", "secret-value-text"] {
+        for hidden in ["argument-text", "env-value-text"] {
             assert!(!log.contains(hidden), "{hidden} in the log");
         }
+        assert!(!echoes(&log, &secret), "the secret in the log");
         assert_eq!(m.live(), 0);
     }
 
@@ -3343,7 +3346,7 @@ mod tests {
     fn the_jump_guard_drops_the_cached_credential() {
         let home = tempfile::tempdir().unwrap();
         let m = manager(home.path());
-        m.credential().put("A_TOKEN", Secret::new("dummy-value".into()), None).unwrap();
+        m.credential().put("A_TOKEN", Secret::new(temp_secret("dummy")), None).unwrap();
         let last = Instant::now();
         m.inner.woke(last, last + JUMP);
         assert!(m.credential().has(), "a gap of JUMP is not a jump");
@@ -3431,7 +3434,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let m = manager(home.path());
         assert!(m.attach(1, &[]).is_empty(), "a hello resuming nothing");
-        let value = format!("dummy-before-any-spawn-{}", std::process::id());
+        let value = temp_secret("dummy");
         m.credential().put("A_TOKEN", Secret::new(value.clone()), None).unwrap();
         // The clock looks once, then sees nothing for JUMP + 2 s.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3439,7 +3442,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(m.live(), 0, "no spawn ran");
         assert!(!m.credential().has(), "the jump guard dropped the copy");
-        assert!(!LOG.lock().unwrap().iter().any(|l| l.contains(&value)), "a logged line holds the value");
+        assert!(!LOG.lock().unwrap().iter().any(|l| echoes(l, &value)), "a logged line holds the value");
     }
 
     /// A grace longer than JUMP runs out on time: the clock wakes every
@@ -3573,17 +3576,19 @@ mod tests {
     #[test]
     fn a_request_debug_shows_no_argument_value_or_secret() {
         let mut r = req(&["/usr/local/bin/claude", "-p", "the prompt text"]);
+        let secret = temp_secret("hidden");
         r.env.insert("FOO".into(), "env-value-text".into());
-        r.secrets.insert("TOKEN_NAME".into(), Secret::new("secret-value-text".into()));
+        r.secrets.insert("TOKEN_NAME".into(), Secret::new(secret.clone()));
         r.cwd = Some("/Users/mike/private-dir".into());
         assert!(format!("{r:?}").contains(", relay=off, claude=0)"), "{r:?}");
         // S13 (V-R14): a relay session shows as `relay=on` right before `claude=`, never its token.
         let token = relay_token();
         r.relay = Some(relay_session(&token));
         let d = format!("{r:?}");
-        for hidden in ["the prompt text", "-p", "env-value-text", "secret-value-text", "private-dir", "FOO", "TOKEN_NAME", token.as_str(), "10.42.0.20"] {
+        for hidden in ["the prompt text", "-p", "env-value-text", "private-dir", "FOO", "TOKEN_NAME", "10.42.0.20"] {
             assert!(!d.contains(hidden), "{hidden}: {d}");
         }
+        assert!(!echoes(&d, &secret) && !echoes(&d, &token), "{d}");
         assert!(d.contains("argv0=claude") && d.contains("argc=3") && d.contains("env=1") && d.contains("secrets=1") && d.ends_with(", relay=on, claude=0)"), "{d}");
     }
 
@@ -3980,12 +3985,6 @@ mod tests {
 
     // ---- S13: a spawn's relay session (§V-vm.8.1) ----------------------------------------------------------------
 
-    /// A run-time token (low-entropy parts, never a committed value).
-    fn relay_token() -> String {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        format!("relay-test-{:08x}-{:04x}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))
-    }
-
     /// A relay session as the Mac sends it: `token`, the relay's private face, its name, a CA's shape.
     fn relay_session(token: &str) -> crate::wire::relay::RelaySpawn {
         crate::wire::relay::RelaySpawn { token: Secret::new(token.to_string()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MA==".into() }
@@ -4112,7 +4111,7 @@ mod tests {
         let out = String::from_utf8_lossy(&c.out).into_owned();
         let fds: Vec<&str> = out.lines().filter(|l| l.starts_with("fd=")).collect();
         assert_eq!(fds, ["fd=0", "fd=1", "fd=2"], "the spawn holds 0 to 2 alone: {out}");
-        assert!(!out.contains(&token) && !out.contains("_FILE_DESCRIPTOR"), "the spawn's environment: {out}");
+        assert!(!echoes(&out, &token) && !out.contains("_FILE_DESCRIPTOR"), "the spawn's environment: {out}");
         let sock = root.join(format!("run/ai-env/relay/{pid}.sock"));
         let argv = fact(&root, pid, "argv", WAIT).await.unwrap();
         assert_eq!(argv.lines().collect::<Vec<_>>(), ["serve", "--leader", &pid.to_string(), "--socket", sock.to_str().unwrap(), "--agent-uid", "1000"]);
@@ -4224,7 +4223,7 @@ mod tests {
         assert!(c.until(WAIT, |c| c.exit.is_some()).await);
         assert_eq!(c.exited().1.code, Some(0), "the spawn ran without its client");
         let log = LOG.lock().unwrap().join("\n");
-        assert!(!log.contains(&token) && !log.contains("\"MA==\"") && !log.contains("{\"v\":1"), "no line holds the session");
+        assert!(!echoes(&log, &token) && !log.contains("\"MA==\"") && !log.contains("{\"v\":1"), "no line holds the session");
     }
 
     /// V-R2, V-R3: `SpawnOpts.relay` `None` and a relay field: `bad_request` naming the missing cap; with relay

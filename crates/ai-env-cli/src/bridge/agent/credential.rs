@@ -1327,6 +1327,7 @@ async fn warm_socket<A: MicrovmApi, E: EndpointClient>(env: &super::AgentEnv<'_,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, aws_secret};
 
     #[test]
     fn the_seal_tag_names_the_file_not_the_token() {
@@ -1490,8 +1491,8 @@ mod tests {
     #[test]
     fn a_combined_token_carries_the_seal_its_own_text_records() {
         use sha2::Digest as _;
-        let token = crate::bridge::setup_token::parse_token(&format!("sk-ant-oat01-{}Cb", "Kq4_".repeat(20))).unwrap_or_else(|f| panic!("{}", f.message));
-        let (id, secret) = (format!("AKIA{}", "CMBT".repeat(4)), format!("{}{}", "Tq8+".repeat(9), "cmbt"));
+        let token = crate::bridge::setup_token::parse_token(&anthropic_token("oat01", 80)).unwrap_or_else(|f| panic!("{}", f.message));
+        let (id, secret) = (aws_key_id(), aws_secret());
         let plain = crate::bridge::setup_token::render_combined(&id, &secret, &token);
         let blob = b"age-encryption.org/v1\n-> x\n--- y\n";
         let source = "setup-token.env as it was sealed when combined.env was built";
@@ -1544,7 +1545,7 @@ mod tests {
         let e = read_installed(&paths).unwrap_err();
         assert!(e.exit_code() == 5 && e.to_string().starts_with("Claude account work's token was refused by Anthropic on "), "{e}");
         std::fs::remove_file(paths.creds_state()).unwrap();
-        put(&paths.setup_token_env(), &format!("{TOKEN_VAR}=placeholder\n"));
+        put(&paths.setup_token_env(), &format!("{TOKEN_VAR}={}\n", anthropic_token("oat01", 80)));
         let e = read_installed(&paths).unwrap_err();
         assert!(e.exit_code() == 5 && e.to_string().contains("plaintext"), "{e}");
         std::fs::remove_file(paths.setup_token_env()).unwrap();
@@ -1676,10 +1677,10 @@ mod tests {
     /// A dialog of the fake age on `plaintext` (its identity and ciphertext under `dir`).
     fn dialog<'a>(age: &Arc<AgeTool>, dir: &Path, plaintext: &[u8], what: &'a str) -> Dialog<'a> {
         let recipients = dir.join("recipients.txt");
-        std::fs::write(&recipients, "age1fake\n").unwrap();
+        std::fs::write(&recipients, format!("{}\n", crate::age_material::x25519_recipient())).unwrap();
         let data = age.encrypt(&recipients, plaintext).unwrap();
         let identity = dir.join("identity.txt");
-        std::fs::write(&identity, "AGE-PLUGIN-SE-FAKE\n").unwrap();
+        std::fs::write(&identity, format!("{}\n", crate::age_material::stand_in_identity("AGE-PLUGIN-SE-1"))).unwrap();
         Dialog { age: Arc::clone(age), identity, data, what, advice: "the test's advice" }
     }
 
@@ -1898,6 +1899,7 @@ mod e2e {
     use crate::bridge::transport::AgentDial;
     use crate::shim::health::{ProbeSpec, ShimOpts, ShimState};
     use crate::shim::peer::Peer;
+    use crate::temp_values::{echoes, temp_secret};
     use crate::wire::frame::RunHookPayload;
     use std::collections::BTreeMap;
     use std::io::{Read as _, Write as _};
@@ -1980,7 +1982,7 @@ mod e2e {
         };
         let vm = api.run(&spec).await.unwrap();
         api.advance_all();
-        let session = format!("e2e-session-{}", "s".repeat(24));
+        let session = temp_secret("e2e-session");
         let payload = RunHookPayload::new(&Secret::new(session.clone()), "mike@mbp", "2026-10-07T08:00:00Z").to_json().unwrap();
         assert_eq!(hook(hooks, "run", serde_json::json!({ "microvmId": vm.id, "runHookPayload": payload }).to_string()).await, 200);
         let root = tempfile::tempdir().unwrap();
@@ -1995,7 +1997,7 @@ mod e2e {
             policy: RunPolicy::from_cfg(&TransportCfg::default(), &VmRow::default(), None),
             dial: AgentDial { local: Some(app) },
         };
-        let value = format!("dummy-credential-e2e-{}", "w".repeat(20));
+        let value = temp_secret("e2e");
         let delivery = |secret: Option<&str>| {
             let now = unix_now();
             let parts = DeliveryParts { name: TOKEN_VAR.into(), tag: "seal00000000e2e0".into(), deliver: Deliver::Fd, secret: secret.map(|s| Secret::new(s.to_string())), one_shot: false };
@@ -2036,7 +2038,7 @@ mod e2e {
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 match e.file_type() {
                     Ok(t) if t.is_dir() => todo.push(e.path()),
-                    Ok(t) if t.is_file() => assert!(!std::fs::read(e.path()).is_ok_and(|b| b.windows(value.len()).any(|w| w == value.as_bytes())), "{} holds the value", e.path().display()),
+                    Ok(t) if t.is_file() => assert!(!std::fs::read(e.path()).is_ok_and(|b| echoes(&String::from_utf8_lossy(&b), &value)), "{} holds the value", e.path().display()),
                     _ => {}
                 }
             }

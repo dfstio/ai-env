@@ -1010,6 +1010,7 @@ pub fn cmd_admit(version: Option<&str>, redo: bool, auto: bool, json: bool) -> c
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, random_alnum, random_part};
 
     /// One form of every marker, joined: a binary that holds them all.
     fn all_markers() -> Vec<u8> {
@@ -1147,11 +1148,11 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1 filtered out; 
     /// named nowhere.
     #[test]
     fn the_docker_excerpt_is_scrubbed_and_bounded() {
-        let secret = format!("sk-ant-oat01-{}", "Q".repeat(40));
+        let secret = anthropic_token("oat01", 40);
         let log = format!("test l2_x ... FAILED\nthread 'l2_x' panicked at tests/docker_exec.rs:1:1:\nthe token {secret} was refused; {}\n", "z".repeat(1000));
         let (_, excerpt) = docker_excerpt(&log);
         assert_eq!(excerpt.len(), 3);
-        assert!(!excerpt[2].contains(&secret) && excerpt[2].starts_with("the token sk-ant-[redacted:len="), "{}", excerpt[2]);
+        assert!(!echoes(&excerpt[2], random_part(&secret)) && excerpt[2].starts_with("the token sk-ant-[redacted:len="), "{}", excerpt[2]);
         assert_eq!(excerpt[2].chars().count(), DOCKER_LINE_MAX, "cut after the scrub");
         let many: String = (0..20).map(|i| format!("test l2_t{i} ... FAILED\n")).collect();
         let (first, excerpt) = docker_excerpt(&many);
@@ -1175,12 +1176,12 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1 filtered out; 
         let (first, _) = docker_excerpt(&format!("test {} ... FAILED\n", "n".repeat(DOCKER_TEST_MAX)));
         assert_eq!(first.map(|n| n.len()), Some(DOCKER_TEST_MAX));
         // A failing test's name is an id or nothing: `test` in the audit never carries what the scrubber masks.
-        let registered = "l2_registered_secret_name_0123456789";
-        crate::wire::redact::register_secret(registered);
+        let registered = format!("l2_{}", random_alnum(24));
+        crate::wire::redact::register_secret(&registered);
         let (first, excerpt) = docker_excerpt(&format!("test {registered} ... FAILED\n"));
-        assert!(crate::wire::redact::forget_secret(registered));
+        assert!(crate::wire::redact::forget_secret(&registered));
         assert_eq!(first, None);
-        assert!(excerpt[0].contains("[redacted:len=") && !excerpt[0].contains(registered), "{excerpt:?}");
+        assert!(excerpt[0].contains("[redacted:len=") && !echoes(&excerpt[0], &registered), "{excerpt:?}");
     }
 
     #[test]

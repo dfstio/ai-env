@@ -1573,22 +1573,22 @@ mod tests {
         assert!(refuse_warm_without_access(&paths, &cfg, SID, &ws).is_ok(), "an access id: its warm warms its own VM");
     }
 
-    /// plans/s9-contracts.md §5.8's sample stage file reads and writes back.
+    /// plans/s9-contracts.md §5.8's sample stage file, each digest a stand-in, reads and writes back.
     #[test]
     fn the_sample_stage_file_reads_and_round_trips() {
         let text = r#"v = 1
 session = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
-key = "v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/mac/756ad326b9d0e363b1359566e1992e0bcdaa19c4939f0c7ad890dcfea3f9fd4a"
+key = "v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/mac/d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3"
 upload_id = "fu1"
 len = 2147483648
-sha256 = "756ad326b9d0e363b1359566e1992e0bcdaa19c4939f0c7ad890dcfea3f9fd4a"
+sha256 = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3"
 part_len = 67108864
 started = "2026-10-17T10:15:30Z"
 
 [[parts]]
 number = 1
 len = 67108864
-sha256 = "841075eede78b44b2d2862f4c38a643daf938671983e4ca0563a98a82ceddcd1"
+sha256 = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
 etag = "\"0123456789abcdef0123456789abcdef\""
 "#;
         let s: Stage = toml::from_str(text).unwrap();

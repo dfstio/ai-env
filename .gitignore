@@ -11,6 +11,22 @@ __pycache__/
 /crates/ai-env-age/testdata/
 proptest-regressions/
 *.proptest-regressions
+# files that hold a secret or a certificate under their usual names: only an example is committed
+.env
+*.env
+!*.env.example
+*.key
+*.pem
+id_ed25519*
+credentials.json
+*-service.json
+# a worker's real config beside its example; worker-secrets.conf is the template's systemd drop-in
+/templates/worker/secrets/*.conf
+!/templates/worker/secrets/worker-secrets.conf
+!*.example
+# cargo-mutants' output and insta's pending snapshots
+mutants.out*/
+*.snap.new
 # cross-built VM binaries (image/Dockerfile is committed, the binaries are not)
 /image/ai-env
 /image/ai-env-relay-client

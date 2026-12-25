@@ -5,6 +5,7 @@
 //! its `Content-Length`, each status as the reply its verdict reads, a
 //! code-out's manifest line split from its pack (never past the cap), a
 //! redirect refused.
+use super::common::temp_values::temp_secret;
 use super::fixture::{framed, target};
 use ai_env_cli::bridge::api::{AuthToken, TOKEN_HEADER};
 use ai_env_cli::bridge::dataplane::{verdict, DataPlane, HttpsEndpoint, Verdict};
@@ -115,7 +116,7 @@ impl Server {
 }
 
 fn token(port: u16) -> AuthToken {
-    AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("proxy-token-value".into()))]), port, expires_at_unix: u64::MAX }
+    AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(temp_secret("proxy")))]), port, expires_at_unix: u64::MAX }
 }
 
 const H: &str = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
@@ -124,14 +125,14 @@ const H: &str = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
 async fn requests_carry_the_endpoints_headers_and_the_query_form_encoded() {
     let state = SeedState { tip: Some(H.into()), clean: true, ..SeedState::default() };
     let server = Server::start(vec![answer(200, serde_json::to_vec(&state).unwrap())]).await;
-    let target = target();
+    let (target, auth) = (target(), token(9418));
     let path = "/Users/mike/\u{0419}\u{043e}\u{0433}\u{0430} x&y=z";
-    let reply = server.dp().seed_state(&target, &token(9418), path).await.unwrap();
+    let reply = server.dp().seed_state(&target, &auth, path).await.unwrap();
     assert_eq!((reply.status, reply.body), (200, Some(state)));
     let seen = &server.seen()[0];
     assert_eq!((seen.method.as_str(), seen.target.as_str()), ("GET", "/seed?path=%2FUsers%2Fmike%2F%D0%99%D0%BE%D0%B3%D0%B0+x%26y%3Dz"));
     assert_eq!(seen.header("host"), Some(target.endpoint.as_str()), "the endpoint's Host, through the lab's address");
-    assert_eq!(seen.header("x-aws-proxy-auth"), Some("proxy-token-value"));
+    assert_eq!(seen.header("x-aws-proxy-auth"), Some(auth.headers[TOKEN_HEADER].expose().as_str()));
     assert_eq!(seen.header("x-aws-proxy-port"), Some("9418"));
     assert_eq!(seen.header("authorization").map(str::to_string), Some(format!("Bearer {}", "s".repeat(64))));
 }

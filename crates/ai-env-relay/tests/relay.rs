@@ -11,6 +11,7 @@ use ai_env_relay::reqlog::{CALL_KEYS, STATUS_KEYS};
 use ai_env_relay::Limits;
 use ai_env_relay_proto::v1::{relay_frame, worker_frame, CallChunk, CallRequest, Catalog, Chunk, Limits as WireLimits, WorkerFrame};
 use ai_env_worker::session::SessionClaims;
+use common::keys::{key_seed, test_key};
 use common::rig::*;
 use common::worker::*;
 use tokio::time::Instant;
@@ -1043,7 +1044,7 @@ fn b64url_decode(s: &str) -> Vec<u8> {
 /// A token of these exact claims, signed by a seed's key: what W/M's `session::mint` would refuse to make.
 fn signed(seed: u8, claims: &SessionClaims) -> String {
     let json = serde_json::to_vec(claims).unwrap();
-    let signature = ai_env_worker::keys::SigningKey::from_seed(&[seed; 32]).unwrap().sign(&ai_env_worker::session::signing_input(&json));
+    let signature = test_key(seed).sign(&ai_env_worker::session::signing_input(&json));
     format!("v1.{}.{}", b64url_encode(&json), b64url_encode(&signature))
 }
 
@@ -1435,8 +1436,8 @@ async fn the_request_log_carries_ids_and_hashes_only() {
     assert!(a.cancels().iter().any(|c| c.reason == "protocol" && &c.request_id == gap), "a breach cancels with `protocol`");
     let ok = calls.iter().find(|l| l["outcome"] == "ok").unwrap();
     let params = br#"{"mode":"echo","q":"ZZ-SENTINEL-PARAM"}"#;
-    assert_eq!(ok["params_hmac"], ai_env_relay::reqlog::params_digest(&[9; 32], params));
-    let key_texts: Vec<String> = [1u8, 2, 5, 7].iter().map(|s| ai_env_worker::keys::SigningKey::from_seed(&[*s; 32]).unwrap().public_key().b64()).collect();
+    assert_eq!(ok["params_hmac"], ai_env_relay::reqlog::params_digest(&key_seed(9), params));
+    let key_texts: Vec<String> = [1u8, 2, 5, 7].iter().map(|n| test_key(*n).public_key().b64()).collect();
     for line in rig.sink.lines() {
         assert!(!line.contains("ZZ-SENTINEL"), "{line}");
         assert!(!line.contains(&token) && !line.contains(&token[3..40]), "a token in {line}");
@@ -1851,7 +1852,7 @@ async fn the_status_line_counts_and_names_nothing_secret() {
     assert!(!text.contains(CHAT) && !text.contains("g-example"), "an access entry in {text}");
     assert!(PEER_NETS.iter().all(|net| !text.contains(net)) && !text.contains("test-net-2"), "a peers entry in {text}");
     assert!(!text.contains('*') && !text.contains("ZZ-SENTINEL") && !text.contains(&token[3..40]));
-    let key = ai_env_worker::keys::SigningKey::from_seed(&[1; 32]).unwrap().public_key().b64();
+    let key = test_key(1).public_key().b64();
     assert!(!text.contains(&key));
 }
 
@@ -3459,7 +3460,7 @@ async fn a_token_without_a_chat_matches_no_entry() {
 fn signer_of(id: &str, seed: u8, grants: Option<&[&str]>) -> ai_env_relay::lists::SignerEntry {
     ai_env_relay::lists::SignerEntry {
         signer_id: id.into(),
-        public_key: ai_env_worker::keys::SigningKey::from_seed(&[seed; 32]).unwrap().public_key().b64(),
+        public_key: test_key(seed).public_key().b64(),
         grants: grants.map(|g| g.iter().map(|s| (*s).to_string()).collect()),
         ..mac_signer(NOT_AFTER)
     }
@@ -3654,8 +3655,8 @@ async fn a_relay_refuses_a_token_minted_for_another() {
 }
 
 /// Relay 55 (R-155, with R-135 and R-145; M-R186): a restricted grant reaches a chat only through the sole signer, and the
-/// relay needs no change. The two signers as `relay allow` binds them: `mac` (seed 7) to `no-grant` and the open grant
-/// (`g-alpha-get` here), `mac-sole` (seed 8) to those and the restricted one (`g-example`). One chat's entry holds both
+/// relay needs no change. The two signers as `relay allow` binds them: `mac` (key 7) to `no-grant` and the open grant
+/// (`g-alpha-get` here), `mac-sole` (key 8) to those and the restricted one (`g-example`). One chat's entry holds both
 /// grants. Two tokens of that chat with the same own grant, one of each signer: `mac`'s lists and calls the open grant's
 /// op alone, and is refused 7 `not granted` on the rest, nothing reaching the restricted grant's worker; `mac-sole`'s lists
 /// both grants' ops and its call reaches that worker, whose `Caller` names `mac-sole` and the restricted grant. A `mac` token

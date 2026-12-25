@@ -542,6 +542,7 @@ fn head_past_the_tail(main: &Path) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{aws_key_id, random_word, sts_key_id};
     use crate::wire::view::{ViewEntry, ViewRole};
 
     const SID: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
@@ -602,7 +603,7 @@ mod tests {
     /// the counts say how many were masked; no value reaches the file.
     #[test]
     fn view_masks_tripwires() {
-        let key = format!("{}{}", "AKIA", "Q".repeat(16));
+        let (word, key) = (random_word(), aws_key_id());
         let mut r = example();
         r.entries[1].blocks[0] = format!("the key is {key}");
         r.title = Some(format!("leak {key}"));
@@ -614,11 +615,11 @@ mod tests {
         assert_eq!(l[1]["message"]["content"][0]["text"].as_str(), Some(masked_text("aws-access-key-id").as_str()));
         assert_eq!(l[1]["message"]["content"][1]["text"].as_str(), Some("[tool: Bash]"), "the other blocks stay");
         // A rule of [review].tripwires masks too.
-        let extra = Rules::with_extras("swordfish\n", "tripwires.txt").unwrap();
-        r.entries[0].blocks[0] = "the password is swordfish".into();
+        let extra = Rules::with_extras(&format!("{word}\n"), "tripwires.txt").unwrap();
+        r.entries[0].blocks[0] = format!("the password is {word}");
         let (bytes, _, masked) = render_of(&r, &extra);
         assert_eq!(masked, 2);
-        assert!(!String::from_utf8_lossy(&bytes).contains("swordfish"));
+        assert!(!String::from_utf8_lossy(&bytes).contains(&word));
         // The branch is the one free-text field on every line: one git would take but a tripwire hits is written empty.
         let mut b = example();
         b.git_branch = Some(key.clone());
@@ -626,9 +627,10 @@ mod tests {
         let text = String::from_utf8(render_of(&b, &Rules::defaults()).0).unwrap();
         assert!(!text.contains(&key), "{text}");
         assert!(lines(text.as_bytes())[1..].iter().all(|l| l["gitBranch"] == ""), "{text}");
-        b.git_branch = Some("swordfish-fix".into());
+        let branch = format!("{word}-fix");
+        b.git_branch = Some(branch.clone());
         assert!(lines(&render_of(&b, &extra).0)[1..].iter().all(|l| l["gitBranch"] == ""));
-        assert!(lines(&render_of(&b, &Rules::defaults()).0)[1..].iter().all(|l| l["gitBranch"] == "swordfish-fix"), "kept without a hit");
+        assert!(lines(&render_of(&b, &Rules::defaults()).0)[1..].iter().all(|l| l["gitBranch"] == branch), "kept without a hit");
     }
 
     /// The reply is refused whole when its shape is not one `check` takes (an
@@ -960,10 +962,12 @@ mod tests {
         let ai = Some(SessionTitle { text: "Fix the seed's shallow boundary".into(), source: TitleSource::Ai });
         assert_eq!(shown_title(&marked, &rules), ai, "the ai-title line alone");
         assert_eq!(shown_title(&[marked.clone(), cursor_line("Mine")].concat(), &rules), custom("Mine"), "the newest rename over it");
-        let extra = Rules::with_extras("swordfish\n", "tripwires.txt").unwrap();
-        let hit = [marked.clone(), cursor_line("Mine"), cursor_line("the swordfish plan")].concat();
+        let word = random_word();
+        let extra = Rules::with_extras(&format!("{word}\n"), "tripwires.txt").unwrap();
+        let plan = format!("the {word} plan");
+        let hit = [marked.clone(), cursor_line("Mine"), cursor_line(&plan)].concat();
         assert_eq!(shown_title(&hit, &extra), None, "a newest rename a tripwire hits: none, never the older one");
-        assert_eq!(shown_title(&hit, &rules), custom("the swordfish plan"));
+        assert_eq!(shown_title(&hit, &rules), custom(&plan));
         // The placeholder view: its title is no chat's name.
         let p = tmp.path().join("p");
         let placeholder = target(&p);
@@ -1037,8 +1041,7 @@ mod tests {
         use std::io::Write as _;
         let tmp = tempfile::tempdir().unwrap();
         let rules = Rules::defaults();
-        let key = format!("{}{}", "AKIA", "Q".repeat(16));
-        let session = format!("{}{}", "ASIA", "Q".repeat(16));
+        let (word, key, session) = (random_word(), aws_key_id(), sts_key_id());
         assert!(rules.scan_bytes(session.as_bytes()).is_empty() && crate::wire::redact::scrub(&session) != session.as_str(), "the scrub's alone");
         let user = b"{\"type\":\"user\",\"message\":{\"content\":\"turn 1\"}}\n".to_vec();
         let (cli, cursor) = (cli_line("Harbour-s11 word memory"), cursor_line("Harbour-s11 word memory"));
@@ -1048,12 +1051,13 @@ mod tests {
         assert_eq!(renames_of(&main, &tail, &rules), [cli.clone(), cursor.clone()], "byte for byte, in order");
         assert_eq!(renames_of(&main, &[cli.clone(), cursor.clone(), cli.clone()].concat(), &rules), [cursor.clone(), cli.clone()], "once, at the newest place");
         assert!(renames_of(&main, &user, &rules).is_empty(), "no rename, and a file under the tail's size has no head to read");
-        // A tripwire's term with its `f` a JSON escape (the backslash built here): the line's bytes pass the scan,
-        // its `customTitle` unescaped holds the term, so the picker would show it.
-        let extra = Rules::with_extras("swordfish\n", "tripwires.txt").unwrap();
-        let escaped = format!("{{\"type\":\"custom-title\",\"customTitle\":\"the sword{}u0066ish plan\",\"sessionId\":\"{SID}\"}}\n", '\\').into_bytes();
+        // A tripwire's term with its sixth letter a JSON escape: the line's bytes pass the scan, its `customTitle`
+        // unescaped holds the term, so the picker would show it.
+        let extra = Rules::with_extras(&format!("{word}\n"), "tripwires.txt").unwrap();
+        let term = format!("{}\\u{:04x}{}", &word[..5], word.as_bytes()[5], &word[6..]);
+        let escaped = format!("{{\"type\":\"custom-title\",\"customTitle\":\"the {term} plan\",\"sessionId\":\"{SID}\"}}\n").into_bytes();
         assert!(extra.scan_bytes(&escaped).is_empty(), "the line's bytes pass the tripwires");
-        assert_eq!(custom_title_of(escaped.strip_suffix(b"\n").unwrap()).as_deref(), Some("the swordfish plan"), "its text holds the term");
+        assert_eq!(custom_title_of(escaped.strip_suffix(b"\n").unwrap()), Some(format!("the {word} plan")), "its text holds the term");
         assert_eq!(renames_of(&main, &[escaped, cli.clone()].concat(), &extra), std::slice::from_ref(&cli), "the escaped term left out, the clean line kept");
         // A 65 MiB transcript: its rename in the head alone.
         let big = tmp.path().join("big.jsonl");

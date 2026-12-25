@@ -886,18 +886,9 @@ pub fn cmd_aws_verify(store: &Keystore, user: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{aws_key, aws_key_id, echoes, random_word, sts_key_id, AwsKey};
 
     const USER: &str = "ai-env-runtime";
-
-    /// `AKIA` + 16: built at run time, never a literal.
-    fn id(tail: &str) -> String {
-        format!("{KEY_ID_PREFIX}{}{tail}", "UNIT".repeat(3))
-    }
-
-    /// 40 characters of the secret alphabet, built at run time.
-    fn secret(block: &str) -> String {
-        format!("{}{}", block.repeat(9), "cD4+")
-    }
 
     /// The shape `aws iam create-access-key --output json` prints.
     fn json(user: &str, id: &str, secret: &str, status: &str) -> String {
@@ -913,21 +904,22 @@ mod tests {
 
     #[test]
     fn parse_accepts_the_create_access_key_output() {
-        let (i, s) = (id("7Q2Z"), secret("aB3/"));
+        let AwsKey { id: i, secret: s } = aws_key("7Q2Z");
         let key = parse_key_input(json(USER, &i, &s, "Active").as_bytes(), USER).unwrap();
         assert_eq!(key.user, USER);
         assert_eq!(key.id, i);
         assert_eq!(key.id_tail(), "7Q2Z");
         assert!(key.secret.ct_eq(s.as_bytes()));
         let dbg = format!("{key:?}");
-        assert!(!dbg.contains(&s) && dbg.contains("[redacted:len=40]"), "{dbg}");
+        assert!(!echoes(&dbg, &s) && dbg.contains("[redacted:len=40]"), "{dbg}");
         // Registered with the scrubber the moment it was parsed.
-        assert!(!scrub(&format!("x {s} y")).contains(&s));
+        assert!(!echoes(&scrub(&format!("x {s} y")), &s));
     }
 
     #[test]
     fn parse_rejects_every_malformed_field() {
-        let (i, s) = (id("8R3Y"), secret("eF5/"));
+        let AwsKey { id: i, secret: s } = aws_key("8R3Y");
+        let sts = sts_key_id();
         // Drops one field's line; CreateDate stays last, so the commas hold.
         let without = |field: &str| json(USER, &i, &s, "Active").lines().filter(|l| !l.contains(&format!("\"{field}\""))).collect::<Vec<_>>().join("\n");
         let cases: Vec<(String, &str)> = vec![
@@ -945,7 +937,7 @@ mod tests {
             (json("bad user", &i, &s, "Active"), "UserName is not an IAM user name"),
             (json(&"u".repeat(65), &i, &s, "Active"), "UserName is not an IAM user name"),
             (without("AccessKeyId"), "AccessKeyId is missing"),
-            (json(USER, &format!("ASIA{}", &i[4..]), &s, "Active"), "temporary STS key id"),
+            (json(USER, &sts, &s, "Active"), "temporary STS key id"),
             (json(USER, &format!("AKIB{}", &i[4..]), &s, "Active"), "does not start with AKIA"),
             (json(USER, &i[..19], &s, "Active"), "has 19 characters, expected 20"),
             (json(USER, &format!("{}a", &i[..19]), &s, "Active"), "outside 0-9 A-Z"),
@@ -964,8 +956,8 @@ mod tests {
             let (f, message, _) = fault(input);
             assert_eq!(f, Fault::Malformed, "{input:?} -> {message}");
             assert!(message.contains(want), "{input:?}: want {want:?} in {message:?}");
-            assert!(!message.contains(&s) && !message.contains(&s[..39]), "the secret leaked: {message}");
-            assert!(!message.contains(&i[4..]), "an input id leaked: {message}");
+            assert!(!echoes(&message, &s), "the secret leaked: {message}");
+            assert!(!echoes(&message, &i[4..]) && !echoes(&message, &sts[4..]), "an input id leaked: {message}");
             assert_eq!(parse_key_input(input.as_bytes(), USER).unwrap_err(), message);
         }
         // Duplicate fields are refused, not resolved last-wins.
@@ -975,7 +967,7 @@ mod tests {
 
     #[test]
     fn parse_errors_after_the_id_carry_the_cleanup_key() {
-        let (i, s) = (id("9S4X"), secret("gH6+"));
+        let AwsKey { id: i, secret: s } = aws_key("9S4X");
         // Before the id is known: no cleanup key.
         assert_eq!(fault(&json(USER, "nope", &s, "Active")).2, None);
         // After: the (user, id) the delete command needs.
@@ -989,7 +981,7 @@ mod tests {
         assert_eq!(e.exit_code(), 9);
         let text = e.to_string();
         assert!(text.contains(&format!("aws iam delete-access-key --user-name rust --access-key-id {i} --region eu-central-1")), "{text}");
-        assert!(text.contains("was NOT stored") && !text.contains(&s), "{text}");
+        assert!(text.contains("was NOT stored") && !echoes(&text, &s), "{text}");
         let e = parse_input(b"{}", USER, "seal").unwrap_err().into_cli(USER, "stored");
         assert_eq!(e.exit_code(), 1);
         assert!(e.to_string().contains(&format!("aws iam list-access-keys --user-name {USER} --region eu-central-1")), "{e}");
@@ -1001,7 +993,7 @@ mod tests {
     /// scrubber would mask it.
     #[test]
     fn cleanup_notes_name_the_owner_and_what_was_not_done() {
-        let (i, s) = (id("7V3K"), secret("mN4+"));
+        let AwsKey { id: i, secret: s } = aws_key("7V3K");
         let e = parse_input(json("rust", &i, &s, "Active").as_bytes(), DEPLOYER_USER, "hand over").unwrap_err();
         assert!(e.message.ends_with("not \"ai-env-deployer\": refusing to hand over another principal's key"), "{}", e.message);
         let e = e.into_cli(DEPLOYER_USER, "handed over");
@@ -1009,12 +1001,12 @@ mod tests {
         let text = e.to_string();
         // The note's runner is this process's marker's (tests/infra/creds.rs and handover.rs run each one).
         let note = format!("the access key ...7V3K of IAM user rust was NOT handed over; if you just created it, delete it:\n  {}aws iam delete-access-key --user-name rust --access-key-id {i} --region eu-central-1", writer_runner());
-        assert!(text.ends_with(&note) && !text.contains(&s), "{text}");
+        assert!(text.ends_with(&note) && !echoes(&text, &s), "{text}");
         assert_eq!(cleanup_note(OPS_USER, &i, "stored"), cleanup_note_as(writer_runner(), OPS_USER, &i, "stored"));
         // D13: the delete command starts with the runner that can run it on this Mac (a bare aws has no credentials).
         let stored = cleanup_note_as("ai-env as deployer -- ", OPS_USER, &i, "stored");
         assert_eq!(stored, format!("the access key ...7V3K of IAM user ai-env-ops was NOT stored; if you just created it, delete it:\n  ai-env as deployer -- aws iam delete-access-key --user-name ai-env-ops --access-key-id {i} --region eu-central-1"));
-        assert!(!scrub(&stored).contains(&i), "printed whole although the scrubber masks such an id");
+        assert!(!echoes(&scrub(&stored), &i), "printed whole although the scrubber masks such an id");
         let root = cleanup_note_as("ai-env as root -- ", DEPLOYER_USER, &i, "handed over");
         assert!(root.ends_with(&format!(":\n  ai-env as root -- aws iam delete-access-key --user-name ai-env-deployer --access-key-id {i} --region eu-central-1")), "{root}");
         let unknown = unknown_key_note_as("ai-env as deployer -- ", OPS_USER);
@@ -1024,7 +1016,8 @@ mod tests {
         );
         assert_eq!(unknown_key_note(OPS_USER), unknown_key_note_as(writer_runner(), OPS_USER));
         // The user name passes the scrubber.
-        assert!(!cleanup_note("token=abcdefgh1234", &i, "stored").contains("abcdefgh1234"));
+        let value = random_word();
+        assert!(!echoes(&cleanup_note(&format!("token={value}"), &i, "stored"), &value));
     }
 
     /// D8: the `id` and `arn` lines of `creds deployer-key` and `creds
@@ -1033,7 +1026,7 @@ mod tests {
     /// a person sees the full id only in a delete command.
     #[test]
     fn recipe_lines_reach_a_pipe_whole_and_never_a_terminal() {
-        let i = id("6W2J");
+        let i = aws_key_id();
         let arn = "arn:aws:iam::123456789012:user/ai-env-ops";
         for line in [format!("id {i}"), format!("arn {arn}")] {
             let mut piped = Vec::new();
@@ -1043,7 +1036,7 @@ mod tests {
             recipe_line_to(&mut terminal, true, &line);
             assert!(terminal.is_empty(), "{line} reached a terminal");
         }
-        assert!(!scrub(&format!("id {i}")).contains(&i), "the scrubber would have masked the id");
+        assert!(!echoes(&scrub(&format!("id {i}")), &i), "the scrubber would have masked the id");
     }
 
     /// `--user` decides the file before anything is read: the runtime and ops
@@ -1079,7 +1072,7 @@ mod tests {
 
     #[test]
     fn parse_caps_the_input_at_64_kib() {
-        let (i, s) = (id("1T5W"), secret("iJ7/"));
+        let AwsKey { id: i, secret: s } = aws_key("1T5W");
         let mut big = json(USER, &i, &s, "Active");
         big.push_str(&" ".repeat(MAX_INPUT + 1 - big.len()));
         assert!(parse_key_input(big.as_bytes(), USER).unwrap_err().contains("more than 64 KiB"));
@@ -1095,7 +1088,7 @@ mod tests {
 
     #[test]
     fn render_env_is_the_two_variables_and_nothing_else() {
-        let (i, s) = (id("2U6V"), secret("kL8+"));
+        let AwsKey { id: i, secret: s } = aws_key("2U6V");
         let key = parse_key_input(json(USER, &i, &s, "Active").as_bytes(), USER).unwrap();
         let env = render_env(&key);
         assert_eq!(env.as_str(), format!("AWS_ACCESS_KEY_ID={i}\nAWS_SECRET_ACCESS_KEY={s}\n"));
@@ -1119,7 +1112,7 @@ mod tests {
     fn keys_verdict_counts_against_the_iam_maximum() {
         const AS_D: &str = "ai-env as deployer -- ";
         let listed = |n: usize| {
-            let rows: Vec<String> = (0..n).map(|k| format!("{{\"UserName\": \"{USER}\", \"AccessKeyId\": \"{}\", \"Status\": \"Active\"}}", id(&format!("000{k}")))).collect();
+            let rows: Vec<String> = (0..n).map(|k| format!("{{\"UserName\": \"{USER}\", \"AccessKeyId\": \"{}\", \"Status\": \"Active\"}}", aws_key(&format!("000{k}")).id)).collect();
             format!("{{\"AccessKeyMetadata\": [{}]}}", rows.join(", "))
         };
         assert!(keys_verdict(USER, &listed(0), AS_D).unwrap().contains("has 0 access key(s)"));
@@ -1127,7 +1120,7 @@ mod tests {
         let e = keys_verdict(USER, &listed(2), AS_D).unwrap_err();
         assert_eq!(e.exit_code(), 9);
         let text = e.to_string();
-        assert!(text.contains("already has 2 access keys") && text.contains(&id("0000")) && text.contains(&id("0001")), "{text}");
+        assert!(text.contains("already has 2 access keys") && text.contains(&aws_key("0000").id) && text.contains(&aws_key("0001").id), "{text}");
         // D13: the delete command starts with the runner that can run it on this Mac (a bare aws has no credentials).
         assert!(text.ends_with(&format!("the IAM maximum: delete one first (ai-env as deployer -- aws iam delete-access-key --user-name {USER} --access-key-id <id> --region eu-central-1)")), "{text}");
         let root = keys_verdict(USER, &listed(2), "ai-env as root -- ").unwrap_err().to_string();
@@ -1168,7 +1161,7 @@ mod tests {
         assert!(check_target(&paths).unwrap_err().to_string().contains("is a symlink"));
         std::fs::remove_file(paths.aws_env()).unwrap();
         // A plaintext file where the container goes.
-        std::fs::write(paths.aws_env(), "AWS_ACCESS_KEY_ID=x\n").unwrap();
+        std::fs::write(paths.aws_env(), format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id())).unwrap();
         assert!(check_target(&paths).unwrap_err().to_string().contains("not an ai-env container"));
         // An existing container is the rotation path.
         std::fs::write(paths.aws_env(), container::write(b"age-encryption.org/v1\n-> x\n--- y\n")).unwrap();
@@ -1193,7 +1186,7 @@ mod tests {
         let sealed = container::write(b"age-encryption.org/v1\n-> x\n--- y\n");
         std::fs::write(&p, &sealed).unwrap();
         assert_eq!(aws_env_state(&p), AwsEnvState::Sealed);
-        std::fs::write(&p, "AWS_ACCESS_KEY_ID=example\n").unwrap();
+        std::fs::write(&p, format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id())).unwrap();
         assert_eq!(aws_env_state(&p), not("is not an ai-env container (plaintext?)"));
         std::fs::write(&p, b"\xff\xfe").unwrap();
         assert_eq!(aws_env_state(&p), not("is not an ai-env container (plaintext?)"), "not UTF-8");

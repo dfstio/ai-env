@@ -984,16 +984,7 @@ impl crate::bridge::s3::S3Sign for SdkMicrovmApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `AKIA` + 16 of `[A-Z0-9]`, built at run time (no credential-shaped literal).
-    fn key_id(tail: &str) -> String {
-        format!("{KEY_ID_PREFIX}{}{tail}", "CLNT".repeat(3))
-    }
-
-    /// 40 characters of the secret alphabet, built at run time.
-    fn secret(block: &str) -> String {
-        format!("{}{}", block.repeat(9), "Zq9+")
-    }
+    use crate::temp_values::{aws_key_id, aws_secret, echoes, random_uuid, sts_key_id, temp_secret};
 
     fn env(id: &str, secret: &str) -> String {
         format!("{ID_KEY}={id}\n{SECRET_KEY}={secret}\n")
@@ -1001,7 +992,7 @@ mod tests {
 
     #[test]
     fn parse_runtime_env_accepts_what_the_sealer_writes() {
-        let (i, s) = (key_id("A1B2"), secret("pQ3/"));
+        let (i, s) = (aws_key_id(), aws_secret());
         let (id, sec) = parse_runtime_env(env(&i, &s).as_bytes()).unwrap();
         assert_eq!((id.as_str(), sec.as_str()), (i.as_str(), s.as_str()));
         let swapped = format!("{SECRET_KEY}={s}\n{ID_KEY}={i}");
@@ -1013,8 +1004,7 @@ mod tests {
 
     #[test]
     fn parse_runtime_env_refuses_other_shapes_without_echoing_values() {
-        let (i, s) = (key_id("C3D4"), secret("rS5+"));
-        let temp = format!("ASIA{}", &i[4..]);
+        let (i, s, temp) = (aws_key_id(), aws_secret(), sts_key_id());
         let cases: Vec<(String, &str)> = vec![
             (String::new(), "is empty"),
             ("\n".into(), "is empty"),
@@ -1039,7 +1029,7 @@ mod tests {
             assert!(matches!(e, BridgeError::CredentialsUnavailable(_)), "{text}");
             assert!(text.contains(want), "{input:?}: want {want:?} in {text}");
             assert!(text.contains("make runtime-key"), "{text}");
-            assert!(!text.contains(&s[..20]) && !text.contains(&i[4..]) && !text.contains(&temp[4..]), "a value leaked: {text}");
+            assert!(!echoes(&text, &s) && !echoes(&text, &i[4..]) && !echoes(&text, &temp[4..]), "a value leaked: {text}");
             let c: CliError = e.into();
             assert_eq!(c.exit_code(), 5);
         }
@@ -1053,10 +1043,9 @@ mod tests {
     fn parse_key_env_names_its_file_and_how_to_reseal_it() {
         const OPS_FILE: &str = "credentials/ops.env";
         const OPS_RESEAL: &str = "re-seal it with ai-env as deployer -- make ops-key ROTATE=1";
-        let (i, s) = (key_id("G7H8"), secret("vW9/"));
+        let (i, s, temp) = (aws_key_id(), aws_secret(), sts_key_id());
         let (id, sec) = parse_key_env(env(&i, &s).as_bytes(), OPS_FILE, OPS_RESEAL).unwrap();
         assert_eq!((id.as_str(), sec.as_str()), (i.as_str(), s.as_str()));
-        let temp = format!("ASIA{}", &i[4..]);
         let cases = [
             (format!("{ID_KEY}={i}\n"), "AWS_SECRET_ACCESS_KEY is missing"),
             (env(&temp, &s), "AWS_ACCESS_KEY_ID is a temporary STS key id (ASIA\u{2026}), not a long-term IAM user key (AKIA\u{2026})"),
@@ -1071,12 +1060,12 @@ mod tests {
 
     #[test]
     fn runtime_creds_debug_and_describe_never_show_key_material() {
-        let (i, s) = (key_id("E5F6"), secret("tU7/"));
+        let (i, s) = (aws_key_id(), aws_secret());
         let creds = RuntimeCreds::Static(Credentials::new(i.clone(), s.clone(), None, None, CONTAINER_PROVIDER));
         let debug = format!("{creds:?}");
         assert_eq!(debug, "RuntimeCreds::Static([redacted])");
-        assert_eq!(creds.describe(), "runtime key \u{2026}E5F6 (credentials/aws.env)");
-        assert!(!creds.describe().contains(&i[..16]));
+        assert_eq!(creds.describe(), format!("runtime key \u{2026}{} (credentials/aws.env)", &i[16..]));
+        assert!(!echoes(&creds.describe(), &i[..16]));
         assert_eq!(RuntimeCreds::Profile("ops".into()).describe(), "profile ops");
         assert_eq!(format!("{:?}", RuntimeCreds::Profile("ops".into())), "RuntimeCreds::Profile(\"ops\")");
         assert_eq!(RuntimeCreds::DefaultChainForReadOnlyTests.describe(), "default chain (read-only tests)");
@@ -1109,7 +1098,7 @@ mod tests {
         assert_eq!(e.exit_code(), 5, "{e}");
         assert!(e.to_string().contains("make runtime-key"), "{e}");
         std::fs::create_dir_all(paths.credentials()).unwrap();
-        let (i, s) = (key_id("G7H8"), secret("vW9+"));
+        let (i, s) = (aws_key_id(), aws_secret());
         std::fs::write(paths.aws_env(), env(&i, &s)).unwrap();
         let e = runtime_credentials(&store, &paths, &cfg).unwrap_err();
         assert_eq!(e.exit_code(), 5, "{e}");
@@ -1119,14 +1108,14 @@ mod tests {
 
     #[test]
     fn auth_token_registers_values_and_names_only_keys() {
-        let value = format!("{}{}", "tokv".repeat(6), "Z9");
+        let value = temp_secret("token");
         let mut map = HashMap::new();
         map.insert(TOKEN_HEADER.to_string(), value.clone());
         let t = auth_token(map, 8080, 42, "create_microvm_auth_token").unwrap();
         assert_eq!((t.port, t.expires_at_unix), (8080, 42));
         assert_eq!(t.value().unwrap().expose(), &value);
         assert!(!scrub(&format!("x {value} y")).contains(&value), "registered with the scrubber");
-        let other = format!("{}{}", "othr".repeat(6), "Q1");
+        let other = temp_secret("other");
         let mut map = HashMap::new();
         map.insert("x-aws-proxy-auth".to_string(), other.clone());
         let e = auth_token(map, 8080, 42, "create_microvm_auth_token").unwrap_err();
@@ -1140,7 +1129,7 @@ mod tests {
     fn endpoint_host_keeps_empty_and_refuses_foreign_hosts() {
         assert_eq!(endpoint_host("").unwrap(), "");
         assert_eq!(endpoint_host("  ").unwrap(), "");
-        let host = format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{}", crate::bridge::api::ENDPOINT_SUFFIX);
+        let host = format!("{}{}", uuid::Uuid::now_v7(), crate::bridge::api::ENDPOINT_SUFFIX);
         assert_eq!(endpoint_host(&format!("https://{host}/")).unwrap(), host);
         assert!(matches!(endpoint_host("evil.example.com"), Err(BridgeError::Endpoint(_))));
         assert!(matches!(endpoint_host(&format!("http://{host}")), Err(BridgeError::Endpoint(_))));
@@ -1168,7 +1157,7 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_config_for_static_pins_everything() {
-        let creds = RuntimeCreds::Static(Credentials::new(key_id("J9K0"), secret("xY1/"), None, None, CONTAINER_PROVIDER));
+        let creds = RuntimeCreds::Static(Credentials::new(aws_key_id(), aws_secret(), None, None, CONTAINER_PROVIDER));
         let cfg = sdk_config_for(&creds).await;
         assert_eq!(cfg.region().map(|r| r.as_ref().to_string()).as_deref(), Some(REGION));
         assert_eq!(cfg.endpoint_url(), Some(CONTROL_PLANE_URL));
@@ -1188,8 +1177,8 @@ mod tests {
         assert_eq!(conf.retry_config().map(aws_config::retry::RetryConfig::max_attempts), Some(SDK_MAX_ATTEMPTS));
     }
 
-    fn static_creds(tail: &str) -> RuntimeCreds {
-        RuntimeCreds::Static(Credentials::new(key_id(tail), secret("bC4/"), None, None, CONTAINER_PROVIDER))
+    fn static_creds() -> RuntimeCreds {
+        RuntimeCreds::Static(Credentials::new(aws_key_id(), aws_secret(), None, None, CONTAINER_PROVIDER))
     }
 
     #[test]
@@ -1208,12 +1197,12 @@ mod tests {
         assert!(why.contains("profile direct sets endpoint_url in the config file") && !why.contains("4566"), "{why}");
 
         // Two hops down, in the credentials file (bare section names there).
-        let id = key_id("P1Q2");
+        let id = aws_key_id();
         let chain = "[profile top]\nrole_arn = x\nsource_profile = mid\n[profile mid]\nrole_arn = y\nsource_profile = leaf\n";
-        let creds = format!("[leaf]\naws_access_key_id = {id}\naws_secret_access_key = {}\nservices = local\n", secret("dE5+"));
+        let creds = format!("[leaf]\naws_access_key_id = {id}\naws_secret_access_key = {}\nservices = local\n", aws_secret());
         let why = profile_refusal("top", &unset, Some(chain), Some(&creds)).unwrap();
         assert!(why.contains("profile leaf (source_profile chain of top) sets services in the credentials file"), "{why}");
-        assert!(!why.contains(&id[4..]), "{why}");
+        assert!(!echoes(&why, &id[4..]), "{why}");
 
         // What the SDK would not read as a key of that profile is not one here either.
         for quiet in [
@@ -1271,13 +1260,14 @@ mod tests {
         }
         // The label is sent as the SDKs send it: an ARN's colons percent-encoded (aws-smithy-http's label set: an
         // unencoded `:` fails the signature), an `nc-` id unchanged. The audit found the raw form first.
-        let arn = "arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-f0b942fe-0612-44a7-9183-16942c532410";
-        assert_eq!(connector_path_label(arn), "arn%3Aaws%3Alambda%3Aeu-central-1%3A123456789012%3Anetwork-connector%3Anc-f0b942fe-0612-44a7-9183-16942c532410");
+        let connector = format!("nc-{}", random_uuid());
+        let arn = format!("arn:aws:lambda:eu-central-1:123456789012:network-connector:{connector}");
+        assert_eq!(connector_path_label(&arn), format!("arn%3Aaws%3Alambda%3Aeu-central-1%3A123456789012%3Anetwork-connector%3A{connector}"));
         assert_eq!(connector_path_label("nc-0a1b2c3d4e5f60718"), "nc-0a1b2c3d4e5f60718");
         // Every other character `connector_path_safe` admits is outside that set, so nothing else is touched.
         assert_eq!(connector_path_label("a.b_c-1"), "a.b_c-1");
         // The URL the signer and reqwest both see: no raw colon after the scheme.
-        let url = format!("{CONTROL_PLANE_URL}{GET_CONNECTOR_PATH}{}", connector_path_label(arn));
+        let url = format!("{CONTROL_PLANE_URL}{GET_CONNECTOR_PATH}{}", connector_path_label(&arn));
         assert!(!url["https://".len()..].contains(':'), "{url}");
         let signable = aws_sigv4::http_request::SignableRequest::new("GET", url.as_str(), std::iter::empty(), aws_sigv4::http_request::SignableBody::Bytes(&[]));
         assert!(signable.is_ok(), "the encoded URL parses for signing");
@@ -1302,7 +1292,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_profile_fails_every_call_before_anything_is_resolved() {
-        let api = connect(&static_creds("R3S4")).await;
+        let api = connect(&static_creds()).await;
         let why = "AWS_ENDPOINT_URL_STS is set: refused for the test".to_string();
         let refused = SdkMicrovmApi { client: api.client.clone(), credentials: api.credentials.clone(), profile: Some("ops".into()), refusal: Some(why.clone()) };
         let conf = api.client.config().to_builder().interceptor(RefuseProfile(why.clone())).build();
@@ -1319,7 +1309,7 @@ mod tests {
     async fn run_error_is_ambiguous_only_when_the_request_may_have_been_sent() {
         use aws_sdk_lambdamicrovms::error::ConnectorError;
         type E = SdkError<RunMicrovmError, HttpResponse>;
-        let api = connect(&static_creds("T5U6")).await;
+        let api = connect(&static_creds()).await;
         let creds = E::dispatch_failure(ConnectorError::other("failed to load credentials: profile ai-env-missing-profile was not defined".into(), None));
         assert!(credentials_failure(&creds));
         let e = api.run_error(creds);
@@ -1343,7 +1333,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_error_treats_a_5xx_service_error_as_ambiguous_except_insufficient_capacity() {
-        let api = connect(&static_creds("V7W8")).await;
+        let api = connect(&static_creds()).await;
         for (code, status) in [("InternalServerException", 500), ("SomethingNewException", 503), ("ServiceUnavailableException", 503), ("BadGatewayException", 502)] {
             let e = api.run_error(run_service_error(code, status));
             assert!(matches!(e, BridgeError::Ambiguous { op: "run_microvm", .. }), "{code} {status}: {e}");
@@ -1401,7 +1391,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_request_refuses_nothing_valid_and_omits_empty_connector_lists() {
-        let creds = RuntimeCreds::Static(Credentials::new(key_id("L1M2"), secret("zA3+"), None, None, CONTAINER_PROVIDER));
+        let creds = RuntimeCreds::Static(Credentials::new(aws_key_id(), aws_secret(), None, None, CONTAINER_PROVIDER));
         let client = connect(&creds).await;
         let spec = RunSpec {
             image_arn: crate::bridge::api::FAKE_IMAGE_ARN.into(),
@@ -1519,7 +1509,7 @@ mod tests {
             (404, "ResourceNotFoundException", 1),
         ];
         let id = "microvm-0199a1b2-0000-7000-8000-0000000012a3";
-        let api = connect(&static_creds("Z1A2")).await;
+        let api = connect(&static_creds()).await;
         let mut wrong = Vec::new();
         for (status, code, attempts) in answers {
             let (url, requests) = control_plane_answering(status, code).await;

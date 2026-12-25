@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn the_bearer_must_match_the_commitment() {
-        let token = format!("bearer-test-{}", "t".repeat(20));
+        let token = crate::temp_values::temp_secret("bearer-test");
         let s = state_after_run(Some(&token));
         assert!(bearer_ok(&s, &headers(&[&format!("Bearer {token}")])));
         assert!(bearer_ok(&s, &headers(&[&format!("bearer {token}")])), "the scheme is case-insensitive");

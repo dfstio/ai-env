@@ -11,8 +11,8 @@
 //! R-127): its own P-256 key from W's `certs`, the fingerprint in the whitelist. V's client joins the private face
 //! through `RelayLink::over`, its duplex end served as `Peered::new(duplex_end, ip, None)`.
 //!
-//! Every key, token and certificate is built at run time, from a seed (R's `tests/common`) or, a worker's TLS key, by
-//! W's `certs`; every name is generic.
+//! Every key, token and certificate is made at run time, by R's `tests/common` or, a worker's TLS key, by W's `certs`;
+//! every name is generic.
 
 mod common;
 
@@ -34,12 +34,12 @@ use ai_env_relay_client::local::Code;
 use ai_env_source::testkit::EchoSource;
 use ai_env_source::wire::close;
 use ai_env_source::{BoxFuture, CallContext, CallRequest, DataSource, Health, Output, Redactor, SourceDescriptor, SourceError};
-use ai_env_worker::keys::SigningKey;
 use ai_env_worker::session::{self, SessionClaims};
 use ai_env_worker::signer::FileSigner;
 use ai_env_worker::{policy, Dial, Io, RelayEndpoint, Tuning, Worker, WorkerError};
 use common::certs;
 use common::clock::ManualClock;
+use common::keys::{key_seed, test_key};
 use common::rig::{mac_signer, worker_entry, NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP};
 use serde_json::json;
 use tokio::io::DuplexStream;
@@ -117,7 +117,6 @@ type Clients = BTreeMap<&'static str, ClientCert>;
 
 /// The three workers' client certificates under `ca`.
 fn client_certs(ca: &certs::Ca) -> Clients {
-    let private_key = ["PRIVATE", "KEY"].join(" ");
     ["worker-a", "worker-b", "worker-c"]
         .into_iter()
         .zip(101u64..)
@@ -125,13 +124,13 @@ fn client_certs(ca: &certs::Ca) -> Clients {
             let key = ai_env_worker::certs::client_key().expect("a P-256 key");
             let point = ai_env_worker::certs::client_point(&key).expect("its point");
             let der = ca.client_leaf_of_point(serial, id, point.bytes());
-            (id, ClientCert { cert_pem: certs::pem("CERTIFICATE", &der), key_pem: certs::pem(&private_key, &key), tls_fp: ai_env_worker::certs::tls_fp(&der) })
+            (id, ClientCert { cert_pem: certs::pem_block("CERTIFICATE", &der), key_pem: certs::pem_block(certs::KEY_LABEL, &key), tls_fp: ai_env_worker::certs::tls_fp(&der) })
         })
         .collect()
 }
 
-/// The whitelist of these workers, rendered with W/M's `policy::render_workers`: A is seed 1 (`example.alpha*`),
-/// B seed 2 (`example.beta*`), C seed 5 (`example.gamma*`), each holding its client certificate.
+/// The whitelist of these workers, rendered with W/M's `policy::render_workers`: A has key 1 (`example.alpha*`),
+/// B key 2 (`example.beta*`), C key 5 (`example.gamma*`), each holding its client certificate.
 fn write_workers(dir: &Path, clients: &Clients, ids: &[&str]) {
     let all = [
         worker_entry("worker-a", 1, &["example.alpha*"], NOT_AFTER),
@@ -152,8 +151,8 @@ fn write_workers(dir: &Path, clients: &Clients, ids: &[&str]) {
 /// I-L2: the live directory written at run time, `RelayApp::new`, one poll, then both faces served.
 async fn start() -> Relay {
     let dir = tempfile::tempdir().unwrap();
-    let ca = certs::Ca::new("test relay CA", [11; 32]);
-    let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], [12; 32]);
+    let ca = certs::Ca::new("test relay CA", key_seed(11));
+    let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(12));
     let clients = client_certs(&ca);
     write_workers(dir.path(), &clients, &["worker-a", "worker-b", "worker-c"]);
     write_live(dir.path(), SIGNERS_FILE, policy::render_signers(&[mac_signer(NOT_AFTER)]).unwrap().as_bytes());
@@ -174,7 +173,7 @@ async fn start() -> Relay {
         limits: limits(),
     };
     let sink = Arc::new(MemorySink::default());
-    let deps = Deps { clock: ManualClock::at(T0), sink: sink.clone(), params_key: [9; 32], notifier: Notifier::disabled() };
+    let deps = Deps { clock: ManualClock::at(T0), sink: sink.clone(), params_key: key_seed(9), notifier: Notifier::disabled() };
     let app = RelayApp::new(cfg, deps).expect("the config is valid");
     // R's I-L2 note: the in-process relay needs one poll before any handshake (the poll tick is `run`'s alone).
     let polled = app.poll_files();
@@ -313,7 +312,7 @@ fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -
     if let Some(client) = relay.clients.get(id) {
         endpoint = endpoint.client_identity(client.cert_pem.as_bytes(), client.key_pem.as_bytes()).expect("its certificate and key");
     }
-    let signer = FileSigner::from_key(SigningKey::from_seed(&[seed; 32]).unwrap());
+    let signer = FileSigner::from_key(test_key(seed));
     let mut builder = Worker::builder().worker_id(id).relay(endpoint).signer(Arc::new(signer)).max_in_flight(64).max_queued(1024);
     let mut seen = Seen::new();
     for name in sources {
@@ -367,7 +366,7 @@ fn claims(kid: &str, session: u64) -> SessionClaims {
 
 /// A token of these claims from W/M's `session::mint_for`, signed by a seed's key (`mac`, the whitelisted signer, is 7).
 fn token(seed: u8, claims: &SessionClaims) -> String {
-    session::mint_for(&SigningKey::from_seed(&[seed; 32]).unwrap(), claims, &claims.aud, claims.iat).expect("W/M's mint")
+    session::mint_for(&test_key(seed), claims, &claims.aud, claims.iat).expect("W/M's mint")
 }
 
 /// One call of `EchoSource` through V's link.

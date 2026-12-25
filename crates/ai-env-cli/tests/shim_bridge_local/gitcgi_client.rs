@@ -23,6 +23,7 @@
 use super::common::bounded::run_within;
 use super::common::fake_endpoint::Action;
 use super::common::remote::{RemoteRig, Reply, Req, FIXTURE_DATE};
+use super::common::temp_values::aws_key_id;
 use super::common::{git_real, install_fake_git, GitCall, Harness};
 use ai_env_cli::bridge::api::Call;
 use ai_env_cli::bridge::review::PRE_PUSH_MARK;
@@ -322,11 +323,6 @@ fn ai_env_real_git(rig: &RemoteRig, args: &[&str]) -> Command {
     cmd
 }
 
-/// An AWS key id's shape, built at run time (never a literal).
-fn key_id() -> String {
-    format!("{}{}", "AKIA", "Z3".repeat(8))
-}
-
 /// The agent commits a key (`deploy.conf`, its line 2) on `main` in the
 /// VM, and `box fetch --smart-http` quarantines it: exit 9, the ref under
 /// `refs/remotes/box-quarantine/`, nothing under `box/`, the key in no
@@ -334,7 +330,7 @@ fn key_id() -> String {
 fn quarantined(rig: &RemoteRig) -> (String, String, String, String) {
     let work = rig.work();
     let vm = s9_vm(rig);
-    let key = key_id();
+    let key = aws_key_id();
     let commit = agent_commit(&rig.vm_path(&work), "deploy.conf", &format!("region: eu-central-1\nkey: {key}\n"), "configure the deploy");
     let o = box_fetch(rig, &["--smart-http"]);
     let said = both(&o);

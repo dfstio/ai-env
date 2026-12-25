@@ -194,11 +194,7 @@ impl std::error::Error for SourceError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A JWT-shaped run, built at run time (P-R82's shape).
-    fn jwt() -> String {
-        ["eyJ", &"a".repeat(17), ".", &"b".repeat(20), ".", &"c".repeat(20)].concat()
-    }
+    use crate::testkit::temp::{echoes, jwt_of_lens};
 
     /// P-T16.
     #[test]
@@ -255,7 +251,8 @@ mod tests {
     #[test]
     fn wire_messages_are_redacted_then_capped() {
         let redactor = Redactor::new();
-        let e = SourceError::Unavailable(format!("backend said {} twice", jwt()));
+        let jwt = jwt_of_lens([20, 20, 20]);
+        let e = SourceError::Unavailable(format!("backend said {jwt} twice"));
         assert_eq!(e.wire_message(&redactor), "backend said [redacted:jwt] twice");
 
         let e = SourceError::Internal("\u{e9}".repeat(2000));
@@ -267,11 +264,11 @@ mod tests {
         assert_eq!(wire.len(), MESSAGE_MAX - 1, "the cut steps back to the char boundary");
 
         // The token straddles byte MESSAGE_MAX: masked first, so no raw byte of it survives the cut.
-        let e = SourceError::FailedPrecondition(format!("{} {}", "x".repeat(1000), jwt()));
+        let e = SourceError::FailedPrecondition(format!("{} {jwt}", "x".repeat(1000)));
         let wire = e.wire_message(&redactor);
         assert!(wire.ends_with(" [redacted:jwt]"), "{wire}");
-        assert!(!wire.contains("eyJ"), "{wire}");
+        assert!(!wire.contains("eyJ") && !echoes(&wire, &jwt), "{wire}");
         assert_eq!(SourceError::Cancelled.wire_message(&redactor), "");
-        assert_eq!(SourceError::NotFound(jwt()).wire_message(&Redactor::none()), jwt());
+        assert_eq!(SourceError::NotFound(jwt.clone()).wire_message(&Redactor::none()), jwt);
     }
 }

@@ -1119,6 +1119,7 @@ impl DataPlane for Unreached {
 mod tests {
     use super::*;
     use crate::errors::CliError;
+    use crate::temp_values::{aws_key_id, echoes, random_hex};
 
     fn exit(e: BridgeError) -> i32 {
         CliError::from(e).exit_code()
@@ -1219,12 +1220,12 @@ mod tests {
     /// fallback; no message ever carries a secret the shim quoted.
     #[test]
     fn unknown_codes_fall_back_by_status_and_texts_stay_scrubbed() {
-        let key_id = format!("{}{}", "AKIA", "R".repeat(16));
+        let key_id = aws_key_id();
         let odd = DpReply::<SeedReply>::refused(WsRefusal { code: "from_the_future".into(), message: format!("saw {key_id}"), state: None, size: None });
         assert_eq!(odd.status, 500);
         let (exit_code, text) = fail_code(verdict("PUT /seed", 9418, &odd));
         assert!(exit_code == 1 && text.starts_with("workspace failed (git_failed): PUT /seed: saw ") && text.contains("(from_the_future)"), "{text}");
-        assert!(!text.contains(&key_id), "{text}");
+        assert!(!echoes(&text, &key_id[4..]), "{text}");
         let conflict = DpReply::<SeedReply> { refusal: Some(WsRefusal::new("from_the_future", "x")), ..DpReply::status(409) };
         let (exit_code, text) = fail_code(verdict("PUT /seed", 9418, &conflict));
         assert!(exit_code == 9 && text.starts_with("workspace refused (conflict)"), "{text}");
@@ -1237,7 +1238,7 @@ mod tests {
     /// know still shows.
     #[tokio::test]
     async fn a_refusals_code_and_text_never_carry_the_vms_bytes() {
-        let key_id = format!("{}{}", "AKIA", "R".repeat(16));
+        let key_id = aws_key_id();
         let body = |code: &str| serde_json::json!({"code": code, "message": format!("saw {key_id} \u{1b}[31m")}).to_string();
         for status in [503u16, 418, 500, 409] {
             for code in [format!("{key_id}\u{1b}[2J"), "x".repeat(1 << 20)] {
@@ -1249,15 +1250,15 @@ mod tests {
                     other => panic!("{status}: {other:?}"),
                 };
                 let text = error.to_string();
-                assert!(!text.contains(&key_id) && !text.contains('\u{1b}') && text.len() < 2048, "{status}: {text}");
+                assert!(!echoes(&text, &key_id[4..]) && !text.contains('\u{1b}') && text.len() < 2048, "{status}: {text}");
             }
         }
         let resp = reqwest::Response::from(http::Response::builder().status(500).body(body("from_the_future")).unwrap());
         let reply: DpReply<SeedReply> = refusal_of(resp, "GET", "/x").await.unwrap();
         let (_, text) = fail_code(verdict("PUT /seed", 9418, &reply));
-        assert!(text.contains("(from_the_future)") && !text.contains(&key_id), "{text}");
+        assert!(text.contains("(from_the_future)") && !echoes(&text, &key_id[4..]), "{text}");
         let shown = BridgeError::Http { status: 418, body: format!("saw {key_id}") }.to_string();
-        assert!(shown.starts_with("endpoint HTTP 418: saw ") && !shown.contains(&key_id), "{shown}");
+        assert!(shown.starts_with("endpoint HTTP 418: saw ") && !echoes(&shown, &key_id[4..]), "{shown}");
         assert_eq!((refusal_code("too_large"), refusal_code(""), refusal_code("Bad"), refusal_code(&"a".repeat(65))), ("too_large".into(), "unknown".into(), "unknown".into(), "unknown".into()));
     }
 
@@ -1298,7 +1299,7 @@ mod tests {
         let url = || {
             let key = crate::wire::s3::S3Key::Base { session: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into(), gen: 1 }.render();
             let credential = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ai-env-fake-s3%2F20261017%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261017T101530Z";
-            let text = format!("https://ai-env-transcripts-123456789012.s3.eu-central-1.amazonaws.com/{key}?{credential}&X-Amz-Expires=300&X-Amz-SignedHeaders={}&X-Amz-Signature={}", crate::wire::s3::SIGNED_HEADERS_GET.replace(';', "%3B"), "e".repeat(64));
+            let text = format!("https://ai-env-transcripts-123456789012.s3.eu-central-1.amazonaws.com/{key}?{credential}&X-Amz-Expires=300&X-Amz-SignedHeaders={}&X-Amz-Signature={}", crate::wire::s3::SIGNED_HEADERS_GET.replace(';', "%3B"), random_hex(64));
             crate::wire::s3::PresignedUrl::new(text).unwrap()
         };
         let pull = |lens: &[u64], share: u32| TranscriptPull {

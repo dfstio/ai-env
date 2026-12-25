@@ -414,11 +414,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::certs;
-    use crate::keys::SigningKey;
     use crate::signer::FileSigner;
+    use crate::test_keys::test_key;
     use crate::worker::{Tuning, Worker, WorkerError};
 
     const RELAY_NAME: &str = "ai-env-relay";
+    /// The PEM label of a PKCS#8 key.
+    const KEY_LABEL: &str = "PRIVATE KEY";
 
     #[test]
     fn addresses_parse_with_their_port_and_the_origin_is_http() {
@@ -440,15 +442,9 @@ mod tests {
         assert!(e.clone().expect_relay_id("relay-test").is_ok());
         assert!(e.clone().server_name("not a name").is_err());
         assert!(e.clone().ca_pem(b"").is_err(), "no certificate");
-        // A key-shaped block, built at run time (no key-shaped literal in the source).
-        let key_block = crate::certs::pem(&["PRIVATE", "KEY"].join(" "), &[0u8; 48]);
+        let key_block = certs::pem(KEY_LABEL, &[0u8; 48]);
         let refused = e.ca_pem(key_block.as_bytes()).err().expect("a key is refused");
         assert!(refused.to_string().contains("private key"), "{refused}");
-    }
-
-    /// The `PRIVATE KEY` label, built at run time.
-    fn key_label() -> String {
-        ["PRIVATE", "KEY"].join(" ")
     }
 
     /// A worker's client certificate (PEM) and its key (PEM) under `ca`, for an hour from now.
@@ -456,7 +452,7 @@ mod tests {
         let key = certs::client_key().expect("a P-256 key");
         let point = certs::client_point(&key).expect("its point");
         let der = certs::client_leaf(ca, "worker-a", &point, now, now + 3600).expect("a client certificate");
-        (certs::pem("CERTIFICATE", &der), certs::pem(&key_label(), &key), der)
+        (certs::pem("CERTIFICATE", &der), certs::pem(KEY_LABEL, &key), der)
     }
 
     /// A test relay: a TLS 1.3 server of rustls over a duplex, with the relay's leaf under `ca`, requiring a
@@ -531,10 +527,10 @@ mod tests {
         (answer.await.map_err(|e| e.to_string()), Some(alert))
     }
 
-    /// A worker of `endpoint` (seed 1's key, the testkit's echo source), for `check`.
+    /// A worker of `endpoint` (key 1, the testkit's echo source), for `check`.
     fn worker(endpoint: RelayEndpoint) -> Worker {
         let tuning = Tuning { connect_timeout: Duration::from_secs(5), handshake_timeout: Duration::from_secs(5), ..Tuning::default() };
-        let signer = Arc::new(FileSigner::from_key(SigningKey::from_seed(&[1; 32]).expect("seed")));
+        let signer = Arc::new(FileSigner::from_key(test_key(1)));
         Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer).source(Arc::new(ai_env_source::testkit::EchoSource::new())).tuning(tuning).build().expect("a worker")
     }
 
@@ -731,7 +727,7 @@ mod tests {
         // A certificate past its not_after: the relay's refusal of it, by its alert.
         let key = certs::client_key().expect("a P-256 key");
         let lapsed = certs::client_leaf(&ca, "worker-a", &certs::client_point(&key).expect("its point"), now - 7200, now - 60).expect("a lapsed certificate");
-        let lapsed = bare.clone().client_identity(certs::pem("CERTIFICATE", &lapsed).as_bytes(), certs::pem(&key_label(), &key).as_bytes()).expect("an identity");
+        let lapsed = bare.clone().client_identity(certs::pem("CERTIFICATE", &lapsed).as_bytes(), certs::pem(KEY_LABEL, &key).as_bytes()).expect("an identity");
         let refused = worker(lapsed).check().await.expect_err("refused at TLS");
         assert_eq!(refused.to_string(), "tls: the relay refused this worker's client certificate (CertificateExpired)");
         // One under another CA of the same name, as `tls init --force` leaves one (R-131): webpki finds the anchor
@@ -760,7 +756,7 @@ mod tests {
         assert_eq!(refused("", &key_pem), "the client certificate file holds no CERTIFICATE block");
         assert_eq!(refused(&cert_pem, &cert_pem), "the client key file holds a CERTIFICATE block, not a PRIVATE KEY block");
         assert_eq!(refused(&cert_pem, &format!("{key_pem}{key_pem}")), "the client key file holds 2 PEM blocks, not one PRIVATE KEY block");
-        let ed25519 = SigningKey::from_seed(&[3; 32]).expect("seed").to_pkcs8_pem().expect("PEM");
+        let ed25519 = test_key(3).to_pkcs8_pem().expect("PEM");
         assert_eq!(refused(&cert_pem, &ed25519), "the client key file holds no P-256 key (PKCS#8)");
         // The relay CA file still refuses a key.
         let with_key = format!("{ca_pem}{key_pem}");

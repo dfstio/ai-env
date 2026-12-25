@@ -580,6 +580,7 @@ pub(crate) fn log_suppressed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_keys::key_seed;
     use std::time::Duration;
 
     fn keys(line: &str) -> Vec<String> {
@@ -657,7 +658,7 @@ mod tests {
     #[test]
     fn a_line_of_each_kind_has_exactly_its_keys() {
         let sink = Arc::new(MemorySink::default());
-        let log = RequestLog::new(sink.clone(), [9; 32], 60);
+        let log = RequestLog::new(sink.clone(), key_seed(9), 60);
         let ts = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_123);
         log.call(ts, &CallFields::default(), "ok", 0, 1, 1, false, 5);
         log.list(ts, &ListFields::default(), "ok", 0, 1);
@@ -709,15 +710,25 @@ mod tests {
             assert!(ts_shape(ts), "{ts}");
         }
         assert!(lines[0].contains("\"ts\":\"2027-01-15T08:00:00.123Z\""), "{}", lines[0]);
-        assert_eq!(params_digest(&[9u8; 32], b"{\"n\":1}"), "adab7941a49a5256");
-        assert_eq!(log.digest(b"{\"n\":1}"), "adab7941a49a5256");
+        // The digest by HMAC's definition (RFC 2104) over SHA-256, its first 8 bytes.
+        let params = b"{\"n\":1}";
+        let pad = |with: u8| {
+            let mut block = key_seed(9).to_vec();
+            block.resize(64, 0);
+            block.iter().map(|b| b ^ with).collect::<Vec<u8>>()
+        };
+        let sha = |a: &[u8], b: &[u8]| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &[a, b].concat());
+        let mac = sha(&pad(0x5c), sha(&pad(0x36), params).as_ref());
+        let want = hex::encode(&mac.as_ref()[..8]);
+        assert_eq!(params_digest(&key_seed(9), params), want);
+        assert_eq!(log.digest(params), want);
     }
 
     /// Unit 24 (paused).
     #[tokio::test(start_paused = true)]
     async fn refusal_lines_are_limited_with_a_count() {
         let sink = Arc::new(MemorySink::default());
-        let log = RequestLog::new(sink.clone(), [9; 32], 60);
+        let log = RequestLog::new(sink.clone(), key_seed(9), 60);
         let ts = SystemTime::UNIX_EPOCH;
         for _ in 0..100 {
             log.call(ts, &CallFields::default(), "unauthenticated", 16, 0, 0, false, 0);
@@ -753,7 +764,7 @@ mod tests {
     async fn a_refusal_before_the_session_bucket_is_limited() {
         for outcome in ["denied", "too_many"] {
             let sink = Arc::new(MemorySink::default());
-            let log = RequestLog::new(sink.clone(), [9; 32], 60);
+            let log = RequestLog::new(sink.clone(), key_seed(9), 60);
             let ts = SystemTime::UNIX_EPOCH;
             for _ in 0..50 {
                 log.call(ts, &CallFields::default(), outcome, 7, 0, 0, false, 0);
@@ -779,7 +790,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn peer_lines_are_limited_per_kind() {
         let sink = Arc::new(MemorySink::default());
-        let log = RequestLog::new(sink.clone(), [9; 32], 60);
+        let log = RequestLog::new(sink.clone(), key_seed(9), 60);
         let ts = SystemTime::UNIX_EPOCH;
         let lines = || -> Vec<serde_json::Value> { sink.lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect() };
         for _ in 0..100 {

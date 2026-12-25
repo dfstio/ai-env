@@ -200,6 +200,7 @@ pub fn read_rows(path: &Path, last: Option<usize>) -> Result<Vec<serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, random_part};
 
     const SID: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -256,10 +257,10 @@ mod tests {
 
     #[test]
     fn every_string_is_scrubbed() {
-        let token = format!("sk-ant-oat01-{}", "Q".repeat(24));
+        let token = anthropic_token("oat01", 24);
         let row = AuditRow::new("oauth_refresh_answered", Some(&token), detail(&[("subtype", format!("/x/{token}")), ("gen", "1".into())]));
         let text = serde_json::to_string(&row).unwrap();
-        assert!(!text.contains(&token), "{text}");
+        assert!(!echoes(&text, random_part(&token)), "{text}");
         assert!(text.contains("sk-ant-[redacted:len="), "{text}");
     }
 

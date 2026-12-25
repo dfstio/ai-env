@@ -665,6 +665,7 @@ pub fn run_report(hook: &str, microvm_id: Option<&str>) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{aws_key_id, aws_secret, echoes, random_alnum, temp_secret};
     use std::sync::Mutex;
 
     #[test]
@@ -814,15 +815,21 @@ mod tests {
         assert!(["absent", "empty", "present"].contains(&r.machine_id));
     }
 
-    /// Credential-shaped values, built at run time (no such literal in the tree).
+    /// Credential-shaped values, new ones per call.
     fn credential_values() -> [(&'static str, String); 5] {
         [
-            ("AWS_ACCESS_KEY_ID", format!("{}{}", "AKIA", "Q".repeat(16))),
-            ("AWS_SECRET_ACCESS_KEY", "s3Cr".repeat(10)),
-            ("AWS_SESSION_TOKEN", format!("tok{}", "Zz9".repeat(30))),
-            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", format!("auth{}", "Yy8".repeat(12))),
-            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", format!("http://169.254.170.23/v1/credentials?x={}", "Ww7".repeat(8))),
+            ("AWS_ACCESS_KEY_ID", aws_key_id()),
+            ("AWS_SECRET_ACCESS_KEY", aws_secret()),
+            ("AWS_SESSION_TOKEN", temp_secret("token")),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", temp_secret("auth")),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", format!("http://169.254.170.23/v1/credentials?x={}", random_alnum(24))),
         ]
+    }
+
+    /// Whether `text` holds a piece of `value`: of the URI, a piece of its
+    /// query's value (the word "credentials" is in a report anyway).
+    fn shows(text: &str, value: &str) -> bool {
+        echoes(text, value.rsplit('=').next().unwrap_or(value))
     }
 
     fn environ(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -837,6 +844,7 @@ mod tests {
     #[test]
     fn parse_environ_lists_credential_names_never_their_values() {
         let creds = credential_values();
+        let other = temp_secret("other");
         let mut entries: Vec<(&str, &str)> = vec![
             ("PATH", "/usr/local/bin:/usr/bin:/bin"),
             ("HOME", "/root"),
@@ -845,7 +853,7 @@ mod tests {
             ("AWS_LAMBDA_MICROVM_IMAGE_NAME", "ai-env-agent"),
             ("AWS_LAMBDA_MICROVM_IMAGE_ARN", "arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent"),
             ("AWS_DEFAULT_REGION", "eu-west-3"),
-            ("OTHER_SECRET", "not-an-allowlisted-value"),
+            ("OTHER_SECRET", &other),
         ];
         entries.extend(creds.iter().map(|(k, v)| (*k, v.as_str())));
         let s = parse_environ(&environ(&entries));
@@ -865,9 +873,9 @@ mod tests {
         for text in [&json, &report] {
             for (name, value) in &creds {
                 assert!(text.contains(name), "{name} is listed: {text}");
-                assert!(!text.contains(value.as_str()), "the value of {name} never appears: {text}");
+                assert!(!shows(text, value), "the value of {name} never appears: {text}");
             }
-            assert!(!text.contains("not-an-allowlisted-value") && !text.contains("eu-west-3"), "only allowlisted values: {text}");
+            assert!(!echoes(text, &other) && !text.contains("eu-west-3"), "only allowlisted values: {text}");
         }
     }
 
@@ -958,7 +966,7 @@ mod tests {
         for (name, value) in &creds {
             // A derived Debug prints the slice as decimal bytes: neither form may appear.
             let bytes = format!("{:?}", &value.as_bytes()[..6]);
-            assert!(!d.contains(value.as_str()) && !d.contains(bytes.trim_matches(['[', ']'])), "{name}: {d}");
+            assert!(!shows(&d, value) && !d.contains(bytes.trim_matches(['[', ']'])), "{name}: {d}");
             assert!(!d.contains(name), "not even the names: {d}");
         }
         assert_eq!(
@@ -1015,7 +1023,7 @@ mod tests {
         assert_eq!((r["uid"].as_u64(), r["gid"].as_u64()), (Some(u64::from(nix::unistd::geteuid().as_raw())), Some(u64::from(nix::unistd::getegid().as_raw()))));
         let text = r.to_string();
         for (_, value) in &creds {
-            assert!(!text.contains(value.as_str()), "{text}");
+            assert!(!shows(&text, value), "{text}");
         }
         // Nothing planted: every /proc field is null, the disk still answers.
         let empty = tempfile::tempdir().unwrap();

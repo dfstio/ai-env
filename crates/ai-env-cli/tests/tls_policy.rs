@@ -23,6 +23,9 @@
 //! unknown issuer), and none takes its roots from `SSL_CERT_FILE`, as the
 //! SDK's own default client does (a child process; the CA that file names is
 //! made at test time).
+#[path = "common/temp_values.rs"]
+mod temp_values;
+
 use ai_env_cli::bridge::tls;
 use aws_sdk_lambdamicrovms::config::SharedHttpClient;
 use aws_sdk_lambdamicrovms::error::SdkError;
@@ -269,7 +272,7 @@ async fn sdk_error(client: SharedHttpClient, port: u16) -> SdkError<ListMicrovms
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new(ai_env_cli::bridge::config::REGION))
         .endpoint_url(format!("https://localhost:{port}"))
-        .credentials_provider(Credentials::new("tls-policy-test", "tls-policy-test", None, None, "tls_policy"))
+        .credentials_provider(Credentials::new(temp_values::aws_key_id(), temp_values::aws_secret(), None, None, "tls_policy"))
         .retry_config(RetryConfig::disabled())
         .timeout_config(TimeoutConfig::builder().operation_timeout(LIMIT).build())
         .http_client(client)

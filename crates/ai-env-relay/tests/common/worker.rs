@@ -9,10 +9,10 @@ use ai_env_relay_proto::v1::{
     relay_frame, worker_frame, AuthOk, AuthProof, Cancel, Catalog, Challenge, Chunk, Close, Error, Hello, Invoke, Pong, RelayFrame, SigAlg,
     SourceDescriptor, WorkerFrame,
 };
-use ai_env_worker::keys::SigningKey;
 use tokio::sync::{mpsc, Notify};
 use tonic::transport::Channel;
 
+use super::keys::test_key;
 use super::rig::{Link, Rig};
 
 /// The longest any single read waits (on tokio's clock) before the test fails.
@@ -20,14 +20,14 @@ pub const PATIENCE: Duration = Duration::from_secs(120);
 
 /// A Hello of a seed's key.
 pub fn hello(worker_id: &str, seed: u8) -> Hello {
-    let key = SigningKey::from_seed(&[seed; 32]).unwrap().public_key();
+    let key = test_key(seed).public_key();
     Hello { worker_id: worker_id.into(), alg: SigAlg::Ed25519 as i32, public_key: key.bytes().to_vec(), protocol: 1, sdk_version: "0.1.0".into() }
 }
 
 /// The proof of `hello` for `challenge`, signed with a seed's key.
 pub fn proof(challenge: &Challenge, h: &Hello, seed: u8) -> AuthProof {
     let t = ai_env_source::wire::transcript(&challenge.relay_id, &challenge.nonce, &h.worker_id, h.alg as u32, &h.public_key, h.protocol);
-    AuthProof { signature: SigningKey::from_seed(&[seed; 32]).unwrap().sign(&t).to_vec() }
+    AuthProof { signature: test_key(seed).sign(&t).to_vec() }
 }
 
 /// One worker frame.

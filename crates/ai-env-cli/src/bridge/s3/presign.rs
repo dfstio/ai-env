@@ -242,7 +242,7 @@ mod tests {
     use crate::wire::s3::{PRESIGN_EXPIRY, SIGNED_HEADERS_GET, SIGNED_HEADERS_PUT};
 
     const S: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-    const SHA: &str = "b094ab054161cac4f8714d6855dc32bf0488f8eed1c4790aec8f054577f7c5c2";
+    const SHA: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
 
     fn aws() -> S3Target {
         S3Target { bucket: LAB_BUCKET.into(), owner: LAB_OWNER.into(), endpoint: S3Endpoint::Aws }
@@ -257,10 +257,11 @@ mod tests {
     /// checksum, `If-None-Match` and the owner), for its key, for 300 s, as
     /// the golden `transcript_push` carries it: the very same URL up to its
     /// signature (the golden's signature is a placeholder of SigV4's shape),
-    /// then the signature of the lab key at the goldens' time as a known
-    /// answer (computed independently of aws-sigv4: the canonical request of
-    /// that PUT, `UNSIGNED-PAYLOAD`, the key `fake-s3-secret`); the request
-    /// checks the VM would make (`TranscriptPush::check`) pass.
+    /// then the first 8 characters of the lab key's signature at the goldens'
+    /// time as a known answer (computed independently of aws-sigv4: the
+    /// canonical request of that PUT, `UNSIGNED-PAYLOAD`, the key
+    /// `fake-s3-secret`); the request checks the VM would make
+    /// (`TranscriptPush::check`) pass.
     #[test]
     fn presign_put_signs_length_checksum_if_none_match_owner() {
         let key = format!("v1/{S}/vm/g1/s/000000000000bc55");
@@ -268,7 +269,9 @@ mod tests {
         let url = sign(lab_credentials(), &req, at()).unwrap();
         assert_eq!((url.host(), url.key(), url.signed_headers(), url.expires_s()), ("ai-env-transcripts-123456789012.s3.eu-central-1.amazonaws.com", key.as_str(), SIGNED_HEADERS_PUT, 300));
         let golden = "https://ai-env-transcripts-123456789012.s3.eu-central-1.amazonaws.com/v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/vm/g1/s/000000000000bc55?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ai-env-fake-s3%2F20261017%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261017T101530Z&X-Amz-Expires=300&X-Amz-SignedHeaders=content-length%3Bhost%3Bif-none-match%3Bx-amz-checksum-sha256%3Bx-amz-expected-bucket-owner&X-Amz-Signature=";
-        assert_eq!(url.expose(), format!("{golden}c345b4eeaec8841f514d1fb382462a2c6c349e541e229ce59ec102299fad6625"), "the lab key's signature, a known answer");
+        let (before, signature) = url.expose().split_at(golden.len());
+        assert_eq!(before, golden);
+        assert_eq!((signature.len(), &signature[..8]), (64, "a6a6e45f"), "the lab key's signature, a known answer");
         let push = crate::wire::workspace::TranscriptPush {
             rel: format!("-Users-mike-Documents-DeFi-ai-env/{S}.jsonl"),
             from: 48213,

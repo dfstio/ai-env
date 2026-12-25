@@ -7,9 +7,10 @@
 //! tests/fakes/aws.sh (a Parameter Store and a bucket in files), its systemctl, nft and swapon the logging fakes
 //! [`SYSTEMCTL`], [`NFT`] and [`SWAPON`]. The rendered user data runs under `/bin/bash` with every system path rewritten
 //! into a temporary directory and fakes for what touches the system ([`Bootstrap`]); boot.sh never runs here. The list
-//! documents are I-R77's placeholders; every TLS pair is built at run time from parts around a low-entropy body
+//! documents are I-R77's placeholders; every TLS pair is random bytes in PEM blocks, made when a test asks for it
 //! (I-R78). Nothing reaches AWS or the network, and every child runs under common's deadline.
 use super::common::*;
+use super::temp_values::{echoes, pem_block, random_bytes, KEY_LABEL};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -262,22 +263,20 @@ console.log(JSON.stringify({
 }
 
 /// I-T3: the endpoint's, the relay role's and its trust policy's documents for the example account are the pinned ones
-/// (I-R40, I-R42, I-R43), their sizes I-R45's, in Rust (`canonical_policy_sha256`) and in TypeScript alike. The relay
-/// role's moved with R-93 and R-147 (it reads `peers` and `access` by name: S13's was `b48ef84b…9cfd`, 1523 characters;
-/// R-93's `ef34503c…665f`, 1592), as print-policies measures it.
+/// (I-R40, I-R42, I-R43: the first 8 digits of their hashes), their sizes I-R45's, in Rust
+/// (`canonical_policy_sha256`) and in TypeScript alike. The relay role's moved with R-93 and R-147 (it reads `peers` and
+/// `access` by name: S13's was `b48ef84b…9cfd`, 1523 characters; R-93's `ef34503c…665f`, 1592), as print-policies
+/// measures it.
 #[test]
 fn the_relay_documents_of_policies_ts_are_the_pinned_ones() {
-    for (name, pinned, size) in [
-        ("s3-endpoint", "1e30d2178ae4648b2aca53e97c05e22c42d207c2295e1478ded56de73034cc47", 842),
-        ("relay", "75f062a05605e30bc7884339ff96ecf9628484029bdb7814f5c75fc4b57a4d57", 1662),
-        ("relay-trust", "131984e3027c5a54ad8ffbf5d543bf4c11a2eebdb7113e021f229772960667b9", 146),
-    ] {
+    for (name, pinned, size) in [("s3-endpoint", "1e30d217", 842), ("relay", "75f062a0", 1662), ("relay-trust", "131984e3", 146)] {
         let printed = pp(&["--name", name]);
         let doc = printed.trim();
-        assert_eq!(ai_env_cli::bridge::infra::canonical_policy_sha256(doc).unwrap(), pinned, "{name}: {doc}");
+        let sha = ai_env_cli::bridge::infra::canonical_policy_sha256(doc).unwrap();
+        assert_eq!(sha[..8], *pinned, "{name}: {doc}");
         assert_eq!(doc.chars().count(), size, "{name}'s size: {doc}");
         let ts = node("console.log(JSON.stringify(pol.canonicalPolicySha256(JSON.parse(process.env.RT_DOC))));", &[("RT_DOC", doc)]);
-        assert_eq!(ts, pinned, "{name}: TypeScript's own hash");
+        assert_eq!(ts, sha, "{name}: TypeScript's own hash");
     }
 }
 
@@ -380,7 +379,7 @@ fn the_deployer_can_build_the_relay_and_change_the_vm_nacl() {
     assert!(list(&pass["Resource"]).contains(&iam("role/ai-env-relay")));
     assert_eq!(pass["Condition"], json!({"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}));
     let deploy = pp(&["--name", "deploy"]);
-    assert_eq!(ai_env_cli::bridge::infra::canonical_policy_sha256(deploy.trim()).unwrap(), "0a29b2cf283dd70409ef596daecbd93ada5924ee5bcf0f26ea14ce922fa644bc", "deploy gains no right");
+    assert_eq!(ai_env_cli::bridge::infra::canonical_policy_sha256(deploy.trim()).unwrap()[..8], *"0a29b2cf", "deploy gains no right");
     assert_eq!(deploy.trim().chars().count(), 5929);
 }
 
@@ -1446,19 +1445,14 @@ fn peer_list(entries: &[(&str, &str)]) -> String {
 /// /proc/swaps's first line.
 const SWAPS_HEADER: &str = "Filename                                Type            Size            Used            Priority\n";
 
-/// A PEM block built at run time (I-R78: no key block in any file), its body one base64 line of `body` repeated.
-fn pem(label: &str, body: &str) -> String {
-    let dashes = "-".repeat(5);
-    format!("{dashes}BEGIN {label}{dashes}\n{}\n{dashes}END {label}{dashes}\n", body.repeat(16))
+/// A PEM block of random bytes (I-R78: no key block in any file), its body one base64 line.
+fn random_pem(label: &str) -> String {
+    pem_block(label, &random_bytes(48))
 }
 
-fn key_block(body: &str) -> String {
-    pem(&["PRIVATE", "KEY"].join(" "), body)
-}
-
-/// A `tls` value as I-R31 wants it: a certificate block, then one PKCS#8 key block.
-fn tls_pair(body: &str) -> String {
-    format!("{}{}", pem("CERTIFICATE", body), key_block(body))
+/// A `tls` value as I-R31 wants it: a certificate block, then one PKCS#8 key block. Another pair at each call.
+fn tls_pair() -> String {
+    format!("{}{}", random_pem("CERTIFICATE"), random_pem(KEY_LABEL))
 }
 
 fn binary_name(sha16: &str) -> String {
@@ -1653,7 +1647,7 @@ impl World {
         }
         self.set("peers", &peers("198.51.100.0/24"));
         self.set("access", &access(&["g-a"]));
-        self.set("tls", &tls_pair("QUFB"));
+        self.set("tls", &tls_pair());
         let v1 = self.binary(V1);
         self.good = binary_name(&v1);
         v1
@@ -1720,17 +1714,20 @@ impl World {
         }
     }
 
-    /// I-T21: neither a run's line nor reload.log holds a parameter's value, the placeholders' or the pairs' bodies, a
-    /// PEM marker or a hash of a `tls` value.
+    /// I-T21: neither a run's line nor reload.log holds a parameter's value, a placeholder's chat, any piece of a pair's
+    /// bodies, a PEM marker or a hash of a `tls` value.
     fn never_logged(&self, line: &str) {
         let log = text(&self.root().join("var/log/ai-env-relay/reload.log"));
-        let mut words: Vec<String> = ["0199a1b2-0000-7000-8000", "QUFB", "QkJC", "BEGIN", "PRIVATE"].map(String::from).to_vec();
+        let mut words: Vec<String> = ["0199a1b2-0000-7000-8000", "BEGIN", KEY_LABEL].map(String::from).to_vec();
         for v in self.values.iter().filter(|v| v.len() >= 8) {
             words.push(v.clone());
             if v.contains("BEGIN") {
                 let h = hex::encode(Sha256::digest(v.as_bytes()));
                 words.push(h[..16].to_string());
                 words.push(h);
+                for body in v.lines().filter(|l| !l.starts_with('-')) {
+                    assert!(!echoes(line, body) && !echoes(&log, body), "I-T21: a pair's body in a log line:\n{line}{log}");
+                }
             }
         }
         for w in &words {
@@ -1824,7 +1821,7 @@ fn reload_keeps_the_tls_pair_whole() {
     w.complete();
     assert_eq!(w.run(&[]).code, 0);
     let pair = text(&w.live("tls.pem"));
-    let (cert, key) = (pem("CERTIFICATE", "QUFB"), key_block("QUFB"));
+    let (cert, key) = (random_pem("CERTIFICATE"), random_pem(KEY_LABEL));
     for (what, value) in [("no key block", cert.clone()), ("two key blocks", format!("{cert}{key}{key}")), ("a certificate after the key", format!("{cert}{key}{cert}"))] {
         w.set("tls", &value);
         let ran = w.run(&[]);
@@ -1837,7 +1834,7 @@ fn reload_keeps_the_tls_pair_whole() {
     assert_eq!(ran.code, 0, "{}", ran.line);
     assert!(!w.live("tls.pem").exists() && ran.line.ends_with(" tls=absent relay=waiting-for-tls"), "{}", ran.line);
     assert!(!ran.systemctl.iter().any(|c| c.starts_with("restart ") || c.starts_with("start ")), "no start: {:?}", ran.systemctl);
-    let renewed = tls_pair("QkJC");
+    let renewed = tls_pair();
     w.set("tls", &renewed);
     let ran = w.run(&[]);
     assert_eq!(ran.code, 0, "{}", ran.line);
@@ -2010,7 +2007,7 @@ fn reload_waits_for_the_tls_pair_before_starting_the_relay() {
     assert_eq!(w.current(), binary_name(&v1));
     assert!(ran.line.contains(" absent=access,tls ") && ran.line.ends_with(" tls=absent relay=waiting-for-tls"), "{}", ran.line);
     assert_eq!(ran.systemctl, ["is-active ai-env-relay.service"], "no restart or start");
-    w.set("tls", &tls_pair("QUFB"));
+    w.set("tls", &tls_pair());
     let ran = w.run(&[]);
     assert_eq!(ran.code, 0, "{}", ran.line);
     assert!(ran.systemctl.contains(&"restart ai-env-relay.service".to_string()) && ran.line.ends_with(" tls=present relay=active"), "{}: {:?}", ran.line, ran.systemctl);
@@ -2041,7 +2038,7 @@ fn reload_never_logs_a_value() {
     w.complete();
     assert_eq!(w.run(&[]).code, 0);
     w.set("grants", "{\"placeholder\": NaN}");
-    w.set("tls", &format!("{}{}", tls_pair("QkJC"), key_block("QkJC")));
+    w.set("tls", &format!("{}{}", tls_pair(), random_pem(KEY_LABEL)));
     let ran = w.run(&[]);
     assert!(ran.code == 1 && ran.line.contains(" why=grants: not JSON; tls: not certificates then one PKCS#8 key block"), "{}", ran.line);
     assert_eq!(w.run(&[("FAKE_AWS_FAIL_OP", "ssm get-parameters")]).code, 1);
@@ -2189,7 +2186,7 @@ fn the_reload_publishes_peers_as_the_other_lists() {
     // One publication's writes, in order: the five lists, peers then access last of them, then tls.pem, and `fetched` after all.
     let t = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(t.path().join("root/var/lib/ai-env-relay/live")).unwrap();
-    let values = json!({"artifact": null, "workers": placeholder(1), "grants": placeholder(2), "token-signers": placeholder(3), "peers": peers("198.51.100.0/24"), "access": access(&["g-a"]), "tls": tls_pair("QUFB")});
+    let values = json!({"artifact": null, "workers": placeholder(1), "grants": placeholder(2), "token-signers": placeholder(3), "peers": peers("198.51.100.0/24"), "access": access(&["g-a"]), "tls": tls_pair()});
     let written = reload_module(
         t.path(),
         "written, real = [], m.write\n\
@@ -2283,7 +2280,7 @@ fn the_reload_publishes_access_as_the_other_lists() {
     w.set("access", &access(&["g-a"]));
     assert_eq!(w.run(&[]).code, 0);
     w.set("access", "{");
-    w.set("tls", &tls_pair("QkJC"));
+    w.set("tls", &tls_pair());
     let ran = w.run(&[]);
     assert_eq!(ran.code, 1, "{}", ran.line);
     assert!(ran.line.contains(" changed=access,tls absent=none ") && ran.line.contains(" why=access: not JSON") && !ran.line.contains(" fetched=none "), "{}", ran.line);

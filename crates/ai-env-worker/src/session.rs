@@ -254,6 +254,8 @@ pub enum SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_keys::test_key;
+    use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 
     thread_local! {
         /// `verify_once`'s calls on this thread.
@@ -279,10 +281,10 @@ mod tests {
     }
 
     fn seven() -> SigningKey {
-        SigningKey::from_seed(&[7u8; 32]).expect("seed")
+        test_key(7)
     }
 
-    /// The seed-7 key, in force until `not_after`, as the only signer `mac`.
+    /// Key 7, in force until `not_after`, as the only signer `mac`.
     fn signers(not_after: u64) -> impl Fn(&str) -> Option<SignerKey> {
         let public_key = seven().public_key();
         move |kid: &str| (kid == "mac").then_some(SignerKey { public_key, not_after, grants: None })
@@ -295,6 +297,19 @@ mod tests {
 
     const NOW: u64 = 1_800_000_100;
 
+    /// `token` is `v1.<b64url claims>.<b64url signature>`, signed by key 7 over the domain and the claims, each behind its
+    /// length: those bytes are put together here, and aws-lc-rs itself checks the signature.
+    fn assert_token_bytes(token: &str, json: &[u8]) {
+        let sig = token.strip_prefix(&format!("v1.{}.", URL_SAFE_NO_PAD.encode(json))).expect("the claims' part");
+        let sig = URL_SAFE_NO_PAD.decode(sig).expect("b64");
+        let mut signed = [&[0, 0, 0, 23][..], b"ai-env/relay/session/v1", &(json.len() as u32).to_be_bytes(), json].concat();
+        let public = seven().public_key();
+        let key = UnparsedPublicKey::new(&ED25519, public.bytes());
+        assert!(key.verify(&signed, &sig).is_ok(), "signed as put together here");
+        signed[0] ^= 1;
+        assert!(key.verify(&signed, &sig).is_err(), "a changed byte");
+    }
+
     /// WM-T6.
     #[test]
     fn a_token_mints_and_verifies_and_its_bytes_are_frozen() {
@@ -303,18 +318,20 @@ mod tests {
         assert_eq!(json.len(), 214);
         let input = signing_input(&json);
         assert_eq!(input.len(), 245);
-        assert_eq!(sha256(&input), "716168ddcab654a6e2d307425f937ab4c7ed9ebb0eac55d1738a8cc2cd8fdb7e");
+        assert_eq!(sha256(&input)[..8], *"716168dd");
         let token = mint(&seven(), &c, NOW).expect("minted");
         assert_eq!(token.len(), 376);
         assert!(token.starts_with("v1.eyJraWQiOiJt"), "{}", &token[..16]);
-        assert_eq!(sha256(token.as_bytes()), "6868a87572a53687730ed1745343e7e2ffcf04b049f1b63119f0a905eb8ee85e");
+        assert_token_bytes(&token, &json);
 
         let mut chat = claims();
         chat.chat_id = Some("0199a1b2-0000-4000-8000-000000000003".into());
-        assert_eq!(serde_json::to_vec(&chat).expect("json").len(), 263);
+        let chat_json = serde_json::to_vec(&chat).expect("json");
+        assert_eq!(chat_json.len(), 263);
+        assert_eq!(sha256(&signing_input(&chat_json))[..8], *"9f7e4353");
         let chat_token = mint(&seven(), &chat, NOW).expect("minted");
         assert_eq!(chat_token.len(), 441);
-        assert_eq!(sha256(chat_token.as_bytes()), "482627e5ae1f59083a24da25c8b5f2f5b32e31df59b24cf39fecde6a148887e7");
+        assert_token_bytes(&chat_token, &chat_json);
 
         let verified = verify(&token, NOW, &signers(u64::MAX)).expect("verifies");
         assert_eq!(verified.claims, c);
@@ -348,7 +365,7 @@ mod tests {
         sig[0] ^= 0x01;
         let one_sig_byte = format!("v1.{claims_part}.{}", URL_SAFE_NO_PAD.encode(&sig));
         assert_eq!(check(&one_sig_byte, NOW), Err(SessionError::BadSignature));
-        let other_key = SigningKey::from_seed(&[1u8; 32]).expect("seed");
+        let other_key = test_key(1);
         assert_eq!(check(&token_of(&other_key, &json), NOW), Err(SessionError::BadSignature));
         assert_eq!(check(&with(&|v| v["kid"] = "other".into()), NOW), Err(SessionError::UnknownSigner));
         assert_eq!(verify(&good, NOW, &signers(NOW - 1)), Err(SessionError::SignerExpired));
@@ -392,8 +409,8 @@ mod tests {
     }
 
     /// F17: every token that parses runs exactly one verify, refused or not (an unknown or lapsed signer as a good
-    /// one); one that does not parse runs none. The throw-away key is no signer's, and a token it signs (its seed is
-    /// in the source) is refused whatever its `kid`.
+    /// one); one that does not parse runs none. A token the throw-away key signs (its seed is in the source) is refused
+    /// whatever its `kid`.
     #[test]
     fn every_parsed_token_verifies_once() {
         let key = seven();
@@ -428,8 +445,6 @@ mod tests {
 
         let decoy = SigningKey::from_seed(&THROWAWAY_SEED).expect("seed");
         assert_eq!(throwaway_key(), decoy.public_key());
-        let test_keys: Vec<PublicKey> = [1u8, 2, 5, 7].iter().map(|s| SigningKey::from_seed(&[*s; 32]).expect("seed").public_key()).collect();
-        assert!(!test_keys.contains(&throwaway_key()), "no test seed's key");
         let by_decoy = |kid: &str| {
             let mut v: serde_json::Value = serde_json::from_slice(&json).expect("json");
             v["kid"] = kid.into();

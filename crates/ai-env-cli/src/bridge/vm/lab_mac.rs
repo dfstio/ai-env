@@ -246,10 +246,17 @@ pub fn classify(line: &str) -> Seen {
     }
 }
 
-/// The refused token every run starts with (a setup-token's shape, built
-/// at run time; Anthropic answers it 401).
+/// The refused token every run starts with: a setup-token's shape with a
+/// random body, one per process. Anthropic answers it 401.
 fn refused_token() -> String {
-    format!("sk-ant-oat01-{}", "Xq3_".repeat(24))
+    use base64::Engine as _;
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let made = TOKEN.get_or_init(|| {
+        let mut body = [0u8; 72];
+        getrandom::fill(&mut body).expect("getrandom: the OS random source failed");
+        format!("sk-ant-oat01-{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(body))
+    });
+    made.clone()
 }
 
 /// The entrypoint every run has, beside `CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH=1`:
@@ -538,7 +545,8 @@ mod tests {
     #[test]
     fn the_refused_token_is_built_at_run_time_in_the_setup_token_shape() {
         let t = refused_token();
-        assert!(t.starts_with("sk-ant-oat01-") && t.len() > 40);
+        assert!(t.starts_with("sk-ant-oat01-") && t.len() == 109);
+        assert_eq!(t, refused_token(), "one per process");
         assert!(crate::bridge::setup_token::parse_token(&t).is_ok());
     }
 

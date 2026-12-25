@@ -6,9 +6,10 @@
 //! recipients made per run (tests/common/age_material.rs). HOME, AI_ENV_DIR,
 //! AI_ENV_BRIDGE_DIR and TMPDIR all live in one temp tree, so walking that
 //! tree covers every file the run could write.
-//! Every access key id and secret is built at run time.
+//! Every access key is made at run time (`temp_values`, `aws_keys`).
 use super::common::*;
 use super::common::age_material::{keystore_identity, keystore_recipients};
+use super::temp_values::{aws_key, temp_secret, AwsKey};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -164,27 +165,15 @@ pub(crate) fn wait_bounded(child: std::process::Child, what: &str) -> Output {
     finish(child, Duration::from_secs(30), what)
 }
 
-/// A test access key: `AKIA` + `CREDCRED` + the tag twice (20), and 40
-/// characters of the secret alphabet ending in the lowercased tag.
-pub(crate) struct TestKey {
-    pub(crate) id: String,
-    pub(crate) secret: String,
-}
-
-pub(crate) fn test_key(tag: &str) -> TestKey {
-    assert_eq!(tag.len(), 4);
-    TestKey { id: format!("AKIA{}{}", "CRED".repeat(2), tag.repeat(2)), secret: format!("{}{}", "Tq8+".repeat(9), tag.to_lowercase()) }
-}
-
 /// What `aws iam create-access-key --output json` prints.
-pub(crate) fn key_json(user: &str, key: &TestKey, status: &str) -> String {
+pub(crate) fn key_json(user: &str, key: &AwsKey, status: &str) -> String {
     format!(
         "{{\n    \"AccessKey\": {{\n        \"UserName\": \"{user}\",\n        \"AccessKeyId\": \"{}\",\n        \"Status\": \"{status}\",\n        \"SecretAccessKey\": \"{}\",\n        \"CreateDate\": \"2026-09-29T10:00:00+00:00\"\n    }}\n}}\n",
         key.id, key.secret
     )
 }
 
-pub(crate) fn expected_env(key: &TestKey) -> String {
+pub(crate) fn expected_env(key: &AwsKey) -> String {
     format!("AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}\n", key.id, key.secret)
 }
 
@@ -253,7 +242,7 @@ fn creds_check_fails_without_the_keystore_key() {
 
     // Sealing hits the same preflight after the key was read: nothing is
     // written and the operator gets the command that deletes the new key.
-    let key = test_key("NOKY");
+    let key = aws_key("NOKY");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(5), "stderr {}", stderr(&out));
     let err = stderr(&out);
@@ -376,7 +365,7 @@ fn creds_check_fails_without_the_aws_cli() {
 fn creds_aws_set_seals_without_plaintext_anywhere() {
     let env = Env::new(true);
     env.keystore(KEY, true);
-    let key = test_key("WXYZ");
+    let key = aws_key("WXYZ");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stdout {} stderr {}", stdout(&out), stderr(&out));
     assert_eq!(stdout(&out), format!("sealed {USER} access key ...WXYZ into {} (key {KEY})\n", env.aws_env().display()));
@@ -420,7 +409,7 @@ fn creds_aws_set_seals_without_plaintext_anywhere() {
 fn creds_rotation_backs_up_the_previous_container() {
     let env = Env::new(true);
     env.keystore(KEY, true);
-    let first = test_key("ROT1");
+    let first = aws_key("ROT1");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &first, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stderr {}", stderr(&out));
     let before = fs::read_to_string(env.aws_env()).unwrap();
@@ -434,7 +423,7 @@ fn creds_rotation_backs_up_the_previous_container() {
         .env("FAKE_AWS_KEYS", "1"));
     assert!(created.status.success(), "{}", stderr(&created));
     let json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
-    let second = TestKey {
+    let second = AwsKey {
         id: json["AccessKey"]["AccessKeyId"].as_str().unwrap().to_string(),
         secret: json["AccessKey"]["SecretAccessKey"].as_str().unwrap().to_string(),
     };
@@ -502,7 +491,7 @@ fn creds_refuses_a_tty_or_a_foreign_user() {
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     assert!(!env.credentials().exists() && !env.audit().exists(), "nothing may be created");
 
-    let key = test_key("FRGN");
+    let key = aws_key("FRGN");
     let out = piped(&mut env.cmd(&[]), key_json("rust", &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(9), "stdout {} stderr {}", stdout(&out), stderr(&out));
     let err = stderr(&out);
@@ -551,7 +540,7 @@ fn creds_refuses_a_key_without_recovery_unless_forced() {
     assert_eq!(out.status.code(), Some(9), "stdout {} stderr {}", stdout(&out), stderr(&out));
     assert!(stdout(&out).lines().any(|l| l.starts_with("[NO ] ") && l.contains("no recovery recipient") && l.contains("--force")), "{}", stdout(&out));
 
-    let key = test_key("NREC");
+    let key = aws_key("NREC");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(9), "stderr {}", stderr(&out));
     assert!(stderr(&out).contains("--force") && stderr(&out).contains(&delete_command(USER, &key.id)), "{}", stderr(&out));
@@ -571,7 +560,7 @@ fn creds_refuses_a_key_without_recovery_unless_forced() {
 fn creds_failure_after_parse_prints_the_cleanup_command() {
     let env = Env::new(true);
     env.keystore(KEY, true);
-    let key = test_key("FAIL");
+    let key = aws_key("FAIL");
     let out = piped(env.cmd(&[]).env("FAKE_AGE_FAIL", "encrypt"), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(1), "stderr {}", stderr(&out));
     let err = stderr(&out);
@@ -590,7 +579,7 @@ fn creds_tightens_a_wider_credentials_dir() {
     fs::create_dir_all(env.credentials()).unwrap();
     fs::set_permissions(env.credentials(), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(mode(&env.credentials()), 0o755);
-    let key = test_key("WIDE");
+    let key = aws_key("WIDE");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stderr {}", stderr(&out));
     assert_eq!(mode(&env.credentials()), 0o700, "an existing 0755 dir is tightened to 0700");
@@ -609,7 +598,7 @@ fn creds_refuses_a_symlinked_credentials_dir() {
     let out = run(&mut env.cmd(&["--check"]));
     assert_eq!(out.status.code(), Some(1), "stdout {}", stdout(&out));
     assert!(stdout(&out).contains("is a symlink"), "{}", stdout(&out));
-    let key = test_key("LINK");
+    let key = aws_key("LINK");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(1), "stderr {}", stderr(&out));
     assert!(stderr(&out).contains("is a symlink") && stderr(&out).contains(&delete_command(USER, &key.id)), "{}", stderr(&out));
@@ -622,7 +611,7 @@ fn creds_uses_the_creds_key_from_bridge_toml() {
     env.keystore("team-key", true);
     fs::create_dir_all(env.root().join("bridge")).unwrap();
     fs::write(env.root().join("bridge").join("bridge.toml"), "# operator config\n[creds]\nkey = \"team-key\"\n").unwrap();
-    let key = test_key("TEAM");
+    let key = aws_key("TEAM");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stderr {}", stderr(&out));
     assert!(stdout(&out).ends_with("(key team-key)\n"), "{}", stdout(&out));
@@ -699,9 +688,9 @@ impl Env {
     }
 }
 
-/// An ops key of the fakes (its tail `tail` maps to a user in tests/fakes/aws.sh), its secret `block` ten times.
-fn fake_key(tail: &str, block: &str) -> TestKey {
-    TestKey { id: super::aws_keys::key_id(tail), secret: super::aws_keys::secret(block) }
+/// An ops key of the fakes (its tail `tail` maps to a user in tests/fakes/aws.sh), a secret of its own.
+fn fake_key(tail: &str) -> AwsKey {
+    AwsKey { id: super::aws_keys::key_id(tail), secret: super::aws_keys::secret(tail) }
 }
 
 /// How many decrypts (Touch IDs) the fake age has served.
@@ -729,7 +718,7 @@ fn creds_aws_set_seals_the_ops_key_into_ops_env_only() {
     let env = Env::new(true);
     env.keystore(KEY, true);
     // The runtime key and a combined.env are there already.
-    let runtime = test_key("RUN1");
+    let runtime = aws_key("RUN1");
     let out = piped(&mut env.cmd(&[]), key_json(USER, &runtime, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stderr {}", stderr(&out));
     let combined = env.credentials().join("combined.env");
@@ -746,7 +735,7 @@ fn creds_aws_set_seals_the_ops_key_into_ops_env_only() {
     assert!(!env.ops_env().exists(), "--check seals nothing");
 
     let before = decrypts(&env);
-    let ops = fake_key(super::aws_keys::OPS_TAIL, "Op7/");
+    let ops = fake_key(super::aws_keys::OPS_TAIL);
     let out = piped(&mut env.cmd(&["--user", OPS]), key_json(OPS, &ops, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stderr {}", stderr(&out));
     assert_eq!(stdout(&out), format!("sealed {OPS} access key ...{} into {} (key {KEY})\n", super::aws_keys::OPS_TAIL, env.ops_env().display()));
@@ -770,7 +759,7 @@ fn creds_aws_set_seals_the_ops_key_into_ops_env_only() {
 
     // A rotation keeps the previous container; aws.env is still untouched.
     std::thread::sleep(Duration::from_millis(1100));
-    let ops2 = fake_key("9020", "Rt8+");
+    let ops2 = fake_key("9020");
     let out = piped(&mut env.cmd(&["--user", OPS]), key_json(OPS, &ops2, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stderr {}", stderr(&out));
     let text = stdout(&out);
@@ -784,7 +773,7 @@ fn creds_aws_set_seals_the_ops_key_into_ops_env_only() {
     assert_eq!(audit_rows(&env).pop().unwrap()["detail"]["rotated"], "true");
 
     // Another user's key: refused (exit 9), the delete command naming the user it belongs to.
-    let foreign = test_key("FRG2");
+    let foreign = aws_key("FRG2");
     let out = piped(&mut env.cmd(&["--user", OPS]), key_json(USER, &foreign, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(9), "stderr {}", stderr(&out));
     let err = stderr(&out);
@@ -819,7 +808,7 @@ fn creds_aws_set_refuses_the_deployer_user_and_unknown_users() {
         assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     }
     // The deployer's JSON piped in changes nothing: it is never read.
-    let deployer = fake_key(super::aws_keys::DEPLOYER_TAIL, "Dp9+");
+    let deployer = fake_key(super::aws_keys::DEPLOYER_TAIL);
     let mut child = env.cmd(&["--user", DEPLOYER]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // The refusal may come before the write: a closed pipe is no failure here.
     let _ = child.stdin.take().unwrap().write_all(key_json(DEPLOYER, &deployer, "Active").as_bytes());
@@ -865,12 +854,12 @@ fn creds_status_and_forget_ops_show_and_remove_the_ops_key() {
     let at = |prefix: &str| rows.iter().position(|l| l.contains(prefix)).unwrap_or_else(|| panic!("{prefix}: {text}"));
     assert!(at("aws.env") < at("ops.env") && at("ops.env") < at("] deployer") && at("] deployer") < at("setup-token.env"), "the two rows after aws.env's: {text}");
 
-    let runtime = test_key("STA1");
+    let runtime = aws_key("STA1");
     assert_eq!(piped(&mut env.cmd(&[]), key_json(USER, &runtime, "Active").as_bytes()).status.code(), Some(0));
-    let ops = fake_key("9031", "St3+");
+    let ops = fake_key("9031");
     assert_eq!(piped(&mut env.cmd(&["--user", OPS]), key_json(OPS, &ops, "Active").as_bytes()).status.code(), Some(0));
     std::thread::sleep(Duration::from_millis(1100));
-    let ops2 = fake_key("9032", "St4+");
+    let ops2 = fake_key("9032");
     assert_eq!(piped(&mut env.cmd(&["--user", OPS]), key_json(OPS, &ops2, "Active").as_bytes()).status.code(), Some(0));
     let sealed = ai_env_cli::container::meta(&fs::read_to_string(env.ops_env()).unwrap())["sealed"].clone();
     let day = &sealed[..10];
@@ -951,7 +940,7 @@ fn creds_aws_verify_retries_while_iam_propagates() {
     const SEALED: &str = "9022";
     let env = Env::new(true);
     env.keystore(KEY, true);
-    let ops = fake_key(SEALED, "Vf5+");
+    let ops = fake_key(SEALED);
     assert_eq!(piped(&mut env.cmd(&["--user", OPS]), key_json(OPS, &ops, "Active").as_bytes()).status.code(), Some(0));
     let answers = env.root().join("answers");
     fs::create_dir_all(&answers).unwrap();
@@ -967,7 +956,7 @@ fn creds_aws_verify_retries_while_iam_propagates() {
         cmd.env("AI_ENV_BRIDGE_LAB_BACKOFF_MS", "1")
             .env("FAKE_AWS_ENV_LOG", &env_log)
             .env("FAKE_AWS_KEY_USERS", format!("{SEALED}:{OPS} 9001:ai-env-deployer"))
-            .env("AWS_SESSION_TOKEN", "a-token-of-the-caller")
+            .env("AWS_SESSION_TOKEN", temp_secret("session"))
             .env("AWS_PROFILE", "callers-profile");
         for (k, v) in extra {
             cmd.env(k, v);

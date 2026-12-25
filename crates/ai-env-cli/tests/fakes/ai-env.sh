@@ -54,9 +54,9 @@
 #                                   FAKE_AIENV_AS, then exec as the key of tail
 #                                   9001 or 9002 (the 14 credential selectors
 #                                   and the AWS_CONTAINER_*, AWS_ENDPOINT_URL*
-#                                   names unset, the 7 pins set, a 40-character
-#                                   secret) with the marker deployer:9001 or
-#                                   ops:9002
+#                                   names unset, the 7 pins set, the secret
+#                                   FAKE_SEALED_SECRET) with the marker
+#                                   deployer:9001 or ops:9002
 #   run -f FILE [-k NAME] -- CMD    one decrypt (one Touch ID prompt), checked
 #                                   in the real binary's order: FILE unreadable
 #                                   (exit 1), its first line no FAKE-SEALED one
@@ -65,15 +65,15 @@
 #                                   (ai-env's strict choice, exit 4), then
 #                                   FAKE_AIENV_RUN. `FAKE-SEALED <id>`: CMD runs
 #                                   with the sealed id as AWS_ACCESS_KEY_ID and
-#                                   a dummy secret, and without AI_ENV_BRIDGE_AS
-#                                   (S8: ai-env run drops it for a key).
-#                                   `FAKE-SEALED-PASSPHRASE` (A39, the stack's
-#                                   sealed passphrase, plain variables): CMD
-#                                   runs with PULUMI_CONFIG_PASSPHRASE the fake
-#                                   stack's (tests/common/aws_keys.rs'
-#                                   passphrase(), built here as there), the
-#                                   marker and any key kept; `… empty` sets it
-#                                   empty, `… none` sets nothing
+#                                   FAKE_SEALED_SECRET, and without
+#                                   AI_ENV_BRIDGE_AS (S8: ai-env run drops it
+#                                   for a key). `FAKE-SEALED-PASSPHRASE` (A39,
+#                                   the stack's sealed passphrase, plain
+#                                   variables): CMD runs with
+#                                   PULUMI_CONFIG_PASSPHRASE the fake stack's
+#                                   (FAKE_PULUMI_PASSPHRASE), the marker and any
+#                                   key kept; `… empty` sets it empty, `… none`
+#                                   sets nothing
 #   vm smoke ...                    prints FAKE_AIENV_SMOKE (one JSON record)
 #                                   on stdout, exit FAKE_AIENV_SMOKE_RC (0)
 #   egress reload ...               one line, exit FAKE_AIENV_RELOAD_RC (0)
@@ -109,6 +109,10 @@
 #                    is set, even empty: never a value)
 #   FAKE_AIENV_KEY   the keystore key the container is sealed to
 #                    (default ai-env-bridge)
+#   FAKE_SEALED_SECRET, FAKE_PULUMI_PASSPHRASE   the 40-character secret of
+#                    every key above, and the fake stack's passphrase: made per
+#                    test process (tests/common/aws_keys.rs' fake_env), never
+#                    logged; a run that needs one refuses without it
 #   FAKE_AIENV_SEAL  early: aws-set exits 1 before reading stdin; fail: after
 #   FAKE_AIENV_RUN   cancel: `run` and `creds aws-verify` fail like a cancelled
 #                    prompt (exit 3)
@@ -143,8 +147,9 @@ selectors="AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_SECURITY_TOKEN 
   AWS_EC2_METADATA_SERVICE_ENDPOINT AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE"
 tc='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ]'
 tail4() { printf '%s' "${1#"${1%????}"}"; }
+not_set="not set (fake_env of tests/common/aws_keys.rs gives it)"
 # key_env <id>: what apply_key leaves for an aws child: the 14 credential selectors and every AWS_CONTAINER_* and
-# AWS_ENDPOINT_URL* name unset, the 7 pins set, the key <id> with a 40-character secret built here.
+# AWS_ENDPOINT_URL* name unset, the 7 pins set, the key <id> with the harness's secret.
 key_env() {
   for n in $selectors $(env | sed -n 's/^\(AWS_CONTAINER_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(AWS_ENDPOINT_URL[A-Za-z0-9_]*\)=.*/\1/p'); do
     unset "$n"
@@ -152,7 +157,7 @@ key_env() {
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
   AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true AWS_REGION=eu-central-1 AWS_DEFAULT_REGION=eu-central-1 AWS_PAGER=
   AWS_ACCESS_KEY_ID=$1
-  AWS_SECRET_ACCESS_KEY=$(printf 'Dm7/%.0s' 1 2 3 4 5 6 7 8 9 10)
+  AWS_SECRET_ACCESS_KEY=${FAKE_SEALED_SECRET:?$not_set}
   export AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_EC2_METADATA_DISABLED AWS_IGNORE_CONFIGURED_ENDPOINT_URLS \
     AWS_REGION AWS_DEFAULT_REGION AWS_PAGER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 }
@@ -635,16 +640,16 @@ if [ "${1:-}" = run ]; then
   case "$sealed" in
     FAKE-SEALED-PASSPHRASE*)
       # Plain variables: ai-env run keeps the runner's marker and key (it drops the marker only for a container that sets
-      # AWS_ACCESS_KEY_ID). The value is built here, as tests/common/aws_keys.rs builds it, and never logged.
+      # AWS_ACCESS_KEY_ID).
       case "$sealed" in
         *" empty") PULUMI_CONFIG_PASSPHRASE= ;;
         *" none") ;;
-        *) PULUMI_CONFIG_PASSPHRASE=$(printf 'Pf3+%.0s' 1 2 3 4 5 6 7 8) ;;
+        *) PULUMI_CONFIG_PASSPHRASE=${FAKE_PULUMI_PASSPHRASE:?$not_set} ;;
       esac
       case "$sealed" in *" none") ;; *) export PULUMI_CONFIG_PASSPHRASE ;; esac ;;
     *)
       AWS_ACCESS_KEY_ID=${sealed#FAKE-SEALED }
-      AWS_SECRET_ACCESS_KEY=$(printf 'Dm7/%.0s' 1 2 3 4 5 6 7 8 9 10)
+      AWS_SECRET_ACCESS_KEY=${FAKE_SEALED_SECRET:?$not_set}
       export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
       unset AI_ENV_BRIDGE_AS ;;
   esac

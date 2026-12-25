@@ -10,6 +10,7 @@
 //! that ignored its budget must fail the test, not hang it.
 use crate::cli::{code, stderr, stdout, World};
 use crate::fake_endpoint::{Action, FakeEndpoint};
+use crate::temp_values::{echoes, temp_secret};
 use ai_env_cli::bridge::api::Call;
 use std::fs;
 use std::io::Read;
@@ -98,14 +99,15 @@ fn exec_refusals_happen_before_any_call_and_never_echo_a_value() {
     let w = World::new("");
     let id = started(&w, &[]);
     let before = calls(&w);
+    let value = temp_secret("value");
     let cases: Vec<(Vec<String>, i32, &str)> = vec![
         (vec!["not/an-id".into(), "--".into(), "true".into()], 2, "not a microvm id"),
         (vec!["microvm-00000000-0000-4000-8000-0000000000ff".into(), "--".into(), "true".into()], 1, "only VMs `ai-env vm run` started"),
         (vec![id.clone(), "--cwd".into(), "relative/dir".into(), "--".into(), "true".into()], 2, "absolute path"),
         (vec![id.clone(), "--cwd".into(), "/home/../etc".into(), "--".into(), "true".into()], 2, "absolute path"),
         (vec![id.clone(), "--".into(), String::new()], 2, "argv[0]"),
-        (vec![id.clone(), "--env".into(), "value-must-not-echo-0".into(), "--".into(), "true".into()], 2, "expected NAME=VALUE"),
-        (vec![id.clone(), "--env".into(), "BAD-NAME=value-must-not-echo-1".into(), "--".into(), "true".into()], 2, "[A-Za-z_]"),
+        (vec![id.clone(), "--env".into(), value.clone(), "--".into(), "true".into()], 2, "expected NAME=VALUE"),
+        (vec![id.clone(), "--env".into(), format!("BAD-NAME={value}"), "--".into(), "true".into()], 2, "[A-Za-z_]"),
         (vec![id.clone(), "--env".into(), "LANG=a".into(), "--env".into(), "LANG=b".into(), "--".into(), "true".into()], 2, "given twice"),
     ];
     for (args, want, says) in &cases {
@@ -114,16 +116,16 @@ fn exec_refusals_happen_before_any_call_and_never_echo_a_value() {
         let o = run(&w, &all);
         assert_eq!(code(&o), *want, "{args:?}: {}", stderr(&o));
         assert!(stderr(&o).contains(says), "{args:?}: {}", stderr(&o));
-        assert!(!stderr(&o).contains("value-must-not-echo"), "{args:?}: {}", stderr(&o));
+        assert!(!echoes(&stderr(&o), &value), "{args:?}: {}", stderr(&o));
     }
     let o = run(&w, &["vm", "exec", &id, "--"]);
     assert_eq!(code(&o), 2, "no command: clap's usage error: {}", stderr(&o));
-    for (n, name) in ["CLAUDECODE", "NODE_OPTIONS", "AWS_ACCESS_KEY_ID", "aws_region", "GITHUB_TOKEN", "Api_Key", "MY_SECRET", "DB_PASSWORD", "HOME", "PATH", "CLAUDE_CONFIG_DIR"].iter().enumerate() {
-        let kv = format!("{name}=value-must-not-echo-{n}");
+    for name in ["CLAUDECODE", "NODE_OPTIONS", "AWS_ACCESS_KEY_ID", "aws_region", "GITHUB_TOKEN", "Api_Key", "MY_SECRET", "DB_PASSWORD", "HOME", "PATH", "CLAUDE_CONFIG_DIR"] {
+        let kv = format!("{name}={value}");
         let o = run(&w, &["vm", "exec", &id, "--env", &kv, "--", "true"]);
         assert_eq!(code(&o), 9, "{name}: {}", stderr(&o));
         let err = stderr(&o);
-        assert!(err.contains(&format!("--env {name}")) && !err.contains("value-must-not-echo"), "{name}: {err}");
+        assert!(err.contains(&format!("--env {name}")) && !echoes(&err, &value), "{name}: {err}");
     }
     assert_eq!(calls(&w), before, "nothing reached the fake: no GetMicrovm, no token, no run");
 }

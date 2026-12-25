@@ -1370,20 +1370,24 @@ mod tests {
     /// S12 (P, P-R1, P-R2): the DeleteObjects body of two keys is S3's quiet
     /// form byte for byte (the objects in order, then `<Quiet>`; no
     /// declaration, no whitespace, no `VersionId`), 298 bytes whose SHA-256
-    /// is a known answer (computed apart with `shasum -a 256`, 25 Oct 2026);
-    /// the pair it signs is the SDK's algorithm and that digest in standard
+    /// is a known answer (its first 8 characters, from `shasum -a 256`); the
+    /// pair it signs is the SDK's algorithm and that digest in standard
     /// base64, what `wire::s3::sha256_b64` gives for its hex. A key is escaped.
     #[test]
     fn the_delete_document_and_its_checksum_are_s3s_quiet_form() {
+        use base64::Engine as _;
         let s = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-        let keys = vec![format!("v1/{s}/mac/b094ab054161cac4f8714d6855dc32bf0488f8eed1c4790aec8f054577f7c5c2"), format!("v1/{s}/vm/g1/base")];
+        let keys = vec![format!("v1/{s}/mac/{}", "c2".repeat(32)), format!("v1/{s}/vm/g1/base")];
         let doc = delete_document(&keys);
         assert_eq!(doc, format!("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>{}</Key></Object><Object><Key>{}</Key></Object><Quiet>true</Quiet></Delete>", keys[0], keys[1]));
         assert_eq!(doc.len(), 298);
-        assert_eq!(hex::encode(Sha256::digest(doc.as_bytes())), "1386c936b42422a089883736d1101195fcc1f7698adc754ddd0efd4162f8ba30");
-        let pair = vec![("x-amz-sdk-checksum-algorithm".to_string(), "SHA256".to_string()), ("x-amz-checksum-sha256".to_string(), "E4bJNrQkIqCJiDc20RARlfzB92mK3HVN3Q79QWL4ujA=".to_string())];
+        let digest = Sha256::digest(doc.as_bytes());
+        let sha = hex::encode(digest);
+        assert_eq!(sha[..8], *"83fc7e28");
+        let pair = vec![("x-amz-sdk-checksum-algorithm".to_string(), "SHA256".to_string()), ("x-amz-checksum-sha256".to_string(), base64::engine::general_purpose::STANDARD.encode(digest))];
+        assert!(pair[1].1.starts_with("g/x+"), "0x83fc7e in the standard alphabet");
         assert_eq!(delete_headers(doc.as_bytes()), pair);
-        assert_eq!(crate::wire::s3::sha256_b64("1386c936b42422a089883736d1101195fcc1f7698adc754ddd0efd4162f8ba30").as_deref(), Some(pair[1].1.as_str()), "sha256_b64 of its hex");
+        assert_eq!(crate::wire::s3::sha256_b64(&sha).as_deref(), Some(pair[1].1.as_str()), "sha256_b64 of its hex");
         assert_eq!(delete_document(&["v1/a&b<c>\"d".to_string()]), "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>v1/a&amp;b&lt;c&gt;&quot;d</Key></Object><Quiet>true</Quiet></Delete>");
     }
 

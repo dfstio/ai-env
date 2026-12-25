@@ -5,11 +5,11 @@
 //! naming the relay and worker-a's Roles Anywhere outputs), `src/` (the map and its sources; a map's `-` is the
 //! command's stdin, [`World::run_piped`]), the fake aws's Parameter Store (`ssm/`, where a put's value is what the aws
 //! child read on its stdin) and the two fakes' logs.
-//! Every value is made at run time and low in entropy: no token, key or password is committed.
+//! Every token, key and password is made at run time: none is committed.
 use super::aws_keys::{identity_env, key_id, secret, OPS_TAIL};
 use super::common::*;
 use super::common::age_material::{keystore_identity, keystore_recipients};
-use base64::Engine as _;
+use super::temp_values::{self, db_url, echoes, random_alnum, random_word, random_words};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
@@ -36,9 +36,12 @@ enum Who {
     Nobody,
 }
 
-/// One test's tree (see the module doc).
+/// One test's tree (see the module doc), and its database password: random words around characters that a URL must
+/// percent-encode, as a source holds it and as the sealed config does.
 struct World {
     tmp: tempfile::TempDir,
+    password: String,
+    encoded: String,
 }
 
 fn fake(name: &str) -> PathBuf {
@@ -53,17 +56,16 @@ fn now() -> u64 {
     ai_env_cli::wire::time::unix_now()
 }
 
-/// A JWT-shaped text with `exp`, built here (never a literal token): a header naming `alg`, claims, a signature of
-/// words.
+/// A JWT with `exp`: its signature is random, so two of one `exp` differ.
 fn jwt(exp: u64) -> String {
-    let b = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
-    format!("{}.{}.{}", b(r#"{"alg":"RS256","typ":"JWT"}"#), b(&format!(r#"{{"sub":"reader-of-the-test","exp":{exp}}}"#)), b("signature-of-the-test"))
+    temp_values::jwt(r#"{"alg":"RS256","typ":"JWT"}"#, &format!(r#"{{"sub":"reader-of-the-test","exp":{exp}}}"#))
 }
 
 impl World {
     fn new() -> World {
         let tmp = tempfile::Builder::new().prefix("aewk").tempdir_in("/tmp").unwrap();
-        let w = World { tmp };
+        let [a, b, c, d] = random_words();
+        let w = World { tmp, password: format!("{a} {b}${c}'{d}"), encoded: format!("{a}%20{b}%24{c}%27{d}") };
         for dir in ["bin", "tmp", "ssm", "answers", "src", "bridge/state"] {
             fs::create_dir_all(w.root().join(dir)).unwrap();
         }
@@ -154,7 +156,7 @@ impl World {
 
     /// `credentials/ops.env`: ops' key, sealed (what `make ops-key` leaves).
     fn seal_ops(&self) {
-        let plain = format!("AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}\n", key_id(OPS_TAIL), secret("Wk5+"));
+        let plain = format!("AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}\n", key_id(OPS_TAIL), secret("ops"));
         self.seal(&self.bridge().join("credentials").join("ops.env"), &plain);
     }
 
@@ -357,37 +359,13 @@ fn openpty() -> (OwnedFd, OwnedFd) {
 /// The map of the main tests: comments, a target whose first file is missing, one whose first line wins over a
 /// second, an optional target with no value, and two fixed values.
 const MAP: &str = "# worker-a: names only\n\nJWT_READER_DEVNET .env.missing JWT_EXTERNAL required\nJWT_READER_DEVNET .env JWT_EXTERNAL required\nDB_URL .env.db DATABASE_URL required\nDB_URL .env DATABASE_URL required\nLEDGER_URL .env LEDGER_URL optional\nSCAN_URL .env SCAN_URL optional\nAI_ENV_TIDB_ACCOUNT const:shared required\nAI_ENV_LEDGER_ACCEPT const:read,list required\n";
-/// The database password, which needs percent-encoding: [`percent_encoded`] gives what it becomes.
-const PASSWORD: &str = "pw of$the'test";
-
-/// A URL with a user and a password, `rest` after its `@` (host, path, query), built from its parts: the pre-push
-/// review's `url-credentials` rule refuses one written out in any pushed file.
-fn db_url(scheme: &str, user: &str, password: &str, rest: &str) -> String {
-    format!("{scheme}://{user}:{password}@{rest}")
-}
-
-/// `value` with each byte outside RFC 3986's unreserved set (`A-Z a-z 0-9 - . _ ~`) as `%XX`: for [`PASSWORD`], what
-/// canon.rs's `encode_userinfo` writes, worked out without it. It differs for a password within the rule (canon.rs
-/// leaves it as it is) and for one holding `/`, `?`, `#` or a `%XX`. Computed, never written out: secret scanners
-/// flag a password-like literal of it.
-fn percent_encoded(value: &str) -> String {
-    let mut out = String::new();
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
 
 /// The two sources of [`MAP`]: `.env` (the token, quoted, an `export` prefix; a ledger URL in double quotes; a database
 /// URL the map never reaches; an unrelated variable) and `.env.db`.
 fn sources(w: &World, token: &str) {
-    let other_db = db_url("mysql", "other", "other", "db2.example.com/x");
+    let other_db = db_url("mysql", "other", &random_word(), "db2.example.com/x");
     w.source(".env", &format!("# the other program's file\nexport JWT_EXTERNAL='{token}'\nLEDGER_URL=\"https://ledger.example.com/api\"\nDATABASE_URL={other_db}\nUNRELATED=unrelated-value-of-the-test\n"));
-    w.source(".env.db", &format!("DATABASE_URL={}\n", db_url("mysql", "ai_user", PASSWORD, "db.example.com:4000/example_db?ssl-mode=VERIFY_IDENTITY")));
+    w.source(".env.db", &format!("DATABASE_URL={}\n", db_url("mysql", "ai_user", &w.password, "db.example.com:4000/example_db?ssl-mode=VERIFY_IDENTITY")));
 }
 
 /// An import takes each target's first line that gives a value (a missing file gives none, a `const:` its value),
@@ -401,7 +379,7 @@ fn import_takes_each_targets_first_value_and_seals_the_canonical_text() {
     sources(&w, &token);
     let map = w.map(MAP);
     let o = w.imported(&map);
-    let db = db_url("mysql", "ai_user", &percent_encoded(PASSWORD), "db.example.com:4000/example_db?ssl-mode=VERIFY_IDENTITY");
+    let db = db_url("mysql", "ai_user", &w.encoded, "db.example.com:4000/example_db?ssl-mode=VERIFY_IDENTITY");
     let want = format!("AI_ENV_LEDGER_ACCEPT=read,list\nAI_ENV_TIDB_ACCOUNT=shared\nDB_URL={db}\nJWT_READER_DEVNET={token}\nLEDGER_URL=https://ledger.example.com/api\n");
     assert_eq!(w.sealed(), want, "the canonical text");
     assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (0, 1), "plaintext sources: no Touch ID, one seal");
@@ -447,32 +425,35 @@ fn import_takes_each_targets_first_value_and_seals_the_canonical_text() {
 fn import_refuses_a_duplicate_and_each_character_class_naming_never_the_value() {
     let w = World::new();
     let map = w.map("TOKEN .env TOKEN required\n");
-    w.source(".env", "TOKEN=first-value-of-the-test\nTOKEN=second-value-of-the-test\n");
+    let [first, second, a, b] = random_words();
+    w.source(".env", &format!("TOKEN={first}\nTOKEN={second}\n"));
     let o = w.run(&["import", "worker-a", "--map", &map], Who::Nobody);
     assert_eq!(code(&o), 1, "{}", stderr(&o));
     assert!(stderr(&o).contains("worker import: .env: TOKEN is set twice (lines 1 and 2): dotenv readers disagree on which one wins (dotenvy keeps the first, ai-env's parser the last): keep one; nothing sealed"), "{}", stderr(&o));
-    assert!(!stderr(&o).contains("value-of-the-test"), "{}", stderr(&o));
-    for (value, class) in [
-        ("planted value-of-the-test", "a space"),
-        ("planted$value-of-the-test", "a dollar sign"),
-        ("\"planted\\\"value-of-the-test\"", "a double quote"),
-        ("\"planted'value-of-the-test\"", "a single quote"),
-        ("\"planted\\\\value-of-the-test\"", "a backslash"),
-        ("planted`value-of-the-test", "a backtick"),
-        ("planted#value-of-the-test", "a hash sign"),
-        ("\"planted\\tvalue-of-the-test\"", "a control character"),
-        ("planted\u{e9}value-of-the-test", "a non-ASCII character"),
-        ("https://h.example.com/planted value-of-the-test", "a space"),
-        ("planted{{value-of-the-test}}", "a double brace"),
-        ("https://h.example.com/planted}}value-of-the-test", "a double brace"),
+    assert!(!echoes(&stderr(&o), &first) && !echoes(&stderr(&o), &second), "{}", stderr(&o));
+    for (shape, class) in [
+        ("<a> <b>", "a space"),
+        ("<a>$<b>", "a dollar sign"),
+        ("\"<a>\\\"<b>\"", "a double quote"),
+        ("\"<a>'<b>\"", "a single quote"),
+        ("\"<a>\\\\<b>\"", "a backslash"),
+        ("<a>`<b>", "a backtick"),
+        ("<a>#<b>", "a hash sign"),
+        ("\"<a>\\t<b>\"", "a control character"),
+        ("<a>\u{e9}<b>", "a non-ASCII character"),
+        ("https://h.example.com/<a> <b>", "a space"),
+        ("<a>{{<b>}}", "a double brace"),
+        ("https://h.example.com/<a>}}<b>", "a double brace"),
     ] {
-        w.source(".env", &format!("TOKEN={value}\n"));
+        w.source(".env", &format!("TOKEN={}\n", shape.replace("<a>", &a).replace("<b>", &b)));
         let o = w.run(&["import", "worker-a", "--map", &map], Who::Nobody);
-        assert_eq!(code(&o), 1, "{value}: {}", stderr(&o));
+        assert_eq!(code(&o), 1, "{shape}: {}", stderr(&o));
         let err = stderr(&o);
-        assert!(err.contains(&format!("worker import: TOKEN (from .env:TOKEN): its value holds {class}, which a worker's config cannot hold")) && err.contains("; nothing sealed"), "{value}: {err}");
-        assert!(!err.contains("planted") && !stdout(&o).contains("planted"), "{value}: {err}");
-        assert!(!w.container_path().exists(), "{value}: nothing sealed");
+        assert!(err.contains(&format!("worker import: TOKEN (from .env:TOKEN): its value holds {class}, which a worker's config cannot hold")) && err.contains("; nothing sealed"), "{shape}: {err}");
+        for word in [&a, &b] {
+            assert!(!echoes(&err, word) && !echoes(&stdout(&o), word), "{shape}: {err}");
+        }
+        assert!(!w.container_path().exists(), "{shape}: nothing sealed");
     }
     let map = w.map("TOKEN .env.missing TOKEN required\nTOKEN .env OTHER required\nTOKEN const:x optional\nNEED .env NEED required\n");
     w.source(".env", "TOKEN=x\n");
@@ -519,7 +500,7 @@ fn import_shows_a_jwts_exp_warns_near_its_end_and_refuses_it_expired() {
     let o = w.run(&["import", "worker-a", "--map", &map], Who::Nobody);
     assert_eq!(code(&o), 1, "{}", stderr(&o));
     assert!(stderr(&o).contains(&format!("worker import: JWT_READER_DEVNET (from .env:JWT_EXTERNAL): a JWT that expired {} (2 d ago): renew it at its source; nothing sealed", ai_env_cli::wire::time::rfc3339_utc(past))), "{}", stderr(&o));
-    assert!(!stderr(&o).contains(&token[..20]) && !stdout(&o).contains(&token[..20]), "no part of the token shows");
+    assert!(!echoes(&stderr(&o), &token) && !echoes(&stdout(&o), &token), "no part of the token shows");
     assert!(!w.container_path().exists());
 }
 
@@ -536,13 +517,13 @@ fn import_update_keeps_the_other_names_and_the_old_container_as_prev() {
     let before = fs::read_to_string(w.container_path()).unwrap();
     let new_token = jwt(now() + 30 * DAY);
     sources(&w, &new_token);
-    w.source(".env.db", &format!("DATABASE_URL={}\n", db_url("mysql", "changed", "changed", "db.example.com/x")));
+    w.source(".env.db", &format!("DATABASE_URL={}\n", db_url("mysql", "changed", &random_word(), "db.example.com/x")));
     let o = w.run(&["import", "worker-a", "--map", &map, "--only", "JWT_READER_DEVNET", "--update"], Who::Nobody);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!(w.age_calls("-d"), 1, "one Touch ID: the sealed config");
     let sealed = w.sealed();
     assert!(sealed.contains(&format!("JWT_READER_DEVNET={new_token}\n")), "the imported name is replaced");
-    assert!(sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", &percent_encoded(PASSWORD), ""))) && sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n"), "the others are kept as sealed");
+    assert!(sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", &w.encoded, ""))) && sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n"), "the others are kept as sealed");
     let prev = w.bridge().join("credentials").join("workers").join("worker-a.env.prev");
     assert_eq!(fs::read_to_string(&prev).unwrap(), before, "the old container, byte for byte");
     assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o600);
@@ -619,7 +600,7 @@ fn push_sends_the_text_on_stdin_creates_then_overwrites_and_records_it() {
     }
     assert!(!puts[0].contains("--overwrite"), "{}", puts[0]);
     for l in w.aws_calls() {
-        assert!(!l.contains(&token[..24]) && !l.contains("shared") && !l.contains(&percent_encoded(PASSWORD)), "a value in an argument: {l}");
+        assert!(!echoes(&l, &token) && !l.contains("shared") && !echoes(&l, &w.encoded), "a value in an argument: {l}");
     }
     let state = w.state();
     let sha = ai_env_cli::bridge::workers::canon::sha256_hex(&fs::read(w.container_path()).unwrap());
@@ -642,7 +623,7 @@ fn push_sends_the_text_on_stdin_creates_then_overwrites_and_records_it() {
     assert_eq!(puts.len(), 2, "create refused, then overwrite: {puts:?}");
     assert!(!puts[0].contains("--overwrite") && puts[1].contains("--overwrite") && puts[1].contains("--value file:///dev/stdin "), "{puts:?}");
     for l in w.aws_calls() {
-        assert!(!l.contains(&token[..24]) && !l.contains(&percent_encoded(PASSWORD)), "a value in the overwrite's argv: {l}");
+        assert!(!echoes(&l, &token) && !echoes(&l, &w.encoded), "a value in the overwrite's argv: {l}");
     }
     let (value, version) = w.param(PARAM).unwrap();
     assert!(version == 2 && value.contains("AI_ENV_TIDB_ACCOUNT=own\n"), "{version}");
@@ -768,7 +749,7 @@ fn push_is_refused_under_root_and_ambient_and_check_makes_no_aws_call() {
     assert_eq!((w.age_calls("-d"), w.aws_calls().len()), (1, 0));
     let out = stdout(&o);
     assert!(out.contains("ok AI_ENV_TIDB_ACCOUNT (6 bytes), text 6 chars\n") && out.contains("ok DB_URL (") && out.contains(", a URL mysql, query keys ssl-mode\n"), "{out}");
-    assert!(out.contains(&format!("{PARAM} would hold 5 names, ")) && out.ends_with(": no AWS call (--check)\n") && !out.contains(&token[..24]), "{out}");
+    assert!(out.contains(&format!("{PARAM} would hold 5 names, ")) && out.ends_with(": no AWS call (--check)\n") && !echoes(&out, &token), "{out}");
     // No marker: credentials/ops.env is the operator (its Touch ID too).
     w.seal_ops();
     let o = w.run(&["push", "worker-a"], Who::Nobody);
@@ -808,10 +789,10 @@ fn push_is_refused_under_root_and_ambient_and_check_makes_no_aws_call() {
 #[test]
 fn a_planted_value_never_leaves_the_sealed_container_and_the_parameter() {
     let w = World::new();
-    let planted = "planted-value-of-the-test-0199";
+    let planted = random_alnum(32);
     let token = jwt(now() + 15 * DAY);
     w.source(".env", &format!("JWT_EXTERNAL={token}\nPLANTED={planted}\n"));
-    w.source(".env.db", &format!("DATABASE_URL={}\n", db_url("mysql", "ai_user", planted, "db.example.com/x")));
+    w.source(".env.db", &format!("DATABASE_URL={}\n", db_url("mysql", "ai_user", &planted, "db.example.com/x")));
     let map = w.map("JWT_READER_DEVNET .env JWT_EXTERNAL required\nPLANTED .env PLANTED required\nDB_URL .env.db DATABASE_URL required\n");
     let runs: [(&[&str], Who); 4] = [
         (&["import", "worker-a", "--map", &map, "--push"], Who::Ops),
@@ -827,14 +808,14 @@ fn a_planted_value_never_leaves_the_sealed_container_and_the_parameter() {
         if i == 0 {
             assert!(argv.contains("ssm put-parameter --name /ai-env/workers/worker-a/env --value file:///dev/stdin "), "the push's argv was logged: {argv}");
         }
-        for needle in [planted, &token[..24], &token[token.len() - 16..]] {
-            assert!(!stdout(&o).contains(needle) && !stderr(&o).contains(needle), "{needle} shown: {}{}", stdout(&o), stderr(&o));
-            assert!(!argv.contains(needle), "{needle} in an argument: {args:?}");
+        for (name, value) in [("the planted value", &planted), ("the token", &token)] {
+            assert!(!echoes(&stdout(&o), value) && !echoes(&stderr(&o), value), "{name} shown: {}{}", stdout(&o), stderr(&o));
+            assert!(!echoes(&argv, value), "{name} in an argument: {args:?}");
         }
     }
     let param = PARAM.trim_start_matches('/').to_string();
     let src = |f: &str| format!("src/{f}");
-    assert_eq!(w.holding(planted), [src(".env"), src(".env.db"), format!("ssm/{param}")], "only its sources and the parameter hold it");
+    assert_eq!(w.holding(&planted), [src(".env"), src(".env.db"), format!("ssm/{param}")], "only its sources and the parameter hold it");
     assert_eq!(w.holding(&token[..24]), [src(".env"), format!("ssm/{param}")]);
     assert!(!w.audit("worker_push").is_empty() && !w.state().is_empty());
 }
@@ -949,13 +930,13 @@ fn import_reads_a_piped_dotenv_text_once_for_every_line_naming_stdin() {
     let renew = w.src().join("renew.map").display().to_string();
     let exp = now() + 30 * DAY + 3600;
     let token = jwt(exp);
-    let text = format!("# the server's lines\nexport JWT_EXTERNAL='{token}'\nJWT_OTHER=\"another one of the test\"\n");
+    let text = format!("# the server's lines\nexport JWT_EXTERNAL='{token}'\nJWT_OTHER=\"{} {}\"\n", random_word(), random_word());
     let o = w.run_piped(&["import", "worker-a", "--map", &renew, "--only", "JWT_READER_DEVNET", "--update", "--push"], Who::Ops, text.as_bytes());
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (1, 1), "the container's one Touch ID and one seal: standard input costs none");
     let sealed = w.sealed();
     assert!(sealed.contains(&format!("JWT_READER_DEVNET={token}\n")), "the token is replaced");
-    assert!(sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n") && sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", &percent_encoded(PASSWORD), ""))), "the rest is kept");
+    assert!(sealed.contains("AI_ENV_TIDB_ACCOUNT=shared\n") && sealed.contains(&format!("DB_URL={}", db_url("mysql", "ai_user", &w.encoded, ""))), "the rest is kept");
     assert_eq!(w.param(PARAM), Some((sealed.clone(), 1)), "and pushed");
     assert_eq!(fs::read_to_string(w.bridge().join("credentials").join("workers").join("worker-a.env.prev")).unwrap(), before, "the old container is .prev");
     let out = stdout(&o);
@@ -981,8 +962,7 @@ fn import_reads_a_piped_dotenv_text_once_for_every_line_naming_stdin() {
 #[test]
 fn a_piped_value_never_leaves_the_sealed_container_and_the_parameter() {
     let w = World::new();
-    let planted = "planted-stdin-value-of-the-test-0199";
-    let unnamed = "unnamed-stdin-value-of-the-test-0199";
+    let (planted, unnamed) = (random_alnum(32), random_alnum(32));
     let token = jwt(now() + 15 * DAY);
     let map = w.map("JWT_READER_DEVNET - JWT_EXTERNAL required\nPLANTED - PLANTED required\n");
     let text = format!("export JWT_EXTERNAL=\"{token}\"\nPLANTED='{planted}'\nUNNAMED={unnamed}\n");
@@ -990,14 +970,14 @@ fn a_piped_value_never_leaves_the_sealed_container_and_the_parameter() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let argv = format!("{}{}", fs::read_to_string(w.aws_log()).unwrap_or_default(), fs::read_to_string(w.age_log()).unwrap_or_default());
     assert!(argv.contains("ssm put-parameter --name /ai-env/workers/worker-a/env --value file:///dev/stdin "), "the push's argv was logged: {argv}");
-    for needle in [planted, unnamed, &token[..24], &token[token.len() - 16..]] {
-        assert!(!stdout(&o).contains(needle) && !stderr(&o).contains(needle), "{needle} shown: {}{}", stdout(&o), stderr(&o));
-        assert!(!argv.contains(needle), "{needle} in an argument");
+    for (name, value) in [("the planted value", &planted), ("the unnamed value", &unnamed), ("the token", &token)] {
+        assert!(!echoes(&stdout(&o), value) && !echoes(&stderr(&o), value), "{name} shown: {}{}", stdout(&o), stderr(&o));
+        assert!(!echoes(&argv, value), "{name} in an argument");
     }
     let param = format!("ssm/{}", PARAM.trim_start_matches('/'));
-    assert_eq!(w.holding(planted), [param.as_str()], "only the parameter holds it in the clear");
+    assert_eq!(w.holding(&planted), [param.as_str()], "only the parameter holds it in the clear");
     assert_eq!(w.holding(&token[..24]), [param.as_str()]);
-    assert!(w.holding(unnamed).is_empty(), "a variable no line names reaches nothing");
+    assert!(w.holding(&unnamed).is_empty(), "a variable no line names reaches nothing");
     assert!(w.sealed().contains(&format!("PLANTED={planted}\n")), "the container holds it, sealed");
     assert!(!w.audit("worker_import").is_empty() && !w.audit("worker_push").is_empty() && !w.state().is_empty());
 }
@@ -1011,22 +991,26 @@ fn import_refuses_a_stdin_over_64_kib_set_twice_or_a_terminal_and_names_an_empty
     let w = World::new();
     let map = w.map("TOKEN_TARGET - TOKEN required\nOTHER .env OTHER optional\n");
     let args = ["import", "worker-a", "--map", map.as_str()];
+    let [value, first, second] = random_words();
     let refused = |o: &Output, code_want: i32, want: &str| {
         assert_eq!(code(o), code_want, "{}", stderr(o));
         assert!(stderr(o).contains(want), "{want}: {}", stderr(o));
-        assert!(!stderr(o).contains("value-of-the-test") && !stdout(o).contains("value-of-the-test"), "{}", stderr(o));
+        for word in [&value, &first, &second] {
+            assert!(!echoes(&stderr(o), word) && !echoes(&stdout(o), word), "{}", stderr(o));
+        }
         assert!(!w.container_path().exists(), "nothing sealed");
         assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (0, 0), "no Touch ID, no seal");
     };
-    let exact = format!("TOKEN=value-of-the-test\n{}\n", "#".repeat(64 * 1024 - 25));
+    let line = format!("TOKEN={value}\n");
+    let exact = format!("{line}{}\n", "#".repeat(64 * 1024 - line.len() - 1));
     assert_eq!(exact.len(), 64 * 1024);
     let o = w.run_piped(&args, Who::Nobody, format!("{exact}{}", "#".repeat(4096)).as_bytes());
     refused(&o, 1, "worker import: standard input holds more than 64 KiB, the most a map's - reads: pipe in only the lines it needs; nothing sealed");
     let o = w.run_piped(&args, Who::Nobody, exact.as_bytes());
     assert_eq!(code(&o), 0, "exactly 64 KiB: {}", stderr(&o));
-    assert_eq!(w.sealed(), "TOKEN_TARGET=value-of-the-test\n");
+    assert_eq!(w.sealed(), format!("TOKEN_TARGET={value}\n"));
     fs::remove_file(w.container_path()).unwrap();
-    let o = w.run_piped(&args, Who::Nobody, b"TOKEN=first-value-of-the-test\nexport TOKEN=second-value-of-the-test\n");
+    let o = w.run_piped(&args, Who::Nobody, format!("TOKEN={first}\nexport TOKEN={second}\n").as_bytes());
     refused(
         &o,
         1,

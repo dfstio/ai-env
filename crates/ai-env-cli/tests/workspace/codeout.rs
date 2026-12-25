@@ -19,6 +19,7 @@
 //! follows its HEAD and branch (a `checkout -b`, a fast-forward to a have)
 //! through an import without a pack, or stays as it is (nothing new) when
 //! nothing the Mac keeps changes; a 12.0 shim's 204 keeps S10's record.
+use super::common::temp_values::aws_key_id;
 use super::fixture::{api, caps, ensure_ctx, git, git_cmd, git_ok, git_out, target, FakeVm, Repo, Tokens, World, VM};
 use ai_env_cli::bridge::agent::AgentTarget;
 use ai_env_cli::bridge::api::FakeMicrovmApi;
@@ -733,8 +734,7 @@ fn the_import_batch_equals_the_per_ref_scan() {
     let base = mac.commit("a fixture and the Mac's settings");
     let vm = w.root.join("vm");
     git(&w.root, &["clone", "-q", &mac.dir.display().to_string(), "vm"]);
-    let key = format!("{}{}", "AKIA", "Z3".repeat(8));
-    let other = format!("{}{}", "AKIA", "Q7".repeat(8));
+    let (key, other) = (aws_key_id(), aws_key_id());
     let secret = format!("aws_access_key_id = {key}\n");
     let shared = format!("[default]\naws_access_key_id = {other}\n");
     // A widening of the VM's own (not the fixture's bytes).

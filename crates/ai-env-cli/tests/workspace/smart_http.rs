@@ -13,6 +13,7 @@
 //! answers through the endpoint, the endpoint answers them.
 use super::common::fake_endpoint::Action;
 use super::common::remote::RemoteRig;
+use super::common::temp_values::{anthropic_token, temp_secret};
 use super::common::Harness;
 use super::fixture::{api, caps, ensure_ctx, git, git_cmd, git_ok, git_out, target, FakeVm, Tokens, World};
 use ai_env_cli::bridge::agent::AgentTarget;
@@ -188,7 +189,7 @@ impl Server {
 }
 
 fn token(port: u16) -> AuthToken {
-    AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("proxy-token-value".into()))]), port, expires_at_unix: u64::MAX }
+    AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(temp_secret("proxy")))]), port, expires_at_unix: u64::MAX }
 }
 
 /// The two git routes on the code port: protocol v2 asked (`Git-Protocol`,
@@ -216,12 +217,12 @@ async fn the_git_routes_ask_protocol_v2_and_read_answers_to_their_end() {
         Answer::chunked(big.clone(), GIT_UPLOAD_PACK_RESULT_TYPE),
     ])
     .await;
-    let (dp, t) = (server.dp(), target());
-    let r = dp.info_refs(&t, &token(CODE_PORT)).await.unwrap();
+    let (dp, t, auth) = (server.dp(), target(), token(CODE_PORT));
+    let r = dp.info_refs(&t, &auth).await.unwrap();
     assert_eq!((r.status, r.body), (200, Some(adv.into_bytes())));
     let request = format!("{}0001{}0000", pkt("command=ls-refs"), pkt("symrefs")).into_bytes();
     let mut sink = Vec::new();
-    let r = dp.upload_pack(&t, &token(CODE_PORT), &request, &mut sink, 1 << 20).await.unwrap();
+    let r = dp.upload_pack(&t, &auth, &request, &mut sink, 1 << 20).await.unwrap();
     assert_eq!((r.status, r.body, sink), (200, Some(ls.len() as u64), ls.into_bytes()));
     let seen = server.seen();
     let (get, post) = (&seen[0], &seen[1]);
@@ -229,7 +230,7 @@ async fn the_git_routes_ask_protocol_v2_and_read_answers_to_their_end() {
     assert_eq!((post.method.as_str(), post.target.as_str()), ("POST", "/workspace.git/git-upload-pack"));
     for (s, accept) in [(get, GIT_ADVERTISEMENT_TYPE), (post, GIT_UPLOAD_PACK_RESULT_TYPE)] {
         assert_eq!((s.header("git-protocol"), s.header("accept")), (Some("version=2"), Some(accept)), "{s:?}");
-        assert_eq!((s.header("host"), s.header("x-aws-proxy-auth"), s.header("x-aws-proxy-port")), (Some(t.endpoint.as_str()), Some("proxy-token-value"), Some("9418")));
+        assert_eq!((s.header("host"), s.header("x-aws-proxy-auth"), s.header("x-aws-proxy-port")), (Some(t.endpoint.as_str()), Some(auth.headers[TOKEN_HEADER].expose().as_str()), Some("9418")));
         assert_eq!(s.header("authorization").map(str::to_string), Some(format!("Bearer {}", "s".repeat(64))));
         assert_eq!((s.header("content-encoding"), s.header("accept-encoding"), s.header("transfer-encoding")), (None, None, None), "{s:?}");
     }
@@ -363,7 +364,7 @@ async fn a_smart_http_fetch_promotes_the_vms_refs_and_never_wants_a_hidden_one()
     let agent = commit("agent.txt", "agent");
     git(&vm.dir, &["checkout", "-q", "-b", "feature"]);
     let feature = commit("feature.txt", "feature");
-    let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+    let token = anthropic_token("oat01", 80);
     git(&vm.dir, &["checkout", "-q", "-b", &format!("x-{token}")]);
     let hidden = commit("secret.txt", "only on the hidden branch");
     git(&vm.dir, &["checkout", "-q", "main"]);

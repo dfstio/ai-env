@@ -44,6 +44,7 @@ mod smart_http;
 mod carry;
 
 use ai_env_cli::gitrun::{GitRun, OVERRIDES};
+use common::temp_values::{anthropic_token, echoes, random_alnum, random_part};
 use common::{git_calls, git_real, install_fake_git, GitCall};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -277,7 +278,7 @@ fn a_seed_note_never_shows_a_tripping_path() {
     let w = fixture::World::new();
     std::fs::write(w.paths().root.join("tripwires.txt"), "zq[0-9]{6}\n").unwrap();
     let repo = w.repo("app");
-    let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+    let token = anthropic_token("oat01", 80);
     for inner in ["zq123456".to_string(), format!("x-{token}"), "inner".to_string()] {
         let _ = fixture::Repo::create(&repo.dir.join(inner));
     }
@@ -286,7 +287,7 @@ fn a_seed_note_never_shows_a_tripping_path() {
     let ws = resolve(&cfg, &repo.dir, None).unwrap();
     let notes = prepare(&paths, &cfg, &ws, &SeedLimits::cli(&cfg, None)).unwrap().summary().notes;
     let shown: Vec<String> = notes.iter().map(|n| n.replace(&token, "<TOKEN>")).collect();
-    assert!(notes.iter().all(|n| !n.contains("zq123") && !n.contains(&token[7..])), "{shown:#?}");
+    assert!(notes.iter().all(|n| !n.contains("zq123") && !echoes(n, random_part(&token))), "{shown:#?}");
     assert!(notes.iter().any(|n| n == "a path name is a nested repository: not carried"), "{shown:#?}");
     assert!(notes.iter().any(|n| n == "inner/ is a nested repository: not carried"), "{shown:#?}");
     assert_eq!(notes.iter().filter(|n| n.ends_with(" is a nested repository: not carried")).count(), 3, "{shown:#?}");
@@ -311,7 +312,7 @@ fn commit_gitlinks(repo: &fixture::Repo, head: &str, paths: &[&str]) {
 fn a_gitlink_at_a_tripping_path_refuses_the_seed_before_any_note() {
     use ai_env_cli::bridge::errors::BridgeError;
     use ai_env_cli::bridge::workspace::{code, prepare, resolve, SeedLimits};
-    let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+    let token = anthropic_token("oat01", 80);
     for path in ["zq654321".to_string(), format!("y-{token}")] {
         let w = fixture::World::new();
         std::fs::write(w.paths().root.join("tripwires.txt"), "zq[0-9]{6}\n").unwrap();
@@ -338,12 +339,14 @@ fn a_seed_note_never_shows_a_key_shaped_submodule_path() {
     use ai_env_cli::bridge::workspace::{prepare, resolve, SeedLimits};
     let w = fixture::World::new();
     let repo = w.repo("app");
-    let keyed = format!("vendor/{}={}", "token", "Kq4_".repeat(5));
+    let value = random_alnum(20);
+    let keyed = format!("vendor/token={value}");
     commit_gitlinks(&repo, &repo.head(), &[&keyed, "vendor/lib"]);
     let (paths, cfg) = (w.paths(), w.cfg(""));
     let ws = resolve(&cfg, &repo.dir, None).unwrap();
     let notes = prepare(&paths, &cfg, &ws, &SeedLimits::cli(&cfg, None)).unwrap().summary().notes;
-    assert!(notes.iter().all(|n| !n.contains("Kq4_")), "{notes:#?}");
-    assert!(notes.iter().any(|n| n == "vendor/token=[redacted:len=20] is a submodule: not carried"), "{notes:#?}");
+    assert!(notes.iter().all(|n| !echoes(n, &value)), "{notes:#?}");
+    let masked = format!("vendor/token=[redacted:len={}] is a submodule: not carried", value.len());
+    assert!(notes.contains(&masked), "{notes:#?}");
     assert!(notes.iter().any(|n| n == "vendor/lib is a submodule: not carried"), "{notes:#?}");
 }

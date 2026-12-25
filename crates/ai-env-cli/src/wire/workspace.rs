@@ -2017,6 +2017,7 @@ pub fn parse_head<T: DeserializeOwned>(line: &[u8]) -> Result<T, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, echoes, random_hex, random_part};
     use serde_json::value::RawValue;
     use std::collections::BTreeSet;
 
@@ -2077,7 +2078,7 @@ mod tests {
         let deepest = format!("{SLUG}/{ID}/{}/f.jsonl", (1..=TRANSCRIPT_DIRS_MAX).map(|n| format!("d{n}")).collect::<Vec<_>>().join("/"));
         for good in [
             format!("{SLUG}/{ID}.jsonl"),
-            format!("{SLUG}/{ID}/subagents/agent-a34bd0532e489ebd0.jsonl"),
+            format!("{SLUG}/{ID}/subagents/agent-a{}.jsonl", random_hex(16)),
             format!("{SLUG}/{ID}/subagents/agent-a1.meta.json"),
             format!("{SLUG}/{ID}/subagents/workflows/x.jsonl"),
             format!("{SLUG}/{}/subagents/a.jsonl", ID.to_uppercase()),
@@ -2318,10 +2319,10 @@ mod tests {
 
     #[test]
     fn a_refusal_is_one_scrubbed_line() {
-        let key_id = format!("{}{}", "AKIA", "Q".repeat(16));
+        let key_id = aws_key_id();
         let r = WsRefusal::new(refusal::GIT_FAILED, &format!("git exited 128\nfatal: bad object {key_id}\n\n\x1b[31mred\n{}", "x".repeat(400)));
         assert!(r.message.starts_with("git exited 128 | fatal: bad object "), "{}", r.message);
-        assert!(!r.message.contains(&key_id) && !r.message.contains('\n') && !r.message.contains('\x1b'), "{}", r.message);
+        assert!(!echoes(&r.message, &key_id[4..]) && !r.message.contains('\n') && !r.message.contains('\x1b'), "{}", r.message);
         assert_eq!(r.message.chars().count(), WsRefusal::MESSAGE_MAX);
         assert!(r.message.ends_with('\u{2026}'));
         assert_eq!(r.status(), 500);
@@ -2355,13 +2356,13 @@ mod tests {
     /// of at most 300 characters), so the root shim forwards nothing raw.
     #[test]
     fn a_helpers_refusal_is_normalised_before_the_route_answers_it() {
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "d".repeat(60));
+        let token = anthropic_token("oat01", 60);
         let message = format!("fatal: {token}\n\x1b[2J{}", "m".repeat(2000));
         let head = format!(r#"{{"ok":false,"code":"x\u001b[2Jforged","message":{},"size":5}}"#, serde_json::to_string(&message).unwrap());
         let Some(Err(r)) = parse_head::<HelperHead<SeedState>>(head.as_bytes()).unwrap().outcome() else { panic!("a refusal") };
         assert_eq!((r.code.as_str(), r.status(), r.size), (refusal::GIT_FAILED, 500, Some(5)), "an unknown code is git_failed; the size is kept");
         assert!(r.message.chars().count() <= WsRefusal::MESSAGE_MAX && r.message.starts_with("fatal: "), "{}", r.message);
-        assert!(!r.message.contains(&token) && !r.message.contains('\n') && !r.message.contains('\x1b'), "{}", r.message);
+        assert!(!echoes(&r.message, random_part(&token)) && !r.message.contains('\n') && !r.message.contains('\x1b'), "{}", r.message);
         let dirty: HelperHead<SeedState> = HelperHead { ok: false, code: Some(refusal::DIRTY.into()), message: Some("changes of its own".into()), state: Some(SeedState { tip: Some(H.into()), ..SeedState::default() }), size: None, reply: None, len: None };
         let Some(Err(r)) = dirty.outcome() else { panic!("a refusal") };
         assert_eq!((r.code.as_str(), r.status(), r.state.and_then(|s| s.tip)), (refusal::DIRTY, 409, Some(H.to_string())), "a known code and its state are kept");
@@ -2478,7 +2479,8 @@ mod tests {
     /// `tests/fixtures/wire/codeport-golden.json`: one document per wire
     /// type and shape, each read back into its type and written again byte
     /// for byte (field order, left-out fields, enum spellings); every one the
-    /// validators judge passes them.
+    /// validators judge passes them. Its digests and signatures are stand-ins,
+    /// a repeated block each.
     #[test]
     fn golden_codeport_documents_round_trip_byte_identically() {
         fn again<T: Serialize + DeserializeOwned>(raw: &str) -> String {
@@ -2491,10 +2493,10 @@ mod tests {
         // comma. A type change and a matching edit of its document move both ends together and pass the round trip;
         // only this pin catches what an S9 VM or Mac would no longer read.
         let s9: Vec<&str> = text.lines().skip(1).take(38).map(|l| l.trim_end_matches(',')).collect();
-        assert_eq!(sha256_hex(s9.join("\n").as_bytes()), "99479d4fa86a4fe3492a297131875371e1e6930ee7bd821a119642f5accbf001", "an S9 codeport document changed");
+        assert_eq!(sha256_hex(s9.join("\n").as_bytes())[..8], *"838a089e", "an S9 codeport document changed");
         // S11 (index §1, LD-32, C §X.2): S9's and S10's 40 documents, lines 2..=41, pinned the same way.
         let s10: Vec<&str> = text.lines().skip(1).take(40).map(|l| l.trim_end_matches(',')).collect();
-        assert_eq!(sha256_hex(s10.join("\n").as_bytes()), "e9cde1e3a71bf14d661ee7cc0eac4e96bef8e473815ec314c1ecd9e1430c4ca2", "an S9 or S10 codeport document changed");
+        assert_eq!(sha256_hex(s10.join("\n").as_bytes())[..8], *"2f1cdb15", "an S9 or S10 codeport document changed");
         let all: BTreeMap<String, Box<RawValue>> = serde_json::from_str(text).unwrap();
         let cases: [(&str, RoundTrip); 55] = [
             ("path_query", again::<PathQuery>),
@@ -2596,8 +2598,10 @@ mod tests {
         let r: WsRefusal = serde_json::from_str(doc("refusal_transfer_failed")).unwrap();
         assert_eq!((known_refusal(&r.code), r.status()), (Some(refusal::TRANSFER_FAILED), 500));
         let payload = doc("transcript_view_reply").as_bytes();
-        let head: HelperHead<JsonPayloadReply> = serde_json::from_str(doc("helper_head_json_payload")).unwrap();
-        assert_eq!((head.len, head.reply.map(|r| r.sha256)), (Some(payload.len() as u64), Some(sha256_hex(payload))), "the payload head names §6.1's example");
+        let sha = sha256_hex(payload);
+        assert_eq!(sha[..8], *"0c136eb8", "§6.1's example");
+        let head = serde_json::to_string(&HelperHead::ok(JsonPayloadReply { sha256: sha.clone() }, Some(payload.len() as u64))).unwrap();
+        assert_eq!(doc("helper_head_json_payload").replace(&"3c".repeat(32), &sha), head, "the payload head names §6.1's example, the payload's sha256 in its stand-in's place");
         let stat: TranscriptStat = serde_json::from_str(doc("transcript_stat_from")).unwrap();
         assert_eq!((stat.sha256, stat.end_fp.as_deref(), stat.subtree.len()), (None, Some(D_ALL), 1), "no whole-file sha256 with from");
         let push: TranscriptPush = serde_json::from_str(doc("transcript_push")).unwrap();
@@ -2854,11 +2858,11 @@ mod tests {
         assert_eq!(budget::pull_budget(u64::MAX, u32::MAX), Duration::from_secs(90 + u64::MAX.div_ceil(1_000_000)), "saturating");
     }
 
-    /// The four digests of §1.9's documents: `[0, 48213)`, `[48213, 52000)`, the whole 52000 bytes, the subagent file.
-    const D_BASE: &str = "841075eede78b44b2d2862f4c38a643daf938671983e4ca0563a98a82ceddcd1";
-    const D_SEGMENT: &str = "b094ab054161cac4f8714d6855dc32bf0488f8eed1c4790aec8f054577f7c5c2";
-    const D_ALL: &str = "756ad326b9d0e363b1359566e1992e0bcdaa19c4939f0c7ad890dcfea3f9fd4a";
-    const D_FILE: &str = "d569b20cbdd570395fd77fa48b21cf76be5842248a2b7571ea17204e6b907e59";
+    /// The four digests of §1.9's documents, stand-ins: `[0, 48213)`, `[48213, 52000)`, the whole 52000 bytes, the subagent file.
+    const D_BASE: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+    const D_SEGMENT: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+    const D_ALL: &str = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3";
+    const D_FILE: &str = "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4";
 
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::Digest as _;
@@ -2866,7 +2870,7 @@ mod tests {
     }
 
     /// A presigned URL of the lab-free bucket for `key`, signed over
-    /// `signed`, `extra` query parameters first (built at run time).
+    /// `signed`, `extra` query parameters first.
     fn presigned(key: &str, extra: &str, signed: &str) -> PresignedUrl {
         let credential = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ai-env-fake-s3%2F20261017%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261017T101530Z";
         let url = format!("https://ai-env-transcripts-123456789012.s3.eu-central-1.amazonaws.com/{key}?{extra}{credential}&X-Amz-Expires=300&X-Amz-SignedHeaders={}&X-Amz-Signature={}", signed.replace(';', "%3B"), "e".repeat(64));

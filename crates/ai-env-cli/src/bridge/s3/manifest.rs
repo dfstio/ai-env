@@ -452,7 +452,7 @@ pub fn fp_of(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// plans/s9-contracts.md §5.8's sample: it reads, and it writes back as it read.
+    /// plans/s9-contracts.md §5.8's sample, each digest a stand-in: it reads, and it writes back as it read.
     #[test]
     fn the_sample_manifest_reads_and_round_trips() {
         let text = r#"v = 1
@@ -463,7 +463,7 @@ origin = "vm"
 rel = "-Users-mike-Documents-DeFi-ai-env/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.jsonl"
 gen = 1
 committed = 52000
-fp = "756ad326b9d0e363b1359566e1992e0bcdaa19c4939f0c7ad890dcfea3f9fd4a"
+fp = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3"
 ino = 1234567
 vm = "microvm-0123456789abcdef"
 at = "2026-10-17T10:15:30.123Z"
@@ -474,21 +474,21 @@ key = "v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/vm/g1/base"
 version_id = "fv1"
 from = 0
 len = 48213
-sha256 = "841075eede78b44b2d2862f4c38a643daf938671983e4ca0563a98a82ceddcd1"
+sha256 = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
 
 [[parts]]
 key = "v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/vm/g1/s/000000000000bc55"
 version_id = "fv2"
 from = 48213
 len = 3787
-sha256 = "b094ab054161cac4f8714d6855dc32bf0488f8eed1c4790aec8f054577f7c5c2"
+sha256 = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
 
 [[files]]
 rel = "-Users-mike-Documents-DeFi-ai-env/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/subagents/agent-a1.jsonl"
-key = "v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/vm/f/d569b20cbdd570395fd77fa48b21cf76be5842248a2b7571ea17204e6b907e59"
+key = "v1/0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b/vm/f/e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4"
 version_id = "fv3"
 len = 4096
-sha256 = "d569b20cbdd570395fd77fa48b21cf76be5842248a2b7571ea17204e6b907e59"
+sha256 = "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4"
 "#;
         let m: Manifest = toml::from_str(text).unwrap();
         assert_eq!((m.v, m.gen, m.committed, m.parts.len(), m.files.len()), (MANIFEST_V, 1, 52000, 2, 1));

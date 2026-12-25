@@ -764,6 +764,7 @@ pub async fn stop_spawn<A: MicrovmApi, E: EndpointClient>(env: &AgentEnv<'_, A, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, relay_token, temp_secret};
 
     #[test]
     fn remote_exit_status_is_verbatim_or_128_plus_signal() {
@@ -804,7 +805,7 @@ mod tests {
             let parts = DeliveryParts { name: "CLAUDE_CODE_OAUTH_TOKEN".into(), tag: "seal".into(), deliver: Deliver::Fd, secret: Some(Secret::new(v.to_string())), one_shot: false };
             Delivery::new(&pass, "microvm-1", now, parts).unwrap()
         };
-        let value = format!("odd-shape-delivery-{}", "M4".repeat(12));
+        let value = temp_secret("odd-shape-delivery");
         // The token's handle registered it (as `parse_token` does for an unrecognised shape).
         register_secret(&value);
         let mut d = delivery(&value);
@@ -814,13 +815,13 @@ mod tests {
         assert!(masked(&value), "the delivery keeps it masked");
         d.drop_value();
         assert!(!masked(&value) && !forget_secret(&value), "forgotten with the delivery's value, once");
-        let failed = format!("odd-shape-delivery-{}", "N5".repeat(12));
+        let failed = temp_secret("odd-shape-delivery");
         let mut d = delivery(&failed);
         d.keep_masked();
         assert!(masked(&failed));
         drop(d);
         assert!(!masked(&failed) && !forget_secret(&failed), "forgotten with the delivery");
-        let plain = format!("odd-shape-delivery-{}", "P6".repeat(12));
+        let plain = temp_secret("odd-shape-delivery");
         drop(delivery(&plain));
         assert!(!masked(&plain), "nothing kept, nothing registered");
     }
@@ -871,22 +872,22 @@ mod tests {
         use crate::wire::relay::RelaySpawn;
         let now = 1_790_000_000;
         let parts = || DeliveryParts { name: "CLAUDE_CODE_OAUTH_TOKEN".into(), tag: "seal".into(), deliver: Deliver::Fd, secret: None, one_shot: false };
-        let token = format!("v1.{}.{}", "Rq7".repeat(30), "Wx3".repeat(29));
-        let spawn = RelaySpawn { token: Secret::new(token.clone()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MIIBkTCB+w==".into() };
+        let token = relay_token();
+        let spawn = RelaySpawn { token: Secret::new(token.clone()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MA==".into() };
         let masked = |v: &str| !scrub(&format!("x {v} y")).contains(v);
         assert!(!masked(&token), "no generic rule masks it: the delivery's registration does");
         let mut d = Delivery::new(&GatePass::for_tests("microvm-1", now), "microvm-1", now, parts()).unwrap().with_relay(Some(spawn.clone()));
         assert_eq!(d.relay_frame_value(), Some(spawn.clone()), "a copy for the spawn frame");
         assert!(masked(&token), "masked while the delivery holds it");
         let shown = format!("{d:?}");
-        assert!(shown.contains(", relay=held, ") && !shown.contains("Rq7Rq7") && !shown.contains("Wx3Wx3"), "{shown}");
+        assert!(shown.contains(", relay=held, ") && !echoes(&shown, &token), "{shown}");
         d.drop_value();
         assert!(d.relay_frame_value().is_none() && format!("{d:?}").contains(", relay=none, "), "{d:?}");
         assert!(!masked(&token) && !forget_secret(&token), "forgotten with the delivery's value, once");
         let none = Delivery::new(&GatePass::for_tests("microvm-1", now), "microvm-1", now, parts()).unwrap().with_relay(None);
         assert!(none.relay_frame_value().is_none() && format!("{none:?}").contains(", relay=none, "), "{none:?}");
         // A delivery that goes while still holding its session forgets the token too.
-        let token2 = format!("v1.{}.{}", "Tz5".repeat(30), "Yv4".repeat(29));
+        let token2 = relay_token();
         let held = Delivery::new(&GatePass::for_tests("microvm-1", now), "microvm-1", now, parts()).unwrap().with_relay(Some(RelaySpawn { token: Secret::new(token2.clone()), ..spawn }));
         assert!(masked(&token2));
         drop(held);

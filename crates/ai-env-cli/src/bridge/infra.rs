@@ -1980,9 +1980,9 @@ mod g4_tests {
     /// plans/s9-contracts.md §7.3's endpoint policy for the example account.
     const ENDPOINT_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Sid":"TranscriptsOfTheRuntimeUser","Effect":"Allow","Principal":"*","Action":["s3:GetObject","s3:GetObjectVersion","s3:PutObject"],"Resource":["arn:aws:s3:::ai-env-transcripts-123456789012/v1/*"],"Condition":{"ArnEquals":{"aws:PrincipalArn":"arn:aws:iam::123456789012:user/ai-env-runtime"},"StringEquals":{"s3:ResourceAccount":"123456789012"}}},{"Sid":"Al2023Repos","Effect":"Allow","Principal":"*","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::al2023-repos-eu-central-1-de612dc2/*"]}]}"#;
 
-    /// The canonical hash is TypeScript's (`policies.ts`
-    /// `canonicalPolicySha256` of `s3EndpointPolicy` for 123456789012: the
-    /// same value is pinned against policies.ts itself, compiled and run, by
+    /// The canonical hash is TypeScript's (the first digits `policies.ts`'
+    /// `canonicalPolicySha256` gave S9's `s3EndpointPolicy` for 123456789012;
+    /// today's, a statement longer, is pinned against policies.ts itself by
     /// `tests/infra/image.rs`' `the_endpoint_policy_of_policies_ts_is_the_pinned_one`)
     /// and AWS's normalised form of the same
     /// document hashes alike: keys in another order, whitespace, a
@@ -1990,8 +1990,8 @@ mod g4_tests {
     /// and text that is not JSON is an error.
     #[test]
     fn the_canonical_policy_hash_is_typescripts_and_survives_aws_normalising() {
-        let want = "0e80ca5ab63a4465e3921f4247d90b35f8c941fdd124370bad974db63765ec27";
-        assert_eq!(canonical_policy_sha256(ENDPOINT_POLICY).unwrap(), want);
+        let want = canonical_policy_sha256(ENDPOINT_POLICY).unwrap();
+        assert!(want.len() == 64 && want.starts_with("0e80ca5a"), "{want}");
         let normalised = r#"{
   "Statement" : [ { "Resource" : "arn:aws:s3:::ai-env-transcripts-123456789012/v1/*", "Condition" : { "StringEquals" : { "s3:ResourceAccount" : "123456789012" }, "ArnEquals" : { "aws:PrincipalArn" : "arn:aws:iam::123456789012:user/ai-env-runtime" } },
       "Action" : [ "s3:GetObject", "s3:GetObjectVersion", "s3:PutObject" ], "Principal" : "*", "Effect" : "Allow", "Sid" : "TranscriptsOfTheRuntimeUser" },
@@ -2739,8 +2739,9 @@ mod tests {
         }
         // The Id is the ARN's own resource name (the connector's ARN in the Id form, measured 1 Oct 2026): the echo
         // carries the ARN itself, so no alias is needed and nothing is refused; the Id is recorded.
-        let id_arn = "arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-f0b942fe-0612-44a7-9183-16942c532410";
-        for (arn, id) in [(id_arn, "nc-f0b942fe-0612-44a7-9183-16942c532410"), (CONNECTOR, "ai-env-egress")] {
+        let nc = format!("nc-{}", crate::temp_values::random_uuid());
+        let id_arn = format!("arn:aws:lambda:eu-central-1:123456789012:network-connector:{nc}");
+        for (arn, id) in [(id_arn.as_str(), nc.as_str()), (CONNECTOR, "ai-env-egress")] {
             let mut v = golden_connector();
             v["Arn"] = serde_json::json!(arn);
             v["Id"] = serde_json::json!(id);

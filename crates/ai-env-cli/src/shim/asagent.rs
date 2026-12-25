@@ -1659,13 +1659,12 @@ mod tests {
     #[tokio::test]
     async fn a_helper_without_a_head_is_a_failure_naming_its_stderr() {
         let (_t, dir) = home();
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "b".repeat(40));
+        let token = crate::temp_values::anthropic_token("oat01", 40);
         let state = shim(&dir, &format!("echo 'first line' >&2\necho 'ai-env: it broke near {token}' >&2\nexit 3\n"));
         let e = run_op::<SeedState>(&state, cmd("seed-state", Duration::from_secs(20)), None).await.unwrap_err();
         let AgentProcError::Exit { code, stderr } = &e else { panic!("{e:?}") };
         assert_eq!(*code, Some(3));
-        let masked = format!("ai-env: it broke near {}-{}-", "sk", "ant");
-        assert!(stderr.starts_with(&masked) && !stderr.contains(&token), "the last line, scrubbed: {stderr}");
+        assert_eq!(*stderr, format!("ai-env: it broke near sk-ant-[redacted:len={}]", token.len()), "the last line, scrubbed");
         let r = e.refusal("seed-state");
         assert!(r.code == refusal::GIT_FAILED && r.message.contains("exit 3"), "{r:?}");
         let state = shim(&dir, "echo 'not json'\n");

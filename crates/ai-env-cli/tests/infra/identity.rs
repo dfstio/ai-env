@@ -7,7 +7,8 @@
 //! of this Mac.
 use super::aws_keys::{identity_env, DEPLOYER_TAIL};
 use super::common::*;
-use super::creds::{key_json, piped, test_key, Env, KEY, USER};
+use super::creds::{key_json, piped, Env, KEY, USER};
+use super::temp_values::{aws_key, aws_key_id, aws_secret, sts_key_id, temp_secret, AwsKey};
 use std::path::Path;
 
 /// What the child of `ai-env run` sees, values reduced to what the test needs:
@@ -37,7 +38,7 @@ fn run_under_the_deployer(env: &Env, file: &Path) -> String {
 fn run_drops_the_runner_marker_when_the_container_sets_a_key() {
     let env = Env::new(true);
     env.keystore(KEY, true);
-    let sealed = test_key("RUN1");
+    let sealed = aws_key("RUN1");
     let out = piped(&mut env.creds(&["aws-set"]), key_json(USER, &sealed, "Active").as_bytes());
     assert_eq!(out.status.code(), Some(0), "stdout {} stderr {}", stdout(&out), stderr(&out));
     assert_eq!(run_under_the_deployer(&env, &env.aws_env()), "marker=unset\nkey=...RUN1\ngreeting=unset\n");
@@ -56,7 +57,7 @@ fn run_drops_the_runner_marker_when_the_container_sets_a_key() {
 // ---- W2a: the runner `ai-env as` and the resolver (§2 to §4, §8) ----------------------------
 
 use super::aws_keys as keys;
-use super::creds::{assert_nowhere, assert_unprinted, audit_rows, holds, TestKey};
+use super::creds::{assert_nowhere, assert_unprinted, audit_rows, holds};
 use std::fs;
 use std::process::{Command, Output};
 
@@ -156,7 +157,7 @@ const PINS: &str = "AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/n
 
 /// The deployer key of the fakes (tail 9001) and a secret of its shape.
 fn deployer_key() -> (String, String) {
-    (keys::key_id(keys::DEPLOYER_TAIL), keys::secret("Pq7+"))
+    (keys::key_id(keys::DEPLOYER_TAIL), keys::secret("deployer"))
 }
 
 /// `state/infra.toml` of `env`, as `make infra-status WRITE=1` writes it after the bootstrap (changed by `f`).
@@ -182,9 +183,9 @@ fn write_state(env: &Env, f: impl FnOnce(&mut ai_env_cli::bridge::infra::InfraSt
 /// A key of `tail` sealed into `credentials/ops.env` as `creds aws-set --user
 /// ai-env-ops` leaves it (the keystore key `KEY`, the sealing notes): `creds
 /// aws-set` seals it, and its container moves to ops.env with the notes.
-fn seal_ops(env: &Env, tail: &str) -> TestKey {
+fn seal_ops(env: &Env, tail: &str) -> AwsKey {
     env.keystore(KEY, true);
-    let key = TestKey { id: keys::key_id(tail), secret: keys::secret("Kq3+") };
+    let key = AwsKey { id: keys::key_id(tail), secret: keys::secret("ops") };
     let out = piped(&mut env.creds(&["aws-set"]), key_json(USER, &key, "Active").as_bytes());
     assert_eq!(code(&out), Some(0), "stdout {} stderr {}", stdout(&out), stderr(&out));
     let data = ai_env_cli::container::read(&fs::read_to_string(env.aws_env()).unwrap()).unwrap().data;
@@ -212,11 +213,11 @@ fn as_deployer_runs_the_command_with_only_the_pasted_key() {
     // The parent's own credentials and selectors: none reaches the command. Its secret is 39 characters long, so
     // one left beside the pasted id would show (`secret=39`).
     cmd.env("AWS_PROFILE", "admin")
-        .env("AWS_SESSION_TOKEN", "token-of-the-test")
+        .env("AWS_SESSION_TOKEN", temp_secret("session"))
         .env("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:9")
         .env("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.2/creds")
         .env("AWS_ACCESS_KEY_ID", keys::key_id("9009"))
-        .env("AWS_SECRET_ACCESS_KEY", &keys::secret("Zz9/")[..39]);
+        .env("AWS_SECRET_ACCESS_KEY", &aws_secret()[..39]);
     let out = pasting(&mut cmd, &id, &secret);
     assert_eq!(code(&out), Some(0), "stdout {} stderr {}", stdout(&out), stderr(&out));
     assert_eq!(stdout(&out), seen_as("deployer", keys::DEPLOYER_TAIL));
@@ -315,7 +316,7 @@ fn as_deployer_refuses_another_user_the_root_and_another_account() {
 fn as_deployer_refuses_a_malformed_paste_without_echoing_it() {
     let env = Env::new(true);
     let (id, secret) = deployer_key();
-    let asia = format!("{}{}", "ASIA", &id[4..]);
+    let asia = sts_key_id();
     let odd_id = format!("{}x{}", &id[..10], &id[11..]);
     for (paste_id, paste_secret, fault) in [
         (asia.as_str(), secret.as_str(), "access key id is a temporary STS key id (ASIA…), not a long-term IAM user key (AKIA…)"),
@@ -400,7 +401,7 @@ fn as_ops_unseals_ops_env_once_and_never_prompts_twice_when_nested() {
     let key = seal_ops(&env, keys::OPS_TAIL);
     let nested = r#"/bin/sh -c "$SEEN"; "$AI_ENV_BIN" as ops -- /bin/sh -c 'echo "inner=$AI_ENV_BRIDGE_AS"'; "$AI_ENV_BIN" as --check ops && echo checked; "$AI_ENV_BIN" creds aws-set --check --user ai-env-ops >/dev/null && echo listed"#;
     let mut cmd = as_cmd(&env, &["ops", "--", "/bin/sh", "-c", nested]);
-    cmd.env("SEEN", SEEN).env("AI_ENV_BIN", bin()).env("AWS_PROFILE", "admin").env("AWS_SESSION_TOKEN", "token-of-the-test");
+    cmd.env("SEEN", SEEN).env("AI_ENV_BIN", bin()).env("AWS_PROFILE", "admin").env("AWS_SESSION_TOKEN", temp_secret("session"));
     let out = run(&mut cmd);
     assert_eq!(code(&out), Some(0), "stdout {} stderr {}", stdout(&out), stderr(&out));
     assert_eq!(stdout(&out), format!("{}inner=ops:9002\nchecked\nlisted\n", seen_as("ops", keys::OPS_TAIL)));
@@ -442,7 +443,7 @@ fn as_ops_without_ops_env_names_make_ops_key() {
     assert_eq!(code(&out), Some(5), "{}", stderr(&out));
     assert_eq!(stderr(&out), format!("ai-env: as ops: {} does not exist: seal the ops key with ai-env as deployer -- make ops-key\n", ops.display()));
     fs::create_dir_all(env.credentials()).unwrap();
-    fs::write(&ops, "AWS_ACCESS_KEY_ID=plaintext\n").unwrap();
+    fs::write(&ops, format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id())).unwrap();
     let out = try_ops(&[]);
     assert_eq!(code(&out), Some(5), "{}", stderr(&out));
     assert_eq!(
@@ -550,7 +551,7 @@ fn as_check_is_a_make_guard() {
         _ => "the ambient aws CLI identity",
     };
     let none: Vars = vec![];
-    let wrong_key = vec![("AI_ENV_BRIDGE_AS".to_string(), "ops:9002".to_string()), ("AWS_ACCESS_KEY_ID".to_string(), keys::key_id("9001")), ("AWS_SECRET_ACCESS_KEY".to_string(), keys::secret("Dm7/"))];
+    let wrong_key = vec![("AI_ENV_BRIDGE_AS".to_string(), "ops:9002".to_string()), ("AWS_ACCESS_KEY_ID".to_string(), keys::key_id("9001")), ("AWS_SECRET_ACCESS_KEY".to_string(), keys::sealed_secret())];
     let cases: [(Vars, &[&str]); 5] = [
         (none, &[]),
         (keys::identity_env("deployer", keys::DEPLOYER_TAIL), &["deployer", "ops"]),
@@ -662,7 +663,7 @@ fn a_sealed_ops_key_is_unsealed_once_per_process_and_reaches_aws_only_in_env() {
     let env = Env::new(true);
     let key = seal_ops(&env, keys::OPS_TAIL);
     let mut cmd = cli(&env, &["infra", "status", "--json-in", outputs_file(&env).to_str().unwrap()]);
-    cmd.env("AWS_PROFILE", "admin").env("AWS_ENDPOINT_URL_LAMBDA", "http://127.0.0.1:9").env("AWS_CONTAINER_AUTHORIZATION_TOKEN", "token-of-the-test");
+    cmd.env("AWS_PROFILE", "admin").env("AWS_ENDPOINT_URL_LAMBDA", "http://127.0.0.1:9").env("AWS_CONTAINER_AUTHORIZATION_TOKEN", temp_secret("container"));
     let out = run(&mut cmd);
     assert_eq!(code(&out), Some(0), "{}", stderr(&out));
     assert_eq!(decrypts(&env), 1, "{:?}", lines(&env.age_log()));
@@ -833,8 +834,9 @@ fn doctor_never_unseals_and_names_ai_env_as_ops_for_a_root_caller() {
     // ai-env as ops: verified, the rows run as it (the shell's own selectors beside its key: none reaches a
     // call, every one pinned); a refused key is exit 5.
     let ops_env = keys::identity_env("ops", keys::OPS_TAIL);
+    let session = temp_secret("session");
     let mut ops_vars: Vec<(&str, &str)> = ops_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    ops_vars.extend([("AWS_PROFILE", "admin"), ("AWS_SESSION_TOKEN", "token-of-the-test")]);
+    ops_vars.extend([("AWS_PROFILE", "admin"), ("AWS_SESSION_TOKEN", session.as_str())]);
     let out = doctor(&ops_vars);
     assert!(has(&out, &format!("[ok ] operator identity arn:aws:iam::{STACK}:user/ai-env-ops (ai-env as ops, key ...9002)")), "{}", stdout(&out));
     assert!(has(&out, "[ok ] the account root has no access key"), "{}", stdout(&out));
@@ -903,7 +905,7 @@ fn gates_g7_simulates_the_deployer_per_resource_and_proves_ops_cannot_deploy() {
         reset(&env);
         let mut cmd = cli(&env, &["gates", "--only", "G7", "--json", "--out", env.root().join("gates.md").to_str().unwrap()]);
         // The shell's own selectors: an operator call that kept one would show it in the environment log.
-        cmd.current_dir(env.root()).envs(ops_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).env("AWS_PROFILE", "admin").env("AWS_SESSION_TOKEN", "token-of-the-test");
+        cmd.current_dir(env.root()).envs(ops_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).env("AWS_PROFILE", "admin").env("AWS_SESSION_TOKEN", temp_secret("session"));
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -1066,7 +1068,7 @@ fn gates_g2_lists_the_managed_images_as_the_operator() {
     let g2 = |extra: &[(&str, &str)]| {
         reset(&env);
         let mut cmd = cli(&env, &["gates", "--only", "G2", "--json", "--out", env.root().join("gates.md").to_str().unwrap()]);
-        cmd.current_dir(env.root()).env("FAKE_AWS_ANSWERS", &answers).env("AWS_PROFILE", "admin").env("AWS_SESSION_TOKEN", "token-of-the-test");
+        cmd.current_dir(env.root()).env("FAKE_AWS_ANSWERS", &answers).env("AWS_PROFILE", "admin").env("AWS_SESSION_TOKEN", temp_secret("session"));
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -1100,7 +1102,7 @@ fn a_covered_run_says_what_covers_it_and_runs_as_that_identity() {
     let covered = |who: &str, marker: Vars| {
         reset(&env);
         let mut cmd = as_cmd(&env, &[who, "--", "/bin/sh", "-c", SEEN]);
-        cmd.envs(marker).env("AWS_PROFILE", "exported-in-between").env("AWS_SESSION_TOKEN", "token-of-the-test");
+        cmd.envs(marker).env("AWS_PROFILE", "exported-in-between").env("AWS_SESSION_TOKEN", temp_secret("session"));
         let out = run(&mut cmd);
         assert_eq!(code(&out), Some(0), "{who}: {}", stderr(&out));
         assert!(decrypts(&env) == 0 && as_rows(&env).is_empty() && aws_calls(&env).is_empty(), "{who}: a covered run asks nothing and calls nothing");
@@ -1162,7 +1164,7 @@ fn as_says_why_without_a_terminal_or_a_command_it_can_run() {
     // The stand-in the recipe tests run says the same.
     let mut standin = Command::new("/bin/sh");
     standin.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/ai-env.sh")).args(["as", "ops", "--", "/nonexistent/x"]);
-    standin.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", env.root()).stdin(std::process::Stdio::null());
+    standin.env_clear().envs(keys::fake_env()).env("PATH", "/usr/bin:/bin").env("HOME", env.root()).stdin(std::process::Stdio::null());
     let out = run(&mut standin);
     assert_eq!((code(&out), stderr(&out)), (Some(1), format!("{failed}\n")), "tests/fakes/ai-env.sh");
 }
@@ -1256,7 +1258,7 @@ fn egress_check_refuses_stale_documents_then_resolves_the_operator_first() {
     assert!(aws_calls(&env).is_empty() && decrypts(&env) == 0);
     // Both keys sealed (the runtime key unsealed under the fake by the debug knob): the ops key's dialog first.
     seal_ops(&env, keys::OPS_TAIL);
-    let runtime = TestKey { id: keys::key_id(keys::RUNTIME_TAIL), secret: keys::secret("Rt5+") };
+    let runtime = AwsKey { id: keys::key_id(keys::RUNTIME_TAIL), secret: keys::secret("runtime") };
     let sealed = piped(&mut env.creds(&["aws-set"]), key_json(USER, &runtime, "Active").as_bytes());
     assert_eq!(code(&sealed), Some(0), "{}", stderr(&sealed));
     let out = check(&[], &[("AI_ENV_BRIDGE_LAB_FAKE_API_UNSEAL", "1")]);
@@ -1307,7 +1309,7 @@ fn lab_probes_resolve_the_operator_before_their_runtime_and_reads() {
     // D22: an operator of another account than the probe connector's is refused right after its identity check,
     // before the runtime key is unsealed (exit 1, the probe's label), never by the probe once a runtime runs.
     env.keystore(KEY, true);
-    let runtime = TestKey { id: keys::key_id(keys::RUNTIME_TAIL), secret: keys::secret("Rt6+") };
+    let runtime = AwsKey { id: keys::key_id(keys::RUNTIME_TAIL), secret: keys::secret("runtime") };
     let sealed = piped(&mut env.creds(&["aws-set"]), key_json(USER, &runtime, "Active").as_bytes());
     assert_eq!(code(&sealed), Some(0), "{}", stderr(&sealed));
     reset(&env);

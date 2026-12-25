@@ -654,17 +654,13 @@ mod tests {
     use crate::bridge::api::FakeMicrovmApi;
     use crate::bridge::dataplane::Unreached;
     use crate::bridge::workspace::{code, Head, SeedLimits, SeedProgress, WsKind};
+    use crate::temp_values::{aws_key_id, echoes};
     use crate::wire::frame::{CAP_TRANSCRIPT_S3_V1, CAP_WORKSPACE_V1};
     use crate::wire::redact::Secret;
     use crate::wire::workspace::ObjectFormat;
     use std::path::PathBuf;
 
     const ID: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-
-    /// An AWS access key id's shape, built at run time.
-    fn key() -> String {
-        format!("{}{}", "AKIA", "Q".repeat(16))
-    }
 
     /// A local chat's two lines: a prompt, then what a tool printed.
     fn lines(printed: &str) -> String {
@@ -734,9 +730,9 @@ mod tests {
     /// VM (its row names none).
     #[tokio::test]
     async fn a_tripwire_in_a_subagent_file_refuses_the_inline_upload_before_any_request() {
-        let w = World::new();
+        let (w, key) = (World::new(), aws_key_id());
         let main = w.plant(&format!("{ID}.jsonl"), &lines("nothing to see"));
-        w.plant(&format!("{ID}/subagents/agent-a1.jsonl"), &lines(&format!("aws_access_key_id = {}", key())));
+        w.plant(&format!("{ID}/subagents/agent-a1.jsonl"), &lines(&format!("aws_access_key_id = {key}")));
         let (api, target, caps) = (FakeMicrovmApi::new(), target(), vec![CAP_WORKSPACE_V1.to_string(), CAP_TRANSCRIPT_S3_V1.to_string()]);
         let ctx = EnsureCtx { api: &api, dp: &Unreached, tokens: &Unreached, paths: &w.paths, cfg: &w.cfg, target: &target, caps: &caps, ws: &w.ws, lim: SeedLimits::wrapper(&w.cfg), deadline: None, progress: &|_: SeedProgress| {} };
         // A lab bucket nobody listens at: a request would fail, never pass.
@@ -755,7 +751,7 @@ mod tests {
         assert_eq!(finding(scan_mac_copy(&w.paths, &w.cfg, &w.ws, &w.projects, &["-mac"], ID).unwrap_err()), want);
         let rows = w.rows("seed_refused");
         assert_eq!((rows.len(), rows[1]["detail"].get("vm")), (2, None), "P1's: no VM chosen yet");
-        assert!(!std::fs::read_to_string(w.paths.audit()).unwrap().contains(&key()), "no value in the audit");
+        assert!(!echoes(&std::fs::read_to_string(w.paths.audit()).unwrap(), &key[4..]), "no value in the audit");
     }
 
     /// P1's scan reads what the inline upload sends to S3, every file of the
@@ -771,19 +767,19 @@ mod tests {
     /// audited `seed_refused` with no VM; nothing written to `state/tmp/`.
     #[test]
     fn p1s_scan_refuses_what_the_inline_upload_would_send() {
-        let w = World::new();
+        let (w, key) = (World::new(), aws_key_id());
         let scan = |id: &str| scan_mac_copy(&w.paths, &w.cfg, &w.ws, &w.projects, &["-mac"], id);
         let main = w.plant(&format!("{ID}.jsonl"), &lines("nothing to see"));
         scan(ID).unwrap();
         scan("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").unwrap();
-        std::fs::write(&main, lines(&format!("aws_access_key_id = {}", key()))).unwrap();
+        std::fs::write(&main, lines(&format!("aws_access_key_id = {key}"))).unwrap();
         assert_eq!(finding(scan(ID).unwrap_err()), format!("transcript:{ID}.jsonl line 2: rule aws-access-key-id"));
         std::fs::write(&main, lines("nothing to see")).unwrap();
         // Directly below the session: no transcript rel names it, but the inline upload sends it to S3.
-        let stray = w.plant(&format!("{ID}/stray.jsonl"), &lines(&format!("aws_access_key_id = {}", key())));
+        let stray = w.plant(&format!("{ID}/stray.jsonl"), &lines(&format!("aws_access_key_id = {key}")));
         assert_eq!(finding(scan(ID).unwrap_err()), format!("transcript:{ID}/stray.jsonl line 2: rule aws-access-key-id"));
         std::fs::remove_file(stray).unwrap();
-        let named = w.plant(&format!("{ID}/subagents/agent-{}.jsonl", key()), &lines("nothing to see"));
+        let named = w.plant(&format!("{ID}/subagents/agent-{key}.jsonl"), &lines("nothing to see"));
         assert_eq!(finding(scan(ID).unwrap_err()), "transcript:a path name: rule aws-access-key-id");
         // The fork gap: a view in the chat's place that no row or manifest names is the chat, with what lies beside it.
         std::fs::write(&main, format!("{}\"type\":\"ai-title\",\"aiTitle\":\"t\",\"sessionId\":\"{ID}\"}}\n", crate::wire::view::VIEW_MARK_PREFIX)).unwrap();
@@ -795,13 +791,13 @@ mod tests {
         assert_eq!(w.rows("seed_refused").len(), 4);
         // The mirror there, a transcript again: scanned.
         std::fs::remove_file(named).unwrap();
-        std::fs::write(&main, lines(&format!("aws_access_key_id = {}", key()))).unwrap();
+        std::fs::write(&main, lines(&format!("aws_access_key_id = {key}"))).unwrap();
         assert_eq!(finding(scan(ID).unwrap_err()), format!("transcript:{ID}.jsonl line 2: rule aws-access-key-id"));
         let rows = w.rows("seed_refused");
         assert_eq!(rows.len(), 5, "{rows:?}");
         assert!(rows.iter().all(|r| r["detail"]["step"] == "transcript" && r["detail"].get("vm").is_none()), "{rows:?}");
         assert!(!w.paths.tmp().exists(), "P1 copies nothing");
-        assert!(!std::fs::read_to_string(w.paths.audit()).unwrap().contains(&key()), "no value in the audit");
+        assert!(!echoes(&std::fs::read_to_string(w.paths.audit()).unwrap(), &key[4..]), "no value in the audit");
     }
 
     /// S11 (L5, C.3.6): the restore's backstop. A manifest stored encoded (its

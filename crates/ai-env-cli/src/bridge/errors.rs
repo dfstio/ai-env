@@ -474,6 +474,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, echoes, random_part, random_uuid};
 
     #[test]
     fn exit_code_mapping() {
@@ -659,14 +660,13 @@ mod tests {
     /// never show a secret a message may quote (a git or shim text).
     #[test]
     fn the_s8_errors_name_their_code_and_never_a_secret() {
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "b".repeat(40));
-        let key_id = format!("{}{}", "AKIA", "Q".repeat(16));
+        let (token, key_id) = (anthropic_token("oat01", 40), aws_key_id());
         let cap = BridgeError::NoCapability { cap: "workspace_v1", message: format!("404 from a shim that printed {token}") }.to_string();
-        assert!(cap.contains("lacks workspace_v1") && cap.contains("make deploy") && !cap.contains(&token), "{cap}");
+        assert!(cap.contains("lacks workspace_v1") && cap.contains("make deploy") && !echoes(&cap, random_part(&token)), "{cap}");
         let refused = BridgeError::WorkspaceRefused { code: crate::bridge::workspace::code::FINDING, message: format!("refs/heads/dev:cfg/prod.yaml line 3 holds {key_id}") }.to_string();
-        assert!(refused.starts_with("workspace refused (finding): refs/heads/dev:cfg/prod.yaml") && !refused.contains(&key_id), "{refused}");
+        assert!(refused.starts_with("workspace refused (finding): refs/heads/dev:cfg/prod.yaml") && !echoes(&refused, &key_id[4..]), "{refused}");
         let failed = BridgeError::WorkspaceFailed { code: crate::wire::workspace::refusal::GIT_FAILED, message: format!("git exited 128: token={token}") }.to_string();
-        assert!(failed.starts_with("workspace failed (git_failed): git exited 128") && !failed.contains(&token), "{failed}");
+        assert!(failed.starts_with("workspace failed (git_failed): git exited 128") && !echoes(&failed, random_part(&token)), "{failed}");
     }
 
     #[test]
@@ -693,7 +693,7 @@ mod tests {
         let id_form = BridgeError::egress_mismatch("microvm-x", vec![conn], vec!["arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-0a1b2c:1".into()], true).to_string();
         assert!(id_form.contains("if nc-0a1b2c is the connector's Id") && id_form.contains("make infra-status WRITE=1"), "{id_form}");
         // The configured ARN already in the Id form (measured live): recording the Id cannot help, so no such hint.
-        let id_conn = "arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-f0b942fe-0612-44a7-9183-16942c532410".to_string();
+        let id_conn = format!("arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-{}", random_uuid());
         let named = BridgeError::egress_mismatch("microvm-x", vec![id_conn], vec!["arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress".into()], true).to_string();
         assert!(named.contains("echoed egress arn:") && !named.contains("connector's Id") && !named.contains("infra-status"), "{named}");
         let e2 = BridgeError::egress_mismatch("microvm-x", vec![internet.clone()], vec![internet], true).to_string();

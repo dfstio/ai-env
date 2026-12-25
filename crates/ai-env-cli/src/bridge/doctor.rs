@@ -2144,6 +2144,7 @@ pub fn rows(store: &Keystore) -> BridgeDoctor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, aws_secret, echoes, random_part, temp_secret};
 
     /// The row follows what is at the path, the way `creds aws-set` judges
     /// it: only a regular ai-env container is sealed; a plaintext key (what
@@ -2161,12 +2162,12 @@ mod tests {
         std::fs::write(&sealed, crate::container::write(b"age-encryption.org/v1\n-> x\n--- y\n")).unwrap();
         assert_eq!(text(&runtime_credentials(&sealed)), (Tag::Ok, format!("runtime credentials sealed ({})", sealed.display())));
 
-        let plain_value = format!("{}{}", "placeholder-", "not-a-key");
-        std::fs::write(&p, format!("AWS_ACCESS_KEY_ID=example-id\nAWS_SECRET_ACCESS_KEY={plain_value}\n")).unwrap();
+        let (id, secret) = (aws_key_id(), aws_secret());
+        std::fs::write(&p, format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\n")).unwrap();
         let (tag, t) = text(&runtime_credentials(&p));
         assert_eq!(tag, Tag::No, "{t}");
         assert!(t.contains("NOT sealed") && t.contains("is not an ai-env container") && t.contains("move it away, then make runtime-key ROTATE=1"), "{t}");
-        assert!(!t.contains(&plain_value) && !t.contains("example-id"), "{t}");
+        assert!(!echoes(&t, &secret) && !echoes(&t, &id[4..]), "{t}");
         std::fs::remove_file(&p).unwrap();
 
         std::os::unix::fs::symlink(&sealed, &p).unwrap();
@@ -3012,8 +3013,8 @@ mod tests {
         // With no root no chat goes remote, so none fails closed yet: every chat runs here until a root comes.
         let unknown = rows("[wrapper]\nmode = \"local\"\n");
         assert_eq!(unknown[0], (Tag::No, "bridge.toml [wrapper] mode \"local\" (no root), which names no mode: every Cursor chat runs on this Mac until bridge.toml names a root, then every chat under it exits 1 at its start  <- ai-env wrapper install --write --mode remote (or passthrough)".to_string()));
-        // A key-shaped value (built at run time) is shown scrubbed and capped, with a root or without.
-        let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(40));
+        // A key-shaped value is shown scrubbed and capped, with a root or without.
+        let token = anthropic_token("oat01", 40);
         let masked = format!("\"sk-ant-[redacted:len={}]\"", token.len());
         for (toml, want) in [
             (format!("[wrapper]\nmode = \"{token}\"\n[workspaces]\nroots = [\"/a\"]\n"), format!("config: [wrapper].mode = {masked}: must be")),
@@ -3021,7 +3022,7 @@ mod tests {
             (format!("[wrapper]\nmode = \"{}\"\n", "m".repeat(100)), format!("bridge.toml [wrapper] mode {:?} (no root)", "m".repeat(64))),
         ] {
             let row = rows(&toml).remove(0);
-            assert!(row.0 == Tag::No && row.1.starts_with(&want) && !row.1.contains(&token) && !row.1.contains(&"m".repeat(65)), "{toml:?}: {row:?}");
+            assert!(row.0 == Tag::No && row.1.starts_with(&want) && !echoes(&row.1, random_part(&token)) && !row.1.contains(&"m".repeat(65)), "{toml:?}: {row:?}");
         }
         let dirty = rows("[[workspace]]\npath = \"/a\"\nseed_allow_dirty = true\n[[workspace]]\npath = \"/b\"\n[seed]\nmax_mib = 32\n");
         assert_eq!(dirty.len(), 3, "{dirty:?}");
@@ -3075,7 +3076,7 @@ mod tests {
         let absent = rows_s8_loaded(&paths, &BridgeConfig::load(&paths)).iter().map(text).collect::<Vec<_>>();
         assert_eq!(absent, rows_of(""), "no bridge.toml: the defaults");
         // Remote, or a mode it cannot read (F1: an unknown [wrapper] key, a header-less mode), roots read and none.
-        let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(40));
+        let token = anthropic_token("oat01", 40);
         let until = "every Cursor chat runs on this Mac until bridge.toml names a root, then every chat under it exits 1 at its start  <- fix bridge.toml (the bridge.toml row above)";
         for (toml, mode) in [
             ("[wrapper]\nmode = \"remote\"\n[vm]\nmax_idle = 300\n".to_string(), "\"remote\"".to_string()),
@@ -3191,12 +3192,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn capture_keeps_the_callers_env_and_env_remove_after_env_wins() {
+        let token = temp_secret("oauth");
         // Set on the command, not the process, so the test never touches the process env.
         let mut c = sh("printf %s \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\"");
-        c.env("CLAUDE_CODE_OAUTH_TOKEN", "fake-token-for-tests");
-        assert_eq!(run_capture_cmd(c, None, Duration::from_secs(5)).unwrap(), "fake-token-for-tests", "capture leaves env alone");
+        c.env("CLAUDE_CODE_OAUTH_TOKEN", &token);
+        assert_eq!(run_capture_cmd(c, None, Duration::from_secs(5)).unwrap(), token, "capture leaves env alone");
         let mut c = Command::new("/bin/sh");
-        c.env("CLAUDE_CODE_OAUTH_TOKEN", "fake-token-for-tests").env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+        c.env("CLAUDE_CODE_OAUTH_TOKEN", &token).env_remove("CLAUDE_CODE_OAUTH_TOKEN");
         c.arg("-c").arg("printf %s \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\"");
         assert_eq!(run_capture_cmd(c, None, Duration::from_secs(5)).unwrap(), "unset", "env_remove after env wins (what probe_cmd relies on)");
     }
@@ -3345,11 +3347,11 @@ mod tests {
         std::fs::write(&p, crate::container::write(b"age-encryption.org/v1\n-> x\n--- y\n")).unwrap();
         let (tag, t) = text(&ops_key(&p));
         assert!(tag == Tag::Ok && t.ends_with("an unrecorded user (key id not recorded), sealed on an unrecorded day (recorded at sealing, not authenticated)"), "{t}");
-        let plain = format!("{}{}", "placeholder-", "value");
-        std::fs::write(&p, format!("AWS_ACCESS_KEY_ID=x\nAWS_SECRET_ACCESS_KEY={plain}\n")).unwrap();
+        let (id, secret) = (aws_key_id(), aws_secret());
+        std::fs::write(&p, format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\n")).unwrap();
         let (tag, t) = text(&ops_key(&p));
         assert_eq!(tag, Tag::No);
-        assert!(t.starts_with("ops key NOT sealed: ") && t.ends_with("is not an ai-env container (plaintext?)  <- move it away, then ai-env as deployer -- make ops-key ROTATE=1") && !t.contains(&plain), "{t}");
+        assert!(t.starts_with("ops key NOT sealed: ") && t.ends_with("is not an ai-env container (plaintext?)  <- move it away, then ai-env as deployer -- make ops-key ROTATE=1") && !echoes(&t, &secret) && !echoes(&t, &id[4..]), "{t}");
     }
 
     /// The deployer the state records, with its key count under an identity:

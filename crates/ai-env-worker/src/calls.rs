@@ -661,8 +661,8 @@ mod tests {
     use ai_env_relay_proto::v1::Pong;
 
     use crate::endpoint::RelayEndpoint;
-    use crate::keys::SigningKey;
     use crate::signer::FileSigner;
+    use crate::test_keys::test_key;
     use crate::worker::Tuning;
 
     /// A tunnel's calls over `tx`: no source, `max_queued` 0.
@@ -670,7 +670,7 @@ mod tests {
         let inner = Inner {
             worker_id: "worker-a".into(),
             endpoint: RelayEndpoint::new("relay.example.com").expect("an address"),
-            signer: Arc::new(FileSigner::from_key(SigningKey::from_seed(&[1u8; 32]).expect("seed"))),
+            signer: Arc::new(FileSigner::from_key(test_key(1))),
             sources: Vec::new(),
             by_name: HashMap::new(),
             catalog: WorkerFrame { msg: None },

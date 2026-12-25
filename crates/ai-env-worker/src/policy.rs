@@ -837,10 +837,10 @@ pub struct PolicyError(String);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::SigningKey;
+    use crate::test_keys::test_key;
 
     fn key_b64(seed: u8) -> String {
-        SigningKey::from_seed(&[seed; 32]).expect("seed").public_key().b64()
+        test_key(seed).public_key().b64()
     }
 
     fn worker(id: &str, seed: u8) -> WorkerEntry {
@@ -964,7 +964,7 @@ mod tests {
             assert!(not_after_of_day(bad).is_err(), "{bad}");
         }
         assert_eq!(worker("worker-a", 1).not_after_unix(), 1_824_854_399);
-        assert_eq!(worker("worker-a", 1).key(), SigningKey::from_seed(&[1; 32]).expect("seed").public_key());
+        assert_eq!(worker("worker-a", 1).key(), test_key(1).public_key());
 
         let rules = ["example-*/get", "*/list"];
         let g = Grant { grant_id: "default".into(), allow: rules.iter().map(|r| r.to_string()).collect() };
@@ -1044,7 +1044,7 @@ mod tests {
         assert_eq!(back, vec![signer("mac-b", 8, Some(&["default", "g-a", "g-z"]))]);
         assert_eq!(render_signers(&back).expect("renders"), text, "a rendered list parses back to itself");
         // One entry's globs and another's absence side by side; the 16 and the `*` are allowed.
-        let sixteen: Vec<String> = (0..16).map(|i| format!("g{i:02}")).collect();
+        let sixteen: Vec<String> = (0..SIGNER_GRANTS_MAX).map(|i| format!("g{i:02}")).collect();
         let many: Vec<&str> = sixteen.iter().map(String::as_str).collect();
         let mixed = vec![signer("mac-c", 9, Some(&many)), plain.clone(), signer("mac-b", 8, Some(&["*"]))];
         let text = render_signers(&mixed).expect("renders");

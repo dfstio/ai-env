@@ -141,6 +141,7 @@ async fn ask(cfg: &BridgeConfig, paths: &Paths, ws: &WorkspaceRef, row: &VmRow, 
 mod tests {
     use super::*;
     use crate::bridge::workspace::{Head, WsKind};
+    use crate::temp_values::relay_token;
     use crate::wire::workspace::ObjectFormat;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -174,7 +175,7 @@ mod tests {
                     let req = ai_env_worker::agent::decode_request(&line).unwrap();
                     log.lock().unwrap().push(req);
                     let answer = match script {
-                        Script::Mint => Response::Minted { token: format!("v1.{}.{}", "eyJh".repeat(10), "c2ln".repeat(5)), exp: 0 },
+                        Script::Mint => Response::Minted { token: relay_token(), exp: 0 },
                         Script::Refuse => Response::Refused { error: "unknown_grant".into(), message: "no such grant".into() },
                         Script::Mute => {
                             tokio::time::sleep(Duration::from_secs(30)).await;

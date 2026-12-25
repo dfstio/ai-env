@@ -6,12 +6,13 @@ pub mod certs;
 pub mod fake_relay;
 pub mod sources;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ai_env_worker::keys::SigningKey;
 use ai_env_worker::signer::{FileSigner, Signer};
 use ai_env_worker::{RelayEndpoint, Tuning, WorkerBuilder};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 /// Short timings: a test's waits are milliseconds.
 pub fn quick() -> Tuning {
@@ -30,9 +31,21 @@ pub fn quick() -> Tuning {
     }
 }
 
-/// The worker's key: seed 1 (WM-T10's).
+/// This process's test key number `n`: made at run time, the same for the same `n`.
+pub fn test_key(n: u8) -> SigningKey {
+    static SEED: OnceLock<[u8; 32]> = OnceLock::new();
+    let mut seed = *SEED.get_or_init(|| {
+        let mut random = [0u8; 32];
+        SystemRandom::new().fill(&mut random).expect("random bytes");
+        random
+    });
+    seed[31] = n;
+    SigningKey::from_seed(&seed).expect("a key")
+}
+
+/// The worker's key: key 1.
 pub fn key() -> SigningKey {
-    SigningKey::from_seed(&[1u8; 32]).expect("seed")
+    test_key(1)
 }
 
 pub fn signer() -> Arc<dyn Signer> {

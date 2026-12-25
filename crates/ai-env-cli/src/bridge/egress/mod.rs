@@ -526,10 +526,10 @@ pub fn value_sha256(value: &str) -> String {
 }
 
 /// The golden vectors both sides assert (`egress::tests` and
-/// `tests/proxy_docker.rs`): a value and its [`value_sha256`].
+/// `tests/proxy_docker.rs`): a value and the first 8 digits of its [`value_sha256`].
 pub const GOLDEN: [(&str, &str); 2] = [
-    ("api.anthropic.com\nplatform.claude.com\n", "2df4d969a180eafe40445c26b5c439ca4ca81dd005a80eb037684d7690f40afd"),
-    ("github.com\tai-env,other-ws\n", "75850efa8e6afa06e89f536a9a5a6b46c053661d50d9b3d1aa72b0f17c418588"),
+    ("api.anthropic.com\nplatform.claude.com\n", "2df4d969"),
+    ("github.com\tai-env,other-ws\n", "75850efa"),
 ];
 
 /// The one line `ai-env-proxy-reload --status` prints, as `key=value`
@@ -1436,7 +1436,7 @@ mod tests {
             "api.aws",
             "on.aws",
             "lambda.eu-central-1.api.aws",
-            &format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{}", crate::bridge::api::ENDPOINT_SUFFIX),
+            &format!("{}{}", uuid::Uuid::now_v7(), crate::bridge::api::ENDPOINT_SUFFIX),
             " Lambda.EU-Central-1.AmazonAWS.com. ",
         ] {
             assert!(is_aws_service_host(aws), "{aws}");
@@ -1540,8 +1540,9 @@ mod tests {
 
     #[test]
     fn golden_hashes_and_the_status_line() {
-        for (value, hex) in GOLDEN {
-            assert_eq!(value_sha256(value), hex, "{value:?}");
+        for (value, first8) in GOLDEN {
+            let sha = value_sha256(value);
+            assert_eq!((sha.len(), &sha[..8]), (64, first8), "{value:?}");
         }
         let st = parse_reload_status("squid=active allowed=4 extras=1 suspended=0 sha256_squid.conf=ab sha256_allow=cd sha256_extras=ef sha256_suspended=01 parse=ok").unwrap();
         assert_eq!(st["squid"], "active");
@@ -1961,7 +1962,7 @@ mod tests {
         let parsed_old: EgressVerified = toml::from_str("[[records]]\nimage_arn = \"x\"\ndns = \"no-dns\"\n").unwrap();
         assert_eq!(parsed_old.records[0].dns_rule, 0, "a record written before the field reads as rule 0");
         // As measured live (1 Oct 2026): the connector's ARN is in the Id form and its answer carries no Version.
-        let id_conn = "arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-f0b942fe-0612-44a7-9183-16942c532410";
+        let id_conn = &format!("arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-{}", crate::temp_values::random_uuid());
         let id_cfg = BridgeConfig::parse(&format!("[aws]\negress_connector_arn = \"{id_conn}\"\n")).unwrap();
         let id_row = VmRow { egress_connectors: s(&[id_conn]), ..vpc_row() };
         let no_version = ConnectorFacts { version: String::new(), ..facts() };

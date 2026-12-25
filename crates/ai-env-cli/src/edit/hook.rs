@@ -163,9 +163,9 @@ mod tests {
         let age = fake_age(d.path(), &log);
         let store = Keystore::resolve(Some(d.path().join("keystore"))).unwrap();
         std::fs::create_dir_all(store.key_dir("k")).unwrap();
-        std::fs::write(store.recipients_path("k"), "age1fake\n").unwrap();
+        std::fs::write(store.recipients_path("k"), format!("{}\n", crate::age_material::x25519_recipient())).unwrap();
         let identity = d.path().join("identity.txt");
-        std::fs::write(&identity, "AGE-PLUGIN-SE-FAKE\n").unwrap();
+        std::fs::write(&identity, format!("{}\n", crate::age_material::stand_in_identity("AGE-PLUGIN-SE-1"))).unwrap();
         let prekey = Prekey::new().unwrap();
         let doc = Document::seal_from(parse_lines("A=1\nB=two\n").unwrap(), &prekey).unwrap();
         let mut state = FormState::new(doc, "w.env".into(), false);

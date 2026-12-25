@@ -259,6 +259,7 @@ impl Drop for UnsealJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::age_material::{stand_in_identity, x25519_recipient};
 
     /// An `AgeTool` aimed at the repo's fake age through a wrapper that carries
     /// `knobs` in its own environment. The knobs never touch this process's
@@ -289,10 +290,10 @@ mod tests {
     /// What the fake age accepts as a sealed file: its own shape, not a value.
     fn sealed(age: &AgeTool, dir: &std::path::Path, plaintext: &[u8]) -> (PathBuf, Vec<u8>) {
         let recipients = dir.join("recipients.txt");
-        std::fs::write(&recipients, "age1fake\n").unwrap();
+        std::fs::write(&recipients, format!("{}\n", x25519_recipient())).unwrap();
         let ct = age.encrypt(&recipients, plaintext).unwrap();
         let identity = dir.join("identity.txt");
-        std::fs::write(&identity, "AGE-PLUGIN-SE-FAKE\n").unwrap();
+        std::fs::write(&identity, format!("{}\n", stand_in_identity("AGE-PLUGIN-SE-1"))).unwrap();
         (identity, ct)
     }
 

@@ -404,17 +404,11 @@ pub fn encode_userinfo(value: &str) -> Option<Zeroizing<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{db_url, random_word, random_words};
 
-    /// A JWT-shaped text for the tests: a header naming `alg`, the claims given, a signature of letters.
+    /// A JWT of `claims` under a header naming `alg`.
     fn jwt(claims: &str) -> String {
-        let b = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
-        format!("{}.{}.{}", b(r#"{"alg":"RS256","typ":"JWT"}"#), b(claims), b("signature-of-the-test"))
-    }
-
-    /// A URL with a user and a password, `rest` after its `@` (host, path, query), built from its parts: the pre-push
-    /// review's `url-credentials` rule refuses one written out in any pushed file.
-    fn db_url(scheme: &str, user: &str, password: &str, rest: &str) -> String {
-        format!("{scheme}://{user}:{password}@{rest}")
+        crate::temp_values::jwt(r#"{"alg":"RS256","typ":"JWT"}"#, claims)
     }
 
     #[test]
@@ -455,7 +449,7 @@ mod tests {
                 assert!(!fault.contains(value), "the value never shows: {fault}");
             }
         }
-        for good in ["x", &db_url("mysql", "u", "p", "h:4000/db?ssl-mode=VERIFY_IDENTITY"), "a!%&()*+,-./:;<=>?@[]^_{|}~", "CanReadAsAnyParty,CanExecuteAsAnyParty", "a{b}c", "}{x}{"] {
+        for good in ["x", &db_url("mysql", "u", &random_word(), "h:4000/db?ssl-mode=VERIFY_IDENTITY"), "a!%&()*+,-./:;<=>?@[]^_{|}~", "CanReadAsAnyParty,CanExecuteAsAnyParty", "a{b}c", "}{x}{"] {
             assert_eq!(value_fault(good), None, "{good}");
         }
     }
@@ -535,7 +529,7 @@ mod tests {
     #[test]
     fn a_url_shows_its_scheme_and_query_keys_and_text_its_length() {
         let now = 0;
-        assert_eq!(describe(&class_of(&db_url("mysql", "u", "p", "db.example.com:4000/db?ssl-mode=VERIFY_IDENTITY&timeout=5")), now), "a URL mysql, query keys ssl-mode,timeout");
+        assert_eq!(describe(&class_of(&db_url("mysql", "u", &random_word(), "db.example.com:4000/db?ssl-mode=VERIFY_IDENTITY&timeout=5")), now), "a URL mysql, query keys ssl-mode,timeout");
         assert_eq!(describe(&class_of("HTTPS://api.example.com/v1"), now), "a URL https, query keys none");
         assert_eq!(describe(&class_of("https://h/p?bare&k=v&9x=1#frag=x"), now), "a URL https, query keys k", "a bare part and a key that is no plain word are not shown");
         assert_eq!(describe(&class_of("shared"), now), "text 6 chars");
@@ -548,42 +542,47 @@ mod tests {
     #[test]
     fn a_scheme_off_the_list_is_never_shown_and_its_value_is_text() {
         assert_eq!(URL_SCHEMES, ["mysql", "http", "https"]);
-        for value in ["Tr0ub4dor://horse?battery=staple&correct=1", &db_url("postgres", "u", "p", "db.example.com/x?sslmode=require"), "x+y.z-1://h"] {
+        let [a, b, c, d, e] = random_words();
+        let password = format!("T{a}0://{b}?{c}={d}&{e}=1");
+        for value in [password.as_str(), &db_url("postgres", "u", &a, "db.example.com/x?sslmode=require"), "x+y.z-1://h"] {
             let class = class_of(value);
             assert_eq!(class, Class::Text { chars: value.chars().count() }, "{value}");
             let shown = describe(&class, 0);
             assert_eq!(shown, format!("text {} chars", value.chars().count()));
-            for part in ["tr0ub4dor", "postgres", "x+y", "battery", "correct", "sslmode"] {
+            for part in [a.as_str(), &b, &c, &d, &e, "postgres", "x+y", "sslmode"] {
                 assert!(!shown.to_ascii_lowercase().contains(part), "{shown}");
             }
             assert_eq!(url_parts(value), None, "{value}");
         }
         // A listed scheme in another case shows as the list writes it, never as the value does.
-        assert_eq!(class_of(&db_url("MySQL", "u", "p", "db.example.com/x")), Class::Url { scheme: "mysql".into(), keys: Vec::new() });
+        assert_eq!(class_of(&db_url("MySQL", "u", &random_word(), "db.example.com/x")), Class::Url { scheme: "mysql".into(), keys: Vec::new() });
         assert_eq!(url_parts("Http://h/p?k=v"), Some(("http".to_string(), vec!["k".to_string()])));
     }
 
     #[test]
     fn a_userinfo_outside_the_rule_is_percent_encoded_and_nothing_else() {
         let enc = |v: &str| encode_userinfo(v).map(|z| z.to_string());
-        assert_eq!(enc(&db_url("mysql", "user", "pa ss$w'rd", "host:4000/db?x=1")), Some(db_url("mysql", "user", "pa%20ss%24w%27rd", "host:4000/db?x=1")));
+        let [a, b, c, d] = random_words();
+        let url = |password: &str, rest: &str| db_url("mysql", "u", password, rest);
+        assert_eq!(enc(&url(&format!("{a} {b}${c}'{d}"), "host:4000/db?x=1")), Some(url(&format!("{a}%20{b}%24{c}%27{d}"), "host:4000/db?x=1")));
         // The last `@` ends the userinfo; an `@` inside it, a second `:` and every non-unreserved byte are encoded;
         // the first `:` and an escape already there stay.
-        assert_eq!(enc(&db_url("mysql", "u", "a@b:c%41\"d\\e`f", "h/db")), Some(db_url("mysql", "u", "a%40b%3Ac%41%22d%5Ce%60f", "h/db")));
-        assert_eq!(enc(&db_url("mysql", "u", "caf\u{e9} %", "h/")), Some(db_url("mysql", "u", "caf%C3%A9%20%25", "h/")));
+        assert_eq!(enc(&url(&format!("{a}@{b}:{c}%41\"{d}\\{a}`{b}"), "h/db")), Some(url(&format!("{a}%40{b}%3A{c}%41%22{d}%5C{a}%60{b}"), "h/db")));
+        assert_eq!(enc(&url(&format!("{a}\u{e9} %"), "h/")), Some(url(&format!("{a}%C3%A9%20%25"), "h/")));
         // A `{{` or a `}}` (SSM refuses them in a parameter value) has every brace of the userinfo encoded; a single
         // brace is within the rule.
-        assert_eq!(enc(&db_url("mysql", "u", "p{{x}}y", "h/db")), Some(db_url("mysql", "u", "p%7B%7Bx%7D%7Dy", "h/db")));
-        assert_eq!(enc(&db_url("mysql", "u", "a}}b{c", "h/")), Some(db_url("mysql", "u", "a%7D%7Db%7Bc", "h/")));
+        let braced = [a.as_str(), "{{", &b, "}}", &c].concat();
+        assert_eq!(enc(&url(&braced, "h/db")), Some(url(&format!("{a}%7B%7B{b}%7D%7D{c}"), "h/db")));
+        assert_eq!(enc(&url(&[a.as_str(), "}}", &b, "{", &c].concat(), "h/")), Some(url(&format!("{a}%7D%7D{b}%7B{c}"), "h/")));
         // Nothing to encode: no URL, no userinfo, a userinfo within the rule, or a bad byte outside the userinfo.
-        for none in ["plain value", "https://h/p a", &db_url("mysql", "u", "p!*", "h/db"), "mysql://h/db?u=a b", "scheme://h@x", &db_url("mysql", "u", "p{x}", "h/db"), &db_url("mysql", "u", "p", "h/{{db}}")] {
+        for none in ["plain value", "https://h/p a", &url(&format!("{a}!*"), "h/db"), "mysql://h/db?u=a b", "scheme://h@x", &url(&format!("{a}{{{b}}}"), "h/db"), &url(&a, "h/{{db}}")] {
             assert_eq!(enc(none), None, "{none}");
         }
-        assert_eq!(value_fault(&db_url("mysql", "u", "p", "h/{{db}}")).as_deref(), Some("holds a double brace"), "outside the userinfo: refused");
+        assert_eq!(value_fault(&url(&a, "h/{{db}}")).as_deref(), Some("holds a double brace"), "outside the userinfo: refused");
         // The authority ends at the first `/`, `?` or `#`: an `@` after it names no userinfo, and a `#` in a
         // password cuts it there, as a URL parser would (the rest is refused later, never guessed at).
         assert_eq!(enc("https://h/p?x=a@b c"), None);
-        assert_eq!(enc(&db_url("mysql", "ai_user", "p@ss w$rd'#x", "db:4000/s")), None, "the userinfo is ai_user:p, within the rule");
+        assert_eq!(enc(&url(&format!("{a}@{b} {c}${d}'#x"), "db:4000/s")), None, "the userinfo is the user and the first word, within the rule");
         // The encoded value keeps the rule, and decodes to the same user and password.
         let decoded = |v: &str| -> String {
             let b = v.strip_prefix("mysql://").unwrap().rsplit_once('@').unwrap().0.as_bytes();
@@ -599,10 +598,10 @@ mod tests {
             }
             String::from_utf8(out).unwrap()
         };
-        for (url, userinfo) in [(&db_url("mysql", "ai_user", "p@ss w$rd'x", "db:4000/s"), "ai_user:p@ss w$rd'x"), (&db_url("mysql", "u", "p{{x}}y", "h/db"), "u:p{{x}}y")] {
-            let v = enc(url).unwrap();
+        for password in [format!("{a}@{b} {c}${d}'x"), braced] {
+            let v = enc(&db_url("mysql", "ai_user", &password, "db:4000/s")).unwrap();
             assert_eq!(value_fault(&v), None, "{v}");
-            assert_eq!(decoded(&v), userinfo, "{url}");
+            assert_eq!(decoded(&v), format!("ai_user:{password}"), "{v}");
         }
     }
 }

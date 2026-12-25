@@ -190,11 +190,21 @@ impl SignError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_keys::test_key;
+    use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    fn sha256(bytes: &[u8]) -> String {
-        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    /// The transcript for relay `relay-test`, nonce 00 to 1f, `worker-a`, algorithm 1 and protocol 1: every byte frozen
+    /// but the key's. ai-env-worker's `signer.rs` (WM-T10), ai-env-relay's `handshake.rs` (unit 7) and ai-env-cli's
+    /// `bridge/relay/agent.rs` (WM-T37) hold the same bytes, so all three sign one message.
+    fn golden_transcript(public_key: &[u8; 32]) -> Vec<u8> {
+        let head = "0000001b61692d656e762f72656c61792f776f726b65722d617574682f76310000000a72656c61792d7465737400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000008776f726b65722d610000000400000001";
+        let mut out: Vec<u8> = (0..head.len()).step_by(2).map(|i| u8::from_str_radix(&head[i..i + 2], 16).expect("hex")).collect();
+        out.extend([0, 0, 0, 32]);
+        out.extend(public_key);
+        out.extend([0, 0, 0, 4, 0, 0, 0, 1]);
+        out
     }
 
     fn challenge() -> AuthChallenge {
@@ -230,13 +240,18 @@ mod tests {
     /// WM-T10.
     #[tokio::test]
     async fn file_signer_signs_the_transcript_vector() {
-        let signer = FileSigner::from_key(SigningKey::from_seed(&[1u8; 32]).expect("seed"));
+        let signer = FileSigner::from_key(test_key(1));
         let c = challenge();
         let t = transcript(&c, Alg::Ed25519, &signer.public_key()).expect("a transcript");
         assert_eq!(t.len(), 145);
-        assert_eq!(sha256(&t), "57e9fb1870d1bf5b87b5eb9be3a79e5b627f479a590faad275b02ebf01544700");
+        let public = signer.public_key();
+        let mut golden = golden_transcript(public.bytes());
+        assert_eq!(t, golden);
         let sig = signer.sign_worker_auth(&c).await.expect("signed");
-        assert_eq!(sha256(&sig), "b94fb69e27d782f3ba07b9bc73d443590a46f8b9126a092fe2cb854b175200a6");
+        let key = UnparsedPublicKey::new(&ED25519, public.bytes());
+        assert!(key.verify(&golden, &sig).is_ok(), "the golden bytes are signed");
+        golden[0] ^= 1;
+        assert!(key.verify(&golden, &sig).is_err(), "a changed byte");
         assert!(signer.public_key().verify(&t, &sig));
         assert_eq!(signer.alg(), Alg::Ed25519);
         assert_eq!(signer.bound_worker_id(), None);
@@ -247,7 +262,7 @@ mod tests {
         let spaced = AuthChallenge { relay_id: "relay test".into(), ..challenge() };
         assert!(signer.sign_worker_auth(&spaced).await.is_err());
 
-        let dyn_signer: Arc<dyn Signer> = Arc::new(MacroSigner { key: SigningKey::from_seed(&[1u8; 32]).expect("seed"), bound: Some("other".into()) });
+        let dyn_signer: Arc<dyn Signer> = Arc::new(MacroSigner { key: test_key(1), bound: Some("other".into()) });
         let macro_sig = dyn_signer.sign_worker_auth(&c).await.expect("signed");
         assert_eq!(macro_sig, sig, "Ed25519 is deterministic: the same bytes");
         assert_eq!(dyn_signer.bound_worker_id(), Some("other"));
@@ -294,7 +309,7 @@ mod tests {
     async fn agent_signer_asks_the_status_once_and_checks_each_signature() {
         let dir = tempfile::Builder::new().prefix("aew").tempdir_in("/tmp").expect("a temp dir");
         let path = dir.path().join("agent.sock");
-        let key = SigningKey::from_seed(&[1u8; 32]).expect("seed");
+        let key = test_key(1);
         let public = key.public_key();
         let agent = fake_agent(&path, key, vec!["sign", "wrong_worker", "busy", "garbage"]).await;
         let signer = AgentSigner::connect(Some(path.clone())).await.expect("connected");

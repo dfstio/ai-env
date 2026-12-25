@@ -371,12 +371,11 @@ fn masked(frame: &Frame) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, relay_token, temp_secret};
     use crate::wire::frame::{Chunk, Deliver, HelloErrCode, ResumeStatus, SpawnId, CLOSE_HELLO_REFUSED, CLOSE_NORMAL};
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-
-    const HOST: &str = "bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws";
 
     /// Every async test ends within 30 s.
     async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -399,7 +398,8 @@ mod tests {
     }
 
     async fn open(addr: SocketAddr) -> AgentConn {
-        AgentConn::open(&AgentDial { local: Some(addr) }, HOST, &Secret::new("conn-test-token".into())).await.unwrap()
+        let host = format!("{}{}", uuid::Uuid::now_v7(), crate::bridge::api::ENDPOINT_SUFFIX);
+        AgentConn::open(&AgentDial { local: Some(addr) }, &host, &Secret::new(temp_secret("endpoint"))).await.unwrap()
     }
 
     fn hello_ok() -> Frame {
@@ -434,9 +434,11 @@ mod tests {
     #[tokio::test]
     async fn hello_returns_the_hello_ok_fields() {
         bounded(async {
+            let session = temp_secret("session");
+            let want = session.clone();
             let (addr, task) = server(|mut ws| async move {
                 let Frame::Hello { session_token, client, resume, idle_s } = next_frame(&mut ws).await else { panic!("not a hello") };
-                assert_eq!(session_token.expose(), "session-token-for-hello");
+                assert_eq!(session_token.expose(), want.as_str());
                 assert_eq!((client.name.as_str(), client.version.as_str(), client.host.as_str()), ("ai-env", env!("CARGO_PKG_VERSION"), crate::bridge::vm::owner().as_str()));
                 assert_eq!((resume.len(), idle_s), (1, Some(120)));
                 ws.send(Message::from(&hello_ok())).await.unwrap();
@@ -447,7 +449,7 @@ mod tests {
             .await;
             let mut conn = open(addr).await;
             let point = ResumePoint { spawn_id: SpawnId("0192f1e0-2b7c-7c3a-9a1b-4d5e6f708192".into()), from_seq: Some(9), err_from_seq: None };
-            let ok = conn.hello(&Secret::new("session-token-for-hello".into()), vec![point], Some(120)).await.unwrap();
+            let ok = conn.hello(&Secret::new(session), vec![point], Some(120)).await.unwrap();
             assert_eq!((ok.wire, ok.uptime_s, ok.resumed[0].status), (1, 3, ResumeStatus::Gap));
             assert!(conn.activity().idle() < Duration::from_secs(5));
             conn.ping().await.unwrap();
@@ -468,7 +470,7 @@ mod tests {
             })
             .await;
             let mut conn = open(addr).await;
-            let e = conn.hello(&Secret::new("wrong-session-token".into()), vec![], None).await.unwrap_err();
+            let e = conn.hello(&Secret::new(temp_secret("wrong")), vec![], None).await.unwrap_err();
             assert!(matches!(&e, BridgeError::HelloRefused { code, .. } if code == "bad_token"), "{e}");
             assert_eq!(conn.close_frame(), Some((CLOSE_HELLO_REFUSED, "bad_token".into())), "the Close was consumed");
             assert_eq!(crate::errors::CliError::from(e).exit_code(), 8);
@@ -523,7 +525,7 @@ mod tests {
             assert_eq!(conn.recv().await.unwrap(), None);
             assert_eq!(conn.close_frame(), Some((1001, "suspend".into())));
             assert_eq!(close_text(conn.close_frame().as_ref()), " (Close 1001 suspend)");
-            let e = conn.hello(&Secret::new("late-session-token".into()), vec![], None).await.unwrap_err();
+            let e = conn.hello(&Secret::new(temp_secret("late")), vec![], None).await.unwrap_err();
             assert!(matches!(e, BridgeError::Transport(_)), "a closed socket cannot hello: {e}");
             drop(conn);
             task.await.unwrap();
@@ -534,13 +536,14 @@ mod tests {
     #[test]
     fn masked_frames_keep_the_shape_and_drop_every_value() {
         let sid = SpawnId("0192f1e0-2b7c-7c3a-9a1b-4d5e6f708192".into());
-        let hello = Frame::Hello { session_token: Secret::new("trace-session-token".into()), client: ClientInfo { name: "ai-env".into(), version: "0.1.0".into(), host: "u@h".into() }, resume: vec![], idle_s: None };
+        let (session, value, credential, relay) = (temp_secret("ses"), temp_secret("val"), temp_secret("cred"), relay_token());
+        let hello = Frame::Hello { session_token: Secret::new(session.clone()), client: ClientInfo { name: "ai-env".into(), version: "0.1.0".into(), host: "u@h".into() }, resume: vec![], idle_s: None };
         let spawn = Frame::Spawn {
             spawn_id: sid.clone(),
             argv: vec!["/usr/bin/claude".into(), "--print".into(), "the prompt".into()],
             cwd: Some("/Users/mike/w".into()),
             env: BTreeMap::from([("LANG".to_string(), "C.UTF-8".to_string())]),
-            secrets: BTreeMap::from([("SOME_NAME".to_string(), Secret::new("dummy-secret-value".to_string()))]),
+            secrets: BTreeMap::from([("SOME_NAME".to_string(), Secret::new(value.clone()))]),
             deliver_secret: Deliver::Fd,
             detach_grace_s: None,
             credential: None,
@@ -549,21 +552,24 @@ mod tests {
         };
         let out = Frame::Stdout { spawn_id: sid.clone(), seq: 3, data: Chunk { text: Some("private output".into()), b64: None } };
         let bin = Frame::Stdin { spawn_id: sid, seq: 4, data: Chunk { text: None, b64: Some("AP8K".into()) } };
-        let cred = Frame::Credential { name: "SOME_NAME".into(), secret: Secret::new("dummy-credential-value".into()), tag: Some("seal-1".into()) };
+        let cred = Frame::Credential { name: "SOME_NAME".into(), secret: Secret::new(credential.clone()), tag: Some("seal-1".into()) };
         // S13 (WM-R55): a spawn's relay session keeps its public parts; its token is masked.
-        let session = crate::wire::relay::RelaySpawn { token: Secret::new("v1.trace-relay-token.sig".into()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MA==".into() };
-        let relayed = Frame::Spawn { spawn_id: SpawnId("0192f1e0-2b7c-7c3a-9a1b-4d5e6f708193".into()), argv: vec!["claude".into()], cwd: None, env: BTreeMap::new(), secrets: BTreeMap::new(), deliver_secret: Deliver::Fd, detach_grace_s: None, credential: None, claude: Vec::new(), relay: Some(session) };
+        let relay_session = crate::wire::relay::RelaySpawn { token: Secret::new(relay.clone()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MA==".into() };
+        let relayed = Frame::Spawn { spawn_id: SpawnId("0192f1e0-2b7c-7c3a-9a1b-4d5e6f708193".into()), argv: vec!["claude".into()], cwd: None, env: BTreeMap::new(), secrets: BTreeMap::new(), deliver_secret: Deliver::Fd, detach_grace_s: None, credential: None, claude: Vec::new(), relay: Some(relay_session) };
         let all = [masked(&hello), masked(&spawn), masked(&out), masked(&bin), masked(&cred), masked(&relayed)].map(|v| v.to_string()).join("\n");
-        for leak in ["trace-session-token", "--print", "the prompt", "C.UTF-8", "dummy-secret-value", "private output", "AP8K", "dummy-credential-value", "trace-relay-token"] {
+        for leak in ["--print", "the prompt", "C.UTF-8", "private output", "AP8K"] {
             assert!(!all.contains(leak), "{leak}: {all}");
         }
+        assert!([&session, &value, &credential, &relay].iter().all(|secret| !echoes(&all, secret)), "{all}");
+        let mask = |secret: &str| format!("[masked:{}]", secret.len());
+        assert_eq!(masked(&spawn)["secrets"]["SOME_NAME"], mask(&value));
         assert_eq!(masked(&spawn)["argv"], serde_json::json!(["/usr/bin/claude", "[masked:7]", "[masked:10]"]));
         assert_eq!(masked(&spawn)["env"]["LANG"], "[masked:7]");
         assert_eq!(masked(&out)["text"], "[masked:14]");
         assert_eq!(masked(&out)["seq"], 3);
-        assert_eq!(masked(&hello)["session_token"], "[masked:19]");
-        assert_eq!((masked(&cred)["secret"].as_str(), masked(&cred)["name"].as_str(), masked(&cred)["tag"].as_str()), (Some("[masked:22]"), Some("SOME_NAME"), Some("seal-1")));
-        assert_eq!(masked(&relayed)["relay"], serde_json::json!({"token": "[masked:24]", "addr": "10.42.0.20:7443", "server_name": "10.42.0.20", "ca_der_b64": "MA=="}));
+        assert_eq!(masked(&hello)["session_token"], mask(&session));
+        assert_eq!((masked(&cred)["secret"].as_str(), masked(&cred)["name"].as_str(), masked(&cred)["tag"].as_str()), (Some(mask(&credential).as_str()), Some("SOME_NAME"), Some("seal-1")));
+        assert_eq!(masked(&relayed)["relay"], serde_json::json!({"token": mask(&relay), "addr": "10.42.0.20:7443", "server_name": "10.42.0.20", "ca_der_b64": "MA=="}));
         assert!(masked(&spawn)["relay"].is_null(), "no session, nothing to mask");
     }
 

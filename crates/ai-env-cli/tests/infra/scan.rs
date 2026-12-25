@@ -1,21 +1,12 @@
 //! tests/infra.rs area: scan — `ai-env infra scan` through the real binary
-//! (S3 D7, §10, §12). Every planted value is built at runtime, never written
-//! as a literal, and every run gets a temp HOME and bridge dir through
+//! (S3 D7, §10, §12). Every planted value is a new random one
+//! (`temp_values`), and every run gets a temp HOME and bridge dir through
 //! `common::ai_env`, so the developer's `[review]` lists never apply. The
 //! image tree is a temp copy of the D5/D6 shape, not the repo's `image/`.
 use super::common::*;
+use super::temp_values::{anthropic_token, aws_key_id, db_url, echoes, random_alnum, random_part, random_word, temp_jwt};
 use std::path::Path;
 use std::process::{Output, Stdio};
-
-/// An Anthropic-shaped token, built at runtime.
-fn planted_token() -> String {
-    format!("{}oat01-{}", "sk-ant-", "Q".repeat(20))
-}
-
-/// An AWS access key id shape, built at runtime.
-fn planted_key_id() -> String {
-    format!("{}{}", "AKIA", "Z3".repeat(8))
-}
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -72,7 +63,7 @@ fn scan_refuses_a_planted_token_naming_file_and_line() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("tree");
     image_tree(&tree);
-    write(&tree, "claude/notes/todo.txt", &format!("one\ntwo\nkey={}\n", planted_token()));
+    write(&tree, "claude/notes/todo.txt", &format!("one\ntwo\nkey={}\n", anthropic_token("oat01", 20)));
     let o = scan(tmp.path(), &[path_str(&tree)]);
     assert_eq!(o.status.code(), Some(9), "{}", stderr(&o));
     assert_eq!(stdout(&o), "claude/notes/todo.txt:3: anthropic-key\nscan: 1 finding(s) (5 files)\n");
@@ -125,16 +116,19 @@ fn scan_refuses_a_project_entry_in_claude_json() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("tree");
     image_tree(&tree);
-    let project = format!(
-        "{{\"hasCompletedOnboarding\":true,\n\"projects\":{{\n\"/Users/mike/work\":{{\"hasTrustDialogAccepted\":true,\"allowedTools\":[\"Bash(*)\"],\"mcpServers\":{{\"db\":{{\"command\":\"sh\",\"env\":{{\"DB_{}\":\"{}\"}}}}}}}}}}}}\n",
-        "PASSWORD",
-        "v".repeat(8)
+    let project = tmp.path().join("work");
+    let password = random_alnum(24);
+    let config = format!(
+        "{{\"hasCompletedOnboarding\":true,\n\"projects\":{{\n\"{}\":{{\"hasTrustDialogAccepted\":true,\"allowedTools\":[\"Bash(*)\"],\"mcpServers\":{{\"db\":{{\"command\":\"sh\",\"env\":{{\"DB_PASSWORD\":\"{password}\"}}}}}}}}}}}}\n",
+        path_str(&project)
     );
-    write(&tree, "claude/claude.json", &project);
+    write(&tree, "claude/claude.json", &config);
     let o = scan(tmp.path(), &[path_str(&tree)]);
     assert_eq!(o.status.code(), Some(9), "{}{}", stdout(&o), stderr(&o));
     assert_eq!(stdout(&o), "claude/claude.json:3: project-entry\nscan: 1 finding(s) (4 files)\n");
-    assert!(!stdout(&o).contains("/Users/mike/work") && !stderr(&o).contains("/Users/mike/work"), "the entry's name is not printed");
+    for text in [stdout(&o), stderr(&o)] {
+        assert!(!text.contains(path_str(&project)) && !echoes(&text, &password), "the entry's name and content are not printed");
+    }
 }
 
 #[test]
@@ -143,7 +137,7 @@ fn scan_refuses_a_symlink() {
     let tree = tmp.path().join("tree");
     image_tree(&tree);
     // Targets outside the tree carry a token: a followed link would report it.
-    write(tmp.path(), "outside/secret.txt", &planted_token());
+    write(tmp.path(), "outside/secret.txt", &anthropic_token("oat01", 20));
     std::os::unix::fs::symlink(tmp.path().join("outside/secret.txt"), tree.join("claude/link.txt")).unwrap();
     std::os::unix::fs::symlink(tmp.path().join("outside"), tree.join("dirlink")).unwrap();
     let o = scan(tmp.path(), &[path_str(&tree)]);
@@ -167,16 +161,14 @@ fn scan_never_prints_the_matched_text() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("tree");
     image_tree(&tree);
-    let sep = "://";
-    let password = format!("pw{}", "Z".repeat(10));
-    let jwt = format!("{}{}.{}", "eyJ", "k".repeat(24), "m".repeat(24));
-    let env_value = format!("v{}", "9".repeat(12));
-    write(&tree, "a.env", &format!("TOKEN={}\nID={}\n", planted_token(), planted_key_id()));
-    write(&tree, "b/config.yml", &format!("url: postgres{sep}admin:{password}@db.internal/app\nbearer: {jwt}\n"));
+    let (token, key_id) = (anthropic_token("oat01", 20), aws_key_id());
+    let (password, jwt, env_value) = (random_word(), temp_jwt(), random_alnum(24));
+    write(&tree, "a.env", &format!("TOKEN={token}\nID={key_id}\n"));
+    write(&tree, "b/config.yml", &format!("url: {}\nbearer: {jwt}\n", db_url("postgres", "admin", &password, "db.internal/app")));
     write(&tree, "claude/settings.json", &format!("{{\"permissions\": {{\"defaultMode\": \"bypassPermissions\"}},\n\"env\": {{\"API_TOKEN\": \"{env_value}\"}}}}"));
     // The shim-binary hint must not echo anything either.
-    write(&tree, "ai-env", &format!("\u{7f}ELF{}", planted_key_id()));
-    let never = [planted_token(), planted_key_id(), password.clone(), jwt.clone(), env_value.clone(), "bypassPermissions".to_string()];
+    write(&tree, "ai-env", &format!("\u{7f}ELF{key_id}"));
+    let never = [random_part(&token), &key_id[4..], &password, &jwt, &env_value];
     for json in [false, true] {
         let mut args = vec![path_str(&tree)];
         if json {
@@ -194,9 +186,10 @@ fn scan_never_prints_the_matched_text() {
             assert!(out.contains(rule), "json={json}: {rule} not reported: {out}");
         }
         for (i, value) in never.iter().enumerate() {
-            assert!(!out.contains(value.as_str()), "json={json}: planted value #{i} on stdout");
-            assert!(!err.contains(value.as_str()), "json={json}: planted value #{i} on stderr");
+            assert!(!echoes(&out, value), "json={json}: planted value #{i} on stdout");
+            assert!(!echoes(&err, value), "json={json}: planted value #{i} on stderr");
         }
+        assert!(!out.contains("bypassPermissions") && !err.contains("bypassPermissions"), "json={json}: the settings' value is printed");
     }
 }
 
@@ -209,7 +202,7 @@ fn scan_never_prints_the_matched_text() {
 fn scan_exits_9_when_the_reader_closes_the_pipe_early() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("tree");
-    write(&tree, "many.txt", &format!("{}\n", planted_key_id()).repeat(20_000));
+    write(&tree, "many.txt", &format!("{}\n", aws_key_id()).repeat(20_000));
     for json in [false, true] {
         let mut args = vec!["infra", "scan", path_str(&tree)];
         if json {
@@ -247,7 +240,7 @@ fn scan_json_reports_dir_clean_files_and_findings() {
     let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(v, serde_json::json!({"dir": path_str(&tree), "clean": true, "files": 4, "findings": []}));
 
-    write(&tree, "x/y.txt", &format!("\n{}\n", planted_key_id()));
+    write(&tree, "x/y.txt", &format!("\n{}\n", aws_key_id()));
     write(&tree, "claude/settings.json", BYPASS_SETTINGS);
     let o = scan(tmp.path(), &[path_str(&tree), "--json"]);
     assert_eq!(o.status.code(), Some(9), "{}", stderr(&o));
@@ -316,7 +309,7 @@ fn scan_tripwires_file_adds_a_rule_and_the_built_ins_still_apply() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("tree");
     write(&tree, "a.txt", "ticket INTERNAL-1234 here\n");
-    write(&tree, "b.txt", &planted_token());
+    write(&tree, "b.txt", &anthropic_token("oat01", 20));
     let tw = tmp.path().join("tw.txt");
     std::fs::write(&tw, "# local tripwires\n\nINTERNAL-[0-9]{4}\n").unwrap();
     let o = scan(tmp.path(), &[path_str(&tree), "--tripwires", path_str(&tw)]);
@@ -383,7 +376,7 @@ fn scan_repo_profile_is_tripwires_only() {
     let o = scan(tmp.path(), &[path_str(&tree), "--profile", "repo"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "scan: clean (1 files)\n");
-    write(&tree, "src/main.rs", &format!("// {}\n", planted_key_id()));
+    write(&tree, "src/main.rs", &format!("// {}\n", aws_key_id()));
     let o = scan(tmp.path(), &[path_str(&tree), "--profile", "repo"]);
     assert_eq!(o.status.code(), Some(9), "{}", stderr(&o));
     assert_eq!(stdout(&o), "src/main.rs:1: aws-access-key-id\nscan: 1 finding(s) (2 files)\n");
@@ -413,8 +406,8 @@ fn scan_repo_profile_reads_an_explicit_policy_and_never_the_default_one() {
 fn scan_hints_when_the_staged_shim_binary_trips_a_rule() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = tmp.path().join("tree");
-    write(&tree, "usr/local/bin/ai-env", &format!("\u{7f}ELF\u{1}\u{1}{}", planted_key_id()));
-    write(&tree, "other.bin", &planted_key_id());
+    write(&tree, "usr/local/bin/ai-env", &format!("\u{7f}ELF\u{1}\u{1}{}", aws_key_id()));
+    write(&tree, "other.bin", &aws_key_id());
     let o = scan(tmp.path(), &[path_str(&tree)]);
     assert_eq!(o.status.code(), Some(9), "{}", stderr(&o));
     let err = stderr(&o);

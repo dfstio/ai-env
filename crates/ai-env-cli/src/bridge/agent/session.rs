@@ -2271,11 +2271,12 @@ mod tests {
     use crate::bridge::transport::AgentDial;
     use crate::bridge::vm::registry::{RowStatus, VmRow};
     use crate::errors::CliError;
+    use crate::temp_values::{echoes, relay_token, temp_secret};
     use crate::wire::frame::{HelloErrCode, Resumed, ACK_EVERY_BYTES, CLOSE_GOING_AWAY, CLOSE_HELLO_REFUSED};
     use crate::wire::redact::Secret;
     use futures_util::{SinkExt, StreamExt};
     use std::net::SocketAddr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -2283,9 +2284,14 @@ mod tests {
 
     type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-    const SESSION_TOKEN: &str = "test-session-token-0001";
     /// Every test ends within this.
     const LIMIT: Duration = Duration::from_secs(30);
+
+    /// The session token of every rig's VM, the same at every call.
+    fn rig_token() -> &'static str {
+        static TOKEN: OnceLock<String> = OnceLock::new();
+        TOKEN.get_or_init(|| temp_secret("session"))
+    }
 
     thread_local! {
         /// How far `wall_now` runs ahead of the real wall clock on this test's
@@ -2412,7 +2418,7 @@ mod tests {
                 api: &self.api,
                 ep: &self.api,
                 paths: &self.paths,
-                target: AgentTarget { vm_id: self.vm.id.clone(), endpoint: self.vm.endpoint.clone(), session_token: Secret::new(SESSION_TOKEN.into()), vpc: false, shell: false },
+                target: AgentTarget { vm_id: self.vm.id.clone(), endpoint: self.vm.endpoint.clone(), session_token: Secret::new(rig_token().into()), vpc: false, shell: false },
                 policy,
                 dial: AgentDial { local: Some(self.endpoint.addr) },
             }
@@ -2659,7 +2665,7 @@ mod tests {
         fn on_frame(&mut self, n: usize, frame: Frame) -> Action {
             match frame {
                 Frame::Hello { session_token, resume, .. } => {
-                    assert_eq!(session_token.expose(), SESSION_TOKEN);
+                    assert_eq!(session_token.expose(), rig_token());
                     self.hellos.push((n, resume.clone()));
                     if self.script.mute == Some(n) {
                         self.muted = true;
@@ -4419,9 +4425,10 @@ mod tests {
     const CRED_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
     const CRED_TAG: &str = "seal0123456789ab";
 
-    /// A stand-in credential, built at run time.
+    /// The test credential, the same at every call.
     fn cred_value() -> String {
-        format!("dummy-credential-{}", "v".repeat(24))
+        static VALUE: OnceLock<String> = OnceLock::new();
+        VALUE.get_or_init(|| temp_secret("cred")).clone()
     }
 
     /// The delivery's parts: the test credential, with `secret` in hand or not.
@@ -4478,7 +4485,7 @@ mod tests {
         crate::bridge::vm::registry::update_row(&rig.paths, &rig.vm.id, |r| r.credential_at = None).unwrap();
     }
 
-    /// No file under the rig's root (the audit, the rows, the CLI log) holds the stand-in credential.
+    /// No file under the rig's root (the audit, the rows, the CLI log) holds the test credential.
     fn assert_value_off_disk(rig: &Rig) {
         let value = cred_value();
         let (mut todo, mut leaks) = (vec![rig.paths.root.clone()], Vec::new());
@@ -4486,7 +4493,7 @@ mod tests {
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 match e.file_type() {
                     Ok(t) if t.is_dir() => todo.push(e.path()),
-                    Ok(t) if t.is_file() && std::fs::read(e.path()).is_ok_and(|b| b.windows(value.len()).any(|w| w == value.as_bytes())) => leaks.push(e.path()),
+                    Ok(t) if t.is_file() && std::fs::read(e.path()).is_ok_and(|b| echoes(&String::from_utf8_lossy(&b), &value)) => leaks.push(e.path()),
                     _ => {}
                 }
             }
@@ -4739,7 +4746,7 @@ mod tests {
 
     // ---- S13 (M): the relay session ------------------------------------------------------
 
-    /// A minted relay session, as `relay::mint` makes one (the token's shape, built at run time).
+    /// A minted relay session, as `relay::mint` makes one.
     fn relay_session() -> crate::wire::relay::RelaySpawn {
         let ca = {
             use base64::Engine as _;
@@ -4747,7 +4754,7 @@ mod tests {
             der.extend(std::iter::repeat_n(0x5a, 256));
             base64::engine::general_purpose::STANDARD.encode(der)
         };
-        crate::wire::relay::RelaySpawn { token: Secret::new(format!("v1.{}.{}", "eyJh".repeat(12), "c2ln".repeat(6))), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: ca }
+        crate::wire::relay::RelaySpawn { token: Secret::new(relay_token()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: ca }
     }
 
     /// An S7 shim's `hello_ok` holding the credential (a hit), naming `relay_v1` when `relay`.
@@ -4881,7 +4888,7 @@ mod tests {
             let line: serde_json::Value = serde_json::from_str(text.lines().find(|l| l.contains("\"spawn\"")).expect("the spawn's line")).unwrap();
             let token = minted.token.expose();
             assert_eq!(line["frame"]["relay"], serde_json::json!({"token": format!("[masked:{}]", token.len()), "addr": "10.42.0.20:7443", "server_name": "10.42.0.20", "ca_der_b64": minted.ca_der_b64}));
-            assert!(!text.contains(token.as_str()) && !text.contains("eyJheyJh") && !text.contains("c2lnc2ln"), "no part of the token: {text}");
+            assert!(!echoes(&text, token), "no part of the token: {text}");
         })
         .await;
     }

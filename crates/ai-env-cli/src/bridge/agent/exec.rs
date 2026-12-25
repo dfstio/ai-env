@@ -1644,6 +1644,7 @@ mod tests {
     use crate::bridge::config::{BridgeConfig, Paths};
     use crate::bridge::lab::VmKnobs;
     use crate::bridge::vm::registry::write_row;
+    use crate::temp_values::{echoes, temp_secret};
 
     const ID: &str = "microvm-00000000-0000-4000-8000-0000000000e1";
 
@@ -1686,9 +1687,10 @@ mod tests {
     fn usage_errors_never_echo_a_value() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
-        for env in ["private-value-without-a-name", "BAD-NAME=private-value-2", "AWS_PROFILE=private-value-3", "my_token=private-value-4"] {
-            let e = exec(&c, &[env], &["true"]).unwrap_err().to_string();
-            assert!(!e.contains("private-value"), "{e}");
+        let value = temp_secret("mine");
+        for env in [value.clone(), format!("BAD-NAME={value}"), format!("AWS_PROFILE={value}"), format!("my_token={value}")] {
+            let e = exec(&c, &[&env], &["true"]).unwrap_err().to_string();
+            assert!(!echoes(&e, &value), "{e}");
         }
     }
 

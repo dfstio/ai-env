@@ -1,5 +1,6 @@
-//! Test doubles and the conformance checks (plans/s13-contracts.md §P-proto-sdk.6.10, P-R80 to P-R86), for
-//! ai-env's own tests and a private repo's `[dev-dependencies]` only (P-R84).
+//! Test doubles, the conformance checks (plans/s13-contracts.md §P-proto-sdk.6.10, P-R80 to P-R86) and values
+//! shaped like credentials ([`temp`]), for ai-env's own tests and a private repo's `[dev-dependencies]` only
+//! (P-R84).
 
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use crate::{CallContext, Caller, Cancel, Limits};
 mod conformance;
 mod echo;
 mod scripted;
+pub mod temp;
 
 pub use conformance::{assert_conforms, Check, Conformance, Violation};
 pub use echo::{sample, EchoSource};

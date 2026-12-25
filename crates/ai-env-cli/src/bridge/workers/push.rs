@@ -333,11 +333,12 @@ fn decoded(name: &str, raw: &[u8]) -> std::result::Result<Zeroizing<String>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, random_words};
 
     /// A form's entries, as `edit` walks them: each value handed over alone.
-    struct Form(Vec<(&'static str, &'static str)>);
+    struct Form<'a>(Vec<(&'a str, &'a str)>);
 
-    impl crate::edit::hook::Entries for Form {
+    impl crate::edit::hook::Entries for Form<'_> {
         fn each(&mut self, f: &mut crate::edit::hook::Visit<'_>) -> std::result::Result<(), String> {
             self.0.iter().try_for_each(|(n, v)| f(n, v.as_bytes()))
         }
@@ -354,8 +355,9 @@ mod tests {
         let big: &'static str = Box::leak("x".repeat(ENV_MAX).into_boxed_str());
         assert_eq!(save_check(&mut Form(vec![("A", big)])).unwrap_err(), format!("its canonical text would be {} bytes, over the {ENV_MAX} of an SSM Standard parameter: shorten or drop a value", ENV_MAX + 3));
         assert_eq!(save_check(&mut Form(vec![("A", "'single'"), ("B", "\"double\""), ("C", "plain")])), Ok(()));
-        let e = save_check(&mut Form(vec![("TOKEN", "Secret$Value")])).unwrap_err();
-        assert!(e.contains("a dollar sign") && !e.contains("Secret"), "{e}");
+        let [a, b] = random_words();
+        let e = save_check(&mut Form(vec![("TOKEN", &format!("{a}${b}"))])).unwrap_err();
+        assert!(e.contains("a dollar sign") && !echoes(&e, &a) && !echoes(&e, &b), "{e}");
         // SSM refuses a parameter value holding `{{` or `}}`: so does the form, before the save.
         assert_eq!(save_check(&mut Form(vec![("A", "x{{y}}")])).unwrap_err(), format!("the value of A holds a double brace (a value is {VALUE_RULE})"));
     }

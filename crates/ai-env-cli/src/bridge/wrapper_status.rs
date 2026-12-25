@@ -837,6 +837,7 @@ pub fn status(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::bridge::route::Broken;
+    use crate::temp_values::{anthropic_token, echoes, random_part, temp_secret};
 
     fn text(l: &DoctorLine) -> (Tag, String) {
         match l {
@@ -896,9 +897,8 @@ mod tests {
     #[test]
     fn the_variable_rows_show_the_four_names_and_nothing_else() {
         let paths = Paths::from_root_and_env(PathBuf::from("/h/.config/ai-env/bridge"), None);
-        let secret_name = format!("{}_{}", "PLANTED", "API_KEY");
-        let secret_value = format!("pv-{}", "q".repeat(32));
-        let token = format!("{}oat01-{}", "sk-ant-", "Z".repeat(24));
+        let secret_name = "PLANTED_API_KEY";
+        let (secret_value, token) = (temp_secret("planted"), anthropic_token("oat01", 24));
         let vars = serde_json::json!([
             {"name": secret_name, "value": secret_value},
             {"name": LOCAL_ENV, "value": "1"},
@@ -918,9 +918,10 @@ mod tests {
         assert_eq!(rows[2], (Tag::Ok, format!("{DIR_ENV}=\"/h/.config/ai-env/bridge\" in {ENV_SETTING}: the bridge root this command reads too")));
         assert_eq!(rows[3], (Tag::Warn, format!("{CONFIG_ENV}=\"/elsewhere/bridge.toml\" in {ENV_SETTING}: the wrapper reads that bridge.toml, this command /h/.config/ai-env/bridge/bridge.toml: the rows below are this command's")));
         for (_, t) in &rows {
-            for never in [&secret_name, &secret_value, &token, &"TOKEN_ONLY".to_string()] {
-                assert!(!t.contains(never.as_str()), "{never} in {t}");
+            for never in [secret_name, "TOKEN_ONLY"] {
+                assert!(!t.contains(never), "{never} in {t}");
             }
+            assert!(!echoes(t, &secret_value) && !echoes(t, random_part(&token)), "a value in {t}");
         }
         let off = texts(&rows_cursor_env(&CursorEnv { local: Some(false), mode: Some("remote".into()), ..CursorEnv::default() }, None));
         assert_eq!(off, vec![(Tag::Warn, format!("{LOCAL_ENV} in {ENV_SETTING} is not 1: no kill switch (the wrapper acts on exactly 1)")), (Tag::Ok, format!("{MODE_ENV}=remote in {ENV_SETTING}: it overrides [wrapper] mode"))]);
@@ -1220,7 +1221,7 @@ mod tests {
         assert_eq!(remote_checks(typo.cfg.as_ref().unwrap()), Err((1, "config: [wrapper].mode = \"remotely\": must be \"passthrough\" or \"remote\"".to_string())));
         assert_eq!(row_session_checks(&typo, Mode::Remote, true).map(|l| text(&l)), Some((Tag::Warn, "a remote session would exit 1 at its start: [wrapper] mode (the [NO ] row above)".to_string())));
         assert_eq!(row_session_checks(&typo, Mode::Remote, false).map(|l| text(&l)), Some((Tag::Warn, format!("a remote session would exit 1 at its start{again}: [wrapper] mode (the [NO ] row above)"))));
-        let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(24));
+        let token = anthropic_token("oat01", 24);
         let credentials = format!("[aws]\ncredentials = \"{token}\"\n[transport]\nsuspend_wait_s = 5\n");
         let rfc1918 = "expected an RFC 1918 IPv4 address (10/8, 172.16/12, 192.168/16)";
         let image = "arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env";
@@ -1512,8 +1513,8 @@ mod tests {
         let (tag, t) = text(&first_line(row_bridge_config(&paths, &BridgeConfig::load(&paths))));
         assert!(tag == Tag::No && t.starts_with("bridge.toml: config: bridge.toml: TOML parse error at line 4") && !t.contains('\n') && !t.contains("max_idle"), "{t}");
         assert_eq!(first_line(DoctorLine::plain("a\nb")), DoctorLine::plain("a\nb"));
-        // A value on the first line (built at run time: no secret-shaped literal in the source).
-        let token = format!("{}oat01-{}", "sk-ant-", "R".repeat(30));
+        // A value on the first line.
+        let token = anthropic_token("oat01", 30);
         std::fs::write(&paths.config, format!("[aws]\nregion = \"{token}\"\n")).unwrap();
         assert!(text(&row_bridge_config(&paths, &BridgeConfig::load(&paths))).1.contains(&token), "doctor's row quotes it");
         let (tag, t) = text(&first_line(row_bridge_config(&paths, &BridgeConfig::load(&paths))));
@@ -1527,7 +1528,7 @@ mod tests {
     #[test]
     fn the_mode_rows_never_show_a_secret_looking_mode() {
         use crate::bridge::doctor::rows_s8;
-        let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(40));
+        let token = anthropic_token("oat01", 40);
         let l = loaded(&format!("[wrapper]\nmode = \"{token}\"\n[workspaces]\nroots = [\"/a\"]\n"));
         let doctor = rows_s8(l.cfg.as_ref().unwrap()).remove(0);
         let masked = format!("\"sk-ant-[redacted:len={}]\"", token.len());

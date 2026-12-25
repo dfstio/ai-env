@@ -297,13 +297,14 @@ impl Live {
 mod tests {
     use super::*;
     use crate::test_certs;
+    use crate::test_keys::{key_seed, test_key};
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     fn workers_json(not_after: &str) -> String {
-        let key = ai_env_worker::keys::SigningKey::from_seed(&[1; 32]).unwrap().public_key().b64();
+        let key = test_key(1).public_key().b64();
         ai_env_worker::policy::render_workers(&[crate::lists::WorkerEntry {
             worker_id: "worker-a".into(),
             alg: "ed25519".into(),
@@ -365,18 +366,17 @@ mod tests {
         assert!(live.workers.loaded().is_none());
         assert_eq!(live.poll(at(t2), max)[0].1, Poll::Unchanged, "an absent file is reported once");
 
-        let ca = test_certs::Ca::new("test relay CA", [11; 32]);
-        let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], [12; 32]);
+        let ca = test_certs::Ca::new("test relay CA", key_seed(11));
+        let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(12));
         std::fs::write(dir.path().join(TLS_FILE), test_certs::tls_pem(&leaf, &ca)).unwrap();
         assert!(matches!(live.poll(at(t2), max)[3].1, Poll::Loaded { .. }));
-        let other = ca.leaf(2, &["ai-env-relay"], &[[10, 42, 0, 20]], [13; 32]);
+        let other = ca.leaf(2, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(13));
         let mismatched = test_certs::tls_pem_with_key(&leaf, &ca, &other);
         std::fs::write(dir.path().join(TLS_FILE), mismatched).unwrap();
         assert!(matches!(live.poll(at(t2), max)[3].1, Poll::Refused(_)));
         assert!(live.tls.loaded().is_some(), "a refused tls.pem keeps the loaded config");
         // R-124: a tls.pem with no CA after its leaf can verify no client certificate: refused the same way.
-        let private_key = ["PRIVATE", "KEY"].join(" ");
-        let no_issuer = [test_certs::pem("CERTIFICATE", &leaf.cert_der), test_certs::pem(&private_key, &leaf.key_pkcs8)].concat();
+        let no_issuer = [test_certs::pem_block("CERTIFICATE", &leaf.cert_der), test_certs::pem_block(test_certs::KEY_LABEL, &leaf.key_pkcs8)].concat();
         std::fs::write(dir.path().join(TLS_FILE), no_issuer).unwrap();
         assert_eq!(live.poll(at(t2), max)[3].1, Poll::Refused("tls.pem: no issuer for client certificates".into()));
         assert!(live.tls.loaded().is_some(), "and keeps the loaded config");

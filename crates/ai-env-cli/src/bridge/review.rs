@@ -1994,7 +1994,7 @@ mod review_tests {
     #[test]
     fn subjects_are_stripped_or_withheld() {
         let set = ScanSet { rules: crate::bridge::scan::Rules::defaults(), digest: String::new(), repo_settings: true };
-        let key = format!("{}{}", "AKIA", "Q7".repeat(8));
+        let key = crate::temp_values::aws_key_id();
         let c = subject_of(&set, "abc", &format!("deploy with {key}"));
         assert_eq!((c.subject, c.withheld.as_deref()), (None, Some("aws-access-key-id")));
         let split = format!("{}\u{1b}{}", &key[..10], &key[10..]);

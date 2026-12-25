@@ -333,11 +333,16 @@ pub async fn dial_shell(endpoint: &str, token: &Secret<String>, auth: ShellAuth)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::api::ENDPOINT_SUFFIX;
+    use crate::temp_values::{echoes, jwe_of_len, temp_secret};
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    const HOST: &str = "bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws";
+    /// A MicroVM endpoint's host, a new one each call.
+    fn host() -> String {
+        format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7())
+    }
 
     /// Every async test ends within 30 s.
     async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -346,8 +351,9 @@ mod tests {
 
     #[test]
     fn shell_request_header_form() {
-        let req = shell_request(HOST, &Secret::new("tok".repeat(4)), ShellAuth::Header).unwrap();
-        assert_eq!(req.uri().to_string(), format!("wss://{HOST}/shell"));
+        let host = host();
+        let req = shell_request(&host, &Secret::new(temp_secret("shell")), ShellAuth::Header).unwrap();
+        assert_eq!(req.uri().to_string(), format!("wss://{host}/shell"));
         let h = req.headers();
         assert_eq!(h.get("x-aws-proxy-port").unwrap(), "8022");
         assert!(h.get("x-aws-proxy-auth").unwrap().is_sensitive());
@@ -356,20 +362,22 @@ mod tests {
 
     #[test]
     fn shell_request_subprotocol_form_and_host_pin() {
-        let req = shell_request(&format!("https://{HOST}/"), &Secret::new("tok".repeat(4)), ShellAuth::Subprotocol).unwrap();
+        let token = temp_secret("shell");
+        let req = shell_request(&format!("https://{}/", host()), &Secret::new(token.clone()), ShellAuth::Subprotocol).unwrap();
         let p = req.headers().get("sec-websocket-protocol").unwrap();
         assert!(p.is_sensitive());
-        assert_eq!(p.to_str().unwrap(), format!("lambda-microvms.authentication.{}, lambda-microvms, lambda-microvms.port.8022", "tok".repeat(4)));
+        assert_eq!(p.to_str().unwrap(), format!("lambda-microvms.authentication.{token}, lambda-microvms, lambda-microvms.port.8022"));
         assert!(req.headers().get("x-aws-proxy-auth").is_none());
         assert!(shell_request("evil.example.com", &Secret::new("t".into()), ShellAuth::Header).is_err(), "only the pinned endpoint suffix");
     }
 
     #[test]
     fn request_has_ws_and_proxy_headers_and_hides_the_token() {
-        let req = agent_request(&format!("https://{HOST}/"), &Secret::new("tok".into()), 8080).unwrap();
-        assert_eq!(req.uri().to_string(), format!("wss://{HOST}/agent"));
+        let host = host();
+        let req = agent_request(&format!("https://{host}/"), &Secret::new("tok".into()), 8080).unwrap();
+        assert_eq!(req.uri().to_string(), format!("wss://{host}/agent"));
         let h = req.headers();
-        assert_eq!(h.get("host").unwrap(), HOST);
+        assert_eq!(h.get("host").unwrap(), &host);
         assert_eq!(h.get("x-aws-proxy-port").unwrap(), "8080");
         assert!(h.get("x-aws-proxy-auth").unwrap().is_sensitive());
         assert!(!format!("{:?}", h.get("x-aws-proxy-auth").unwrap()).contains("tok"));
@@ -386,25 +394,27 @@ mod tests {
 
     #[test]
     fn probe_requests_carry_exactly_their_auth() {
-        let tok = || Secret::new("tok".repeat(4));
-        let none = request("wss", HOST, &UpgradeAuth::None).unwrap();
+        let (host, token) = (host(), temp_secret("probe"));
+        let tok = || Secret::new(token.clone());
+        let none = request("wss", &host, &UpgradeAuth::None).unwrap();
         assert!(none.headers().get("x-aws-proxy-auth").is_none() && none.headers().get("sec-websocket-protocol").is_none());
-        let other_port = request("wss", HOST, &UpgradeAuth::Header { token: tok(), port: 8081 }).unwrap();
+        let other_port = request("wss", &host, &UpgradeAuth::Header { token: tok(), port: 8081 }).unwrap();
         assert_eq!(other_port.headers().get("x-aws-proxy-port").unwrap(), "8081");
-        let sub = request("wss", HOST, &UpgradeAuth::Subprotocol { token: tok(), port: 8080 }).unwrap();
+        let sub = request("wss", &host, &UpgradeAuth::Subprotocol { token: tok(), port: 8080 }).unwrap();
         let p = sub.headers().get("sec-websocket-protocol").unwrap();
         assert!(p.is_sensitive());
-        assert_eq!(p.to_str().unwrap(), format!("lambda-microvms.authentication.{}, lambda-microvms, lambda-microvms.port.8080", "tok".repeat(4)));
+        assert_eq!(p.to_str().unwrap(), format!("lambda-microvms.authentication.{token}, lambda-microvms, lambda-microvms.port.8080"));
         assert!(sub.headers().get("x-aws-proxy-auth").is_none());
     }
 
     #[test]
     fn the_knob_takes_loopback_only_and_dials_plain_ws() {
         let local = |a: &str| AgentDial { local: Some(a.parse().unwrap()) };
-        let req = upgrade_request(&local("127.0.0.1:18080"), HOST, &UpgradeAuth::None).unwrap();
-        assert_eq!(req.uri().to_string(), format!("ws://{HOST}/agent"), "the endpoint host stays in the URI (and Host)");
-        assert_eq!(upgrade_request(&AgentDial::default(), HOST, &UpgradeAuth::None).unwrap().uri().scheme_str(), Some("wss"));
-        let e = upgrade_request(&local("10.0.0.5:18080"), HOST, &UpgradeAuth::None).unwrap_err();
+        let host = host();
+        let req = upgrade_request(&local("127.0.0.1:18080"), &host, &UpgradeAuth::None).unwrap();
+        assert_eq!(req.uri().to_string(), format!("ws://{host}/agent"), "the endpoint host stays in the URI (and Host)");
+        assert_eq!(upgrade_request(&AgentDial::default(), &host, &UpgradeAuth::None).unwrap().uri().scheme_str(), Some("wss"));
+        let e = upgrade_request(&local("10.0.0.5:18080"), &host, &UpgradeAuth::None).unwrap_err();
         assert!(matches!(e, BridgeError::Policy(_)), "{e}");
     }
 
@@ -434,27 +444,28 @@ mod tests {
         let DialError::Http { status: 418, body } = long else { panic!("{long:?}") };
         assert_eq!(body, format!("x-aws-proxy-error: TEAPOT; {}", "x".repeat(REFUSAL_BODY_MAX)));
         // A registered value in a body never reaches the error text.
-        let token = "refusal-body-secret-value-0001";
-        crate::wire::redact::register_secret(token);
+        let token = temp_secret("refusal-body");
+        crate::wire::redact::register_secret(&token);
         let DialError::Http { body, .. } = refused(&answer(400, &[], format!("bad token {token}").as_bytes())) else { panic!() };
-        assert!(!body.contains(token), "{body}");
+        assert!(!echoes(&body, &token), "{body}");
     }
 
     /// The body is scrubbed before the cut: a secret straddling it leaves no
     /// prefix behind, and a cut never splits a character.
     #[test]
     fn a_refusal_body_is_scrubbed_before_it_is_cut() {
-        let token = "refusal-straddling-secret-value-0123456789";
-        crate::wire::redact::register_secret(token);
+        let token = temp_secret("refusal-straddling");
+        crate::wire::redact::register_secret(&token);
         let text = |body: &[u8]| match refused(&answer(400, &[], body)) {
             DialError::Http { body, .. } => body,
             other => panic!("{other:?}"),
         };
         let body = text(format!("{}{token}", "x".repeat(REFUSAL_BODY_MAX - 12)).as_bytes());
-        assert!(!body.contains(&token[..8]) && body.len() <= REFUSAL_BODY_MAX, "{body}");
+        assert!(!echoes(&body, &token) && body.len() <= REFUSAL_BODY_MAX, "{body}");
         // An `eyJ…` token is masked only whole (at least 200 chars): cut first, its head would show.
-        let body = text(format!("{}eyJ{}", "y".repeat(400), "a".repeat(300)).as_bytes());
-        assert!(!body.contains("aaaaaaaa"), "{body}");
+        let jwe = jwe_of_len(303);
+        let body = text(format!("{}{jwe}", "y".repeat(400)).as_bytes());
+        assert!(!echoes(&body, &jwe), "{body}");
         let body = text("é".repeat(REFUSAL_BODY_MAX).as_bytes());
         assert_eq!(body, "é".repeat(REFUSAL_BODY_MAX / 2));
     }
@@ -521,11 +532,11 @@ mod tests {
                 let got = seen.lock().unwrap().clone();
                 got
             });
-            let token = Secret::new("knob-test-token".to_string());
-            let mut ws = dial_agent(&knob_at(addr), HOST, &token).await.unwrap();
+            let (host, token) = (host(), temp_secret("knob"));
+            let mut ws = dial_agent(&knob_at(addr), &host, &Secret::new(token.clone())).await.unwrap();
             ws.send(Message::text("echo")).await.unwrap();
             assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("echo"));
-            assert_eq!(server.await.unwrap(), vec![HOST.to_string(), "knob-test-token".to_string(), "8080".to_string()]);
+            assert_eq!(server.await.unwrap(), vec![host, token, "8080".to_string()]);
         })
         .await;
     }
@@ -540,19 +551,20 @@ mod tests {
                 (b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n", DialError::NoAgent),
                 (b"HTTP/1.1 418 I'm a teapot\r\ncontent-length: 5\r\n\r\nshort", DialError::Http { status: 418, body: "short".into() }),
             ];
+            let host = host();
             for (reply, want) in cases {
                 let (addr, mut heads) = raw_server(reply).await;
-                let got = dial_agent(&knob_at(addr), HOST, &Secret::new("classify-token".into())).await.err().unwrap();
+                let got = dial_agent(&knob_at(addr), &host, &Secret::new(temp_secret("classify"))).await.err().unwrap();
                 assert_eq!(got, want);
                 let head = heads.recv().await.unwrap().to_ascii_lowercase();
                 assert!(head.starts_with("get /agent http/1.1\r\n") && head.contains("x-aws-proxy-port: 8080"), "{head}");
             }
             let (addr, _) = raw_server(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: bogus\r\n\r\n").await;
-            assert!(matches!(dial_agent(&knob_at(addr), HOST, &Secret::new("t".repeat(9))).await.err().unwrap(), DialError::Handshake(_)), "a bad Accept");
+            assert!(matches!(dial_agent(&knob_at(addr), &host, &Secret::new("t".repeat(9))).await.err().unwrap(), DialError::Handshake(_)), "a bad Accept");
             let (addr, _) = raw_server(b"").await;
-            assert!(matches!(dial_agent(&knob_at(addr), HOST, &Secret::new("t".repeat(9))).await.err().unwrap(), DialError::Connect(_)), "closed before any answer");
+            assert!(matches!(dial_agent(&knob_at(addr), &host, &Secret::new("t".repeat(9))).await.err().unwrap(), DialError::Connect(_)), "closed before any answer");
             let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-            assert!(matches!(dial_agent(&knob_at(closed), HOST, &Secret::new("t".repeat(9))).await.err().unwrap(), DialError::Connect(_)), "nothing listens");
+            assert!(matches!(dial_agent(&knob_at(closed), &host, &Secret::new("t".repeat(9))).await.err().unwrap(), DialError::Connect(_)), "nothing listens");
         })
         .await;
     }
@@ -561,7 +573,8 @@ mod tests {
     async fn upgrade_probe_reports_status_version_and_socket() {
         bounded(async {
             let (addr, mut heads) = raw_server(b"HTTP/1.1 403 Forbidden\r\nx-aws-proxy-error: UNAUTHORIZED\r\ncontent-length: 0\r\n\r\n").await;
-            let p = upgrade_probe(&knob_at(addr), HOST, UpgradeAuth::None).await.unwrap();
+            let (host, token) = (host(), temp_secret("probe"));
+            let p = upgrade_probe(&knob_at(addr), &host, UpgradeAuth::None).await.unwrap();
             assert_eq!((p.status, p.proxy_error.as_deref(), p.version.as_str(), p.socket.is_none(), p.refused.is_none()), (403, Some("UNAUTHORIZED"), "HTTP/1.1", true, true));
             let head = heads.recv().await.unwrap().to_ascii_lowercase();
             assert!(!head.contains("x-aws-proxy-auth") && !head.contains("sec-websocket-protocol"), "no token at all: {head}");
@@ -579,14 +592,14 @@ mod tests {
                     });
                 }
             });
-            let tok = || Secret::new("probe-test-token".to_string());
-            let p = upgrade_probe(&knob_at(addr), HOST, UpgradeAuth::Header { token: tok(), port: 8080 }).await.unwrap();
+            let tok = || Secret::new(token.clone());
+            let p = upgrade_probe(&knob_at(addr), &host, UpgradeAuth::Header { token: tok(), port: 8080 }).await.unwrap();
             assert_eq!((p.status, p.version.as_str(), p.socket.is_some()), (101, "HTTP/1.1", true));
-            let p = upgrade_probe(&knob_at(addr), HOST, UpgradeAuth::Subprotocol { token: tok(), port: 8080 }).await.unwrap();
+            let p = upgrade_probe(&knob_at(addr), &host, UpgradeAuth::Subprotocol { token: tok(), port: 8080 }).await.unwrap();
             assert_eq!((p.status, p.socket.is_none()), (101, true));
             assert!(p.refused.as_deref().is_some_and(|r| r.to_ascii_lowercase().contains("subprotocol")), "{:?}", p.refused);
             let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-            assert!(matches!(upgrade_probe(&knob_at(closed), HOST, UpgradeAuth::None).await, Err(BridgeError::Endpoint(_))));
+            assert!(matches!(upgrade_probe(&knob_at(closed), &host, UpgradeAuth::None).await, Err(BridgeError::Endpoint(_))));
         })
         .await;
     }

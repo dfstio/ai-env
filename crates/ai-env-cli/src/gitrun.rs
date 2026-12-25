@@ -655,6 +655,7 @@ fn stderr_lines(tail: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, random_part};
     use std::collections::BTreeMap;
     use std::io::BufRead as _;
     use std::time::Instant;
@@ -891,8 +892,7 @@ mod tests {
     #[test]
     fn a_failure_keeps_the_last_three_lines_scrubbed() {
         let d = tempfile::tempdir().unwrap();
-        // Token-shaped, built from parts at run time.
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "a".repeat(40));
+        let token = anthropic_token("oat01", 40);
         let noisy = script(d.path(), "noisy", "echo one >&2\necho two >&2\necho three >&2\necho \"token $TOK\" >&2\necho five >&2\nexit 3\n");
         let e = GitRun::mac(d.path()).with_program(&noisy).env("TOK", &token).output(["status"]).unwrap_err();
         let GitError::Failed { code, stderr } = &e else { panic!("not a failure: {e}") };
@@ -900,7 +900,7 @@ mod tests {
         let masked = format!("token sk-ant-[redacted:len={}]", token.len());
         assert_eq!(stderr.lines().collect::<Vec<_>>(), ["three", masked.as_str(), "five"]);
         let shown = e.to_string();
-        assert!(!shown.contains(&token) && !shown.contains('\n') && shown.starts_with("git exited 3: three | token"), "{shown}");
+        assert!(!echoes(&shown, random_part(&token)) && !shown.contains('\n') && shown.starts_with("git exited 3: three | token"), "{shown}");
     }
 
     /// A timing test's deadline: room for a child started late on a loaded Mac.

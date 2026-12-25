@@ -6,13 +6,12 @@
 # ops.sh never pass them (D17). preview, up, destroy and refresh first build
 # the stack's secrets manager, as Pulumi 3.268 does for a passphrase stack
 # (A39): PULUMI_CONFIG_PASSPHRASE wins when it is set, even empty, and must be
-# the fake stack's (tests/common/aws_keys.rs' passphrase(), built here as
-# there), else "error: getting stack configuration: get stack secrets
-# manager: incorrect passphrase", exit 1; else a PULUMI_CONFIG_PASSPHRASE_FILE
-# that is set and not empty is taken; else, without a terminal (the tests
-# never have one), "… passphrase must be set with PULUMI_CONFIG_PASSPHRASE or
-# PULUMI_CONFIG_PASSPHRASE_FILE environment variables", exit 1 (both
-# Pulumi's generic error).
+# the fake stack's (FAKE_PULUMI_PASSPHRASE), else "error: getting stack
+# configuration: get stack secrets manager: incorrect passphrase", exit 1;
+# else a PULUMI_CONFIG_PASSPHRASE_FILE that is set and not empty is taken;
+# else, without a terminal (the tests never have one), "… passphrase must be
+# set with PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE
+# environment variables", exit 1 (both Pulumi's generic error).
 #   pulumi preview ...          prints the file FAKE_PULUMI_PREVIEW (a plan the
 #                               test wrote) and exits FAKE_PULUMI_PREVIEW_RC
 #                               (default 0); unset: refused
@@ -36,6 +35,9 @@
 #                               refused (exit 1) unless FAKE_PULUMI_ALLOW lists
 #                               its first word; then exit 0
 # Environment:
+#   FAKE_PULUMI_PASSPHRASE   the fake stack's passphrase, made per test process
+#                     (tests/common/aws_keys.rs' fake_env); a call that compares
+#                     with it refuses without it
 #   FAKE_PULUMI_LOG   when set, each call is appended here as "pulumi <argv>",
 #                     then " [PASS]" when PULUMI_CONFIG_PASSPHRASE or
 #                     PULUMI_CONFIG_PASSPHRASE_FILE is set, even empty (never
@@ -64,7 +66,8 @@ allowed() {
 # needs_passphrase: the stack's secrets manager, built before anything else (above); the value is compared, never shown.
 needs_passphrase() {
   if [ -n "${PULUMI_CONFIG_PASSPHRASE+x}" ]; then
-    if [ "$PULUMI_CONFIG_PASSPHRASE" != "$(printf 'Pf3+%.0s' 1 2 3 4 5 6 7 8)" ]; then
+    : "${FAKE_PULUMI_PASSPHRASE:?not set (fake_env of tests/common/aws_keys.rs gives it)}"
+    if [ "$PULUMI_CONFIG_PASSPHRASE" != "$FAKE_PULUMI_PASSPHRASE" ]; then
       echo "error: getting stack configuration: get stack secrets manager: incorrect passphrase" >&2
       exit 1
     fi

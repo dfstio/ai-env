@@ -850,9 +850,11 @@ fn remove_if_ours(socket: &Path, bound: (u64, u64)) {
 mod tests {
     use super::*;
     use crate::bridge::vm::registry::{write_row, VmRow};
+    use crate::temp_values::key_seed;
     use ai_env_worker::agent::request;
     use ai_env_worker::keys::{PublicKey, SigningKey};
     use ai_env_worker::session::{SignerKey, SESSION_AUD};
+    use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
     use std::sync::atomic::AtomicU64;
 
     const VM: &str = "microvm-0199a1b2-0000-7000-8000-000000000001";
@@ -867,13 +869,16 @@ mod tests {
         }
     }
 
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    }
-
-    fn sha256(b: &[u8]) -> String {
-        use sha2::Digest as _;
-        hex(&sha2::Sha256::digest(b))
+    /// The transcript for relay `relay-test`, nonce 00 to 1f, `worker-a`, algorithm 1 and protocol 1: every byte frozen
+    /// but the key's. ai-env-worker's `signer.rs` (WM-T10), ai-env-relay's `handshake.rs` (unit 7) and ai-env-cli's
+    /// `bridge/relay/agent.rs` (WM-T37) hold the same bytes, so all three sign one message.
+    fn golden_transcript(public_key: &[u8; 32]) -> Vec<u8> {
+        let head = "0000001b61692d656e762f72656c61792f776f726b65722d617574682f76310000000a72656c61792d7465737400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000008776f726b65722d610000000400000001";
+        let mut out: Vec<u8> = (0..head.len()).step_by(2).map(|i| u8::from_str_radix(&head[i..i + 2], 16).expect("hex")).collect();
+        out.extend([0, 0, 0, 32]);
+        out.extend(public_key);
+        out.extend([0, 0, 0, 4, 0, 0, 0, 1]);
+        out
     }
 
     /// A bridge root under /tmp (socket paths stay short) with `[relay] grant = "default"` and worker `worker-a`.
@@ -890,7 +895,7 @@ mod tests {
     }
 
     fn keys() -> MacKeys {
-        MacKeys { worker_id: "worker-a".into(), worker: SigningKey::from_seed(&[1; 32]).unwrap(), session: SigningKey::from_seed(&[7; 32]).unwrap(), sole: None }
+        MacKeys { worker_id: "worker-a".into(), worker: SigningKey::from_seed(&key_seed(1)).unwrap(), session: SigningKey::from_seed(&key_seed(7)).unwrap(), sole: None }
     }
 
     /// The agent on `paths`' socket, its clock at `now`, its end `until`, answering this process's uid: the task,
@@ -934,7 +939,7 @@ mod tests {
         }
     }
 
-    /// WM-T37: an `AgentSigner` on the socket signs WM-T10's challenge with its known digest; another worker id
+    /// WM-T37: an `AgentSigner` on the socket signs WM-T10's golden transcript; another worker id
     /// is `wrong_worker`, another key `wrong_key`; a mint for the gated vpc VM answers a token `session::verify`
     /// takes, with the request's `exp`, clamped to 8 h and to the VM's wall; 30 s is `bad_request`; another VM,
     /// an internet one, one whose gate did not pass and a terminated one are `unknown_vm`; another grant is
@@ -949,16 +954,20 @@ mod tests {
         let signer = ai_env_worker::signer::AgentSigner::connect(Some(socket.clone())).await.unwrap();
         use ai_env_worker::signer::Signer as _;
         assert_eq!(signer.bound_worker_id(), Some("worker-a"));
-        assert_eq!(signer.public_key(), SigningKey::from_seed(&[1; 32]).unwrap().public_key());
+        assert_eq!(signer.public_key(), SigningKey::from_seed(&key_seed(1)).unwrap().public_key());
         let challenge = ai_env_worker::signer::AuthChallenge { relay_id: "relay-test".into(), nonce: (0..32).collect(), worker_id: "worker-a".into(), protocol: 1 };
         let sig = signer.sign_worker_auth(&challenge).await.unwrap();
-        assert_eq!(sha256(&sig), "b94fb69e27d782f3ba07b9bc73d443590a46f8b9126a092fe2cb854b175200a6", "WM-T10's vector");
-        let worker_key = SigningKey::from_seed(&[1; 32]).unwrap().public_key();
+        let worker_key = SigningKey::from_seed(&key_seed(1)).unwrap().public_key();
+        let key = UnparsedPublicKey::new(&ED25519, worker_key.bytes());
+        let mut golden = golden_transcript(worker_key.bytes());
+        assert!(key.verify(&golden, &sig).is_ok(), "the golden bytes are signed");
+        golden[0] ^= 1;
+        assert!(key.verify(&golden, &sig).is_err(), "a changed byte");
         let sign = |worker_id: &str, key: PublicKey| Request::SignWorkerAuth(SignRequest { worker_id: worker_id.into(), relay_id: "relay-test".into(), nonce: vec![9; 32], alg: Alg::Ed25519, public_key: key, protocol: 1 });
         assert_eq!(refused(&ask(&socket, sign("other", worker_key)).await), "wrong_worker");
-        assert_eq!(refused(&ask(&socket, sign("worker-a", SigningKey::from_seed(&[2; 32]).unwrap().public_key())).await), "wrong_key");
+        assert_eq!(refused(&ask(&socket, sign("worker-a", SigningKey::from_seed(&key_seed(2)).unwrap().public_key())).await), "wrong_key");
         // A token for the gated VM, verified with the session key.
-        let session_key = SigningKey::from_seed(&[7; 32]).unwrap().public_key();
+        let session_key = SigningKey::from_seed(&key_seed(7)).unwrap().public_key();
         let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key, not_after: now + 86_400, grants: None });
         let Response::Minted { token, exp } = ask(&socket, mint_req(VM, "default", now + 3600)).await else { panic!("no token") };
         assert_eq!(exp, now + 3600, "the request's exp");
@@ -999,7 +1008,7 @@ mod tests {
         let now = unix_now();
         write_row(&paths, &row(VM, "vpc", GATE_PASSED, RowStatus::Running, Some(now + 36_000))).unwrap();
         let (task, _clock, socket, stop) = start(&paths, now, now + 3600).await;
-        let session_key = SigningKey::from_seed(&[7; 32]).unwrap().public_key();
+        let session_key = SigningKey::from_seed(&key_seed(7)).unwrap().public_key();
         let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key, not_after: now + 86_400, grants: None });
         let Response::Minted { token, .. } = ask(&socket, mint_req(VM, "default", now + 3600)).await else { panic!("no token") };
         let claims = session::verify(&token, now, &lookup).expect("the default relay's token").claims;
@@ -1020,9 +1029,9 @@ mod tests {
     /// `[relay]` with a restricted grant offered beside an open one, its own grant `default`.
     const RESTRICTED: &str = "[relay]\nworker_id = \"worker-a\"\ngrant = \"default\"\noffer = [\"g-open\", \"g-closed\"]\nrestricted = [\"g-closed\"]\n";
 
-    /// [`keys`] with the sole key, seed 8.
+    /// [`keys`] with the sole key, key 8.
     fn sole_keys() -> MacKeys {
-        MacKeys { sole: Some(SigningKey::from_seed(&[8; 32]).unwrap()), ..keys() }
+        MacKeys { sole: Some(SigningKey::from_seed(&key_seed(8)).unwrap()), ..keys() }
     }
 
     /// A mint of the spawn `SPAWN` on `vm` for `chat` and `grant`, an hour long.
@@ -1030,11 +1039,11 @@ mod tests {
         Request::MintSession(MintRequest { vm_id: vm.into(), session_id: SPAWN.into(), chat_id: chat.map(str::to_string), grant_id: grant.into(), exp: now + 3600 })
     }
 
-    /// The `kid` of a minted token, which verifies with its signer's key alone (`worker-a`: seed 7, `worker-a-sole`: seed
+    /// The `kid` of a minted token, which verifies with its signer's key alone (`worker-a`: key 7, `worker-a-sole`: key
     /// 8) and names its signer as its caller too (R-133).
     fn signer_of(r: Response, now: u64) -> String {
         let Response::Minted { token, .. } = r else { panic!("no token: {r:?}") };
-        let key = |seed: u8| SigningKey::from_seed(&[seed; 32]).unwrap().public_key();
+        let key = |seed: u8| SigningKey::from_seed(&key_seed(seed)).unwrap().public_key();
         let entry = |seed: u8| SignerKey { public_key: key(seed), not_after: now + 86_400, grants: None };
         let lookup = |kid: &str| match kid {
             "worker-a" => Some(entry(7)),

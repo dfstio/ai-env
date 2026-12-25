@@ -5111,6 +5111,7 @@ pub fn run(sess: Session) -> ! {
 mod tests {
     use super::*;
     use crate::bridge::agent::credential::seal_tag;
+    use crate::temp_values::{anthropic_token, aws_key_id, echoes, random_part, random_word, random_words, sts_key_id, temp_secret};
     use crate::wire::argv::LocalReason;
 
     fn start_row() -> CensusRow {
@@ -5278,7 +5279,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sess = session(Mode::LocalScratch, &["--output-format", "stream-json"], d.path());
         let env = env_of(vec![("HOME", d.path().as_os_str().to_owned())]);
-        let plan = child_plan(&sess, &env, &mut || "01a0d961-56d6-72c3-8573-4acdf7f8ad65".to_string()).unwrap();
+        let plan = child_plan(&sess, &env, &mut || uuid::Uuid::now_v7().to_string()).unwrap();
         let from = plan.scratch.clone().unwrap();
         prepare_scratch(&from).unwrap();
         std::fs::write(from.join("x"), "y").unwrap();
@@ -5433,11 +5434,11 @@ mod tests {
     #[test]
     fn synthetic_answers_are_classified_without_their_token() {
         let answer = |inner: &str| format!(r#"{{"type":"control_response","response":{inner}}}"#).into_bytes();
-        let token = format!("{}oat01-{}", "sk-ant-", "Tk4_".repeat(12));
+        let token = anthropic_token("oat01", 48);
         let with_token = answer(&format!(r#"{{"subtype":"success","request_id":"s1","response":{{"accessToken":"{token}"}}}}"#));
         let class = synthetic_answer_class(&with_token);
         assert_eq!(class, format!("token(len={})", token.len()));
-        assert!(!class.contains(&token[7..]), "only the length is kept");
+        assert!(!echoes(&class, random_part(&token)), "only the length is kept");
         let cases = [
             (r#"{"subtype":"success","request_id":"s1","response":{"accessToken":null}}"#, "null"),
             (r#"{"subtype":"success","request_id":"s1","response":{}}"#, "absent"),
@@ -5456,7 +5457,7 @@ mod tests {
         let long = format!("a;b\nc {} {}", token, "z".repeat(400));
         let class = synthetic_answer_class(&answer(&format!(r#"{{"subtype":"error","request_id":"s1","error":{}}}"#, serde_json::to_string(&long).unwrap())));
         assert!(class.starts_with("error(a,b c sk-ant-[redacted:len=") && class.ends_with("\u{2026})"), "{} chars", class.len());
-        assert!(!class.contains(&token[7..]) && !class.contains(';') && !class.contains('\n'));
+        assert!(!echoes(&class, random_part(&token)) && !class.contains(';') && !class.contains('\n'));
         assert_eq!(class.chars().count(), "error()".len() + SYNTHETIC_ERROR_CHARS);
     }
 
@@ -5471,7 +5472,7 @@ mod tests {
         let sess = session(Mode::LocalScratch, &["--output-format", "stream-json"], d.path());
         let env = env_of(vec![("HOME", d.path().as_os_str().to_owned())]);
         let plan = child_plan(&sess, &env, &mut || "fresh".to_string()).unwrap();
-        let odd = format!("odd-shape-scratch-{}", "Q8".repeat(12));
+        let odd = temp_secret("odd-shape-scratch");
         let masked = |v: &str| !redact::scrub(&format!("x {v} y")).contains(v);
         let token = crate::bridge::setup_token::parse_token(&odd).unwrap_or_else(|f| panic!("{}", f.message));
         let mut pump = local_pump(sess, plan, Some(ScratchLogin::Sealed(ChildCredential { token, deliver: Deliver::Fd, tag: "seal".into() })));
@@ -5495,7 +5496,7 @@ mod tests {
             let sess = session(Mode::LocalScratch, &["--output-format", "stream-json", "--resume=11111111-2222-4333-8444-5555aaaa5555"], d.path());
             let plan = child_plan(&sess, &env, &mut || "fresh".to_string()).unwrap();
             assert!(plan.resume.is_some(), "a --resume, so a seed retry is possible");
-            let token = crate::bridge::setup_token::parse_token(&format!("{}oat01-{}", "sk-ant-", "Gr9_".repeat(12))).unwrap_or_else(|f| panic!("{}", f.message));
+            let token = crate::bridge::setup_token::parse_token(&anthropic_token("oat01", 48)).unwrap_or_else(|f| panic!("{}", f.message));
             let mut pump = local_pump(sess, plan, Some(ScratchLogin::Sealed(ChildCredential { token, deliver: Deliver::Fd, tag: "seal".into() })));
             pump.gen = 1;
             let now = Instant::now();
@@ -5531,7 +5532,7 @@ mod tests {
         let keys = d.path().join("keys");
         let keys_os = keys.clone().into_os_string();
         let env = env_of(vec![("AI_ENV_DIR", keys_os.clone())]);
-        let inherited = env_of(vec![(TOKEN_VAR, OsString::from("from-the-shell")), ("AI_ENV_DIR", keys_os.clone())]);
+        let inherited = env_of(vec![(TOKEN_VAR, OsString::from(temp_secret("from-the-shell"))), ("AI_ENV_DIR", keys_os.clone())]);
         let now = Duration::ZERO;
         assert!(matches!(scratch_login(&sess, &inherited, now), ScratchLogin::Inherited));
         let logged_out = |l: ScratchLogin| match l {
@@ -5546,7 +5547,7 @@ mod tests {
         assert!(logged_out(scratch_login(&sess, &empty, now)).starts_with("no setup-token is sealed"));
         let path = sess.paths.setup_token_env();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("{TOKEN_VAR}=plain\n")).unwrap();
+        std::fs::write(&path, format!("{TOKEN_VAR}={}\n", temp_secret("plain"))).unwrap();
         assert!(logged_out(scratch_login(&sess, &env, now)).contains("is not an ai-env container"));
         std::fs::write(&path, crate::container::write(b"age-encryption.org/v1\n-> x\n--- y\n")).unwrap();
         sess.cfg = Some(BridgeConfig::parse("[creds]\ndeliver = \"smoke\"\n").unwrap());
@@ -5634,7 +5635,8 @@ mod tests {
             Ok(Unsealed::Token(_)) => panic!("a token, not a stop"),
             Err(e) => panic!("an error, not a stop: {e}"),
         };
-        let plain = || Zeroizing::new(format!("{TOKEN_VAR}={}oat01-{}\n", "sk-ant-", "Sw1_".repeat(12)).into_bytes());
+        let token = anthropic_token("oat01", 48);
+        let plain = || Zeroizing::new(format!("{TOKEN_VAR}={token}\n").into_bytes());
         assert_eq!(stopped(unseal_outcome(Some(libc::SIGTERM), Some(Err(CliError::Cancelled)))), libc::SIGTERM, "a dismissed dialog and a SIGTERM: stop");
         assert_eq!(stopped(unseal_outcome(Some(libc::SIGHUP), Some(Err(CliError::AuthUnavailable("deadline".into()))))), libc::SIGHUP);
         assert_eq!(stopped(unseal_outcome(Some(libc::SIGINT), Some(Ok(plain())))), libc::SIGINT, "the plaintext is dropped");
@@ -5706,7 +5708,7 @@ mod tests {
     /// The pipe fd delivery starts from: it holds the value and closes on exec.
     #[test]
     fn the_secret_pipe_holds_the_value_and_closes_on_exec() {
-        let value = format!("pipe-dummy-{}", "p".repeat(24));
+        let value = temp_secret("pipe-dummy");
         let fd = secret_pipe(value.as_bytes()).unwrap();
         // SAFETY: F_GETFD on a valid fd we own.
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
@@ -5745,7 +5747,7 @@ mod tests {
     /// child's environment is the plan's, untouched.
     #[tokio::test]
     async fn spawn_local_delivers_on_fd_3_or_in_the_environment() {
-        let token = crate::bridge::setup_token::parse_token(&format!("{}oat01-{}", "sk-ant-", "Fd3_".repeat(10))).unwrap();
+        let token = crate::bridge::setup_token::parse_token(&anthropic_token("oat01", 40)).unwrap();
         // `-unset` without a colon: an empty variable prints as empty, an absent one as `unset`.
         let script = "if [ \"${CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR-}\" = 3 ]; then cat <&3; echo; fi; echo \"fd=${CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR-unset}\"; echo \"env=${CLAUDE_CODE_OAUTH_TOKEN-unset}\"";
         let plan = ChildPlan {
@@ -9687,7 +9689,7 @@ mod tests {
             fn a_startup_title_waits_for_its_init_and_the_views_rename_wins() {
                 let ch = |c: u32| char::from_u32(c).expect("a character");
                 let hostile = format!("Harbour-s12{}picked{} in{}Cursor", ch(0x202e), ch(0x7), ch(0x2028));
-                let key = format!("{}{}", "ASIA", "Q".repeat(16));
+                let key = sts_key_id();
                 let cases: [(Option<String>, &str); 4] = [
                     (Some("Harbour-s12 picked in Cursor".to_string()), "Harbour-s12 picked in Cursor"),
                     (Some(hostile), "Harbour-s12 picked in Cursor"),
@@ -9834,27 +9836,26 @@ mod tests {
                 });
             }
 
-            /// §T3 C2 to C5, P2, LD-T2, M-T39: with `<root>/tripwires.txt` naming `swordfish`, a kept rename is
-            /// applied, then one a tripwire hits and two holding a key shape (one the tripwires and the scrub take,
-            /// one the scrub alone) are dropped: the row keeps the first, the link heard only it. A held name, then a
-            /// dropped one, before the init: the held slot is emptied, nothing applied at the init.
+            /// §T3 C2 to C5, P2, LD-T2, M-T39: with `<root>/tripwires.txt` naming a word, a kept rename is applied,
+            /// then one a tripwire hits and two holding a key shape (one the tripwires and the scrub take, one the
+            /// scrub alone) are dropped: the row keeps the first, the link heard only it. A held name, then a dropped
+            /// one, before the init: the held slot is emptied, nothing applied at the init.
             #[test]
             fn a_dropped_title_changes_nothing_and_tells_no_link() {
-                let key = format!("{}{}", "AKIA", "Q".repeat(16));
-                let session_key = format!("{}{}", "ASIA", "Q".repeat(16));
+                let (word, key, session_key) = (random_word(), aws_key_id(), sts_key_id());
                 let d = tempfile::tempdir().unwrap();
                 on_local(async {
                     let (pump, hand, host, io) = remote_pump(d.path(), &[]);
                     let paths = pump.sess.paths.clone();
                     std::fs::create_dir_all(d.path().join("bridge")).unwrap();
-                    std::fs::write(d.path().join("bridge").join("tripwires.txt"), "swordfish\n").unwrap();
+                    std::fs::write(d.path().join("bridge").join("tripwires.txt"), format!("{word}\n")).unwrap();
                     let task = supervise(pump, io);
                     let mut far = far(&hand).await;
                     far.started().await;
                     handshake(&host, &mut far, SID).await;
                     host.send(&user(1)).await;
                     assert!(far.next_input().await.is_some());
-                    for name in ["Harbour-s12 kept".to_string(), "the swordfish plan".to_string(), format!("leak {key}"), format!("leak {session_key}")] {
+                    for name in ["Harbour-s12 kept".to_string(), format!("the {word} plan"), format!("leak {key}"), format!("leak {session_key}")] {
                         far.line(&title_line(&name, SID)).await;
                     }
                     far.line(&result_for(1)).await;
@@ -9871,7 +9872,7 @@ mod tests {
                     let (pump, hand, host, io) = remote_pump(d.path(), &[]);
                     let paths = pump.sess.paths.clone();
                     std::fs::create_dir_all(d.path().join("bridge")).unwrap();
-                    std::fs::write(d.path().join("bridge").join("tripwires.txt"), "swordfish\n").unwrap();
+                    std::fs::write(d.path().join("bridge").join("tripwires.txt"), format!("{word}\n")).unwrap();
                     let task = supervise(pump, io);
                     let mut far = far(&hand).await;
                     far.started().await;
@@ -9879,7 +9880,7 @@ mod tests {
                     assert_eq!(far.next_input().await.as_deref(), Some(INIT));
                     far.line(&answer("i1", r#"{"pid":4242}"#)).await;
                     far.line(&title_line("Harbour-s12 A", SID)).await;
-                    far.line(&title_line("Harbour-s12 swordfish B", SID)).await;
+                    far.line(&title_line(&format!("Harbour-s12 {word} B"), SID)).await;
                     far.line(&init_frame(SID)).await;
                     host.wait_for("the init", |v| v["subtype"] == "init").await;
                     host.send(&user(1)).await;
@@ -10091,7 +10092,8 @@ mod tests {
                     let (pump, hand, host, io) = remote_pump(d.path(), &[]);
                     let paths = pump.sess.paths.clone();
                     std::fs::create_dir_all(d.path().join("bridge")).unwrap();
-                    std::fs::write(d.path().join("bridge").join("tripwires.txt"), "swordfish\n(hunter2\n").unwrap();
+                    let [word, broken] = random_words();
+                    std::fs::write(d.path().join("bridge").join("tripwires.txt"), format!("{word}\n({broken}\n")).unwrap();
                     let task = supervise(pump, io);
                     let mut far = far(&hand).await;
                     far.started().await;

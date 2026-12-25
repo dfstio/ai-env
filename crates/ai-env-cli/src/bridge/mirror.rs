@@ -490,20 +490,20 @@ fn ensure_dir_level(dir: &Path) -> Result<(), Reject> {
 mod tests {
     use super::*;
 
-    const SLUG: &str = "-Users-mike-Documents-DeFi-ai-env";
-    const SID: &str = "0fc50cce-c5c3-418e-980e-ff1861ab423d";
-
     struct Fx {
         _d: tempfile::TempDir,
         child: PathBuf,
         dest: PathBuf,
     }
 
-    fn fx() -> Fx {
+    /// The two roots, a project's name (its path, every character but a
+    /// letter or a digit a dash) and a session id.
+    fn fx() -> (Fx, String, String) {
         let d = tempfile::tempdir().unwrap();
         let child = d.path().join("child").join("projects");
         let dest = d.path().join("dest");
-        Fx { child, dest, _d: d }
+        let slug = d.path().join("work").to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        (Fx { child, dest, _d: d }, slug, uuid::Uuid::now_v7().to_string())
     }
 
     fn writer(f: &Fx) -> Writer {
@@ -524,47 +524,47 @@ mod tests {
 
     #[test]
     fn two_segment_append_is_byte_equal_and_appends() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = writer(&f);
         let e1 = raw(r#"{"z":1,"a":1e21,"n":2.50,"s":"q\"\tr","u":"é"}"#);
         let e2 = raw(r#"{"type":"user","message":{"content":[1, 2]}}"#);
-        let path = fp(&f, &format!("{SLUG}/{SID}.jsonl"));
+        let path = fp(&f, &format!("{slug}/{sid}.jsonl"));
         assert_eq!(w.append(Some(&path), &[&e1, &e2]).unwrap(), e1.get().len() + e2.get().len() + 2);
         let e3 = raw(r#"{"type":"relocated"}"#);
         w.append(Some(&path), &[&e3]).unwrap();
-        let file = f.dest.join(SLUG).join(format!("{SID}.jsonl"));
+        let file = f.dest.join(&slug).join(format!("{sid}.jsonl"));
         let want = format!("{}\n{}\n{}\n", e1.get(), e2.get(), e3.get());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), want, "raw bytes, appended, never truncated");
         assert_eq!((w.appended_frames, w.appended_lines, w.rejected), (2, 3, 0));
         assert_eq!(mode(&file), 0o600);
-        assert_eq!(mode(&f.dest.join(SLUG)), 0o700);
+        assert_eq!(mode(&f.dest.join(&slug)), 0o700);
         w.sync_all().unwrap();
     }
 
     #[test]
     fn subagent_paths_and_meta_companions_keep_their_names() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = writer(&f);
         let e = raw(r#"{"k":"v"}"#);
-        w.append(Some(&fp(&f, &format!("{SLUG}/{SID}/subagents/agent-a1.jsonl"))), &[&e]).unwrap();
-        w.append(Some(&fp(&f, &format!("{SLUG}/{SID}/subagents/agent-a1.meta.json"))), &[&e]).unwrap();
-        assert_eq!(std::fs::read_to_string(f.dest.join(SLUG).join(SID).join("subagents").join("agent-a1.jsonl")).unwrap(), "{\"k\":\"v\"}\n");
-        assert!(f.dest.join(SLUG).join(SID).join("subagents").join("agent-a1.meta.json").is_file());
-        assert_eq!(w.dest_for(&fp(&f, &format!("{SLUG}/{SID}/subagents/agent-a1.meta.json"))).unwrap(), f.dest.join(SLUG).join(SID).join("subagents").join("agent-a1.meta.json"));
-        assert_eq!(mode(&f.dest.join(SLUG).join(SID).join("subagents")), 0o700);
+        w.append(Some(&fp(&f, &format!("{slug}/{sid}/subagents/agent-a1.jsonl"))), &[&e]).unwrap();
+        w.append(Some(&fp(&f, &format!("{slug}/{sid}/subagents/agent-a1.meta.json"))), &[&e]).unwrap();
+        assert_eq!(std::fs::read_to_string(f.dest.join(&slug).join(&sid).join("subagents").join("agent-a1.jsonl")).unwrap(), "{\"k\":\"v\"}\n");
+        assert!(f.dest.join(&slug).join(&sid).join("subagents").join("agent-a1.meta.json").is_file());
+        assert_eq!(w.dest_for(&fp(&f, &format!("{slug}/{sid}/subagents/agent-a1.meta.json"))).unwrap(), f.dest.join(&slug).join(&sid).join("subagents").join("agent-a1.meta.json"));
+        assert_eq!(mode(&f.dest.join(&slug).join(&sid).join("subagents")), 0o700);
     }
 
     #[test]
     fn bad_keys_are_rejected_and_counted() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = writer(&f);
         let e = raw("{}");
         let bad = [
-            fp(&f, &format!("{SLUG}/{SID}/x.jsonl")),
-            fp(&f, &format!("../{SLUG}/{SID}.jsonl")),
-            format!("/elsewhere/{SLUG}/{SID}.jsonl"),
-            format!("{}2/{SLUG}/{SID}.jsonl", f.child.display()),
-            fp(&f, SLUG),
+            fp(&f, &format!("{slug}/{sid}/x.jsonl")),
+            fp(&f, &format!("../{slug}/{sid}.jsonl")),
+            format!("/elsewhere/{slug}/{sid}.jsonl"),
+            format!("{}2/{slug}/{sid}.jsonl", f.child.display()),
+            fp(&f, &slug),
         ];
         for p in &bad {
             assert_eq!(w.append(Some(p), &[&e]), Err(Reject::BadKey), "{p}");
@@ -577,31 +577,31 @@ mod tests {
 
     #[test]
     fn empty_entries_count_without_touching_the_disk() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = writer(&f);
-        assert_eq!(w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[]), Ok(0));
+        assert_eq!(w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[]), Ok(0));
         assert_eq!(w.appended_frames, 1);
         assert!(!f.dest.exists());
     }
 
     #[test]
     fn existing_directories_keep_their_mode() {
-        let f = fx();
-        std::fs::create_dir_all(f.dest.join(SLUG)).unwrap();
-        std::fs::set_permissions(f.dest.join(SLUG), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (f, slug, sid) = fx();
+        std::fs::create_dir_all(f.dest.join(&slug)).unwrap();
+        std::fs::set_permissions(f.dest.join(&slug), std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut w = writer(&f);
-        w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[&raw("{}")]).unwrap();
-        assert_eq!(mode(&f.dest.join(SLUG)), 0o755, "the user's own directory is never chmod'ed");
+        w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[&raw("{}")]).unwrap();
+        assert_eq!(mode(&f.dest.join(&slug)), 0o755, "the user's own directory is never chmod'ed");
     }
 
     #[test]
     fn symlinks_below_the_root_are_refused() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(&f.dest).unwrap();
-        std::os::unix::fs::symlink(outside.path(), f.dest.join(SLUG)).unwrap();
+        std::os::unix::fs::symlink(outside.path(), f.dest.join(&slug)).unwrap();
         let mut w = writer(&f);
-        let r = w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[&raw("{}")]);
+        let r = w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[&raw("{}")]);
         assert!(matches!(r, Err(Reject::Unconfined(_))), "{r:?}");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0, "nothing written through the link");
         // A symlinked target file is refused too.
@@ -609,8 +609,8 @@ mod tests {
         std::fs::create_dir_all(f.dest.join(slug2)).unwrap();
         let target = outside.path().join("t.jsonl");
         std::fs::write(&target, "x").unwrap();
-        std::os::unix::fs::symlink(&target, f.dest.join(slug2).join(format!("{SID}.jsonl"))).unwrap();
-        let r = w.append(Some(&fp(&f, &format!("{slug2}/{SID}.jsonl"))), &[&raw("{}")]);
+        std::os::unix::fs::symlink(&target, f.dest.join(slug2).join(format!("{sid}.jsonl"))).unwrap();
+        let r = w.append(Some(&fp(&f, &format!("{slug2}/{sid}.jsonl"))), &[&raw("{}")]);
         assert!(matches!(r, Err(Reject::Unconfined(_))), "{r:?}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
         assert_eq!(w.rejected, 2);
@@ -618,28 +618,28 @@ mod tests {
 
     #[test]
     fn the_lru_keeps_at_most_eight_files_open_yet_every_append_lands() {
-        let f = fx();
+        let (f, slug, _) = fx();
         let mut w = writer(&f);
         let sids: Vec<String> = (0..10).map(|i| format!("{i:08x}-0000-4000-8000-000000000000")).collect();
         for s in &sids {
-            w.append(Some(&fp(&f, &format!("{SLUG}/{s}.jsonl"))), &[&raw("{\"a\":1}")]).unwrap();
+            w.append(Some(&fp(&f, &format!("{slug}/{s}.jsonl"))), &[&raw("{\"a\":1}")]).unwrap();
         }
         assert_eq!(w.open.len(), MAX_OPEN_FILES);
-        w.append(Some(&fp(&f, &format!("{SLUG}/{}.jsonl", sids[0]))), &[&raw("{\"a\":2}")]).unwrap();
-        assert_eq!(std::fs::read_to_string(f.dest.join(SLUG).join(format!("{}.jsonl", sids[0]))).unwrap(), "{\"a\":1}\n{\"a\":2}\n");
+        w.append(Some(&fp(&f, &format!("{slug}/{}.jsonl", sids[0]))), &[&raw("{\"a\":2}")]).unwrap();
+        assert_eq!(std::fs::read_to_string(f.dest.join(&slug).join(format!("{}.jsonl", sids[0]))).unwrap(), "{\"a\":1}\n{\"a\":2}\n");
         assert_eq!(w.appended_frames, 11);
     }
 
     #[test]
     fn agent_metadata_goes_to_the_meta_json_companion() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = writer(&f);
-        let path = fp(&f, &format!("{SLUG}/{SID}/subagents/agent-a1.jsonl"));
+        let path = fp(&f, &format!("{slug}/{sid}/subagents/agent-a1.jsonl"));
         let line = raw(r#"{"type":"user","n":1}"#);
         let meta1 = raw(r#"{"type":"agent_metadata","agentType":"general-purpose","isFork":false}"#);
         let meta2 = raw(r#"{"type":"agent_metadata","agentType":"general-purpose","description":"d"}"#);
         w.append(Some(&path), &[&meta1, &line, &meta2]).unwrap();
-        let dir = f.dest.join(SLUG).join(SID).join("subagents");
+        let dir = f.dest.join(&slug).join(&sid).join("subagents");
         assert_eq!(std::fs::read_to_string(dir.join("agent-a1.jsonl")).unwrap(), "{\"type\":\"user\",\"n\":1}\n", "metadata is not a transcript line");
         assert_eq!(std::fs::read_to_string(dir.join("agent-a1.meta.json")).unwrap(), r#"{"agentType":"general-purpose","description":"d"}"#, "the last one, without its type");
         assert_eq!(mode(&dir.join("agent-a1.meta.json")), 0o600);
@@ -649,9 +649,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("agent-a1.jsonl")).unwrap().lines().count(), 1);
         assert_eq!(w.meta_files, 2);
         // On the main transcript an entry of that type is just a line.
-        let main = fp(&f, &format!("{SLUG}/{SID}.jsonl"));
+        let main = fp(&f, &format!("{slug}/{sid}.jsonl"));
         w.append(Some(&main), &[&meta1]).unwrap();
-        assert_eq!(std::fs::read_to_string(f.dest.join(SLUG).join(format!("{SID}.jsonl"))).unwrap().trim_end(), meta1.get());
+        assert_eq!(std::fs::read_to_string(f.dest.join(&slug).join(format!("{sid}.jsonl"))).unwrap().trim_end(), meta1.get());
         // A type member that is not first goes through a JSON round trip.
         assert_eq!(meta_body(&raw(r#"{"agentType":"x","type":"agent_metadata"}"#)).unwrap(), r#"{"agentType":"x"}"#);
     }
@@ -663,17 +663,17 @@ mod tests {
         assert_eq!(file_line(r#"{"s":"\\\u2028"}"#), "{\"s\":\"\\\\\u{2028}\"}", "an escaped backslash, then a real escape");
         assert_eq!(file_line(r#"{"s":"\u00e9\n"}"#), r#"{"s":"\u00e9\n"}"#, "other escapes are the file's too");
         assert!(matches!(file_line(r#"{"plain":1}"#), Cow::Borrowed(_)));
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = writer(&f);
-        w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[&raw(r#"{"s":"x\u2028y"}"#)]).unwrap();
-        assert_eq!(std::fs::read_to_string(f.dest.join(SLUG).join(format!("{SID}.jsonl"))).unwrap(), "{\"s\":\"x\u{2028}y\"}\n");
+        w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[&raw(r#"{"s":"x\u2028y"}"#)]).unwrap();
+        assert_eq!(std::fs::read_to_string(f.dest.join(&slug).join(format!("{sid}.jsonl"))).unwrap(), "{\"s\":\"x\u{2028}y\"}\n");
     }
 
     #[test]
     fn a_disabled_writer_skips() {
-        let f = fx();
+        let (f, slug, sid) = fx();
         let mut w = Writer::new(MirrorCfg { enabled: false, ..writer(&f).cfg.clone() });
-        assert_eq!(w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[&raw("{}")]), Err(Reject::Disabled));
+        assert_eq!(w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[&raw("{}")]), Err(Reject::Disabled));
         assert_eq!((w.skipped, w.rejected), (1, 0));
     }
 
@@ -681,12 +681,12 @@ mod tests {
     /// project: a frame of its own creates nothing on this Mac.
     #[test]
     fn a_chat_kept_in_s3_mirrors_nothing() {
-        let f = fx();
-        let cfg = writer(&f).cfg.clone().confined_to(Some(SLUG)).kept_in_s3();
+        let (f, slug, sid) = fx();
+        let cfg = writer(&f).cfg.clone().confined_to(Some(&slug)).kept_in_s3();
         assert!(!cfg.enabled && cfg.project.is_none() && cfg.reason.contains("kept in S3"), "{cfg:?}");
         let mut w = Writer::new(cfg);
-        assert_eq!(w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[&raw(r#"{"type":"user"}"#)]), Err(Reject::Disabled));
-        assert!(!f.dest.join(SLUG).exists(), "nothing created");
+        assert_eq!(w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[&raw(r#"{"type":"user"}"#)]), Err(Reject::Disabled));
+        assert!(!f.dest.join(&slug).exists(), "nothing created");
     }
 
     /// S8: a writer confined to the session's project (a remote child's)
@@ -695,16 +695,16 @@ mod tests {
     /// Without a project of its own it mirrors nothing.
     #[test]
     fn a_confined_writer_refuses_another_projects_frames() {
-        let f = fx();
-        let mut w = Writer::new(writer(&f).cfg.clone().confined_to(Some(SLUG)));
+        let (f, slug, sid) = fx();
+        let mut w = Writer::new(writer(&f).cfg.clone().confined_to(Some(&slug)));
         let other = "-Users-someone-else-project";
         let line = raw(r#"{"type":"user"}"#);
         let meta = raw(r#"{"type":"agent_metadata","agentType":"x"}"#);
-        assert_eq!(w.append(Some(&fp(&f, &format!("{other}/{SID}.jsonl"))), &[&line]), Err(Reject::OtherProject));
-        assert_eq!(w.append(Some(&fp(&f, &format!("{other}/{SID}/subagents/agent-a1.jsonl"))), &[&meta, &line]), Err(Reject::OtherProject));
+        assert_eq!(w.append(Some(&fp(&f, &format!("{other}/{sid}.jsonl"))), &[&line]), Err(Reject::OtherProject));
+        assert_eq!(w.append(Some(&fp(&f, &format!("{other}/{sid}/subagents/agent-a1.jsonl"))), &[&meta, &line]), Err(Reject::OtherProject));
         assert!(!f.dest.exists(), "nothing was created for another project");
-        w.append(Some(&fp(&f, &format!("{SLUG}/{SID}.jsonl"))), &[&line]).unwrap();
-        assert_eq!(std::fs::read_to_string(f.dest.join(SLUG).join(format!("{SID}.jsonl"))).unwrap(), "{\"type\":\"user\"}\n");
+        w.append(Some(&fp(&f, &format!("{slug}/{sid}.jsonl"))), &[&line]).unwrap();
+        assert_eq!(std::fs::read_to_string(f.dest.join(&slug).join(format!("{sid}.jsonl"))).unwrap(), "{\"type\":\"user\"}\n");
         assert_eq!((w.appended_frames, w.rejected, w.meta_files), (1, 2, 0));
         assert!(!f.dest.join(other).exists());
         let c = writer(&f).cfg.clone().confined_to(None);

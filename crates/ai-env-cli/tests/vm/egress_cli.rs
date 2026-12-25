@@ -17,6 +17,7 @@
 //! `--endpoint-url`.
 use super::cli::{code, stderr, stdout, World};
 use crate::common::CONNECTOR;
+use crate::temp_values::random_uuid;
 use ai_env_cli::bridge::awscli::endpoint;
 use ai_env_cli::bridge::config::Paths;
 use ai_env_cli::bridge::egress::{param_name, value_sha256, EXTRAS_HEADER, PARAMS, SUSPENDED_HEADER};
@@ -977,7 +978,8 @@ fn allow_refuses_what_is_not_an_exact_host_or_a_slug_as_usage_errors() {
 #[test]
 fn allow_refuses_aws_service_hosts_as_a_policy_refusal() {
     let t = Eg::new();
-    for host in ["sts.amazonaws.com", "lambda.eu-central-1.amazonaws.com", "ec2.cn-north-1.amazonaws.com.cn", "api.aws", "bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws", " Lambda.EU-Central-1.AmazonAWS.com. "] {
+    let endpoint = format!("{}.lambda-microvm.eu-central-1.on.aws", random_uuid());
+    for host in ["sts.amazonaws.com", "lambda.eu-central-1.amazonaws.com", "ec2.cn-north-1.amazonaws.com.cn", "api.aws", &endpoint, " Lambda.EU-Central-1.AmazonAWS.com. "] {
         let o = t.run(&["egress", "allow", "ai-env", host]);
         assert_eq!(code(&o), 9, "{host}: {}", stderr(&o));
         assert!(stderr(&o).contains("is an AWS service host") && stderr(&o).contains("IMDS"), "{host}: {}", stderr(&o));

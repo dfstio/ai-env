@@ -9,6 +9,7 @@
 //! sends is proven applicable.
 
 use crate::common::git_real;
+use crate::common::temp_values::{aws_key, temp_secret};
 use ai_env_cli::bridge::agent::AgentTarget;
 use ai_env_cli::bridge::api::{AuthToken, FakeMicrovmApi, IdleSpec, MicrovmApi, RunSpec, ENDPOINT_SUFFIX, FAKE_IMAGE_ARN, TOKEN_HEADER};
 use ai_env_cli::bridge::config::{BridgeConfig, Paths};
@@ -50,10 +51,11 @@ pub fn init() {
     });
 }
 
-/// A runtime-built AWS key id shape (never a literal in the source).
+/// The AWS key id these tests plant for the scans to find: one for the test
+/// process, so a second call names the value a first one wrote.
 #[must_use]
 pub fn key_id() -> String {
-    format!("{}{}", "AKIA", "Z3".repeat(8))
+    aws_key("WORK").id
 }
 
 /// The real git in `dir` with neither the system's nor a global config, the
@@ -216,10 +218,10 @@ impl Repo {
     }
 }
 
-/// The fake VM's target: its id, a pinned endpoint host, a session token.
+/// The fake VM's target: its id, an endpoint host (new at each call), a session token.
 #[must_use]
 pub fn target() -> AgentTarget {
-    AgentTarget { vm_id: VM.into(), endpoint: format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{ENDPOINT_SUFFIX}"), session_token: Secret::new("s".repeat(64)), vpc: true, shell: false }
+    AgentTarget { vm_id: VM.into(), endpoint: format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7()), session_token: Secret::new("s".repeat(64)), vpc: true, shell: false }
 }
 
 /// Tokens that are always there (the endpoint is the fake VM itself).
@@ -227,7 +229,7 @@ pub struct Tokens;
 
 impl TokenSource for Tokens {
     async fn token(&self, port: u16) -> Result<AuthToken, BridgeError> {
-        Ok(AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("token".into()))]), port, expires_at_unix: u64::MAX })
+        Ok(AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(temp_secret("proxy")))]), port, expires_at_unix: u64::MAX })
     }
 }
 

@@ -54,28 +54,28 @@ and the `--output-format json --verbose` array, read message by message.
 `usage-limit-result-2.1.305.json` is claude 2.1.305's own result for a turn
 refused by the account's weekly limit, from S10 part B step B2 (21 Oct 2026:
 `make s8-smoke`, its first pass's chat).
-It is the line as captured, verbatim, its keys in the alphabetical order the
-capture wrote them (the CLI's own order puts `type` last): `api_error`
+It is the line as captured, its keys in the alphabetical order the capture
+wrote them (the CLI's own order puts `type` last): `api_error`
 `usage_limit_reached`, `api_error_status` 429, `is_error` true, and the
 CLI's text `You've hit your weekly limit · resets 10am (UTC)`. It names no
-`api_error_params`. Its ids (session, message, uuid) are that chat's; it
-holds no token. `src/wire/ratelimit.rs` and `src/bridge/authwatch.rs` read
-it (a usage limit, never a refusal), and `tests/fakes/claude-v2.sh`'s
-`FAKE_USAGE_LIMIT` prints its shape.
+`api_error_params`. Placeholders have replaced its ids (session, message,
+uuid); it holds no token. `src/wire/ratelimit.rs` and
+`src/bridge/authwatch.rs` read it (a usage limit, never a refusal), and
+`tests/fakes/claude-v2.sh`'s `FAKE_USAGE_LIMIT` prints its shape.
 
 `rate-limit-event-2.1.306.jsonl` is claude 2.1.306's own: the two
 `rate_limit_event` lines of S10's A1 check (21 Oct 2026,
 `target/s8/a1-check.json`, the `accounts[].lines.rate_limit_event` strings
-its `--json` wrote, scrubbed there), copied verbatim by a one-line script
-that printed nothing (S11, C6). The first is an `allowed` one with both
+its `--json` wrote, scrubbed there), copied by a one-line script that
+printed nothing (S11, C6); placeholders have replaced their ids since, a
+different one in each place. The first is an `allowed` one with both
 unified windows (`five_hour` 2 %, `seven_day` 0, an integer) beside the
 top-level `resetsAt` and `rateLimitType` (`five_hour`), `overageStatus`,
 `overageDisabledReason` and `isUsingOverage`; the second a `rejected` one
 (`seven_day`, whose window is at 1, an integer) with both windows. Neither
 has a top-level `utilization` or a `surpassedThreshold`. Their times are
-unix seconds of 21-24 Oct 2026 and their ids that check's turns'; they hold
-no token (`grep -c sk-ant-` is 0, and
-`the_real_rate_limit_fixture_holds_no_secret` in
+unix seconds of 21-24 Oct 2026; they hold no token (`grep -c sk-ant-` is 0,
+and `the_real_rate_limit_fixture_holds_no_secret` in
 `src/bridge/accounts/usage.rs` runs the scrubber and the built-in
 tripwires over them). `src/wire/ratelimit.rs`'s,
 `src/bridge/accounts/usage.rs`'s and `src/bridge/accounts/check.rs`'s

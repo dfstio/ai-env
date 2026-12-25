@@ -1,11 +1,14 @@
 //! `EchoSource`, the generic example source (P-R81), and the secret-shaped samples (P-R82).
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::redact::Rule;
+use crate::testkit::temp;
 use crate::{
     stream_iter, BoxFuture, CallContext, CallRequest, DataSource, OpDescriptor, Output, OutputKind, Redactor, Sensitivity, SourceDescriptor,
     SourceError, SourceKind, TextStream, VERSION,
@@ -262,24 +265,27 @@ enum Answer {
     Sleep(u64),
 }
 
-/// `rule`'s sample text, built at run time from low-entropy parts, and that text after `Redactor::new()`
-/// (P-R82).
+/// `rule`'s sample text, and that text after `Redactor::new()` (P-R82). The secrets in the texts are random, made
+/// once in a process: every call for one rule answers the same.
 #[must_use]
 pub fn sample(rule: Rule) -> (String, String) {
-    let raw = match rule {
-        Rule::Ansi => ["\u{1b}", "[31mred", "\u{1b}", "[0m plain"].concat(),
-        Rule::Pem => {
-            let dashes = "-".repeat(5);
-            format!("{dashes}BEGIN TEST KEY{dashes}\n{}\n{dashes}END TEST KEY{dashes}", "A".repeat(64))
-        }
-        Rule::Jwt => ["token ", "eyJ", &"a".repeat(17), ".", &"b".repeat(20), ".", &"c".repeat(20)].concat(),
-        Rule::Bearer => ["Authorization: Bearer ", &"0".repeat(8), "-", &"a".repeat(8)].concat(),
-        // A user and its host never sit in one literal here (P-R89): the parts are joined at run time.
-        Rule::Dsn => format!("{}://{}:{}@{}", "scheme", "reader", "placeholder-1", "db.example.com:5432/app"),
-        Rule::Hex64 => ["key ", &"ab".repeat(32)].concat(),
-    };
+    static TEXTS: OnceLock<HashMap<Rule, String>> = OnceLock::new();
+    let texts = TEXTS.get_or_init(|| Rule::ALL.into_iter().map(|r| (r, secret_shaped(r))).collect());
+    let raw = texts[&rule].clone();
     let masked = Redactor::new().redact(&raw).into_owned();
     (raw, masked)
+}
+
+/// A new text of the shape `rule` masks.
+fn secret_shaped(rule: Rule) -> String {
+    match rule {
+        Rule::Ansi => "\u{1b}[31mred\u{1b}[0m plain".to_string(),
+        Rule::Pem => temp::pem_block("TEST KEY", &temp::random_bytes(48)).trim_end().to_string(),
+        Rule::Jwt => format!("token {}", temp::jwt_of_lens([20, 20, 20])),
+        Rule::Bearer => format!("Authorization: Bearer {}-{}", temp::random_alnum(8), temp::random_alnum(8)),
+        Rule::Dsn => temp::db_url("scheme", "reader", &temp::temp_secret("pw"), "db.example.com:5432/app"),
+        Rule::Hex64 => format!("key {}", temp::random_hex(64)),
+    }
 }
 
 #[cfg(test)]
@@ -391,19 +397,23 @@ mod tests {
     /// P-T35.
     #[test]
     fn samples_are_masked_by_the_default_redactor() {
-        let esc = "\u{1b}";
-        let dashes = "-".repeat(5);
+        // Each text's shape, `#` for one random character of its secret.
+        let any = |n: usize| "#".repeat(n);
+        let dsn = |password: &str| temp::db_url("scheme", "reader", password, "db.example.com:5432/app");
         let rows = [
-            (Rule::Ansi, format!("{esc}[31mred{esc}[0m plain"), "red plain".to_string()),
-            (Rule::Pem, format!("{dashes}BEGIN TEST KEY{dashes}\n{}\n{dashes}END TEST KEY{dashes}", "A".repeat(64)), "[redacted:pem]".to_string()),
-            (Rule::Jwt, format!("token eyJ{}.{}.{}", "a".repeat(17), "b".repeat(20), "c".repeat(20)), "token [redacted:jwt]".to_string()),
-            (Rule::Bearer, format!("Authorization: Bearer {}-{}", "0".repeat(8), "a".repeat(8)), "Authorization: Bearer [redacted:bearer]".to_string()),
-            (Rule::Dsn, format!("scheme://{}@db.example.com:5432/app", "reader:placeholder-1"), format!("scheme://{}@db.example.com:5432/app", "reader:[redacted:dsn]")),
-            (Rule::Hex64, format!("key {}", "ab".repeat(32)), "key [redacted:hex64]".to_string()),
+            (Rule::Ansi, "\u{1b}[31mred\u{1b}[0m plain".to_string(), "red plain".to_string()),
+            (Rule::Pem, format!("-----BEGIN TEST KEY-----\n{}\n-----END TEST KEY-----", any(64)), "[redacted:pem]".to_string()),
+            (Rule::Jwt, format!("token eyJ{}.{}.{}", any(17), any(20), any(20)), "token [redacted:jwt]".to_string()),
+            (Rule::Bearer, format!("Authorization: Bearer {}-{}", any(8), any(8)), "Authorization: Bearer [redacted:bearer]".to_string()),
+            (Rule::Dsn, dsn(&format!("pw-{}", any(24))), dsn("[redacted:dsn]")),
+            (Rule::Hex64, format!("key {}", any(64)), "key [redacted:hex64]".to_string()),
         ];
-        for (rule, raw, masked) in rows {
+        for (rule, shape, masked) in rows {
             let (got_raw, got_masked) = sample(rule);
-            assert_eq!((&got_raw, &got_masked), (&raw, &masked), "{rule:?}");
+            let fits = |(got, want): (char, char)| got == want || (want == '#' && (got.is_ascii_alphanumeric() || "+/_-".contains(got)));
+            assert!(got_raw.len() == shape.len() && got_raw.chars().zip(shape.chars()).all(fits), "{rule:?}: {got_raw:?} is not {shape:?}");
+            assert_eq!(got_masked, masked, "{rule:?}");
+            assert_eq!(sample(rule).0, got_raw, "{rule:?}: every call answers the same");
             assert_eq!(Redactor::new().redact(&got_raw), got_masked);
             assert_eq!(Redactor::none().redact(&got_raw), got_raw);
             assert_ne!(got_raw, got_masked);

@@ -47,9 +47,12 @@
 //! [`PLACEHOLDERS`] are filled in from the planted world; any other
 //! all-capitals word fails.
 mod common;
-// S7's green world: `common` has it with the shim feature; the bridge-only world includes it here.
+// S7's green world: `common` has it with the shim feature; the bridge-only world includes it here,
+// and it takes its tokens and keys from the `temp_values` beside it.
 #[cfg(feature = "shim")]
 use common::green_world;
+#[cfg(not(feature = "shim"))]
+use common::temp_values;
 #[cfg(not(feature = "shim"))]
 #[path = "common/green_world.rs"]
 mod green_world;

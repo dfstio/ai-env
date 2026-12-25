@@ -1,10 +1,12 @@
 //! P-T9 and P-T10: the leak guard (plans/s13-contracts.md §P-proto-sdk.11, P-R87 to P-R90). ai-env holds no
 //! deny-list, which would leak the names it lists: this is an allow-list of what the public crates may name.
-//! Every needle and planted value here is built at run time (P-R89), so the guard scans this file too and
-//! finds nothing in it.
+//! What a check must find is a template here, filled in when the tests run (P-R89), so the guard scans this file
+//! too and finds nothing in it.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use ai_env_source::testkit::temp::{random_alnum, random_bytes, random_word};
 
 /// Scanned, and each must exist (P-R87).
 const REQUIRED_DIRS: [&str; 7] = [
@@ -40,6 +42,8 @@ const GENERIC_NAMES: [&str; 5] = ["echo", "scripted", "http-json", "example", "t
 /// The hosts a URL may name besides the reserved and placeholder forms (P-R88 (b)).
 /// `ai-env-relay` is the relay certificate's own DNS name (X-3), the name a worker verifies: ai-env's, not a host's.
 const ALLOWED_HOSTS: [&str; 9] = ["github.com", "crates.io", "docs.rs", "json-schema.org", "claude.ai", "downloads.claude.ai", "code.claude.com", "age-encryption.org", "ai-env-relay"];
+/// The directories whose paths name a user's home (P-R88 (c)).
+const HOME_DIRS: [&str; 3] = ["Users", "home", "root"];
 /// The environment names a crate may read besides `AI_ENV_*` and `CARGO_*` (P-R88 (g)).
 const ALLOWED_ENV: [&str; 12] = [
     "HOME",
@@ -167,7 +171,7 @@ fn url_host(file: &str, text: &str) -> Vec<Finding> {
 
 /// (c) `home-path`.
 fn home_path(file: &str, text: &str) -> Vec<Finding> {
-    let needles = ["Users", "home", "root"].map(|d| ["", d, ""].join("/"));
+    let needles = HOME_DIRS.map(|d| format!("/{d}/"));
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         for needle in &needles {
@@ -181,7 +185,7 @@ fn home_path(file: &str, text: &str) -> Vec<Finding> {
 
 /// (d) `source-type`: an `impl` line naming the trait for a type outside `ALLOWED_SOURCE_TYPES`.
 fn source_type(file: &str, text: &str) -> Vec<Finding> {
-    let needle = concat!("DataSource", " for ");
+    let needle = "DataSource for ";
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if !line.contains("impl") {
@@ -215,8 +219,9 @@ fn generic_name(name: &str) -> bool {
 /// (e) `source-name`: a string literal first argument of the descriptor's or `EchoSource`'s constructor.
 fn source_name(file: &str, text: &str) -> Vec<Finding> {
     let mut out = Vec::new();
-    for needle in [concat!("SourceDescriptor", "::new("), concat!("EchoSource", "::named(")] {
-        for (at, _) in text.match_indices(needle) {
+    for (ty, constructor) in [("SourceDescriptor", "new"), ("EchoSource", "named")] {
+        let needle = format!("{ty}::{constructor}(");
+        for (at, _) in text.match_indices(needle.as_str()) {
             let after = text[at + needle.len()..].trim_start();
             let Some(literal) = after.strip_prefix('"') else { continue };
             let mut end = 0;
@@ -235,7 +240,7 @@ fn source_name(file: &str, text: &str) -> Vec<Finding> {
 
 /// `0199a1b2-0000-7000-8000-` and 12 digits: the fixtures' placeholder form.
 fn placeholder(value: &str) -> bool {
-    value.strip_prefix(["0199a1b2", "0000", "7000", "8000", ""].join("-").as_str()).is_some_and(|tail| tail.len() == 12 && tail.bytes().all(|b| b.is_ascii_digit()))
+    value.strip_prefix("0199a1b2-0000-7000-8000-").is_some_and(|tail| tail.len() == 12 && tail.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A JSON string at the start of `text`: its content (escapes as written) and the text after its closing quote.
@@ -338,7 +343,7 @@ fn credential_value(file: &str, text: &str) -> Vec<Finding> {
 /// of `ALLOWED_ENV`.
 fn env_name(file: &str, text: &str) -> Vec<Finding> {
     let mut out = Vec::new();
-    for needle in [concat!("env", "::var(\""), concat!("env", "::var_os(\""), concat!("env", "!(\"")] {
+    for needle in ["env::var(\"", "env::var_os(\"", "env!(\""] {
         for (at, _) in text.match_indices(needle) {
             let after = &text[at + needle.len()..];
             let name = &after[..after.find('"').unwrap_or(after.len())];
@@ -423,49 +428,50 @@ fn the_leak_checks_fire_on_planted_text() {
         assert!(found.is_empty(), "{text:?}: {found:?}");
     };
 
-    let planted = format!("{} and {}", ["10", "9", "8", "7"].join("."), ["10", "42", "300", "1"].join("."));
-    assert_eq!(one(ipv4, "ipv4", "x.rs", &planted), ["10", "9", "8", "7"].join("."));
-    for clean in [["127", "0", "0", "1"], ["10", "42", "0", "20"], ["192", "0", "2", "1"], ["169", "254", "169", "254"]] {
-        none(ipv4, "x.rs", &format!("addr {}/32", clean.join(".")));
+    // A private address outside ai-env's 10.42 range.
+    let [a, b, c] = <[u8; 3]>::try_from(random_bytes(3)).expect("three octets");
+    let private = format!("10.{}.{b}.{c}", a % 42);
+    assert_eq!(one(ipv4, "ipv4", "x.rs", &format!("{private} and 10.42.300.1")), private);
+    for clean in ["127.0.0.1", "10.42.0.20", "192.0.2.1", "169.254.169.254"] {
+        none(ipv4, "x.rs", &format!("addr {clean}/32"));
     }
-    none(ipv4, "x.rs", &["1", "2", "3", "4", "5"].join("."));
-    let planted = format!("the relay at {}.", ["10", "9", "8", "7"].join("."));
-    assert_eq!(one(ipv4, "ipv4", "x.md", &planted), ["10", "9", "8", "7"].join("."), "a full stop after it");
-    none(ipv4, "x.md", &format!("the relay at {}.", ["10", "42", "0", "20"].join(".")));
-    none(ipv4, "x.md", &format!("version {}.", ["1", "2", "3", "4", "5"].join(".")));
-    let corp = ["db", "corp", "internal"].join(".");
-    assert_eq!(one(url_host, "url-host", "x.md", &format!("see https{}{corp}/x", "://")), corp);
+    none(ipv4, "x.rs", "1.2.3.4.5");
+    assert_eq!(one(ipv4, "ipv4", "x.md", &format!("the relay at {private}.")), private, "a full stop after it");
+    none(ipv4, "x.md", "the relay at 10.42.0.20.");
+    none(ipv4, "x.md", "version 1.2.3.4.5.");
+    let corp = format!("{}.corp.internal", random_word());
+    assert_eq!(one(url_host, "url-host", "x.md", &format!("see https://{corp}/x")), corp);
     none(url_host, "x.md", "see https://relay.example.com:443 and https://github.com/dfstio/ai-env");
     none(url_host, "x.rs", "format!(\"https://{host}:443\")");
-    let home = [["", "home", ""].join("/"), "someone".to_string()].concat();
-    one(home_path, "home-path", "x.rs", &home);
-    let impl_line = |ty: &str| format!("impl {}{ty} {{", concat!("DataSource", " for "));
-    assert_eq!(one(source_type, "source-type", "x.rs", &impl_line("WarehouseSource")), concat!("DataSource", " for ", "WarehouseSource"));
+    for dir in ["Users", "home", "root"] {
+        assert_eq!(one(home_path, "home-path", "x.rs", &format!("/{dir}/{}", random_word())), format!("/{dir}/"));
+    }
+    let impl_line = |ty: &str| format!("impl DataSource for {ty} {{");
+    let ty = "WarehouseSource";
+    assert_eq!(one(source_type, "source-type", "x.rs", &impl_line(ty)), format!("DataSource for {ty}"));
     none(source_type, "x.rs", &impl_line("EchoSource"));
-    let new_call = |name: &str| format!("{}\"{name}\", \"0.1.0\", \"d\")", concat!("SourceDescriptor", "::new("));
+    let new_call = |name: &str| format!("SourceDescriptor::new(\"{name}\", \"0.1.0\", \"d\")");
     assert_eq!(one(source_name, "source-name", "x.rs", &new_call("billing")), "billing");
     none(source_name, "x.rs", &new_call("test-x"));
-    none(source_name, "x.rs", &format!("{}\n    \"echo-2\")", concat!("EchoSource", "::named(")));
-    let api_token = format!("api_{} = \"{}\"", "token", ["a1b2", "c3d4", "e5f6", "g7h8"].concat());
+    none(source_name, "x.rs", "EchoSource::named(\n    \"echo-2\")");
+    let value = random_alnum(16);
+    let api_token = format!("api_token = \"{value}\"");
     assert_eq!(one(credential_value, "credential-value", "x.toml", &api_token), "api_token = <16 characters>");
     let clean = ["key_file = \"/etc/ai-env-worker/worker.key\"", "token = \"<token>\"", "secret = \"0199a1b2-0000-7000-8000-000000000001\""];
     none(credential_value, "x.toml", &clean.join("\n"));
     // (f) reads every pair of a JSON line, an `export`, systemd's `Environment=` assignments, a quoted TOML key
     // and, in a YAML file, `<key>: <value>`.
-    let value = ["a1b2", "c3d4", "e5f6", "g7h8"].concat();
-    let token_key = ["api", "token"].join("_");
-    let env_key = ["AI", "ENV", "TOKEN"].join("_");
     let forms = [
-        ("x.json", format!("{{\"name\": \"worker-a\", \"{token_key}\": \"{value}\"}}"), token_key.clone()),
-        ("x.env", format!("export {}={value}", token_key.to_ascii_uppercase()), token_key.to_ascii_uppercase()),
-        ("x.service", format!("Environment=AI_ENV_RELAY_URL=https://relay.example.com:443 \"{env_key}={value}\""), env_key.clone()),
-        ("x.toml", format!("\"{token_key}\" = \"{value}\""), token_key.clone()),
-        ("x.yaml", format!("- {token_key}: {value}"), token_key.clone()),
+        ("x.json", format!("{{\"name\": \"worker-a\", \"api_token\": \"{value}\"}}"), "api_token"),
+        ("x.env", format!("export API_TOKEN={value}"), "API_TOKEN"),
+        ("x.service", format!("Environment=AI_ENV_RELAY_URL=https://relay.example.com:443 \"AI_ENV_TOKEN={value}\""), "AI_ENV_TOKEN"),
+        ("x.toml", format!("\"api_token\" = \"{value}\""), "api_token"),
+        ("x.yaml", format!("- api_token: {value}"), "api_token"),
     ];
     for (file, text, key) in &forms {
         assert_eq!(one(credential_value, "credential-value", file, text), format!("{key} = <16 characters>"), "{file}");
     }
-    none(credential_value, "x.md", &format!("{token_key}: {value}"));
+    none(credential_value, "x.md", &format!("api_token: {value}"));
     let clean = [
         "{\"worker_id\": \"worker-a\", \"public_key\": \"<base64>\"}",
         "export AI_ENV_KEY_FILE=/etc/ai-env-worker/worker.key",
@@ -473,7 +479,7 @@ fn the_leak_checks_fire_on_planted_text() {
         "token: <token>",
     ];
     none(credential_value, "x.yaml", &clean.join("\n"));
-    let read = |name: &str| format!("{}(\"{name}\")", concat!("env", "::var"));
+    let read = |name: &str| format!("env::var(\"{name}\")");
     assert_eq!(one(env_name, "env-name", "x.rs", &read("SOME_DB_URL")), "SOME_DB_URL");
     none(env_name, "x.rs", &read("AI_ENV_RELAY_URL"));
     // The whole scan keeps (f) out of Rust files, and (d) and (g) out of the others.

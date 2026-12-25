@@ -219,7 +219,7 @@ fn trust_repo_settings_skips_the_repo_mode_only() {
 fn a_plaintext_dotenv_the_wip_carries_is_refused() {
     let w = World::new();
     let repo = w.repo("app");
-    repo.write(".env.example", "TOKEN=put-yours-here\n");
+    repo.write(".env.example", "TOKEN=changeme\n");
     repo.write("conf/app.env", "# ai-env container\nAI_ENV=1\nAI_ENV_DATA=x\n");
     assert!(seed_of(&w, &repo, "").is_ok(), "a template and a container pass");
     repo.write(".env.local", "DB_URL=postgres://u@h/db\n");

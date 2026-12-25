@@ -458,6 +458,7 @@ pub fn cmd_grep(pattern: &str, ignore_case: bool, filter: &crate::cli::AuditFilt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, random_part};
 
     const SID: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -605,8 +606,9 @@ mod tests {
         assert_eq!(render(&v1), "2026-10-22T08:00:00Z - vm_suspend - microvm-a by=cli client_token=0199eff0-0000-7000-8000-00000000000a", "a v1 row: no actor; a token-named key alone loses nothing else");
         let raw = r#"{"v":2,"ts":"2026-10-22T12:00:00Z","event":"panel_frobnicate","session_id":null,"pid":1,"detail":{"actor":"cli"}}"#;
         assert_eq!(render(&parse_line(raw).unwrap()), raw, "an unknown event: its line");
-        let secret = parse_line(r#"{"v":2,"ts":"2026-10-22T12:00:00Z","event":"vm_suspend","session_id":null,"pid":1,"detail":{"actor":"cli","id":"microvm-a","why":"sk-ant-oat01-abcdefghijklmnop"}}"#).unwrap();
-        assert!(!render(&secret).contains("abcdefghijklmnop") && render(&secret).contains("[redacted"), "{}", render(&secret));
+        let token = anthropic_token("oat01", 16);
+        let secret = parse_line(&format!(r#"{{"v":2,"ts":"2026-10-22T12:00:00Z","event":"vm_suspend","session_id":null,"pid":1,"detail":{{"actor":"cli","id":"microvm-a","why":"{token}"}}}}"#)).unwrap();
+        assert!(!echoes(&render(&secret), random_part(&token)) && render(&secret).contains("[redacted"), "{}", render(&secret));
         // A VM's words with control characters (ESC, CR, LF, DEL, C1's CSI) in a value, the actor and a key: inert.
         let vm_words = parse_line(
             r#"{"v":2,"ts":"2026-10-22T12:00:00Z","event":"settings_capture","session_id":null,"pid":1,"detail":{"actor":"x\u001b[2J","phase":"end","outcome":"failed","vm":"microvm-a","why":"x\u001b[8m\r\nforged\u007f\u009b31m","k\u000d":"1"}}"#,

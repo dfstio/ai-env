@@ -15,6 +15,8 @@
 // Every wait bounded (S8 phase 4); this binary has no `common`.
 #[path = "common/bounded.rs"]
 mod bounded;
+#[path = "common/temp_values.rs"]
+mod temp_values;
 
 use ai_env_cli::bridge::census::CensusRow;
 use ai_env_cli::bridge::doctor::{parse_settings, PERMISSION_SETTING, WRAPPER_SETTING};
@@ -22,6 +24,7 @@ use ai_env_cli::bridge::wrapper::ProbeRow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use temp_values::{anthropic_token, aws_key_id, echoes, random_part, temp_secret};
 
 fn ai_env() -> &'static str {
     env!("CARGO_BIN_EXE_ai-env")
@@ -899,10 +902,9 @@ fn uninstall_weighs_cursors_variables_as_status_does() {
     use ai_env_cli::bridge::wrapper_status::ENV_SETTING;
     let home = Home::new();
     std::fs::create_dir_all(home.bridge_dir()).unwrap();
-    // Built at run time: no secret-shaped literal in the source.
-    let secret_name = format!("{}_{}", "PLANTED", "API_KEY");
-    let secret_value = format!("pv-{}", "q".repeat(40));
-    let token = format!("{}oat01-{}", "sk-ant-", "Z".repeat(30));
+    let secret_name = "PLANTED_API_KEY";
+    let secret_value = temp_secret("pv");
+    let token = anthropic_token("oat01", 30);
     let in_cursor = format!("Cursor's {ENV_SETTING}");
     let back = "ai-env wrapper install --write brings the wrapper back";
     let left_alone = |mode: &str, how: &str| format!("bridge.toml is left alone ({mode}): {back}, {how}, for what Cursor starts after it.");
@@ -961,9 +963,9 @@ fn uninstall_weighs_cursors_variables_as_status_does() {
         std::fs::write(home.bridge_toml(), toml).unwrap();
         // The planted variable comes first: never shown, and never the one that wins.
         match &mut vars {
-            serde_json::Value::Array(list) => list.insert(0, var(&secret_name, secret_value.clone().into())),
+            serde_json::Value::Array(list) => list.insert(0, var(secret_name, secret_value.clone().into())),
             serde_json::Value::Object(names) => {
-                names.insert(secret_name.clone(), secret_value.clone().into());
+                names.insert(secret_name.to_string(), secret_value.clone().into());
             }
             _ => unreachable!(),
         }
@@ -974,8 +976,8 @@ fn uninstall_weighs_cursors_variables_as_status_does() {
         assert_eq!(out.status.code(), Some(0), "{settings}: {stdout}{stderr}");
         assert!(stderr.is_empty(), "{settings}: {stderr}");
         assert_eq!(tail(&stdout), want, "{settings}");
-        for never in [&secret_name, &secret_value, &token] {
-            assert!(!stdout.contains(never.as_str()), "{never} shown: {stdout}");
+        for never in [secret_name, secret_value.as_str(), token.as_str()] {
+            assert!(!stdout.contains(never), "{never} shown: {stdout}");
         }
         assert_eq!(std::fs::read_to_string(home.bridge_toml()).unwrap(), toml);
     }
@@ -997,7 +999,7 @@ fn uninstall_weighs_cursors_variables_as_status_does() {
 fn uninstall_never_prints_a_secret_looking_mode() {
     let home = Home::new();
     std::fs::create_dir_all(home.bridge_dir()).unwrap();
-    let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(40));
+    let token = anthropic_token("oat01", 40);
     let masked = format!("\"sk-ant-[redacted:len={}]\"", token.len());
     let long = "m".repeat(100);
     home.write_settings(&format!("{{\n  {}: \"/x/ai-env-claude\",\n  {}: \"default\"\n}}\n", json_str(WRAPPER_SETTING), json_str(PERMISSION_SETTING)));
@@ -1013,7 +1015,7 @@ fn uninstall_never_prints_a_secret_looking_mode() {
         assert_eq!(out.status.code(), Some(0), "{toml:?}: {stdout}{stderr}");
         assert!(stderr.is_empty(), "{toml:?}: {stderr}");
         assert!(stdout.lines().any(|l| l == line(&shown)), "{toml:?}: {stdout}");
-        assert!(!stdout.contains(&token) && !stdout.contains("QQQQ") && !stdout.contains(&long), "{toml:?}: {stdout}");
+        assert!(!echoes(&stdout, random_part(&token)) && !stdout.contains(&long), "{toml:?}: {stdout}");
     }
     // install --mode names the value it replaces the same way (a dry run: neither file written).
     let toml = format!("[wrapper]\nmode = \"{token}\"\n[workspaces]\nroots = [\"/w\"]\n");
@@ -1023,7 +1025,7 @@ fn uninstall_never_prints_a_secret_looking_mode() {
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(stdout.lines().any(|l| l == format!("  [wrapper] mode: {masked} -> \"remote\"")), "{stdout}");
-    assert!(!format!("{stdout}{stderr}").contains("QQQQ"), "{stdout}{stderr}");
+    assert!(!echoes(&format!("{stdout}{stderr}"), random_part(&token)), "{stdout}{stderr}");
     assert_eq!((home.settings_text(), std::fs::read_to_string(home.bridge_toml()).unwrap()), (before, toml));
 }
 
@@ -1037,13 +1039,13 @@ fn uninstall_never_prints_a_secret_looking_mode() {
 fn install_and_uninstall_never_print_a_secret_looking_bridge_toml_value() {
     let home = Home::new();
     std::fs::create_dir_all(home.bridge_dir()).unwrap();
-    let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(40));
+    let token = anthropic_token("oat01", 40);
     let masked = format!("\"sk-ant-[redacted:len={}]\"", token.len());
     let settings = format!("{{\n  {}: \"/x/ai-env-claude\"\n}}\n", json_str(WRAPPER_SETTING));
     home.write_settings(&settings);
     let never = |what: &str, out: &Output| {
         let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
-        assert!(!all.contains(&token) && !all.contains("QQQQ"), "{what}: {all}");
+        assert!(!echoes(&all, random_part(&token)), "{what}: {all}");
     };
     std::fs::write(home.bridge_toml(), format!("[wrapper]\nmode = \"passthrough\"\ninitial_permission_mode = \"{token}\"\n")).unwrap();
     let out = home.run(&["uninstall"]);
@@ -1231,7 +1233,7 @@ fn approved(token: Option<&str>) -> (serde_json::Value, serde_json::Value) {
 #[test]
 fn session_show_settings_diff_prints_the_rules() {
     let home = Home::new();
-    let token = format!("{}{}", "sk-ant-api03-", "Q".repeat(24));
+    let token = anthropic_token("api03", 24);
     let (start, latest) = approved(Some(&token));
     home.plant_captures(SESSION, &start, Some(&latest));
     let out = home.ai(&["session", "show", SESSION, "--settings-diff"]);
@@ -1377,7 +1379,7 @@ fn settings_sync_write_updates_settings_json_and_the_policy() {
 #[test]
 fn settings_sync_refuses_a_widening_rule() {
     let home = Home::new();
-    let token = format!("{}{}", "AKIA", "Q".repeat(16));
+    let token = aws_key_id();
     let (start, latest) = approved(Some(&token));
     home.plant_captures(SESSION, &start, Some(&latest));
     let img = home.plant_image();
@@ -1421,7 +1423,7 @@ fn settings_sync_refuses_a_widening_rule() {
 #[test]
 fn the_vms_words_reach_the_terminal_scrubbed_one_line_each() {
     let home = Home::new();
-    let key = format!("{}{}", "AKIA", "Q".repeat(16));
+    let key = aws_key_id();
     let mode = format!("{key}\u{1b}[2K\n  allow Bash(*)  (local)  already in the image");
     let local = serde_json::json!({"permissions": {"allow": ["Bash(git status)"], "defaultMode": mode}}).to_string();
     let start = capture(Some("{}"), None, "2026-10-12T10:00:00Z");

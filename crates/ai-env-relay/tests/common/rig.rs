@@ -1,4 +1,4 @@
-//! The in-process relay (I-L2): `RelayApp` with a `ManualClock`, a `MemorySink` and `params_key` `[9u8; 32]`,
+//! The in-process relay (I-L2): `RelayApp` with a `ManualClock`, a `MemorySink` and `params_key` `key_seed(9)`,
 //! both faces served over `tokio::io::duplex` streams wrapped in `Peered::new`, and a live directory written at
 //! run time (the four lists the relay needs, `tls.pem` and `fetched`; `access.json` only when a test writes it, R-144).
 
@@ -17,7 +17,6 @@ use ai_env_relay::reqlog::MemorySink;
 use ai_env_relay::{Config, Deps, Limits, Peered, RelayApp, RelayError};
 use ai_env_relay_proto::v1::relay_client::RelayClient;
 use ai_env_relay_proto::v1::{CallChunk, CallRequest, ListSourcesRequest, ListSourcesResponse, OpDescriptor, SourceDescriptor};
-use ai_env_worker::keys::SigningKey;
 use ai_env_worker::policy;
 use ai_env_worker::session::{self, SessionClaims};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
@@ -27,6 +26,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 
 use super::certs;
 use super::clock::ManualClock;
+use super::keys::{key_seed, test_key};
 
 /// The rig's wall clock at start: 2027-01-15T08:00:00Z.
 pub const T0: u64 = 1_800_000_000;
@@ -55,7 +55,7 @@ pub fn worker_entry(id: &str, seed: u8, globs: &[&str], not_after: &str) -> Work
     WorkerEntry {
         worker_id: id.into(),
         alg: "ed25519".into(),
-        public_key: SigningKey::from_seed(&[seed; 32]).unwrap().public_key().b64(),
+        public_key: test_key(seed).public_key().b64(),
         sources: globs.iter().map(|g| g.to_string()).collect(),
         not_after: not_after.into(),
         tls_fp: Some(hex::encode(client_fp(seed))),
@@ -71,9 +71,9 @@ pub fn default_workers() -> Vec<WorkerEntry> {
     ]
 }
 
-/// The token signer `mac` (seed 7).
+/// The token signer `mac` (key 7).
 pub fn mac_signer(not_after: &str) -> SignerEntry {
-    SignerEntry { signer_id: "mac".into(), alg: "ed25519".into(), public_key: SigningKey::from_seed(&[7; 32]).unwrap().public_key().b64(), not_after: not_after.into(), grants: None }
+    SignerEntry { signer_id: "mac".into(), alg: "ed25519".into(), public_key: test_key(7).public_key().b64(), not_after: not_after.into(), grants: None }
 }
 
 /// `g-all` (`*/*`), `g-alpha-get` (`example.alpha/get`) and `g-example` (`example.*/*`).
@@ -306,7 +306,7 @@ impl Rig {
             request_log: dir.path().join("requests.log"),
             limits,
         };
-        let deps = Deps { clock: clock.clone(), sink: sink.clone(), params_key: [9; 32], notifier: ai_env_relay::notify::Notifier::disabled() };
+        let deps = Deps { clock: clock.clone(), sink: sink.clone(), params_key: key_seed(9), notifier: ai_env_relay::notify::Notifier::disabled() };
         let app = RelayApp::new(cfg, deps).expect("the rig's config is valid");
         let (public, public_rx) = mpsc::unbounded_channel();
         let (private, private_rx) = mpsc::unbounded_channel();
@@ -329,8 +329,8 @@ impl Rig {
             rig.write_grants(&default_grants());
         }
         if !skip.contains(&TLS_FILE) {
-            let ca = certs::Ca::new("test relay CA", [11; 32]);
-            let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], [12; 32]);
+            let ca = certs::Ca::new("test relay CA", key_seed(11));
+            let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(12));
             rig.write(TLS_FILE, certs::tls_pem(&leaf, &ca).as_bytes());
         }
         if !skip.contains(&ai_env_relay::lists::PEERS_FILE) {
@@ -392,7 +392,7 @@ impl Rig {
         self.app.poll_files()
     }
 
-    /// A worker's connection to the public face, presenting seed 1's certificate.
+    /// A worker's connection to the public face, presenting key 1's certificate.
     pub async fn public_channel(&self) -> (Channel, Link) {
         self.public_channel_as(1).await
     }
@@ -407,12 +407,12 @@ impl Rig {
         connect_with(&self.public, WORKER_IP.parse().unwrap(), None, Endpoint::from_static("http://ai-env-relay"), 1 << 20).await
     }
 
-    /// A worker's connection with these endpoint options and pipe size, presenting seed 1's certificate.
+    /// A worker's connection with these endpoint options and pipe size, presenting key 1's certificate.
     pub async fn public_channel_with(&self, endpoint: Endpoint, pipe: usize) -> (Channel, Link) {
         connect_with(&self.public, WORKER_IP.parse().unwrap(), Some(client_fp(1)), endpoint, pipe).await
     }
 
-    /// A worker's connection to the public face from `ip` (every other channel dials from `WORKER_IP`), presenting seed
+    /// A worker's connection to the public face from `ip` (every other channel dials from `WORKER_IP`), presenting key
     /// 1's certificate (R-129).
     pub async fn public_channel_from(&self, ip: IpAddr) -> (Channel, Link) {
         self.public_channel_from_as(ip, 1).await
@@ -440,7 +440,7 @@ impl Rig {
         client
     }
 
-    /// A bare connection to the public face from the worker's address, presenting seed 1's certificate, its client's
+    /// A bare connection to the public face from the worker's address, presenting key 1's certificate, its client's
     /// end (relay 36).
     pub fn public_raw(&self, pipe: usize) -> DuplexStream {
         let (client, server) = tokio::io::duplex(pipe);
@@ -474,7 +474,7 @@ impl Rig {
         }
     }
 
-    /// A token of a fresh session with `grant_id`, minted with W/M's `session::mint_for` by `mac` (seed 7).
+    /// A token of a fresh session with `grant_id`, minted with W/M's `session::mint_for` by `mac` (key 7).
     pub fn token(&self, grant_id: &str) -> String {
         mint(7, &self.claims(grant_id))
     }
@@ -506,7 +506,7 @@ impl Rig {
 
 /// A token of `claims`, for the relay its `aud` names, signed by a seed's key.
 pub fn mint(seed: u8, claims: &SessionClaims) -> String {
-    session::mint_for(&SigningKey::from_seed(&[seed; 32]).unwrap(), claims, &claims.aud, claims.iat).expect("W/M's mint")
+    session::mint_for(&test_key(seed), claims, &claims.aud, claims.iat).expect("W/M's mint")
 }
 
 /// A request carrying `token` in `x-ai-env-session`.

@@ -21,6 +21,7 @@ use ai_env_relay_proto::v1::{worker_frame, ListSourcesRequest, WorkerFrame};
 use ai_env_worker::policy;
 use common::certs::{self, Ca, Leaf};
 use common::clock::ManualClock;
+use common::keys::key_seed;
 use common::rig::{catalog_a, default_grants, default_workers, mac_signer, mint, with_token, NOT_AFTER, T0};
 use common::worker::{hello, proof, Script, TestWorker};
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
@@ -67,23 +68,23 @@ fn write(dir: &std::path::Path, file: &str, bytes: &[u8]) {
 }
 
 fn leaf(ca: &Ca, serial: u64, seed: u8) -> Leaf {
-    ca.leaf(serial, &["ai-env-relay"], &[[10, 42, 0, 20]], [seed; 32])
+    ca.leaf(serial, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(seed))
 }
 
-/// The rig's worker of a key seed: 1 is `worker-a`, 2 `worker-b`, 5 `worker-c`.
+/// The rig's worker of a key: 1 is `worker-a`, 2 `worker-b`, 5 `worker-c`.
 fn worker_of(seed: u8) -> &'static str {
     match seed {
         1 => "worker-a",
         2 => "worker-b",
         5 => "worker-c",
-        other => panic!("no worker of seed {other}"),
+        other => panic!("no worker of key {other}"),
     }
 }
 
 /// That worker's client certificate under `ca` (R-129), its TLS key from a seed of its own. `Ca::client_leaf` makes the
 /// same bytes each time, so this is the certificate whose `tls_fp` `relay()` wrote.
 fn client_leaf(ca: &Ca, seed: u8) -> Leaf {
-    ca.client_leaf(100 + u64::from(seed), worker_of(seed), [seed + 30; 32])
+    ca.client_leaf(100 + u64::from(seed), worker_of(seed), key_seed(seed + 30))
 }
 
 /// A `tls_fp`, as a list holds it.
@@ -98,7 +99,7 @@ fn workers_under(ca: &Ca) -> Vec<policy::WorkerEntry> {
 
 fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> Box_ {
     let dir = tempfile::tempdir().unwrap();
-    let ca = Ca::new("test relay CA", [11; 32]);
+    let ca = Ca::new("test relay CA", key_seed(11));
     write(dir.path(), WORKERS_FILE, policy::render_workers(&workers_under(&ca)).unwrap().as_bytes());
     write(dir.path(), SIGNERS_FILE, policy::render_signers(&[mac_signer(NOT_AFTER)]).unwrap().as_bytes());
     write(dir.path(), GRANTS_FILE, policy::render_grants(&default_grants()).unwrap().as_bytes());
@@ -119,7 +120,7 @@ fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> 
         request_log: dir.path().join("requests.log"),
         limits,
     };
-    let app = RelayApp::new(cfg, Deps { clock: clock.clone(), sink: sink.clone(), params_key: [9; 32], notifier }).unwrap();
+    let app = RelayApp::new(cfg, Deps { clock: clock.clone(), sink: sink.clone(), params_key: key_seed(9), notifier }).unwrap();
     Box_ { app, sink, dir, ca, clock }
 }
 
@@ -250,7 +251,7 @@ async fn the_relay_speaks_tls13_only() {
     drop(worker);
 
     // Both faces, each client with its certificate (R-124).
-    let other = Ca::new("another CA", [21; 32]);
+    let other = Ca::new("another CA", key_seed(21));
     for face in [public, private] {
         let old = tls_connect(face, client_config(&[&b.ca], &[&rustls::version::TLS12])).await.expect_err("TLS 1.2 refused");
         assert!(matches!(rustls_error(&old), Some(rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion))), "{old:?}");
@@ -591,7 +592,7 @@ async fn check_prints_one_line_per_live_file() {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("live");
     std::fs::create_dir(&live).unwrap();
-    let ca = Ca::new("test relay CA", [11; 32]);
+    let ca = Ca::new("test relay CA", key_seed(11));
     write(&live, WORKERS_FILE, policy::render_workers(&default_workers()).unwrap().as_bytes());
     write(&live, SIGNERS_FILE, policy::render_signers(&[mac_signer(NOT_AFTER)]).unwrap().as_bytes());
     write(&live, GRANTS_FILE, policy::render_grants(&default_grants()).unwrap().as_bytes());
@@ -1350,11 +1351,11 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     let b = relay(Limits { ban_faults: 1, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
     b.app.poll_files();
     let tls13: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let other = Ca::new("another CA", [21; 32]);
+    let other = Ca::new("another CA", key_seed(21));
     let foreign = client_leaf(&other, 1);
     let own = leaf(&b.ca, 1, 12);
-    let sub = b.ca.sub_ca(50, "a sub-CA", [22; 32]);
-    let under_sub = sub.client_leaf(51, "worker-a", [31; 32]);
+    let sub = b.ca.sub_ca(50, "a sub-CA", key_seed(22));
+    let under_sub = sub.client_leaf(51, "worker-a", key_seed(31));
     let cases = [
         ("198.51.100.7", client_bare(&[&b.ca], tls13), rustls::AlertDescription::CertificateRequired),
         ("198.51.100.8", client_presenting(&[&b.ca], tls13, &[&foreign.cert_der], &foreign), rustls::AlertDescription::UnknownCA),
@@ -1398,7 +1399,7 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     // A first `tls.pem` that is refused: nothing to keep, so no TLS config, and each face closes its connection with no byte.
     let first = relay(limits(), &["127.0.0.0/8"], false, Notifier::disabled());
     let served = leaf(&first.ca, 2, 14);
-    let no_issuer = [certs::pem("CERTIFICATE", &served.cert_der), certs::pem(&["PRIVATE", "KEY"].join(" "), &served.key_pkcs8)].concat();
+    let no_issuer = [certs::pem_block("CERTIFICATE", &served.cert_der), certs::pem_block(certs::KEY_LABEL, &served.key_pkcs8)].concat();
     write(first.dir.path(), TLS_FILE, no_issuer.as_bytes());
     assert_eq!(first.app.poll_files()[3].1, ai_env_relay::files::Poll::Refused("tls.pem: no issuer for client certificates".into()));
     let status = first.app.snapshot();
@@ -1415,7 +1416,7 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     // The reload, on the public face.
     let r = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
     r.app.poll_files();
-    let new_ca = Ca::new("the replacing CA", [23; 32]);
+    let new_ca = Ca::new("the replacing CA", key_seed(23));
     let new_leaf = leaf(&new_ca, 2, 13);
     write(r.dir.path(), TLS_FILE, certs::tls_pem(&new_leaf, &new_ca).as_bytes());
     assert!(matches!(r.app.poll_files()[3].1, ai_env_relay::files::Poll::Loaded { .. }));
@@ -1425,8 +1426,7 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     let (served, _client) = admitted(&r.app, client_config(&[&new_ca], tls13), "198.51.100.14".parse().unwrap()).await.expect("the new CA's client");
     assert_eq!(served.info().cert_fp, Some(client_leaf(&new_ca, 1).sha256()));
 
-    let private_key = ["PRIVATE", "KEY"].join(" ");
-    let no_issuer = [certs::pem("CERTIFICATE", &new_leaf.cert_der), certs::pem(&private_key, &new_leaf.key_pkcs8)].concat();
+    let no_issuer = [certs::pem_block("CERTIFICATE", &new_leaf.cert_der), certs::pem_block(certs::KEY_LABEL, &new_leaf.key_pkcs8)].concat();
     write(r.dir.path(), TLS_FILE, no_issuer.as_bytes());
     assert_eq!(r.app.poll_files()[3].1, ai_env_relay::files::Poll::Refused("tls.pem: no issuer for client certificates".into()));
     assert_eq!(refused_by_tls(&r.app, client_bare(&[&new_ca], tls13), "198.51.100.15").await, rustls::AlertDescription::CertificateRequired, "the loaded config stands");
@@ -1476,7 +1476,7 @@ async fn an_unknown_certificate_gets_no_challenge() {
     let face = public_face(&b.app);
     let tls13: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
-    let stranger = b.ca.client_leaf(200, "worker-x", [41; 32]);
+    let stranger = b.ca.client_leaf(200, "worker-x", key_seed(41));
     let unknown = client_presenting(&[&b.ca], tls13, &[&stranger.cert_der], &stranger);
     let ip = "198.51.100.7";
     refused_at_open(&b, &face, Arc::clone(&unknown), ip, "unknown_cert").await;
@@ -1842,7 +1842,7 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     assert!(!is_metered(seq), "the refused handshake's cut forgets it");
 
     // A refusal at `open()` (R-126): the same cut, and no Challenge.
-    let stranger = b.ca.client_leaf(200, "worker-x", [41; 32]);
+    let stranger = b.ca.client_leaf(200, "worker-x", key_seed(41));
     let unknown = client_presenting(&[&b.ca], &[&rustls::version::TLS13], &[&stranger.cert_der], &stranger);
     let (served, client) = admitted(&b.app, unknown, "198.51.100.12".parse().unwrap()).await.expect("admitted");
     let seq = served.info().conn_seq;

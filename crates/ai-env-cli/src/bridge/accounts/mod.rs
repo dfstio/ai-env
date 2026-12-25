@@ -1238,6 +1238,7 @@ fn move_in_order(plan: &[(PathBuf, PathBuf)]) -> std::result::Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, echoes, random_part, temp_secret};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     const BLOB: &[u8] = b"age-encryption.org/v1\n-> x\n--- y\n";
@@ -1300,9 +1301,9 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
         assert_eq!(e.to_string(), "\"Work\" is not a Claude account name (1-32 of a-z 0-9 _ -, the first a letter or a digit, not `unknown`)");
         // A token pasted in a name's place is never echoed.
-        let pasted = format!("sk-ant-oat01-{}", "Qz7_".repeat(24));
+        let pasted = anthropic_token("oat01", 96);
         let e = check_name(&pasted).unwrap_err();
-        assert!(e.exit_code() == 2 && !e.to_string().contains(&pasted) && e.to_string().starts_with(&format!("a name of {} characters is not", pasted.len())), "{} bytes said", e.to_string().len());
+        assert!(e.exit_code() == 2 && !echoes(&e.to_string(), random_part(&pasted)) && e.to_string().starts_with(&format!("a name of {} characters is not", pasted.len())), "{} bytes said", e.to_string().len());
         let paths = Paths::from_root_and_env(PathBuf::from("/b"), None);
         assert_eq!(paths.accounts_dir(), Path::new("/b/credentials/accounts"));
         assert_eq!(paths.account_env("work"), Path::new("/b/credentials/accounts/work.env"));
@@ -1622,7 +1623,7 @@ mod tests {
             if make == 0 {
                 std::os::unix::fs::symlink(&elsewhere, paths.setup_token_env()).unwrap();
             } else {
-                put(&paths.setup_token_env(), &format!("{}=placeholder\n", crate::bridge::setup_token::TOKEN_VAR));
+                put(&paths.setup_token_env(), &format!("{}={}\n", crate::bridge::setup_token::TOKEN_VAR, anthropic_token("oat01", 80)));
             }
             let before = std::fs::symlink_metadata(paths.setup_token_env()).unwrap().ino();
             let e = install(&paths, "a").unwrap_err();
@@ -1960,14 +1961,14 @@ mod tests {
             assert_eq!(check_note(ok).unwrap(), ok.trim());
         }
         assert_eq!(check_note("\t work@example.com \r\n").unwrap(), "work@example.com", "trimmed");
-        let registered = format!("mine-{}", "n0te".repeat(4));
+        let registered = temp_secret("mine");
         crate::wire::redact::register_secret(&registered);
         let pure = valid_note(&format!("seen as {registered}"));
         crate::wire::redact::forget_secret(&registered);
         assert!(pure, "the text alone decides");
         let long = "x".repeat(MAX_NOTE + 1);
-        let pasted = format!("sk-ant-oat01-{}", "Qz7_".repeat(24));
-        let key_id = format!("aws {}{}", "AKIA", "Q7".repeat(8));
+        let (pasted, id) = (anthropic_token("oat01", 96), aws_key_id());
+        let key_id = format!("aws {id}");
         let rule = "(1-120 characters once trimmed, no control character, no token or key)";
         for (bad, says) in [
             ("", "an empty note is not a Claude account note"),
@@ -1988,7 +1989,7 @@ mod tests {
         }
         for bad in ["work@example.com\nhome@example.com", pasted.as_str(), long.as_str(), key_id.as_str()] {
             let text = check_note(bad).unwrap_err().to_string();
-            assert!(!text.contains("example") && !text.contains("sk-ant") && !text.contains("Qz7_") && !text.contains("xxxx") && !text.contains("Q7Q7"), "never echoed: {text}");
+            assert!(!text.contains("example") && !text.contains("sk-ant") && !text.contains("xxxx") && !echoes(&text, random_part(&pasted)) && !echoes(&text, &id[4..]), "never echoed: {text}");
         }
     }
 

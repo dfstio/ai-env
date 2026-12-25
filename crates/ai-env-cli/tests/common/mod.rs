@@ -41,6 +41,8 @@ pub use curl::*;
 /// S9's loopback S3.
 #[cfg(feature = "bridge")]
 pub mod fake_s3;
+/// Credential shapes made at run time (tokens, keys, passwords).
+pub mod temp_values;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};

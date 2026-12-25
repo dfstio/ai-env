@@ -1275,16 +1275,17 @@ async fn record_fetch<A, D, T>(ctx: &CodeoutCtx<A, D, T>, report: &FetchReport, 
 #[allow(clippy::items_after_test_module)]
 mod g2_tests {
     use super::*;
+    use crate::temp_values::anthropic_token;
     use crate::wire::workspace::ObjectFormat;
 
     /// A smart-HTTP fetch wants what the import would take, each commit
-    /// once: never a ref whose name looks like a credential (the
-    /// setup-token's shape, built here), nor a branch the box namespace
-    /// keeps (`wip`), so none of their objects crosses; `via`'s two words.
+    /// once: never a ref whose name looks like a credential (it holds a
+    /// setup-token), nor a branch the box namespace keeps (`wip`), so none
+    /// of their objects crosses; `via`'s two words.
     #[test]
     fn wants_are_the_commits_of_the_refs_the_import_takes() {
         let rules = Rules::with_extras("", "tripwires").unwrap();
-        let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+        let token = anthropic_token("oat01", 80);
         let id = |n: u32| format!("{n:040x}");
         let refs = BTreeMap::from([
             ("refs/heads/main".to_string(), id(1)),
@@ -2008,6 +2009,7 @@ mod c2_tests {
     use crate::bridge::api::FakeMicrovmApi;
     use crate::bridge::dataplane::Unreached;
     use crate::bridge::workspace::Head;
+    use crate::temp_values::{anthropic_token, echoes, random_part};
     use crate::wire::redact::Secret;
     use crate::wire::workspace::ObjectFormat;
 
@@ -2107,8 +2109,8 @@ mod c2_tests {
         let imported = Imported { promoted: promoted(&[("main", id(6)), ("wip/old", id(7))]), wip_ref: Some("refs/wip/old".into()), ..Imported::default() };
         assert_eq!(fetch_record(&stale, &imported, Some(&id(1)), 400, false), Some(rows::VmFetchRow { at: 400, head: id(6), branch: Some("main".into()), wip: None, wip_ref: None }));
         assert_eq!(fetch_record(&stale, &imported, None, 400, false).and_then(|f| f.wip), None, "no first parent read");
-        // A branch whose name looks like a credential (the setup-token's shape, built here): the import kept it out.
-        let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
+        // A branch whose name looks like a credential (it holds a setup-token): the import kept it out.
+        let token = anthropic_token("oat01", 80);
         let hidden = Checkout { head: id(8), branch: Some(format!("x-{token}")), wip: None };
         let imported = Imported { promoted: promoted(&[("dev", id(8))]), hidden: 1, ..Imported::default() };
         let fetched = fetch_record(&hidden, &imported, None, 500, false);
@@ -2116,7 +2118,7 @@ mod c2_tests {
         record_fetch(&ctx_of(dir.path(), VM2), &report, &imported, Via::Codeout, fetched, true).await;
         assert_eq!(record(VM2).map(|f| f.head), Some(id(3)), "VM 2's ids stay");
         let text = std::fs::read_to_string(paths.workspace_row("-w")).unwrap();
-        assert!(!text.contains(&token), "no credential-shaped name in the row");
+        assert!(!echoes(&text, random_part(&token)), "no credential-shaped name in the row");
         // A snapshot ref the import kept out: no wip, no ref.
         let wip_hidden = Checkout { head: id(9), branch: Some("main".into()), wip: Some((format!("refs/wip/{token}"), id(10))) };
         let imported = Imported { promoted: promoted(&[("main", id(9))]), hidden: 1, ..Imported::default() };
@@ -2332,6 +2334,7 @@ mod tests {
     use crate::bridge::api::FakeMicrovmApi;
     use crate::bridge::dataplane::Unreached;
     use crate::bridge::workspace::Head;
+    use crate::temp_values::{anthropic_token, aws_key_id, random_word};
     use crate::wire::redact::Secret;
     use crate::wire::workspace::ObjectFormat;
 
@@ -3328,17 +3331,17 @@ mod tests {
     }
 
     /// A name the VM chose looks like a credential when the scrubber masks
-    /// part of it or a tripwire matches it (each built at run time: the
-    /// setup-token's shape, an AWS key id, a `token=` assignment, a custom
-    /// tripwire); a branch, a snapshot, the seeded WIP and a detached HEAD
-    /// named as ai-env and people name them do not. The two notes that count
-    /// refs, naming none, read as the contracts pin them (S9 §13, I1).
+    /// part of it or a tripwire matches it (a setup-token, an AWS key id, a
+    /// `token=` assignment, a custom tripwire); a branch, a snapshot, the
+    /// seeded WIP and a detached HEAD named as ai-env and people name them
+    /// do not. The two notes that count refs, naming none, read as the
+    /// contracts pin them (S9 §13, I1).
     #[test]
     fn credential_shaped_names_are_the_scrubbers_and_the_tripwires() {
         let rules = Rules::with_extras("internal-[0-9]{6}\n", "tripwires").unwrap();
-        let token = format!("{}-{}-oat01-{}", "sk", "ant", "Kq4_".repeat(20));
-        let key = format!("{}{}", "AKIA", "Z3".repeat(8));
-        for name in [format!("refs/heads/x-{token}"), format!("refs/wip/zz-{token}-9"), format!("refs/heads/{key}"), "refs/heads/fix/token=abc".into(), "refs/heads/internal-123456".into()] {
+        let token = anthropic_token("oat01", 80);
+        let key = aws_key_id();
+        for name in [format!("refs/heads/x-{token}"), format!("refs/wip/zz-{token}-9"), format!("refs/heads/{key}"), format!("refs/heads/fix/token={}", random_word()), "refs/heads/internal-123456".into()] {
             assert!(credential_shaped(&name, &rules), "{}", name.replace(&token, "<TOKEN>"));
         }
         for name in ["refs/heads/main", "refs/heads/feature/x-1", "refs/heads/tokenizer", "refs/heads/secret-santa", "refs/wip/20261012T101530Z-1", "refs/ai-env/seed-wip", "HEAD"] {

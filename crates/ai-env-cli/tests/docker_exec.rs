@@ -74,6 +74,8 @@ mod docker_tunnel;
 mod fake_endpoint;
 #[path = "common/green_world.rs"]
 mod green_world;
+#[path = "common/temp_values.rs"]
+mod temp_values;
 
 use ai_env_cli::bridge::api::{FakeState, FAKE_IMAGE_ARN};
 use ai_env_cli::bridge::config::Paths;
@@ -87,6 +89,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use temp_values::{aws_key, random_part, setup_token, AwsKey};
 
 const PREFIX: &str = "/aws/lambda-microvms/runtime/v1";
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -561,29 +564,23 @@ fn connector_doc() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/egress/lambda-core.get-network-connector.json")).unwrap()
 }
 
-/// A stand-in setup-token of the real shape, built at run time with `tail`.
-fn setup_token(tail: &str) -> String {
-    format!("sk-ant-oat01-{}{tail}", "Kq4_".repeat(20))
-}
-
-/// What a credentialed world seals, built at run time with a per-test tail:
-/// a setup-token of the real shape and the runtime key's id and secret.
+/// What a credentialed world seals, this process's and named by a per-test
+/// tail: a setup-token of the real shape and the runtime key.
 struct Dummies {
     token: String,
-    key_id: String,
-    secret_key: String,
+    key: AwsKey,
 }
 
 impl Dummies {
-    /// `tail`: two ASCII letters (the key id takes them upper-cased).
+    /// `tail`: two ASCII letters (the key takes them upper-cased).
     fn new(tail: &str) -> Dummies {
-        Dummies { token: setup_token(tail), key_id: format!("AKIA{}ID{}", "CRED".repeat(3), tail.to_ascii_uppercase()), secret_key: format!("{}cr{tail}", "Tq8+".repeat(9)) }
+        Dummies { token: setup_token(tail), key: aws_key(&format!("ID{}", tail.to_ascii_uppercase())) }
     }
 
     /// What must be nowhere in the clear: the token past the kind marker
     /// `creds` records (`sk-ant-oat01-`), the key id and its secret.
     fn needles(&self) -> [&str; 3] {
-        [&self.token[13..], &self.key_id, &self.secret_key]
+        [random_part(&self.token), &self.key.id, &self.key.secret]
     }
 }
 
@@ -867,7 +864,7 @@ impl World {
         std::fs::create_dir_all(self.root.join("bridge").join("lab")).unwrap();
         let dns_row = serde_json::json!({ "probe": "dns-path", "verdict": DNS_NONE, "ts": ai_env_cli::wire::time::rfc3339_utc(now - 7200) });
         std::fs::write(self.root.join("bridge").join("lab").join("probes.jsonl"), format!("{dns_row}\n")).unwrap();
-        let aws = format!("{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"{}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{}\"}}}}", d.key_id, d.secret_key);
+        let aws = format!("{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"{}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{}\"}}}}", d.key.id, d.key.secret);
         let needles = d.needles();
         for (what, args, input) in [("creds aws-set", &["creds", "aws-set"][..], aws), ("creds setup-token", &["creds", "setup-token", "--stdin", "--no-combined"][..], format!("{}\n", d.token))] {
             let o = run_in(self.sealed_cmd(args), input.as_bytes());

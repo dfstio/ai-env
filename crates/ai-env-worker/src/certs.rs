@@ -634,7 +634,7 @@ mod tests {
         let mut longer = key.to_vec();
         longer.push(0);
         assert_eq!(client_point(&longer), Err(CertError::Key), "a byte after the key");
-        let ed25519 = crate::keys::SigningKey::from_seed(&[3; 32]).expect("seed").to_pkcs8_der().expect("DER");
+        let ed25519 = crate::test_keys::test_key(3).to_pkcs8_der().expect("DER");
         assert_eq!(client_point(&ed25519), Err(CertError::Key), "an Ed25519 key");
         assert_ne!(client_point(&client_key().expect("a key")).expect("a point"), point, "a fresh key each time");
 

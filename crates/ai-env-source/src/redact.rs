@@ -506,10 +506,11 @@ impl StreamRedactor {
 mod tests {
     use super::*;
     use crate::testkit::sample;
+    use crate::testkit::temp::{db_url, echoes, jwt_of_lens, random_word, temp_secret};
 
-    /// A 62-character three-segment JWT shape, built at run time.
+    /// A new 62-character three-segment JWT shape.
     fn jwt() -> String {
-        ["eyJ", &"a".repeat(17), ".", &"b".repeat(20), ".", &"c".repeat(20)].concat()
+        jwt_of_lens([20, 20, 20])
     }
 
     fn pem_block() -> String {
@@ -595,10 +596,9 @@ mod tests {
 
         let jwt = jwt();
         assert_eq!(jwt.len(), 62);
-        let one_dot = ["eyJ", &"a".repeat(20), ".", &"b".repeat(20)].concat();
-        let short = ["eyJ", "aaaaa", ".", "bbb", ".", "cc"].concat();
-        let shortest = ["eyJ", "aaaaaa", ".", "bbb", ".", "cc"].concat();
-        assert_eq!((short.len(), shortest.len()), (15, 16));
+        let (one_dot, _) = jwt.rsplit_once('.').expect("three segments");
+        let (short, shortest) = (jwt_of_lens([8, 3, 2]), jwt_of_lens([9, 3, 2]));
+        assert_eq!((one_dot.len(), short.len(), shortest.len()), (41, 15, 16));
         check(
             mask_jwt,
             &[
@@ -627,12 +627,13 @@ mod tests {
             ],
         );
 
-        // The password is built at run time; each URL keeps its userinfo and host in one literal (P-R89).
-        let password = ["place", "holder-1"].concat();
+        let password = temp_secret("pw");
         let userinfo = format!("reader:{password}");
-        let masked = ["reader", ":[redacted:dsn]"].concat();
+        let masked = "reader:[redacted:dsn]";
         // A raw `@` in the password: the userinfo ends at the authority's last `@`.
-        let at_userinfo = ["reader:", "p", "@", "ss-word-1"].concat();
+        let at_userinfo = format!("reader:{}@{}", random_word(), random_word());
+        // An `@` on the line after a URL with a port belongs to no userinfo.
+        let next_line = format!("user@{password}");
         check(
             mask_dsn,
             &[
@@ -648,7 +649,7 @@ mod tests {
                 same(format!("1x://{userinfo}@db.example.com")),
                 same(format!("://{userinfo}@db.example.com")),
                 same(format!("scheme://{userinfo} @db.example.com")),
-                same(format!("scheme://db.example.com:8080\nuser@{password}")),
+                same(format!("scheme://db.example.com:8080\n{next_line}")),
             ],
         );
 
@@ -774,9 +775,10 @@ mod tests {
         let once = redactor.redact(&mixed).into_owned();
         assert_eq!(redactor.redact(&once), once);
         // A password with a raw `@`, masked whole, stays masked.
-        let at_dsn = format!("scheme://{}@db.example.com/app", ["reader:", "p", "@", "ss-word-1"].concat());
+        let (a, b) = (random_word(), random_word());
+        let at_dsn = db_url("scheme", "reader", &format!("{a}@{b}"), "db.example.com/app");
         let once = redactor.redact(&at_dsn).into_owned();
-        assert!(!once.contains("ss-word-1"), "{once}");
+        assert!(!echoes(&once, &a) && !echoes(&once, &b), "{once}");
         assert!(borrowed(redactor.redact(&once)));
         for rule in Rule::ALL {
             for mask in Rule::ALL.map(|r| format!("[redacted:{}]", r.name())) {

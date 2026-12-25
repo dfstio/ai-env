@@ -17,6 +17,7 @@
 mod common;
 
 use common::remote::{Reply, Req};
+use common::temp_values::{anthropic_token, aws_key_id, aws_secret, github_token, sts_key_id, temp_secret};
 use common::{env_log_field, is_echo_of, is_init, is_response_to, is_result_for, Harness};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -1741,9 +1742,8 @@ fn the_vm_env_is_the_allowlist_plus_the_wrapper_names() {
     let mut p = Harness::prepare();
     add_config(p.rig(), "[wrapper]\nenv_extra = [\"MY_FLAG\", \"DISABLE_TELEMETRY\"]\n");
     let dump = p.rig().vm_env_log().display().to_string();
-    // Cursor's secrets, built at run time.
-    let shaped = |tag: &str| format!("{}-{}-{tag}{}", "sk", "ant", "Zq9".repeat(12));
-    let secrets = [format!("{}{}", "AKIA", "W".repeat(16)), shaped("oauth"), shaped("gh"), shaped("api"), shaped("pw"), shaped("app")];
+    // Cursor's secrets, in the order of their names below.
+    let secrets = [aws_secret(), anthropic_token("oat01", 80), github_token(), temp_secret("openai"), temp_secret("db"), temp_secret("app")];
     let cursor = [
         ("CLAUDE_CODE_ENTRYPOINT", "claude-vscode"),
         ("CLAUDE_AGENT_SDK_VERSION", "0.2.0"),
@@ -2663,8 +2663,7 @@ fn a_vm_claude_other_than_auth_timers_is_noted() {
 /// dir, and leaves no scratch behind.
 #[test]
 fn secrets_never_reach_census_audit_log_or_registry_remote() {
-    let shaped = |tag: &str| format!("{}-{}-{tag}{}", "sk", "ant", "Yh7".repeat(12));
-    let (oauth, aws) = (shaped("w10"), format!("{}{}", "AKIA", "V".repeat(16)));
+    let (oauth, aws) = (anthropic_token("oat01", 80), aws_secret());
     // A session's records.
     {
         let mut p = Harness::prepare();
@@ -2694,7 +2693,7 @@ fn secrets_never_reach_census_audit_log_or_registry_remote() {
         assert!(!needles.iter().any(|n| output.contains(n.as_str())), "a secret in the wrapper's output");
     }
     // A planted secret refuses the seed: named by its file and rule, never by its value.
-    let key = format!("{}{}", "AKIA", "U".repeat(16));
+    let key = aws_key_id();
     let mut q = Harness::prepare();
     std::fs::write(q.rig().work().join("deploy.txt"), format!("aws_access_key_id = {key}\n")).expect("write deploy.txt");
     let mut h = q.spawn_on(common::Link::Remote, "", &[], &[]);
@@ -3728,7 +3727,7 @@ fn tool_output(sid: &str, parent: &str, text: &str) -> String {
 /// `session_remote_failed`; the value nowhere under the bridge dir.
 #[test]
 fn a_local_chats_transcript_with_a_tripwire_is_refused_before_any_byte_leaves() {
-    let key = format!("{}{}", "AKIA", "T".repeat(16));
+    let key = aws_key_id();
     for subagent in [false, true] {
         let p = Harness::prepare();
         let (sid, parent) = (common::uuid(0x8860), common::uuid(0x8861));
@@ -3789,7 +3788,7 @@ fn a_local_chats_transcript_with_a_tripwire_is_refused_before_any_byte_leaves() 
 #[test]
 fn a_resume_miss_retry_scans_the_transcript_again_before_it_goes_up() {
     use std::io::Write as _;
-    let key = format!("{}{}", "AKIA", "W".repeat(16));
+    let key = aws_key_id();
     let p = Harness::prepare();
     let (sid, parent) = (common::uuid(0x8864), common::uuid(0x8865));
     let prompt = format!(r#"{{"type":"user","uuid":"{parent}","sessionId":"{sid}","message":{{"role":"user","content":"show me the deploy config"}}}}"#);
@@ -3839,7 +3838,7 @@ fn a_vm_chat_whose_tools_printed_a_key_shape_resumes_on_its_vm() {
     use std::io::Write as _;
     // S12 (R1): needs the closing suspend to fire within the close's budget: alone in the lane.
     let _alone = common::remote::alone();
-    let key = format!("{}{}", "AKIA", "V".repeat(16));
+    let key = aws_key_id();
     let mut first = Harness::prepare().spawn_on(common::Link::Remote, "", &[], &[("FAKE_WRITE_TRANSCRIPT", "1")]);
     let sid = started(&mut first)["session_id"].as_str().expect("the session id").to_string();
     turn(&mut first, "show me the deploy config");
@@ -3884,7 +3883,7 @@ fn a_vm_chat_whose_tools_printed_a_key_shape_resumes_on_its_vm() {
 #[test]
 fn a_vm_chat_whose_tools_printed_a_key_shape_is_refused_before_any_vm() {
     use ai_env_cli::bridge::registry::{self, SessionRow, REGISTRY_SCHEMA_V};
-    let key = format!("{}{}", "AKIA", "X".repeat(16));
+    let key = aws_key_id();
     let mut p = Harness::prepare();
     let (sid, parent) = (common::uuid(0x8872), common::uuid(0x8873));
     let prompt = format!(r#"{{"type":"user","uuid":"{parent}","sessionId":"{sid}","message":{{"role":"user","content":"show me the deploy config"}}}}"#);
@@ -4061,7 +4060,7 @@ fn vm_warm_refuses_a_seed_finding_before_any_touch_id_or_vm() {
     let mut p = Harness::prepare();
     let rig = p.rig();
     let work = rig.work().display().to_string();
-    let key = format!("{}{}", "AKIA", "S".repeat(16));
+    let key = aws_key_id();
     let planted = rig.work().join("deploy.conf");
     std::fs::write(&planted, format!("aws_access_key_id = {key}\n")).expect("plant the file");
     let cases: [&[&str]; 4] = [&["vm", "warm", work.as_str()], &["vm", "warm", work.as_str(), "--prewarm"], &["vm", "warm", work.as_str(), "--dry-run"], &["vm", "warm", work.as_str(), "--dry-run", "--json"]];
@@ -5874,7 +5873,7 @@ fn the_generated_title_reaches_the_row() {
 /// the key; the wrapper's log, the census and the audit hold no name.
 #[test]
 fn a_hostile_title_is_cleaned_or_dropped() {
-    let key = format!("{}{}", "ASIA", "Q".repeat(16));
+    let key = sts_key_id();
     let bs = '\\';
     let hostile = format!("Harbour-s12{bs}u202eevil{bs}u0007  name{bs}u2028");
     let rename = format!("leak {key}");
@@ -6666,7 +6665,7 @@ fn a_resume_this_mac_has_no_record_of_is_refused_before_any_touch_id() {
 fn a_cursor_fork_whose_text_trips_a_rule_is_refused_before_any_vm() {
     const PARENT: &str = "0199a1b2-0000-7000-8000-0000000012d1";
     const FORK: &str = "0199a1b2-0000-7000-8000-0000000012d2";
-    let key = format!("{}{}", "AKIA", "F".repeat(16));
+    let key = aws_key_id();
     let p = Harness::prepare();
     let (u, a) = ("0199a1b2-0000-7000-8000-0000000012d3", "0199a1b2-0000-7000-8000-0000000012d4");
     let view = format!("{}\n{}\n", view_line(PARENT, u, None, "user", "show me the deploy config"), view_line(PARENT, a, Some(u), "assistant", &format!("aws_access_key_id = {key}")));

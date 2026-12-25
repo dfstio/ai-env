@@ -8,11 +8,12 @@
 //! setup-token sealed by the real `creds` commands. A remote session always
 //! needs vpc egress, so S8's remote rig (`tests/common/remote.rs`) builds on
 //! it; `tests/shim_bridge_local.rs` (S7, where it came from) includes it with
-//! `#[path]`. No token, key or account literal: the token and the runtime key
-//! are built at run time from parts, the keystore key's recipients and identity
-//! made per run (`age_material`).
+//! `#[path]`. The token and the runtime key are made when the tests run
+//! (`temp_values`, which the module or binary above this one declares), the
+//! keystore key's recipients and identity too (`age_material`).
 #![allow(dead_code)]
 
+use super::temp_values;
 use ai_env_cli::bridge::api::FAKE_IMAGE_ARN;
 use ai_env_cli::bridge::vm::fake_file::FileFakeMicrovmApi;
 use std::io::{Read, Write};
@@ -38,16 +39,21 @@ pub fn connector_doc() -> serde_json::Value {
     serde_json::from_str(include_str!("../fixtures/egress/lambda-core.get-network-connector.json")).unwrap()
 }
 
-/// A stand-in setup-token of the real shape, built at run time with `tail`.
+/// A stand-in setup-token of the real shape ending in `tail`, the same at every call.
 #[must_use]
 pub fn setup_token(tail: &str) -> String {
-    format!("sk-ant-oat01-{}{tail}", "Kq4_".repeat(20))
+    temp_values::setup_token(tail)
 }
 
-/// The secret of the runtime key [`Green::seed`] seals, built at run time.
+/// The runtime key [`Green::seed`] seals, one per test process: its id ends in `CRED`.
+fn runtime_key() -> temp_values::AwsKey {
+    temp_values::aws_key("CRED")
+}
+
+/// The secret of the runtime key [`Green::seed`] seals.
 #[must_use]
 pub fn runtime_key_secret() -> String {
-    format!("{}cred", "Tq8+".repeat(9))
+    runtime_key().secret
 }
 
 /// How many decrypts (Touch IDs) the fake age logged in `age_log` so far.
@@ -141,10 +147,10 @@ impl Green<'_> {
         std::fs::create_dir_all(self.bridge().join("lab")).unwrap();
         let dns_row = serde_json::json!({ "probe": "dns-path", "verdict": DNS_NONE, "ts": ai_env_cli::wire::time::rfc3339_utc(now - 7200) });
         std::fs::write(self.bridge().join("lab").join("probes.jsonl"), format!("{dns_row}\n")).unwrap();
+        let runtime = runtime_key();
         let aws = format!(
-            "{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"AKIA{}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{}\"}}}}",
-            "CRED".repeat(4),
-            runtime_key_secret()
+            "{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"{}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{}\"}}}}",
+            runtime.id, runtime.secret
         );
         let o = run(sealed(&["creds", "aws-set"]), aws.into_bytes());
         assert!(o.status.success(), "creds aws-set: {}", String::from_utf8_lossy(&o.stderr));

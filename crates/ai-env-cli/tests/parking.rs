@@ -88,8 +88,7 @@ async fn world(auto_resume: bool) -> World {
     let hooks = serve(ai_env_cli::shim::hooks::router(shim.clone())).await;
     let app = serve(ai_env_cli::shim::health::router(shim.clone())).await;
     let endpoint = FakeEndpoint::start_platform(&fake, app, hooks);
-    // Built at run time: never a credential-looking literal.
-    let token = format!("park-session-{}", "t".repeat(24));
+    let token = common::temp_values::temp_secret("park-session");
     let payload = RunHookPayload::new(&Secret::new(token.clone()), "mike@mbp", "2026-10-20T08:00:00Z").to_json().unwrap();
     let spec = RunSpec {
         image_arn: FAKE_IMAGE_ARN.into(),

@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn endpoint_normalisation_pins_the_suffix() {
-        let host = format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{ENDPOINT_SUFFIX}");
+        let host = format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7());
         assert_eq!(normalize_endpoint(&host).unwrap(), host);
         assert_eq!(normalize_endpoint(&format!("https://{host}/")).unwrap(), host);
         assert_eq!(normalize_endpoint(&host.to_ascii_uppercase()).unwrap(), host);

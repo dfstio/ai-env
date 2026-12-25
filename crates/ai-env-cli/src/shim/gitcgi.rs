@@ -258,6 +258,7 @@ mod tests {
     use crate::shim::state::RunRecord;
     use crate::shim::sys::RealSys;
     use crate::shim::wshelper::{cgi_env, git_cgi_here, GitCgiArgs};
+    use crate::temp_values::temp_secret;
     use crate::wire::frame::RunHookPayload;
     use crate::wire::redact::Secret;
     use crate::wire::workspace::{parse_head, HelperHead, ObjectFormat, SeedMode, SeedRecord, GIT_CGI_ENV, GIT_RECEIVE_PACK_ROUTE, GIT_UPLOAD_PACK_ROUTE, NO_SUCH_ROUTE};
@@ -266,7 +267,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const TOKEN: &str = "gitcgi-test-token";
+    /// The session token, one per test process.
+    fn token() -> &'static str {
+        static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TOKEN.get_or_init(|| temp_secret("gitcgi"))
+    }
+
     /// The helper's own head, as `git-cgi` writes it before the CGI's output.
     const HEAD: &str = r#"{"ok":true,"reply":{"object_format":"sha1","git_version":"2.50.1"}}"#;
     /// What http-backend answers for a v2 advertisement (an empty repository's, cut short).
@@ -276,7 +282,7 @@ mod tests {
     /// One request of a table: its method, its target, its extra headers, its body (sent with its length).
     type Req<'a> = (&'a str, &'a str, &'a [&'a str], Option<&'a [u8]>);
 
-    /// A code port on 127.0.0.1, `/run` committed to [`TOKEN`], whose helper
+    /// A code port on 127.0.0.1, `/run` committed to [`token`], whose helper
     /// is a script: each start appends its argv to `<dir>/starts`, waits for
     /// `<dir>/go` while `<dir>/hold` exists, prints [`HEAD`], then the bytes
     /// of `<dir>/cgi` (when there), and exits with the number in `<dir>/exit`
@@ -306,7 +312,7 @@ mod tests {
         assert!(warmed.success());
         let opts = ShimOpts { helper: Some(script), home: dir.clone(), ..ShimOpts::default() };
         let state = Arc::new(ShimState::with(PathBuf::from("/nonexistent/claude"), opts, ProbeSpec::default(), Arc::new(RealSys)));
-        let payload = RunHookPayload::new(&Secret::new(TOKEN.to_string()), "mike@mbp", "2026-10-03T08:00:00Z");
+        let payload = RunHookPayload::new(&Secret::new(token().to_string()), "mike@mbp", "2026-10-03T08:00:00Z");
         state.run.claim(&[1; 32], || RunRecord { microvm_id: None, payload: Some(payload), body_sha256: [1; 32], at: Instant::now(), boot_nonce: "0".repeat(32) });
         if seeded {
             let record = SeedRecord { path: "/w".into(), mode: SeedMode::Clone, branch: Some("main".into()), head: "a".repeat(40), wip: None, wip_tree: None, index_tree: None, object_format: ObjectFormat::Sha1, at: "2026-10-12T08:00:00Z".into() };
@@ -332,7 +338,7 @@ mod tests {
         }
 
         async fn request(&self, method: &str, target: &str, headers: &[&str], body: Option<&[u8]>) -> (u16, String, Vec<u8>) {
-            request(self.addr, TOKEN, method, target, headers, body).await
+            request(self.addr, token(), method, target, headers, body).await
         }
     }
 
@@ -479,7 +485,7 @@ mod tests {
         }
         let (st, _, got) = p.request("GET", ADVERTISE, &[], None).await;
         assert_eq!((st, refusal_of(&got).code.as_str()), (503, refusal::DRAINING), "upload-pack meets the stop");
-        let (st, _, _) = request(p.addr, "not-the-token", "POST", GIT_RECEIVE_PACK_ROUTE, receive, Some(b"x")).await;
+        let (st, _, _) = request(p.addr, &temp_secret("gitcgi"), "POST", GIT_RECEIVE_PACK_ROUTE, receive, Some(b"x")).await;
         assert_eq!(st, 401, "the bearer first");
         assert!(p.starts().is_empty(), "no helper started: {:?}", p.starts());
     }
@@ -682,7 +688,7 @@ mod tests {
         p.cgi(ADVERTISEMENT, 0);
         std::fs::write(p.dir.join("hold"), "").unwrap();
         let addr = p.addr;
-        let held: Vec<_> = (0..GIT_CGI_MAX).map(|_| tokio::spawn(async move { request(addr, TOKEN, "GET", ADVERTISE, &[], None).await })).collect();
+        let held: Vec<_> = (0..GIT_CGI_MAX).map(|_| tokio::spawn(async move { request(addr, token(), "GET", ADVERTISE, &[], None).await })).collect();
         let until = Instant::now() + Duration::from_secs(10);
         while p.starts().len() < GIT_CGI_MAX {
             assert!(Instant::now() < until, "the two runs never started: {:?}", p.starts());
@@ -736,7 +742,7 @@ mod tests {
         }
         // Over the cap: refused on its length, the client's write side shut (the drain reads no more than it sends).
         let mut s = tokio::net::TcpStream::connect(p.addr).await.unwrap();
-        let head = format!("POST {GIT_UPLOAD_PACK_ROUTE} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n{POST_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n0000", GIT_REQUEST_MAX + 1);
+        let head = format!("POST {GIT_UPLOAD_PACK_ROUTE} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n{POST_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n0000", token(), GIT_REQUEST_MAX + 1);
         s.write_all(head.as_bytes()).await.unwrap();
         s.shutdown().await.unwrap();
         let mut got = Vec::new();

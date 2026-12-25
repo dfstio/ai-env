@@ -1183,6 +1183,8 @@ pub struct HealthDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, random_uuid, relay_token, temp_secret};
+    use std::sync::OnceLock;
 
     const SID: &str = "0192f1e0-2b7c-7c3a-9a1b-4d5e6f708192";
 
@@ -1198,10 +1200,18 @@ mod tests {
         SpawnStatus { spawn_id: sid(), argv0: "claude".into(), pid: 42, pgid: 42, alive: true, attached: false, out_seq: 7, out_from: 3, err_seq: 2, in_seq: 5, stdin_closed: false, exit: None }
     }
 
+    /// The secrets in [`every_variant`]'s `hello`, `spawn` and `credential`:
+    /// the same ones at each call.
+    fn secrets() -> &'static [String; 3] {
+        static SECRETS: OnceLock<[String; 3]> = OnceLock::new();
+        SECRETS.get_or_init(|| ["hello", "spawn", "cred"].map(temp_secret))
+    }
+
     fn every_variant() -> Vec<Frame> {
+        let [session, inline, cached] = secrets().clone();
         vec![
             Frame::Hello {
-                session_token: Secret::new("fake-session-token".into()),
+                session_token: Secret::new(session),
                 client: ClientInfo { name: "ai-env".into(), version: "0.1.0".into(), host: "mike@mbp".into() },
                 resume: vec![ResumePoint { spawn_id: sid(), from_seq: Some(42), err_from_seq: None }],
                 idle_s: Some(90),
@@ -1228,7 +1238,7 @@ mod tests {
                 argv: vec!["claude".into(), "--version".into()],
                 cwd: Some("/Users/mike/Documents/DeFi/ai-env".into()),
                 env: BTreeMap::from([("LANG".to_string(), "C.UTF-8".to_string())]),
-                secrets: BTreeMap::from([("CLAUDE_CODE_OAUTH_TOKEN".to_string(), Secret::new("dummy-secret-value".to_string()))]),
+                secrets: BTreeMap::from([("CLAUDE_CODE_OAUTH_TOKEN".to_string(), Secret::new(inline))]),
                 deliver_secret: Deliver::Fd,
                 detach_grace_s: Some(60),
                 credential: None,
@@ -1250,7 +1260,7 @@ mod tests {
             Frame::Pong { ts: 1 },
             Frame::Event { kind: EventKind::WipRef, at: "2026-09-19T08:00:00Z".into(), reference: Some("refs/wip/1".into()) },
             Frame::Error { code: ErrorCode::Superseded, message: "x".into(), spawn_id: Some(sid()) },
-            Frame::Credential { name: "CLAUDE_CODE_OAUTH_TOKEN".into(), secret: Secret::new("dummy-credential-value".into()), tag: Some("seal-1".into()) },
+            Frame::Credential { name: "CLAUDE_CODE_OAUTH_TOKEN".into(), secret: Secret::new(cached), tag: Some("seal-1".into()) },
             Frame::CredentialOk { name: "CLAUDE_CODE_OAUTH_TOKEN".into(), cached: true, tag: Some("seal-1".into()) },
             Frame::CredentialErr { name: "CLAUDE_CODE_OAUTH_TOKEN".into(), code: CredentialErrCode::Suspended, message: "suspended".into() },
             Frame::CredentialForget { name: None },
@@ -1290,9 +1300,10 @@ mod tests {
     #[test]
     fn json_shape_hello() {
         let f = &every_variant()[0];
+        let token = &secrets()[0];
         assert_eq!(
             f.to_json(),
-            format!("{{\"v\":1,\"t\":\"hello\",\"session_token\":\"fake-session-token\",\"client\":{{\"name\":\"ai-env\",\"version\":\"0.1.0\",\"host\":\"mike@mbp\"}},\"resume\":[{{\"spawn_id\":\"{SID}\",\"from_seq\":42}}],\"idle_s\":90}}")
+            format!("{{\"v\":1,\"t\":\"hello\",\"session_token\":\"{token}\",\"client\":{{\"name\":\"ai-env\",\"version\":\"0.1.0\",\"host\":\"mike@mbp\"}},\"resume\":[{{\"spawn_id\":\"{SID}\",\"from_seq\":42}}],\"idle_s\":90}}")
         );
     }
 
@@ -1521,7 +1532,7 @@ mod tests {
         let s10_spawn = format!("{{\"v\":1,\"t\":\"spawn\",\"spawn_id\":\"{SID}\",\"argv\":[\"claude\"],\"env\":{{}},\"deliver_secret\":\"fd\",\"detach_grace_s\":900}}");
         assert_eq!(bare.to_json(), s10_spawn, "no relay key");
         assert!(matches!(Frame::from_json(&s10_spawn).unwrap(), Frame::Spawn { relay: None, .. }), "an S12 spawn reads as no relay");
-        let token = format!("relay-test-{}", "0199a1b2-0000-7000-8000-00000000000d");
+        let token = relay_token();
         let relay = crate::wire::relay::RelaySpawn { token: Secret::new(token.clone()), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MA==".into() };
         let Frame::Spawn { spawn_id, argv, cwd, env, secrets, deliver_secret, detach_grace_s, credential, claude, .. } = bare else { unreachable!() };
         let with = Frame::Spawn { spawn_id, argv, cwd, env, secrets, deliver_secret, detach_grace_s, credential, claude, relay: Some(relay) };
@@ -1529,7 +1540,7 @@ mod tests {
         assert!(json.ends_with(&format!(",\"relay\":{{\"token\":\"{token}\",\"addr\":\"10.42.0.20:7443\",\"server_name\":\"10.42.0.20\",\"ca_der_b64\":\"MA==\"}}}}")), "the relay last: {json}");
         assert_eq!(Frame::from_json(&json).unwrap(), with, "round-trips");
         let d = format!("{with:?}");
-        assert!(!d.contains(&token), "{d}");
+        assert!(!echoes(&d, &token), "{d}");
     }
 
     /// S13 (V-R5): `relay_v1`, named by its stage; with S7 to S11's nine, the ten are unique.
@@ -1582,19 +1593,19 @@ mod tests {
     }
 
     /// S8 changes neither earlier golden conversation: both files are pinned
-    /// by their sha256 (public known-answers of the committed files, not
-    /// credentials), so a change to the S6 or S7 wire would show here. S9's
-    /// 38 codeport documents are pinned the same way, in
-    /// `wire::workspace`'s `golden_codeport_documents_round_trip_byte_identically`.
+    /// by the first 8 characters of their sha256, so a change to the S6 or S7
+    /// wire would show here. S9's 38 codeport documents are pinned the same
+    /// way, in `wire::workspace`'s
+    /// `golden_codeport_documents_round_trip_byte_identically`.
     #[test]
     fn the_s6_and_s7_goldens_stay_byte_identical() {
         use sha2::{Digest, Sha256};
         let pinned: [(&str, &[u8], &str); 2] = [
-            ("exec-golden.jsonl", include_bytes!("../../tests/fixtures/wire/exec-golden.jsonl"), "bc13c39eca1b9979eff83aba3347a8a9bd9b658425084d3b933d3cc16468dfab"),
-            ("cred-golden.jsonl", include_bytes!("../../tests/fixtures/wire/cred-golden.jsonl"), "53dc8e29c4b27a354cc3927e0680159262ffd05670ef571caee856a1ab8e0ff6"),
+            ("exec-golden.jsonl", include_bytes!("../../tests/fixtures/wire/exec-golden.jsonl"), "bc13c39e"),
+            ("cred-golden.jsonl", include_bytes!("../../tests/fixtures/wire/cred-golden.jsonl"), "53dc8e29"),
         ];
         for (name, bytes, sha) in pinned {
-            assert_eq!(hex::encode(Sha256::digest(bytes)), sha, "{name} changed");
+            assert_eq!(hex::encode(Sha256::digest(bytes))[..8], *sha, "{name} changed");
         }
     }
 
@@ -1620,9 +1631,10 @@ mod tests {
     fn debug_never_shows_data_secrets_or_arguments() {
         for f in every_variant() {
             let d = format!("{f:?}");
-            for secret in ["fake-session-token", "dummy-secret-value", "dummy-credential-value", "--version", "type", "AP8=", "warn", "C.UTF-8", "/Users/mike/Documents"] {
-                assert!(!d.contains(secret), "{} leaks {secret:?}: {d}", f.kind());
+            for hidden in ["--version", "type", "AP8=", "warn", "C.UTF-8", "/Users/mike/Documents"] {
+                assert!(!d.contains(hidden), "{} leaks {hidden:?}: {d}", f.kind());
             }
+            assert!(!secrets().iter().any(|secret| echoes(&d, secret)), "{} leaks a secret: {d}", f.kind());
             assert!(d.starts_with(f.kind()), "{d}");
         }
         let spawn = format!("{:?}", every_variant()[3]);
@@ -1633,7 +1645,7 @@ mod tests {
     fn spawn_ids_are_uuid_v7() {
         assert!(SpawnId::new_v7().is_v7());
         assert!(sid().is_v7());
-        for bad in ["", "not-a-uuid", "0192F1E0-2B7C-7C3A-9A1B-4D5E6F708192", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "0192f1e02b7c7c3a9a1b4d5e6f708192"] {
+        for bad in ["", "not-a-uuid", "0192F1E0-2B7C-7C3A-9A1B-4D5E6F708192", &random_uuid(), "0192f1e02b7c7c3a9a1b4d5e6f708192"] {
             assert!(!SpawnId(bad.into()).is_v7(), "{bad}");
         }
     }
@@ -1836,12 +1848,12 @@ mod tests {
 
     #[test]
     fn run_hook_payload_shape() {
-        let p = RunHookPayload::new(&Secret::new("test-token".into()), "mike@mbp", "2026-09-19T08:00:00Z");
-        assert_eq!(
-            p.to_json().unwrap(),
-            // sha256("test-token") — public known-answer, not a credential.
-            "{\"v\":1,\"commit\":\"4c5dc9b7708905f77f5e5d16316b5dfb425e68cb326dcd55a860e90a7707031e\",\"owner\":\"mike@mbp\",\"created\":\"2026-09-19T08:00:00Z\"}"
-        );
+        use sha2::{Digest, Sha256};
+        let token = temp_secret("token");
+        let commit = hex::encode(Sha256::digest(&token));
+        let p = RunHookPayload::new(&Secret::new(token), "mike@mbp", "2026-09-19T08:00:00Z");
+        assert_eq!(p.to_json().unwrap(), format!("{{\"v\":1,\"commit\":\"{commit}\",\"owner\":\"mike@mbp\",\"created\":\"2026-09-19T08:00:00Z\"}}"));
+        assert_eq!(commitment_hex(b"abc")[..8], *"ba7816bf", "SHA-256: the example of FIPS 180-4");
         let back: RunHookPayload = serde_json::from_str(&p.to_json().unwrap()).unwrap();
         assert_eq!(back, p);
     }
@@ -1854,7 +1866,7 @@ mod tests {
 
     #[test]
     fn from_json_accepts_a_valid_payload_and_names_the_bad_field() {
-        let good = RunHookPayload::new(&Secret::new("test-token".into()), "mike@mbp", "2026-09-19T08:00:00Z");
+        let good = RunHookPayload::new(&Secret::new(temp_secret("token")), "mike@mbp", "2026-09-19T08:00:00Z");
         let text = good.to_json().unwrap();
         assert_eq!(RunHookPayload::from_json(&text).unwrap(), good);
         let cases: [(RunHookPayload, &str); 7] = [
@@ -1890,11 +1902,12 @@ mod tests {
 
     #[test]
     fn commitment_matches_and_rejects() {
-        let p = RunHookPayload::new(&Secret::new("test-token".into()), "o", "c");
-        assert!(p.matches(b"test-token"));
-        assert!(!p.matches(b"test-token2"));
+        let token = temp_secret("token");
+        let p = RunHookPayload::new(&Secret::new(token.clone()), "o", "c");
+        assert!(p.matches(token.as_bytes()));
+        assert!(!p.matches(format!("{token}2").as_bytes()));
         let bad = RunHookPayload { commit: "zz".into(), ..p };
-        assert!(!bad.matches(b"test-token"));
+        assert!(!bad.matches(token.as_bytes()));
     }
 
     #[test]

@@ -3097,9 +3097,9 @@ mod c1_tests {
         Current { backend: Rc::new(backend), row, vm, how: "started", seed: "cloned", seeded_head: None, seal: Seal { tag: "0".repeat(16), account: None } }
     }
 
-    /// A setup-token built at run time (no credential-shaped literal).
+    /// What an unseal returns: a setup-token, a new one each call.
     fn unsealed() -> SetupToken {
-        crate::bridge::setup_token::parse_token(&"t".repeat(40)).unwrap()
+        crate::bridge::setup_token::parse_token(&crate::temp_values::anthropic_token("oat01", 80)).unwrap()
     }
 
     /// A sealed setup-token (a container of an age-shaped blob: what is
@@ -5011,9 +5011,9 @@ mod c3_tests {
         crate::bridge::audit::read_rows(&plan.paths.audit(), None).unwrap().into_iter().filter(|r| r["event"] == event).collect()
     }
 
-    /// A setup-token built at run time (no credential-shaped literal).
+    /// What an unseal returns: a setup-token, a new one each call.
     fn unsealed() -> SetupToken {
-        crate::bridge::setup_token::parse_token(&"t".repeat(40)).unwrap()
+        crate::bridge::setup_token::parse_token(&crate::temp_values::anthropic_token("oat01", 80)).unwrap()
     }
 
     /// A stand-in for the installed copy a re-plan reads: P0's seal (its text unused by the stand-in unseals).
@@ -5695,6 +5695,7 @@ mod tests {
     use crate::bridge::route::Mode;
     use crate::bridge::vm::lock::lock_shared_blocking;
     use crate::bridge::workspace::{Head, WsKind};
+    use crate::temp_values::github_token;
     use crate::wire::argv::Route;
     use crate::wire::workspace::ObjectFormat;
 
@@ -6027,7 +6028,7 @@ mod tests {
         assert_eq!((f.word(), f.exit_code()), ("old_image", 7));
         assert!(f.line().contains("older than S9 (no transcript_s3_v1)") && f.line().contains("make deploy"), "{}", f.line());
         // A configured name the rules refuse: exit 9 naming it, never its value.
-        let token = format!("{}-{}-{}", "sk", "ant", "z".repeat(30));
+        let token = github_token();
         let f = check(&World::new("[wrapper]\nenv_extra = [\"GITHUB_TOKEN\"]\n"), &[("GITHUB_TOKEN", &token)], &a_git_repo);
         assert_eq!((f.word(), f.exit_code()), ("refused", 9));
         assert!(f.line().contains("GITHUB_TOKEN") && !f.line().contains(&token), "{}", f.line());
@@ -6658,7 +6659,7 @@ mod tests {
         let sid = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
         let resume = format!("--resume={sid}");
         let args: Vec<&str> = ARGS.iter().copied().chain([resume.as_str()]).collect();
-        let token = format!("{}-{}-{}", "sk", "ant", "z".repeat(30));
+        let token = github_token();
         let not_a_repo = |_: &BridgeConfig, cwd: &Path, _: Option<&str>| -> Result<WorkspaceRef, BridgeError> { Err(BridgeError::WorkspaceRefused { code: workspace::code::NOT_A_GIT_REPO, message: format!("{} is not in a git repository", cwd.display()) }) };
         for in_s3 in [true, false] {
             let size_word = if in_s3 { "transcript_pull_too_large" } else { "transcript_too_large" };

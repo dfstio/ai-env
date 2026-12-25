@@ -6,7 +6,7 @@
 //! keystore key with recipients made per run, as tests/infra/creds.rs makes one), `bridge/` (`bridge.toml`
 //! naming the egress connector, `state/infra.toml` naming the relay instance), the fake aws's Parameter Store
 //! (`ssm/`) and scripted answers (`answers/`), and the two fakes' logs. No key, token or signature is committed:
-//! keys come from the runs themselves or from low-entropy seeds at run time.
+//! keys come from the runs themselves or are made at run time.
 use super::aws_keys::{identity_env, DEPLOYER_TAIL, OPS_TAIL};
 use super::common::*;
 use super::common::age_material::{keystore_identity, keystore_recipients};
@@ -258,11 +258,11 @@ fn code(o: &Output) -> i32 {
 }
 
 fn key_text(seed: u8) -> String {
-    SigningKey::from_seed(&[seed; 32]).unwrap().public_key().text()
+    SigningKey::from_seed(&crate::temp_values::key_seed(seed)).unwrap().public_key().text()
 }
 
 fn key_of(seed: u8) -> PublicKey {
-    SigningKey::from_seed(&[seed; 32]).unwrap().public_key()
+    SigningKey::from_seed(&crate::temp_values::key_seed(seed)).unwrap().public_key()
 }
 
 /// The longest run of base64 characters in `text`.
@@ -684,7 +684,7 @@ fn relay_agent_answers_a_worker_and_the_wrapper_with_one_touch_id() {
     assert_eq!(code(&w.run(&["keygen"], Who::Nobody)), 0);
     let (worker, session) = sealed_keys(&w);
     let now = ai_env_cli::wire::time::unix_now();
-    let row = VmRow { id: VM.into(), status: RowStatus::Running, egress: "vpc".into(), egress_gate: Some(GATE_PASSED.into()), wall_deadline: Some(now + 36_000), client_token: "0199a1b2-0000-7000-8000-0000000000a1".into(), ..VmRow::default() };
+    let row = VmRow { id: VM.into(), status: RowStatus::Running, egress: "vpc".into(), egress_gate: Some(GATE_PASSED.into()), wall_deadline: Some(now + 36_000), client_token: uuid::Uuid::now_v7().to_string(), ..VmRow::default() };
     write_row(&w.paths(), &row).unwrap();
     w.reset();
     let agent = w.cmd(&["agent", "--hours", "1"], Who::Nobody).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -1419,7 +1419,7 @@ fn relay_allow_ip_edits_the_peers_list() {
     }
 }
 
-/// `allow <id> --key <seed's text> --sources <glob> --tls-key <point>`'s arguments.
+/// `allow <id> --key <key's text> --sources <glob> --tls-key <point>`'s arguments.
 fn tls_args<'a>(id: &'a str, key: &'a str, glob: &'a str, point: &'a str) -> Vec<&'a str> {
     vec!["allow", id, "--key", key, "--sources", glob, "--tls-key", point]
 }
@@ -2899,7 +2899,7 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
         egress: "vpc".into(),
         egress_gate: Some(GATE_PASSED.into()),
         wall_deadline: Some(now + 36_000),
-        client_token: "0199a1b2-0000-7000-8000-0000000000a1".into(),
+        client_token: uuid::Uuid::now_v7().to_string(),
         sole: Some(SOLE_CHAT.into()),
         ..VmRow::default()
     };

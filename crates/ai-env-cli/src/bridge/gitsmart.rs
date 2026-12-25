@@ -648,6 +648,7 @@ mod tests {
     use super::*;
     use crate::bridge::api::FakeMicrovmApi;
     use crate::errors::CliError;
+    use crate::temp_values::{aws_key_id, echoes};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
@@ -1045,7 +1046,7 @@ mod tests {
         fn the_demux_survives_any_chunking(cuts in proptest::collection::vec(1usize..400, 0..40)) {
             let pack: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
             let lines: [(u8, &[u8]); 5] = [(2, b"Enumerating objects: 3\r"), (1, &pack[..1200]), (2, b"Counting objects: 100% (3/3)\n"), (1, &pack[1200..1201]), (1, &pack[1201..])];
-            let whole = answer(&["shallow 5967b2b8d96bf7c5bf270ac377c92b51e8b952ea"], &lines, FLUSH_PKT);
+            let whole = answer(&[&format!("shallow {:040x}", 1)], &lines, FLUSH_PKT);
             let mut d = Demux::new(Vec::new(), pack.len() as u64);
             let mut at = 0usize;
             for n in cuts.iter().copied().chain(std::iter::once(usize::MAX)) {
@@ -1063,12 +1064,12 @@ mod tests {
     }
 
     /// What the VM's git says on band 3, or in an `ERR` line, is
-    /// `git_failed` (exit 1): one line, scrubbed (an access key id built
-    /// here never shows), control characters blanked, at most `BAND3_MAX`
+    /// `git_failed` (exit 1): one line, scrubbed (an access key id in it
+    /// never shows), control characters blanked, at most `BAND3_MAX`
     /// characters of it kept.
     #[test]
     fn band_3_is_scrubbed() {
-        let key = format!("{}{}", "AKIA", "Q7".repeat(8));
+        let key = aws_key_id();
         let said = format!("fatal: \x1b[31mbad object\x1b[0m {key}\nremote: {}\n", "x".repeat(1000));
         let body = answer(&[], &[(1, b"PACK"), (3, said.as_bytes())], FLUSH_PKT);
         for chunk in [1, 7, body.len()] {
@@ -1077,7 +1078,7 @@ mod tests {
             assert_eq!(*code, refusal::GIT_FAILED);
             let kept = message.split_once("the VM's upload-pack failed: ").map(|(_, k)| k).unwrap_or_else(|| panic!("{message}"));
             assert!(kept.chars().count() <= BAND3_MAX && kept.contains("bad object"), "{kept}");
-            assert!(!message.contains(&key) && !message.chars().any(char::is_control), "{message:?}");
+            assert!(!echoes(message, &key[4..]) && !message.chars().any(char::is_control), "{message:?}");
             assert_eq!(exit(e), 1);
         }
         // An ERR line (git's `not our ref`) before any section, in the advertisement and in an ls-refs answer.
@@ -1085,7 +1086,7 @@ mod tests {
         for e in [demuxed(&err, 1 << 20, 3).unwrap_err(), parse_advert(&err, ObjectFormat::Sha1).unwrap_err(), parse_ls_refs(&[err.clone(), FLUSH_PKT.to_vec()].concat(), ObjectFormat::Sha1).unwrap_err()] {
             let text = e.to_string();
             assert_eq!(code(&e), refusal::GIT_FAILED, "{text}");
-            assert!(text.contains("not our ref") && !text.contains(&key), "{text}");
+            assert!(text.contains("not our ref") && !echoes(&text, &key[4..]), "{text}");
         }
     }
 
@@ -1095,7 +1096,7 @@ mod tests {
     #[test]
     fn a_pack_over_the_cap_is_too_large() {
         let pack = vec![7u8; 1000];
-        let body = answer(&["shallow 5967b2b8d96bf7c5bf270ac377c92b51e8b952ea"], &[(1, &pack[..600]), (2, b"progress"), (1, &pack[600..])], FLUSH_PKT);
+        let body = answer(&[&format!("shallow {:040x}", 1)], &[(1, &pack[..600]), (2, b"progress"), (1, &pack[600..])], FLUSH_PKT);
         assert_eq!(demuxed(&body, 1000, 64).unwrap(), pack);
         for chunk in [1, 64, body.len()] {
             let e = demuxed(&body, 999, chunk).unwrap_err();

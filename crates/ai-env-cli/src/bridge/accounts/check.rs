@@ -922,6 +922,7 @@ fn audit_check(paths: &Paths, c: &Checked, turn: &Turn<'_>, tag: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, random_part, setup_token};
 
     /// 2026-10-21T12:00:00Z, a Wednesday.
     const NOW: u64 = 1_792_584_000;
@@ -1176,7 +1177,7 @@ mod tests {
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = d.path().join("home");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
-        let token = crate::bridge::setup_token::parse_token(&format!("sk-ant-oat01-{}hang", "Hg7_".repeat(20))).unwrap();
+        let token = crate::bridge::setup_token::parse_token(&setup_token("hang")).unwrap();
         let value = token.expose().to_string();
         let turn = Turn { claude: &claude, version: "2.1.305", model: "haiku", deliver: Deliver::Fd };
         let started = Instant::now();
@@ -1186,7 +1187,7 @@ mod tests {
         assert!(matches!(judge(&ran), Outcome::Failed { why } if why == "no result within 60 s"));
         assert_eq!(std::fs::read_to_string(d.path().join("got")).unwrap(), value, "the token on fd 3");
         let env = std::fs::read_to_string(d.path().join("env")).unwrap();
-        assert!(!env.contains(&value[13..]) && env.contains("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3"), "never in the environment");
+        assert!(!echoes(&env, random_part(&value)) && env.contains("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3"), "never in the environment");
         let child: i32 = std::fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
         // SAFETY: signal 0 only asks whether the pid exists.
         let alive = || unsafe { libc::kill(child, 0) } == 0;
@@ -1209,7 +1210,7 @@ mod tests {
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = d.path().join("home");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
-        let token = crate::bridge::setup_token::parse_token(&format!("sk-ant-oat01-{}done", "Dn7_".repeat(20))).unwrap();
+        let token = crate::bridge::setup_token::parse_token(&setup_token("done")).unwrap();
         let turn = Turn { claude: &claude, version: "2.1.305", model: "haiku", deliver: Deliver::Env };
         let ran = runtime().unwrap().block_on(run_claude(&turn, &home, token, Duration::from_secs(20))).unwrap();
         assert_eq!(ran.code, Some(0));

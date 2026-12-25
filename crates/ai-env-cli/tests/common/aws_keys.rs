@@ -1,12 +1,18 @@
-//! S8 operators: AWS key shapes built at run time (no credential-shaped
-//! literal anywhere in the sources), the stack's Pulumi passphrase likewise
-//! (A39), and the environment `ai-env as` leaves
-//! (plans/s8-operators-contracts.md §11.1). A fake key id is `AKIA`, `FAKE`
-//! and twelve digits, as tests/fakes/aws.sh, aws-state.sh and ai-env.sh build
+//! S8 operators: the operators' AWS keys and the stack's Pulumi passphrase
+//! (A39), made when a test runs, what the fakes read of them ([`fake_env`]),
+//! and the environment `ai-env as` leaves
+//! (plans/s8-operators-contracts.md §11.1). A fake key id is `AKIAFAKE` and
+//! twelve digits, as tests/fakes/aws.sh, aws-state.sh and ai-env.sh print
 //! it; its last four characters are its tail, which `FAKE_AWS_KEY_USERS` maps
-//! to a user (by default the three tails below). Declared with `#[path]` by
-//! tests/infra.rs and tests/vm.rs.
+//! to a user (by default the three tails below). A secret and the passphrase
+//! are random, each one value for the whole test process. Declared with
+//! `#[path]` by tests/infra.rs, tests/panel.rs and tests/vm.rs, beside
+//! `temp_values`.
 #![allow(dead_code)]
+
+use super::temp_values::{aws_secret, temp_secret};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 /// `ai-env-deployer`'s tail in the fakes.
 pub const DEPLOYER_TAIL: &str = "9001";
@@ -15,23 +21,28 @@ pub const OPS_TAIL: &str = "9002";
 /// `ai-env-runtime`'s tail in the fakes.
 pub const RUNTIME_TAIL: &str = "9003";
 
-/// The secret of [`identity_env`], the one tests/fakes/ai-env.sh's runner
-/// builds too.
-const SECRET_BLOCK: &str = "Dm7/";
-
-/// The block of [`passphrase`].
-const PASSPHRASE_BLOCK: &str = "Pf3+";
-
-/// `AKIA`, `FAKE`, eight zeros and `tail` (four of 0-9 A-Z): the shape tests/fakes/aws.sh builds.
+/// `AKIAFAKE`, eight zeros and `tail` (four of 0-9 A-Z): the shape tests/fakes/aws.sh prints.
 pub fn key_id(tail: &str) -> String {
     assert!(tail.len() == 4 && tail.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()), "a tail is four of 0-9 A-Z: {tail:?}");
-    format!("{}{}{}{tail}", "AKIA", "FAKE", "0".repeat(8))
+    format!("AKIAFAKE00000000{tail}")
 }
 
-/// 40 characters: `block` (four characters of A-Z a-z 0-9 / +) ten times.
-pub fn secret(block: &str) -> String {
-    assert!(block.len() == 4 && block.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'+'), "a block is four of A-Z a-z 0-9 / +: {block:?}");
-    block.repeat(10)
+/// The secret access key called `name` (40 random characters): the same one at every call in this test process, another
+/// one for another name.
+pub fn secret(name: &str) -> String {
+    static SECRETS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    SECRETS.lock().unwrap().entry(name.to_string()).or_insert_with(aws_secret).clone()
+}
+
+/// The secret of the key `ai-env as` (and `run -f` of a sealed key) leaves: [`identity_env`]'s, and what
+/// tests/fakes/ai-env.sh exports.
+pub fn sealed_secret() -> String {
+    secret("sealed")
+}
+
+/// The secret of a key the fake aws creates (`iam create-access-key`).
+pub fn created_secret() -> String {
+    secret("created")
 }
 
 /// The JSON `aws iam create-access-key --output json` prints.
@@ -47,16 +58,21 @@ pub fn identity_env(role: &str, tail: &str) -> Vec<(String, String)> {
     vec![
         ("AI_ENV_BRIDGE_AS".to_string(), format!("{role}:{tail}")),
         ("AWS_ACCESS_KEY_ID".to_string(), key_id(tail)),
-        ("AWS_SECRET_ACCESS_KEY".to_string(), secret(SECRET_BLOCK)),
+        ("AWS_SECRET_ACCESS_KEY".to_string(), sealed_secret()),
     ]
 }
 
-/// The fake stack's Pulumi passphrase (A39), built at run time so no fixture
-/// holds it: what tests/fakes/ai-env.sh's `run -f` of a
-/// `FAKE-SEALED-PASSPHRASE` file puts in PULUMI_CONFIG_PASSPHRASE, and the one
-/// value tests/fakes/pulumi.sh accepts (both build it the same way).
+/// The fake stack's Pulumi passphrase (A39): what tests/fakes/ai-env.sh's `run -f` of a `FAKE-SEALED-PASSPHRASE` file
+/// puts in PULUMI_CONFIG_PASSPHRASE, and the one value tests/fakes/pulumi.sh accepts. Letters, digits and dashes alone:
+/// a test passes it on make's command line too.
 pub fn passphrase() -> String {
-    PASSPHRASE_BLOCK.repeat(8)
+    static PASSPHRASE: OnceLock<String> = OnceLock::new();
+    PASSPHRASE.get_or_init(|| temp_secret("passphrase")).clone()
+}
+
+/// What the fakes (aws.sh, aws-state.sh, ai-env.sh, pulumi.sh) read of the values above.
+pub fn fake_env() -> [(&'static str, String); 3] {
+    [("FAKE_AWS_SECRET", created_secret()), ("FAKE_SEALED_SECRET", sealed_secret()), ("FAKE_PULUMI_PASSPHRASE", passphrase())]
 }
 
 /// What `ai-env as root|ambient` leaves: the marker only.

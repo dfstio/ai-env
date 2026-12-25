@@ -385,16 +385,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, echoes, jwe_of_len, random_alnum, random_part, sts_key_id, temp_secret};
 
     #[test]
     fn aws_access_key_ids_are_masked_unregistered() {
-        let long = format!("AKIA{}", "Q7".repeat(8));
-        let session = format!("ASIA{}", "Z9".repeat(8));
+        let (long, session) = (aws_key_id(), sts_key_id());
         let line = format!("access_key_id: \"{long}\", other={session} end");
         let out = scrub(&line);
-        assert!(!out.contains(&long[4..]) && !out.contains(&session[4..]), "{out}");
+        assert!(!echoes(&out, &long[4..]) && !echoes(&out, &session[4..]), "{out}");
         assert!(out.contains("AKIA[redacted:len=20]") && out.contains("ASIA[redacted:len=20]"), "{out}");
-        for keep in [format!("XAKIA{}", "Q7".repeat(8)), format!("AKIA{}X", "Q7".repeat(8)), format!("AKIA{}", "q7".repeat(8)), "AKIA-short".to_string()] {
+        let lower = long.replace(&long[4..], &long[4..].to_lowercase());
+        for keep in [format!("X{long}"), format!("{long}X"), lower, "AKIA-short".to_string()] {
             assert_eq!(scrub(&keep), keep, "not a standalone key id: {keep}");
         }
     }
@@ -417,31 +418,33 @@ mod tests {
 
     #[test]
     fn scrub_sk_ant() {
-        let tok = format!("sk-ant-oat01-{}", "X".repeat(20));
+        let tok = anthropic_token("oat01", 20);
         let line = format!("unseal token {tok} done");
         let out = scrub(&line);
-        assert!(!out.contains("XXXXXXXX"), "{out}");
-        assert!(out.contains("sk-ant-[redacted:len="), "{out}");
+        assert!(!echoes(&out, random_part(&tok)), "{out}");
+        assert!(out.contains(&format!("sk-ant-[redacted:len={}]", tok.len())), "{out}");
         assert!(out.ends_with(" done"), "{out}");
     }
 
     #[test]
     fn scrub_eyj_ge_200_only() {
-        let short = format!("eyJ{}", "a".repeat(196)); // 199 chars total
+        let short = jwe_of_len(199);
         assert_eq!(scrub(&short), short);
-        let long = format!("eyJ{}", "a".repeat(197)); // 200 chars total
+        let long = jwe_of_len(200);
         let out = scrub(&long);
         assert_eq!(out, "eyJ[redacted:jwe:len=200]");
         let line = format!("x-aws-proxy-auth: {long} port 8080");
         let out = scrub(&line);
-        assert!(!out.contains("aaaaaaaa"), "{out}");
+        assert!(!echoes(&out, &long), "{out}");
     }
 
     #[test]
     fn scrub_registered_value() {
-        register_secret("hunter2-super-secret");
-        let out = scrub("value=hunter2-super-secret;");
-        assert!(!out.contains("hunter2"), "{out}");
+        let value = random_alnum(20);
+        register_secret(&value);
+        let line = format!("value={value};");
+        let out = scrub(&line);
+        assert!(!echoes(&out, &value), "{out}");
         assert!(out.contains("[redacted:len=20]"), "{out}");
         register_secret("short"); // ignored (< 8)
         assert_eq!(scrub("short text"), "short text");
@@ -450,9 +453,9 @@ mod tests {
     /// S7: a forgotten value is masked no more and its registry copy is gone.
     #[test]
     fn forget_secret_ends_the_masking() {
-        let value = format!("forgettable-{}", "Q".repeat(12));
+        let value = temp_secret("forget");
         register_secret(&value);
-        assert!(!scrub(&format!("x {value} y")).contains(&value));
+        assert!(!echoes(&scrub(&format!("x {value} y")), &value));
         assert!(forget_secret(&value));
         assert_eq!(scrub(&format!("x {value} y")), format!("x {value} y"));
         assert!(!forget_secret(&value), "already forgotten");
@@ -462,30 +465,31 @@ mod tests {
     /// so one holder's end never unmasks it for another.
     #[test]
     fn a_value_is_forgotten_with_its_last_holder() {
-        let value = format!("held-twice-{}", "R".repeat(12));
-        let masked = || !scrub(&format!("x {value} y")).contains(&value);
+        let value = temp_secret("held");
+        let line = format!("x {value} y");
         register_secret(&value);
         register_secret(&value);
-        assert!(forget_secret(&value) && masked(), "one holder left: still masked");
-        assert!(forget_secret(&value) && !masked(), "the last holder is gone: masked no more");
+        assert!(forget_secret(&value) && !echoes(&scrub(&line), &value), "one holder left: still masked");
+        assert!(forget_secret(&value));
+        assert_eq!(scrub(&line), line, "the last holder is gone: masked no more");
         assert!(!forget_secret(&value), "its copy is gone");
     }
 
     #[test]
     fn scrub_key_shaped_names() {
-        // Built at runtime so no `token=<16+ chars>` literal sits in the source.
-        let fake = format!("FAKEFAKE{}", "12345678");
-        let session = format!("session_token={fake}");
+        let (session, json, dashed) = (random_alnum(16), random_alnum(9), temp_secret("v"));
+        let dotted = format!("{}.{}", random_alnum(3), random_alnum(3));
+        let basic = format!("Basic {}", random_alnum(3));
         let cases = [
-            (session.as_str(), fake.as_str()),
-            ("Authorization: Bearer xyz.123", "xyz.123"),
-            ("x-aws-proxy-auth: not-a-jwe-but-secret", "not-a-jwe-but-secret"),
-            ("GIT_CONFIG_VALUE_0=http.extraHeader=Authorization: Basic abc", "Basic abc"),
-            ("{\"session_token\":\"fakevalue\",\"client\":\"x\"}", "fakevalue"),
+            (format!("session_token={session}"), &session),
+            (format!("Authorization: Bearer {dotted}"), &dotted),
+            (format!("x-aws-proxy-auth: {dashed}"), &dashed),
+            (format!("GIT_CONFIG_VALUE_0=http.extraHeader=Authorization: {basic}"), &basic),
+            (format!("{{\"session_token\":\"{json}\",\"client\":\"x\"}}"), &json),
         ];
         for (line, secret) in cases {
-            let out = scrub(line);
-            assert!(!out.contains(secret), "{line} -> {out}");
+            let out = scrub(&line);
+            assert!(!echoes(&out, secret), "{line} -> {out}");
             assert!(out.contains("[redacted:len="), "{line} -> {out}");
         }
         assert_eq!(scrub("port=8080 owner=mike"), "port=8080 owner=mike");
@@ -495,40 +499,44 @@ mod tests {
     /// an assignment, whatever the value's shape.
     #[test]
     fn scrub_a_secret_key() {
-        let value = format!("v{}", "9".repeat(20));
+        let value = temp_secret("v");
         for line in [format!("{{\"t\":\"credential\",\"name\":\"X\",\"secret\":\"{value}\"}}"), format!("client_secret={value}")] {
             let out = scrub(&line);
-            assert!(!out.contains(&value) && out.contains("[redacted:len="), "{line} -> {out}");
+            assert!(!echoes(&out, &value) && out.contains("[redacted:len="), "{line} -> {out}");
         }
     }
 
     #[test]
     fn scrub_form_key_equals_value() {
+        let value = random_alnum(8);
         // A bare `k=v` value runs to the next list delimiter, not to whitespace.
-        assert_eq!(scrub("token=abc12345 next=1"), "token=[redacted:len=15]");
-        assert_eq!(scrub("token=abc12345,next=1"), "token=[redacted:len=8],next=1");
+        assert_eq!(scrub(&format!("token={value} next=1")), "token=[redacted:len=15]");
+        assert_eq!(scrub(&format!("token={value},next=1")), "token=[redacted:len=8],next=1");
     }
 
     #[test]
     fn scrub_form_key_colon_value() {
-        assert_eq!(scrub("token: abc12345"), "token: [redacted:len=8]");
-        assert_eq!(scrub("token:abc12345\nnext"), "token:[redacted:len=8]\nnext");
+        let value = random_alnum(8);
+        assert_eq!(scrub(&format!("token: {value}")), "token: [redacted:len=8]");
+        assert_eq!(scrub(&format!("token:{value}\nnext")), "token:[redacted:len=8]\nnext");
     }
 
     #[test]
     fn scrub_form_json_quoted() {
-        assert_eq!(scrub("{\"token\": \"abc12345\", \"n\": 1}"), "{\"token\": \"[redacted:len=8]\", \"n\": 1}");
+        let (value, short) = (random_alnum(8), random_alnum(3));
+        assert_eq!(scrub(&format!("{{\"token\": \"{value}\", \"n\": 1}}")), "{\"token\": \"[redacted:len=8]\", \"n\": 1}");
         // A quoted value keeps going past `,` and `}` up to its closing quote.
         assert_eq!(scrub("{\"token\":\"a,b}c\"}"), "{\"token\":\"[redacted:len=5]\"}");
         // A quoted JSON key is not a header: `Bearer` stays inside the masked value.
-        assert_eq!(scrub("{\"authorization\":\"Bearer abc\"}"), "{\"authorization\":\"[redacted:len=10]\"}");
+        assert_eq!(scrub(&format!("{{\"authorization\":\"Bearer {short}\"}}")), "{\"authorization\":\"[redacted:len=10]\"}");
     }
 
     #[test]
     fn scrub_form_authorization_bearer_header() {
-        assert_eq!(scrub("Authorization: Bearer abc12345"), "Authorization: Bearer [redacted:len=8]");
-        assert_eq!(scrub("authorization: bearer abc12345"), "authorization: bearer [redacted:len=8]");
-        assert_eq!(scrub("Authorization: Basic abc123"), "Authorization: Basic [redacted:len=6]");
+        let (value, short) = (random_alnum(8), random_alnum(6));
+        assert_eq!(scrub(&format!("Authorization: Bearer {value}")), "Authorization: Bearer [redacted:len=8]");
+        assert_eq!(scrub(&format!("authorization: bearer {value}")), "authorization: bearer [redacted:len=8]");
+        assert_eq!(scrub(&format!("Authorization: Basic {short}")), "Authorization: Basic [redacted:len=6]");
         // A bare scheme with nothing after it is left alone (nothing to mask).
         assert_eq!(scrub("Authorization: Bearer "), "Authorization: Bearer ");
         // Header values run to the end of the line.
@@ -537,17 +545,19 @@ mod tests {
 
     #[test]
     fn scrub_form_x_aws_proxy_auth_header() {
-        assert_eq!(scrub("x-aws-proxy-auth: abc12345"), "x-aws-proxy-auth: [redacted:len=8]");
-        assert_eq!(scrub("X-Aws-Proxy-Auth:\tabc12345\r"), "X-Aws-Proxy-Auth:\t[redacted:len=8]\r");
+        let value = random_alnum(8);
+        assert_eq!(scrub(&format!("x-aws-proxy-auth: {value}")), "x-aws-proxy-auth: [redacted:len=8]");
+        assert_eq!(scrub(&format!("X-Aws-Proxy-Auth:\t{value}\r")), "X-Aws-Proxy-Auth:\t[redacted:len=8]\r");
     }
 
     #[test]
     fn scrub_key_only_matched_at_identifier_start() {
+        let value = random_alnum(8);
         // `mytoken` matches at its start; the `token` inside it is never re-scanned.
-        assert_eq!(scrub("mytoken=abc12345"), "mytoken=[redacted:len=8]");
+        assert_eq!(scrub(&format!("mytoken={value}")), "mytoken=[redacted:len=8]");
         // A key after a non-identifier byte is still found.
-        assert_eq!(scrub("cfg.token=abc12345"), "cfg.token=[redacted:len=8]");
-        assert_eq!(scrub("(token=abc12345)"), "(token=[redacted:len=9]");
+        assert_eq!(scrub(&format!("cfg.token={value}")), "cfg.token=[redacted:len=8]");
+        assert_eq!(scrub(&format!("(token={value})")), "(token=[redacted:len=9]");
         // Non-matching keys are untouched.
         assert_eq!(scrub("tokens_per_second=8080 owner=mike"), "tokens_per_second=[redacted:len=15]");
         assert_eq!(scrub("port=8080 owner=mike token"), "port=8080 owner=mike token");
@@ -566,7 +576,7 @@ mod tests {
 
     #[test]
     fn scrub_64k_line_with_registered_secret_is_fast() {
-        let secret = format!("perf-secret-{}", "Z".repeat(20));
+        let secret = temp_secret("perf");
         register_secret(&secret);
         let half = "abcdefgh".repeat(4096);
         let line = format!("{half}{secret}{half}");
@@ -574,22 +584,23 @@ mod tests {
         let t = std::time::Instant::now();
         let out = scrub(&line);
         let took = t.elapsed();
-        assert!(!out.contains("ZZZZZZZZ"), "secret leaked");
+        assert!(!echoes(&out, &secret), "secret leaked");
         assert!(out.contains(&format!("[redacted:len={}]", secret.len())), "{}", &out[half.len() - 8..half.len() + 40]);
         assert!(took < std::time::Duration::from_millis(500), "scrub took {took:?}");
     }
 
     #[test]
     fn scrub_writer_masks_per_line() {
+        let value = random_alnum(12);
         let mut sink = Vec::new();
         {
             let mut w = ScrubWriter::new(&mut sink);
-            w.write_all(b"ok line\ntoken=abcdefgh1234\npartial").unwrap();
+            w.write_all(format!("ok line\ntoken={value}\npartial").as_bytes()).unwrap();
             w.flush().unwrap();
         }
         let text = String::from_utf8(sink).unwrap();
         assert!(text.starts_with("ok line\n"));
-        assert!(!text.contains("abcdefgh1234"), "{text}");
+        assert!(!echoes(&text, &value), "{text}");
         assert!(text.ends_with("partial"), "{text}");
     }
 }

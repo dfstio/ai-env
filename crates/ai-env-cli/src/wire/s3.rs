@@ -498,11 +498,11 @@ mod tests {
     use crate::wire::redact::scrub;
 
     const S: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-    const SHA: &str = "841075eede78b44b2d2862f4c38a643daf938671983e4ca0563a98a82ceddcd1";
+    const SHA: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
 
     /// A URL of the bucket `ai-env-transcripts-123456789012` for `key`, its
     /// query the fake S3's credential, `extra` first, then the signature
-    /// parameters (built at run time: no signature-shaped literal).
+    /// parameters.
     fn url(key: &str, extra: &str, signed: &str, expires: u64, sig: char) -> String {
         let host = bucket_host(&bucket_name("123456789012").unwrap());
         let credential = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ai-env-fake-s3%2F20261017%2Feu-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261017T101530Z";

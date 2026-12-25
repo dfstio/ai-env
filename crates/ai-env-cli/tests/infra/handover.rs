@@ -9,9 +9,10 @@
 // AI_ENV_BRIDGE_LAB_OSASCRIPT, which a release build ignores: it would run the
 // real /usr/bin/osascript on the clipboard of whoever runs the tests.
 #![cfg(debug_assertions)]
-use super::aws_keys::{create_access_key_json, key_id, secret, DEPLOYER_TAIL};
+use super::aws_keys::{create_access_key_json, key_id, DEPLOYER_TAIL};
 use super::common::*;
 use super::creds::{audit_rows, holds, Env};
+use super::temp_values::aws_secret;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -39,8 +40,8 @@ struct Key {
     json: String,
 }
 
-fn deployer_key(block: &str) -> Key {
-    let (id, secret) = (key_id(DEPLOYER_TAIL), secret(block));
+fn deployer_key() -> Key {
+    let (id, secret) = (key_id(DEPLOYER_TAIL), aws_secret());
     Key { json: create_access_key_json(DEPLOYER, &id, &secret), id, secret }
 }
 
@@ -400,7 +401,7 @@ fn prompts_only() -> String {
 #[test]
 fn the_deployer_key_is_handed_over_through_a_concealed_clipboard_and_checked_back() {
     let w = World::new();
-    let key = deployer_key("Ho4+");
+    let key = deployer_key();
     let answers = w.env.root().join("answers");
     fs::create_dir_all(&answers).unwrap();
     fs::write(answers.join("sts.get-caller-identity.1.rc"), "254\n").unwrap();
@@ -460,7 +461,7 @@ fn the_deployer_key_is_handed_over_through_a_concealed_clipboard_and_checked_bac
 #[test]
 fn a_paste_back_that_never_matches_prints_the_delete_command() {
     let w = World::new();
-    let key = deployer_key("Mm5+");
+    let key = deployer_key();
     let wrong = key_id("9099");
     let mut cmd = w.handover(&key, &[]);
     cmd.env("FAKE_PB_EXPECT_3", &key.id).env("FAKE_PB_EXPECT_4", &key.id);
@@ -502,8 +503,8 @@ fn a_paste_back_that_never_matches_prints_the_delete_command() {
 #[test]
 fn a_paste_back_that_matches_in_a_later_round_hands_the_key_over() {
     let w = World::new();
-    let key = deployer_key("Lr4+");
-    let other = secret("Wr0/");
+    let key = deployer_key();
+    let other = aws_secret();
     let short = &other[..39];
     let mut cmd = w.handover(&key, &[]);
     cmd.env("FAKE_PB_EXPECT_3", &key.id).env("FAKE_PB_EXPECT_4", &key.secret);
@@ -539,7 +540,7 @@ fn a_paste_back_that_matches_in_a_later_round_hands_the_key_over() {
 #[test]
 fn nothing_pasted_back_is_a_cancel_in_one_line() {
     let w = World::new();
-    let key = deployer_key("Cn6+");
+    let key = deployer_key();
     let mut s = Session::start(w.handover(&key, &[]), key.json.as_bytes(), true);
     s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
@@ -582,7 +583,7 @@ fn the_handover_refuses_a_terminal_on_stdin_and_another_users_key() {
 
     // Another user's key: exit 9, the delete command names the user the key belongs to.
     let id = key_id("9002");
-    let foreign = create_access_key_json("ai-env-ops", &id, &secret("Fr7+"));
+    let foreign = create_access_key_json("ai-env-ops", &id, &aws_secret());
     let done = Session::start(w.cmd(&["--account", STACK]), foreign.as_bytes(), true).finish();
     assert_eq!(done.code(), Some(9), "{}", done.stderr);
     assert_eq!(done.stderr, format!("ai-env: the access key belongs to IAM user \"ai-env-ops\", not \"{DEPLOYER}\": refusing to hand over another principal's key\n{}", cleanup("ai-env-ops", &id, false)));
@@ -608,7 +609,7 @@ fn the_handover_refuses_a_terminal_on_stdin_and_another_users_key() {
     assert!(w.osa().is_empty() && w.last_audit().is_none(), "nothing past the parse: no clipboard, no audit row");
 
     // The account unknown (no --account, no state, no [aws] ARN): exit 1 after the id line.
-    let key = deployer_key("Na8+");
+    let key = deployer_key();
     let done = Session::start(w.cmd(&[]), key.json.as_bytes(), true).finish();
     assert_eq!(done.code(), Some(1), "{}", done.stderr);
     assert_eq!(done.stdout, format!("id {}\n", key.id));
@@ -632,7 +633,7 @@ fn the_handover_refuses_a_terminal_on_stdin_and_another_users_key() {
 #[test]
 fn a_key_that_never_answers_is_not_handed_over() {
     let w = World::new();
-    let key = deployer_key("Nv9+");
+    let key = deployer_key();
     let mut s = Session::start(w.handover(&key, &[("FAKE_AWS_KEY_USERS", "9002:ai-env-ops 9003:ai-env-runtime")]), key.json.as_bytes(), true);
     converse(&mut s, &key);
     let done = s.finish();
@@ -657,7 +658,7 @@ fn a_key_that_never_answers_is_not_handed_over() {
 #[test]
 fn an_answer_as_another_identity_is_not_handed_over() {
     let w = World::new();
-    let key = deployer_key("An1+");
+    let key = deployer_key();
     let cases = [
         ("9001:rust", format!("the key ...9001 answers as arn:aws:iam::{STACK}:user/rust, not {DEPLOYER}"), format!("arn:aws:iam::{STACK}:user/rust"), "other-principal"),
         ("9001:root", "the key ...9001 is the account ROOT's: never paste it here (the deployer's key is its own Strongbox entry); delete root's access key".to_string(), format!("arn:aws:iam::{STACK}:root"), "root"),
@@ -699,7 +700,7 @@ fn an_answer_as_another_identity_is_not_handed_over() {
 fn the_id_and_arn_lines_never_reach_a_terminal() {
     let w = World::new();
     let on = Attach { controlling: true, stdin: false, stdout: true };
-    let key = deployer_key("Tt7+");
+    let key = deployer_key();
     let mut s = Session::start_with(w.handover(&key, &[]), key.json.as_bytes(), on);
     converse(&mut s, &key);
     let done = s.finish();
@@ -710,7 +711,7 @@ fn the_id_and_arn_lines_never_reach_a_terminal() {
 
     // `creds aws-verify` of a sealed ops key, at a terminal.
     w.env.keystore(super::creds::KEY, true);
-    let (id, ops_secret) = (key_id("9023"), secret("Av8+"));
+    let (id, ops_secret) = (key_id("9023"), aws_secret());
     let sealed = super::creds::piped(&mut w.env.creds(&["aws-set", "--user", "ai-env-ops"]), create_access_key_json("ai-env-ops", &id, &ops_secret).as_bytes());
     assert_eq!(sealed.status.code(), Some(0), "{}", stderr(&sealed));
     let mut cmd = w.env.creds(&["aws-verify", "--user", "ai-env-ops"]);
@@ -733,7 +734,7 @@ fn the_id_and_arn_lines_never_reach_a_terminal() {
 #[test]
 fn a_clipboard_failure_stops_before_anything_is_shown() {
     let w = World::new();
-    let key = deployer_key("Cb2+");
+    let key = deployer_key();
     let route = |left: &str| {
         format!(
             "ai-env: the clipboard could not be set this-Mac-only and concealed ({CLIPBOARD_REFUSED}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER} → Security credentials → Create access key), copy both into Strongbox there (never download the .csv), and check it with: ai-env as deployer -- true\n{}",
@@ -819,7 +820,7 @@ fn a_clipboard_failure_stops_before_anything_is_shown() {
 #[test]
 fn a_failed_place_at_the_paste_back_clears_the_clipboard_and_says_so_once() {
     let w = World::new();
-    let key = deployer_key("Rp4+");
+    let key = deployer_key();
     let wrong = key_id("9098");
     let route = |left: &str| {
         format!(
@@ -879,7 +880,7 @@ fn a_failed_place_at_the_paste_back_clears_the_clipboard_and_says_so_once() {
 #[test]
 fn the_handover_never_reads_its_prompts_from_stdin_even_with_the_debug_knob() {
     let w = World::new();
-    let key = deployer_key("Kn5+");
+    let key = deployer_key();
     let mut cmd = w.handover(&key, &[]);
     cmd.env("AI_ENV_PASTE_STDIN", "1");
     let mut s = Session::start(cmd, key.json.as_bytes(), true);
@@ -914,7 +915,7 @@ fn assert_stop_row(w: &World, from: u64) {
 #[test]
 fn ctrl_c_during_the_handover_prints_the_delete_command_and_restores_echo() {
     let w = World::new();
-    let key = deployer_key("Cc3+");
+    let key = deployer_key();
     let from = ai_env_cli::wire::time::unix_now();
     let mut s = Session::start(w.handover(&key, &[]), key.json.as_bytes(), true);
     s.wait(&format!("{PASTED:?}"), &|s| text(&s.tty.0).contains(PASTED));

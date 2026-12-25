@@ -20,7 +20,7 @@ mod common;
 #[path = "shim_bridge_local/gitcgi_client.rs"]
 mod gitcgi_client;
 
-use common::{fake_endpoint, green_world};
+use common::{fake_endpoint, green_world, temp_values};
 use ai_env_cli::bridge::agent::{run_spawn, spawn_channels, AgentEnv, AgentTarget, RemoteExit, RunPolicy, SpawnEvent, SpawnInput, SpawnSpec, Start};
 use ai_env_cli::bridge::api::{FakeMicrovmApi, IdleSpec, MicrovmApi, RunSpec, VmInfo, FAKE_IMAGE_ARN};
 use ai_env_cli::bridge::config::{Paths, TransportCfg};
@@ -92,8 +92,7 @@ async fn rig() -> Rig {
     };
     let vm = api.run(&spec).await.unwrap();
     api.advance_all();
-    // Built at runtime: never a credential-looking literal.
-    let token = format!("e2e-session-{}", "t".repeat(24));
+    let token = temp_values::temp_secret("e2e-session");
     let payload = RunHookPayload::new(&Secret::new(token.clone()), "mike@mbp", "2026-10-03T08:00:00Z").to_json().unwrap();
     let body = serde_json::json!({ "microvmId": vm.id, "runHookPayload": payload }).to_string();
     assert_eq!(tokio::task::spawn_blocking(move || post(hooks, "/aws/lambda-microvms/runtime/v1/run", &body)).await.unwrap(), 200);
@@ -4008,7 +4007,7 @@ mod integration_fixes {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (ctx, fake, store, plan, vm) = prepared_world(&w, &rt);
         let row = w.row();
-        let odd = format!("odd-shape-integration-{}", "Ic7".repeat(9));
+        let odd = temp_values::temp_secret("odd-shape-integration");
         let masked_now = || !scrub(&format!("x {odd} y")).contains(&odd);
         let supply = CredentialSupply { store: &store, token: Some((parse_token(&odd).unwrap_or_else(|f| panic!("{}", f.message)), plan.seal())) };
         assert!(masked_now(), "the handle registered it");
@@ -4165,17 +4164,17 @@ mod fix_wave_2_gate {
         run(w.sealed_cmd(&args), Some(format!("{token}\n").into_bytes()))
     }
 
-    /// A runtime key for `creds aws-set`, built at run time from `tag` (four
-    /// of `[A-Z0-9]`): its secret, and the JSON that command reads.
+    /// A runtime key for `creds aws-set`, this process's named `tag` (four of
+    /// `[A-Z0-9]`): its secret, and the JSON that command reads.
     fn runtime_key(tag: &str) -> (String, String) {
-        let secret = format!("{}{}", "Tq8+".repeat(9), tag.to_lowercase());
-        let json = format!("{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"AKIA{}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{secret}\"}}}}", tag.repeat(4));
-        (secret, json)
+        let key = temp_values::aws_key(tag);
+        let json = format!("{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"{}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{}\"}}}}", key.id, key.secret);
+        (key.secret, json)
     }
 
     /// The runtime key `seed_credentials` sealed: its secret.
     fn seeded_key() -> String {
-        format!("{}cred", "Tq8+".repeat(9))
+        green_world::runtime_key_secret()
     }
 
     /// `cmd` run on a thread with `stdin`, every decrypt of it held until

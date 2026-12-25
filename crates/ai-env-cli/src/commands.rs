@@ -1177,6 +1177,7 @@ mod tests {
     use super::{doctor_exit_code, doctor_json, doctor_report, json_string, run_child, stanza_annotation, stanza_types_row, DoctorLine, Tag, RUNNER_MARKER};
     use ai_env_age::StanzaKind;
     use crate::errors::CliError;
+    use crate::temp_values::{aws_key_id, aws_secret};
 
     fn ok(text: &str) -> DoctorLine {
         DoctorLine::row(Tag::Ok, text)
@@ -1204,16 +1205,17 @@ mod tests {
     #[test]
     fn the_run_child_drops_the_runner_marker_only_when_the_container_sets_a_key() {
         assert_eq!(RUNNER_MARKER, "AI_ENV_BRIDGE_AS");
-        let keyed = child_envs(&[("AWS_ACCESS_KEY_ID", "key-id-of-the-test"), ("AWS_SECRET_ACCESS_KEY", "secret-of-the-test")]);
+        let (key_id, secret) = (aws_key_id(), aws_secret());
+        let keyed = child_envs(&[("AWS_ACCESS_KEY_ID", &key_id), ("AWS_SECRET_ACCESS_KEY", &secret)]);
         assert!(keyed.contains(&(RUNNER_MARKER.to_string(), None)), "the marker is removed: {keyed:?}");
-        assert!(keyed.contains(&("AWS_ACCESS_KEY_ID".to_string(), Some("key-id-of-the-test".to_string()))), "{keyed:?}");
+        assert!(keyed.contains(&("AWS_ACCESS_KEY_ID".to_string(), Some(key_id.clone()))), "{keyed:?}");
         let plain = child_envs(&[("DATABASE_URL", "postgres://localhost/test"), ("AWS_REGION", "eu-central-1")]);
         assert!(plain.iter().all(|(k, _)| k != RUNNER_MARKER), "inherited as it is: {plain:?}");
-        let secret_only = child_envs(&[("AWS_SECRET_ACCESS_KEY", "secret-of-the-test")]);
+        let secret_only = child_envs(&[("AWS_SECRET_ACCESS_KEY", &secret)]);
         assert!(secret_only.iter().all(|(k, _)| k != RUNNER_MARKER), "only the key id names a key: {secret_only:?}");
         // A container that sets the marker itself: its value never reaches the child; with a key the marker is
         // removed, without one the inherited marker (if any) stays as it is.
-        let both = child_envs(&[(RUNNER_MARKER, "ops:9002"), ("AWS_ACCESS_KEY_ID", "key-id-of-the-test")]);
+        let both = child_envs(&[(RUNNER_MARKER, "ops:9002"), ("AWS_ACCESS_KEY_ID", &key_id)]);
         assert!(both.contains(&(RUNNER_MARKER.to_string(), None)), "{both:?}");
         assert!(!both.iter().any(|(k, v)| k == RUNNER_MARKER && v.is_some()), "{both:?}");
         let marker_only = child_envs(&[(RUNNER_MARKER, "root"), ("DATABASE_URL", "postgres://localhost/test")]);

@@ -29,7 +29,7 @@ AI_ENV=1
 AI_ENV_VERSION=1
 AI_ENV_CIPHER=age-v1
 AI_ENV_README="This .env is encrypted by ai-env; secrets require Touch ID. …"
-AI_ENV_DATA=YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHAyNTZ0YWcg…
+AI_ENV_DATA=<base64 of the age file>
 ```
 
 Tools that `source` it or load it via dotenv get only harmless `AI_ENV*` metadata — including
@@ -3672,7 +3672,7 @@ the diffs annoy you.
 | `crates/ai-env-age` | pure-Rust age *header* parser + tag matcher (`#![forbid(unsafe_code)]`, no crypto beyond SHA-256/HKDF-Extract, fuzz-tested, held to known answers and, where the tests find age 1.4.0 or later, to its real output; MSRV 1.88) |
 | `crates/ai-env-cli` | one library (`ai_env_cli`) and two binaries: `ai-env` (the classic commands, the MicroVM-bridge operator commands behind the `bridge` feature, and the `shim` VM mode behind the `shim` feature) and `ai-env-claude` (the Cursor wrapper; `required-features = ["bridge"]`). Rust 1.94.1+ (the AWS SDK's MSRV); toolchain pinned to 1.98.1 |
 | `crates/ai-env-relay-proto` | S13: the relay's gRPC protocol (`relay.proto`) and its generated bindings, committed, so no protoc is needed to build (`make relay-proto` regenerates them); MSRV 1.88 |
-| `crates/ai-env-source` | S13: the `DataSource` trait and its types, generic, with no gRPC, HTTP or TLS crate; `testkit`: `EchoSource`, `ScriptedSource` and the conformance checks; MSRV 1.88 |
+| `crates/ai-env-source` | S13: the `DataSource` trait and its types, generic, with no gRPC, HTTP or TLS crate; `testkit`: `EchoSource`, `ScriptedSource`, the conformance checks and random values shaped like credentials (`temp`); MSRV 1.88 |
 | `crates/ai-env-worker` | S13: the worker runtime (feature `runtime`), and the shared formats ai-env-cli and the relay take without it (keys, session tokens, the relay's lists, the agent protocol, the signers, the certificates); MSRV 1.88 |
 | `crates/ai-env-relay` | S13: the relay's binary for its EC2 instance (`make relay-artifact`) |
 | `crates/ai-env-relay-client` | S13: the VM side, `ai-env-relay-client` and `ai-env-relay-mcp`, cross-built beside the shim by `make vm-build` |

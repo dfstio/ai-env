@@ -444,8 +444,10 @@ fn payload_for(token: &str, owner: &str) -> String {
     RunHookPayload::new(&Secret::new(token.to_string()), owner, "2026-09-29T08:00:00Z").to_json().unwrap()
 }
 
+/// `owner`'s payload with this process's one token: two owners' payloads differ in the owner alone.
 fn payload(owner: &str) -> String {
-    payload_for("test-token", owner)
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    payload_for(TOKEN.get_or_init(session_token), owner)
 }
 
 fn run_body(microvm: &str, p: Option<&str>) -> String {

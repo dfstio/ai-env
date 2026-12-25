@@ -54,7 +54,7 @@ pub fn verify_request(values: &[&str], aud: &str, signers: Option<&Signers>, now
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai_env_worker::keys::SigningKey;
+    use crate::test_keys::test_key;
     use ai_env_worker::policy::{self, SignerEntry};
     use ai_env_worker::session;
 
@@ -76,7 +76,7 @@ mod tests {
     }
 
     fn signer(id: &str, seed: u8, not_after: &str) -> SignerEntry {
-        SignerEntry { signer_id: id.into(), alg: "ed25519".into(), public_key: SigningKey::from_seed(&[seed; 32]).unwrap().public_key().b64(), not_after: not_after.into(), grants: None }
+        SignerEntry { signer_id: id.into(), alg: "ed25519".into(), public_key: test_key(seed).public_key().b64(), not_after: not_after.into(), grants: None }
     }
 
     fn signers(entries: Vec<SignerEntry>) -> Signers {
@@ -84,13 +84,13 @@ mod tests {
     }
 
     fn mint(seed: u8, c: &SessionClaims) -> String {
-        session::mint(&SigningKey::from_seed(&[seed; 32]).unwrap(), c, c.iat).unwrap()
+        session::mint(&test_key(seed), c, c.iat).unwrap()
     }
 
     /// A token of these exact claims, signed by a seed's key: what `mint` would refuse to make.
     fn signed(seed: u8, c: &SessionClaims) -> String {
         let json = serde_json::to_vec(c).unwrap();
-        let signature = SigningKey::from_seed(&[seed; 32]).unwrap().sign(&session::signing_input(&json));
+        let signature = test_key(seed).sign(&session::signing_input(&json));
         format!("v1.{}.{}", b64url_encode(&json), b64url_encode(&signature))
     }
 
@@ -110,7 +110,7 @@ mod tests {
         // and no other's.
         assert_eq!(crate::config::DEFAULT_RELAY_ID, SESSION_AUD);
         let for_b = SessionClaims { aud: "relay-b".into(), ..claims() };
-        let token_b = session::mint_for(&SigningKey::from_seed(&[7; 32]).unwrap(), &for_b, "relay-b", IAT).unwrap();
+        let token_b = session::mint_for(&test_key(7), &for_b, "relay-b", IAT).unwrap();
         assert_eq!(verify_request(&[&token_b], "relay-b", Some(&s), IAT + 10).expect("its relay's").claims, for_b);
         assert_eq!(verify_request(&[&token_b], SESSION_AUD, Some(&s), IAT + 10), Err(SessionFault::Token(SessionError::BadClaim("aud"))));
         assert_eq!(verify_request(&[&token], "relay-b", Some(&s), IAT + 10), Err(SessionFault::Token(SessionError::BadClaim("aud"))));

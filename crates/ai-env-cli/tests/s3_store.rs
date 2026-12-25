@@ -13,9 +13,10 @@
 mod common;
 
 use common::fake_s3;
+use common::temp_values::{aws_key_id, echoes, sts_key_id, temp_secret};
 
 use ai_env_cli::bridge::agent::AgentTarget;
-use ai_env_cli::bridge::api::{AuthToken, FakeMicrovmApi, TOKEN_HEADER};
+use ai_env_cli::bridge::api::{AuthToken, FakeMicrovmApi, ENDPOINT_SUFFIX, TOKEN_HEADER};
 use ai_env_cli::bridge::config::{BridgeConfig, Paths};
 use ai_env_cli::bridge::dataplane::{verdict_cap, CodeoutBody, DataPlane, DpReply, HttpsEndpoint, TokenSource, Verdict};
 use ai_env_cli::bridge::errors::BridgeError;
@@ -416,7 +417,7 @@ mod stage {
     #[test]
     fn finding_refuses_before_any_request() {
         let (w, repo) = World::new(FakeS3::start()).with_workspace();
-        let key = format!("{}{}", "AKIA", "Q".repeat(16));
+        let key = aws_key_id();
         let original = [cwd_line(&repo), line("hello", 200)].concat();
         let main = w.plant(&format!("{SID}.jsonl"), &original);
         w.plant(&format!("{SID}/subagents/agent-a1.jsonl"), format!("aws_access_key_id = {key}\n").as_bytes());
@@ -555,7 +556,7 @@ fn cursor_rename(name: &str) -> String {
 #[test]
 fn stage_keeps_the_chats_name() {
     let (w, repo) = World::new(FakeS3::start()).with_workspace();
-    let key = format!("{}{}", "ASIA", "Q".repeat(16));
+    let key = sts_key_id();
     assert!(Rules::defaults().scan_bytes(key.as_bytes()).is_empty() && ai_env_cli::wire::redact::scrub(&key) != key.as_str(), "the scrub's alone");
     let (cli, cursor) = (cli_rename("Harbour-s11 word memory"), cursor_rename("Harbour-s11 word memory"));
     let main_bytes = [cwd_line(&repo), line("turn 0", 300), cli_rename(&format!("leak {key}")).into_bytes(), cli.clone().into_bytes(), cli.clone().into_bytes(), cursor.clone().into_bytes()].concat();
@@ -2678,8 +2679,8 @@ async fn the_five_transfer_requests_go_as_the_shim_reads_them() {
     ])
     .await;
     let dp = HttpsEndpoint::new(&VmKnobs { fake_api: Some("/nonexistent/fake.json".into()), agent_addr: Some(addr.to_string()), ..VmKnobs::default() }).unwrap();
-    let agent = AgentTarget { vm_id: VM.into(), endpoint: format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{}", ai_env_cli::bridge::api::ENDPOINT_SUFFIX), session_token: Secret::new("s".repeat(64)), vpc: true, shell: false };
-    let token = AuthToken { headers: std::collections::BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("proxy-token-value".into()))]), port: APP_PORT, expires_at_unix: u64::MAX };
+    let agent = AgentTarget { vm_id: VM.into(), endpoint: format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7()), session_token: Secret::new("s".repeat(64)), vpc: true, shell: false };
+    let token = AuthToken { headers: std::collections::BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(temp_secret("proxy")))]), port: APP_PORT, expires_at_unix: u64::MAX };
     let presign = |method, key: String, headers: Vec<(String, String)>| {
         let req = ai_env_cli::bridge::s3::presign::request(method, &target, Some(key), Vec::new(), headers, ai_env_cli::wire::s3::PRESIGN_EXPIRY);
         ai_env_cli::bridge::s3::presign::sign(ai_env_cli::bridge::s3::presign::lab_credentials(), &req, std::time::SystemTime::now()).unwrap()
@@ -2748,8 +2749,8 @@ async fn a_subtree_files_tail_is_refused_before_any_request() {
     let target = S3Target { bucket: LAB_BUCKET.into(), owner: LAB_OWNER.into(), endpoint: S3Endpoint::Lab(fake.addr()) };
     let (addr, seen) = server(vec![(204, Vec::new()), (201, Vec::new())]).await;
     let dp = HttpsEndpoint::new(&VmKnobs { fake_api: Some("/nonexistent/fake.json".into()), agent_addr: Some(addr.to_string()), ..VmKnobs::default() }).unwrap();
-    let agent = AgentTarget { vm_id: VM.into(), endpoint: format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{}", ai_env_cli::bridge::api::ENDPOINT_SUFFIX), session_token: Secret::new("s".repeat(64)), vpc: true, shell: false };
-    let token = AuthToken { headers: std::collections::BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("proxy-token-value".into()))]), port: APP_PORT, expires_at_unix: u64::MAX };
+    let agent = AgentTarget { vm_id: VM.into(), endpoint: format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7()), session_token: Secret::new("s".repeat(64)), vpc: true, shell: false };
+    let token = AuthToken { headers: std::collections::BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(temp_secret("proxy")))]), port: APP_PORT, expires_at_unix: u64::MAX };
     let presign = |method, key: S3Key, headers: Vec<(String, String)>| {
         let req = ai_env_cli::bridge::s3::presign::request(method, &target, Some(key.render()), Vec::new(), headers, ai_env_cli::wire::s3::PRESIGN_EXPIRY);
         ai_env_cli::bridge::s3::presign::sign(ai_env_cli::bridge::s3::presign::lab_credentials(), &req, std::time::SystemTime::now()).unwrap()
@@ -2805,13 +2806,14 @@ fn migrate_s9_sends_a_gone_vms_mirror_to_s3_and_leaves_its_view() {
     // A mirror with a finding: not uploaded; its view replaces it, the mirror goes to origin/.
     let w2 = World::new(FakeS3::start());
     let ctx2 = Ctx { paths: w2.paths.clone(), cfg: w2.cfg.clone(), knobs: VmKnobs::default() };
-    let leaked = format!("{}aws_access_key_id = {}{}\n", String::from_utf8(line("before", 200)).unwrap(), "AKIA", "Q".repeat(16));
+    let key = aws_key_id();
+    let leaked = format!("{}aws_access_key_id = {key}\n", String::from_utf8(line("before", 200)).unwrap());
     w2.plant(&format!("{SID}.jsonl"), leaked.as_bytes());
     let chat = s3stage::locate(&w2.projects, &[SLUG], SID, s3stage::STAGE_MAX).unwrap().unwrap();
     let done = w2.rt().block_on(migrate_one(&ctx2, &api, &w2.target, &Mirror { row, chat, vm: None }, &w2.projects, &Rules::defaults(), &builder));
     assert_eq!((done.from, done.outcome), ("gone_vm", "skipped"), "{done:?}");
     let why = done.why.unwrap();
-    assert!(why.contains("rule aws-access-key-id") && why.contains(&format!("ai-env session forget {SID} --purge")) && !why.contains("AKIAQ"), "{why}");
+    assert!(why.contains("rule aws-access-key-id") && why.contains(&format!("ai-env session forget {SID} --purge")) && !echoes(&why, &key[4..]), "{why}");
     assert!(w2.s3.requests().is_empty() && w2.manifest().is_none(), "nothing sent, no manifest");
     assert_eq!(std::fs::read(w2.paths.transcript_origin(SID).join(format!("{SID}.jsonl"))).unwrap(), leaked.as_bytes(), "the mirror kept under origin/");
     assert!(std::fs::read_to_string(w2.view_path()).unwrap().starts_with(VIEW_MARK_PREFIX));

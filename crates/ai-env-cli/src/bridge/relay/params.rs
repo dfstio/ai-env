@@ -1630,9 +1630,10 @@ fn access_list(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::bridge::identity::{declared_operator, Marker};
+    use crate::temp_values::aws_key;
 
     fn key(seed: u8) -> PublicKey {
-        ai_env_worker::keys::SigningKey::from_seed(&[seed; 32]).unwrap().public_key()
+        ai_env_worker::keys::SigningKey::from_seed(&crate::temp_values::key_seed(seed)).unwrap().public_key()
     }
 
     fn worker(id: &str, seed: u8, sources: &[&str]) -> WorkerEntry {
@@ -1689,8 +1690,8 @@ mod tests {
         assert!(!remove_grant(&mut grants, "default"));
         // The gate.
         let key_env = |role: &str| -> std::result::Result<Operator, String> {
-            let id = format!("{}{}{}", "AKIA", "FAKE", "000000009002");
-            declared_operator(Marker::parse(&format!("{role}:9002")), Some(&id), Some(&"Dm7/".repeat(10)))
+            let k = aws_key("9002");
+            declared_operator(Marker::parse(&format!("{role}:9002")), Some(&k.id), Some(&k.secret))
         };
         assert!(refused(None), "no marker: the resolver would pick credentials/ops.env");
         assert!(refused(Some(&key_env("ops"))), "an ops marker");

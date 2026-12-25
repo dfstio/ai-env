@@ -26,6 +26,7 @@ mod aws_keys;
 mod migrate;
 
 use ai_env_cli::bridge::api::{FakeState, FAKE_IMAGE_ARN};
+use common::temp_values;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

@@ -2011,17 +2011,13 @@ pub fn cmd_forget_ops(yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A token of the setup-token shape, built at run time with `tail`.
-    fn shaped(tail: &str) -> String {
-        format!("{ANTHROPIC}oat01-{}{tail}", "Zx9_".repeat(20))
-    }
+    use crate::temp_values::{anthropic_token, aws_key, aws_key_id, echoes, random_part, setup_token, temp_secret, AwsKey};
 
     /// Every shape a token arrives in (padded, a dotenv line, after `export`)
     /// parses to the token itself; `Debug` shows its length only.
     #[test]
     fn parse_accepts_the_shapes_a_token_arrives_in() {
-        let t = shaped("Ab");
+        let t = setup_token("Ab");
         for raw in [t.clone(), format!("  {t}\n"), format!("{TOKEN_VAR}={t}"), format!("export {TOKEN_VAR}={t}\n"), format!("export   {t}")] {
             let tok = parse_token(&raw).unwrap_or_else(|f| panic!("{}: {}", raw.len(), f.message));
             assert!(tok.expose() == t, "{} bytes in: {} bytes parsed, {} expected", raw.len(), tok.len(), t.len());
@@ -2036,8 +2032,8 @@ mod tests {
     /// bounds are inclusive.
     #[test]
     fn parse_refuses_what_is_not_a_setup_token_and_never_echoes_it() {
-        let t = shaped("Cd");
-        let api = format!("{ANTHROPIC}api03-{}", "Q".repeat(40));
+        let t = setup_token("Cd");
+        let (api, admin) = (anthropic_token("api03", 40), anthropic_token("admin01", 40));
         let cases: Vec<(String, &str, bool)> = vec![
             (String::new(), "no token was given", false),
             ("   \n".into(), "no token was given", false),
@@ -2050,14 +2046,14 @@ mod tests {
             ("short-value".into(), "11 characters, expected 20 to 4096", false),
             ("x".repeat(MAX_CHARS + 1), "4097 characters", false),
             (api.clone(), "an Anthropic API key", true),
-            (format!("{ANTHROPIC}admin01-{}", "Q".repeat(40)), "an Anthropic API key", true),
+            (admin.clone(), "an Anthropic API key", true),
         ];
         for (raw, want, policy) in cases {
             let f = parse_token(&raw).expect_err("refused");
             assert!(f.message.contains(want), "{}: want {want:?} in {:?}", raw.len(), scrub(&f.message));
             assert_eq!(f.policy, policy, "{want}");
             assert!(raw.len() < 8 || !f.message.contains(&raw), "the input leaked into {:?}", scrub(&f.message));
-            assert!(!f.message.contains(&t) && !f.message.contains(&api[12..]), "a value leaked into {:?}", scrub(&f.message));
+            assert!(![&t, &api, &admin].iter().any(|v| echoes(&f.message, random_part(v))), "a value leaked into {:?}", scrub(&f.message));
         }
         assert_eq!(parse_token(&api).unwrap_err().into_cli().exit_code(), 9);
         assert_eq!(parse_token("").unwrap_err().into_cli().exit_code(), 1);
@@ -2077,12 +2073,12 @@ mod tests {
     /// forgotten, so the registry never keeps a copy past the token.
     #[test]
     fn the_prefix_is_the_kind_only_and_odd_shapes_are_registered() {
-        let t = parse_token(&shaped("Ef")).unwrap();
+        let t = parse_token(&setup_token("Ef")).unwrap();
         assert_eq!(t.prefix(), Some("sk-ant-oat01-"));
-        assert_eq!(known_prefix(&format!("{ANTHROPIC}oat01-short")), None, "a tail under 8");
-        assert_eq!(known_prefix(&format!("{ANTHROPIC}01-{}", "Q".repeat(20))), None, "a kind without a letter");
-        assert_eq!(known_prefix(&format!("{ANTHROPIC}oat01-{}+", "Q".repeat(20))), None, "a char the scrubber does not mask");
-        let odd = format!("odd-shape-{}", "W7".repeat(15));
+        assert_eq!(known_prefix(&anthropic_token("oat01", 7)), None, "a tail under 8");
+        assert_eq!(known_prefix(&anthropic_token("01", 20)), None, "a kind without a letter");
+        assert_eq!(known_prefix(&format!("{}+", anthropic_token("oat01", 20))), None, "a char the scrubber does not mask");
+        let odd = temp_secret("odd-shape");
         let masked = || !scrub(&format!("x {odd} y")).contains(&odd);
         let tok = parse_token(&odd).unwrap();
         assert_eq!(tok.prefix(), None);
@@ -2094,9 +2090,9 @@ mod tests {
         assert!(!masked(), "forgotten with the last handle");
         assert!(!crate::wire::redact::forget_secret(&odd), "the registry's copy is gone");
         // A recognised one is masked by the shape rule alone, never registered.
-        let shaped_value = shaped("Gh");
-        let held = parse_token(&shaped_value).unwrap();
-        assert!(!scrub(&format!("x {shaped_value} y")).contains(&shaped_value[13..]));
+        let shaped = setup_token("Gh");
+        let held = parse_token(&shaped).unwrap();
+        assert!(!echoes(&scrub(&format!("x {shaped} y")), random_part(&shaped)));
         assert!(!crate::wire::redact::forget_secret(held.expose()), "a recognised shape is not registered");
     }
 
@@ -2105,7 +2101,7 @@ mod tests {
     /// problem and the re-seal, never the value.
     #[test]
     fn the_token_plaintext_round_trips_and_nothing_else_parses() {
-        let t = parse_token(&shaped("Ij")).unwrap();
+        let t = parse_token(&setup_token("Ij")).unwrap();
         let env = render_token_env(&t);
         assert!(env.as_str() == format!("{TOKEN_VAR}={}\n", t.expose()), "{} bytes rendered", env.len());
         assert_eq!(env.capacity(), env.len(), "sized once, never reallocated");
@@ -2124,7 +2120,7 @@ mod tests {
             let e = parse_token_env(&plain).unwrap_err();
             let text = e.to_string();
             assert_eq!(CliError::from(e).exit_code(), 5);
-            assert!(text.contains(want) && text.contains("ai-env creds setup-token") && !text.contains(t.expose()), "{}", scrub(&text));
+            assert!(text.contains(want) && text.contains("ai-env creds setup-token") && !echoes(&text, random_part(t.expose())), "{}", scrub(&text));
         }
     }
 
@@ -2147,8 +2143,8 @@ mod tests {
     /// token line is refused without the value.
     #[test]
     fn the_combined_plaintext_carries_both_and_parses_back() {
-        let t = parse_token(&shaped("Kl")).unwrap();
-        let (id, secret) = (format!("AKIA{}", "COMB".repeat(4)), format!("{}{}", "Tq8+".repeat(9), "comb"));
+        let t = parse_token(&setup_token("Kl")).unwrap();
+        let AwsKey { id, secret } = aws_key("COMB");
         let plain = render_combined(&id, &secret, &t);
         assert!(plain.as_str() == format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\n{TOKEN_VAR}={}\n", t.expose()), "{} bytes rendered", plain.len());
         assert_eq!(plain.capacity(), plain.len());
@@ -2160,7 +2156,7 @@ mod tests {
         assert!(parse_combined(no_token.as_bytes()).unwrap_err().to_string().contains("is missing"));
         let no_key = format!("{TOKEN_VAR}={}\n", t.expose());
         let e = parse_combined(no_key.as_bytes()).unwrap_err().to_string();
-        assert!(e.contains("runtime key's lines do not parse") && !e.contains(t.expose()), "{}", scrub(&e));
+        assert!(e.contains("runtime key's lines do not parse") && !echoes(&e, random_part(t.expose())), "{}", scrub(&e));
     }
 
     #[test]
@@ -2175,7 +2171,7 @@ mod tests {
         assert_eq!(r.days_left(sealed + 86_400 * 400), Some(-35));
         assert_eq!(r.describe(), "sk-ant-oat01-… (108 chars)");
         // A hand-edited prefix that is not one is not shown.
-        let edited = text.replace("prefix=sk-ant-oat01-", "prefix=sk-live-12345");
+        let edited = text.replace("prefix=sk-ant-oat01-", &format!("prefix={}", temp_secret("sk")));
         assert_eq!(Recorded::of(&edited).prefix, None);
         assert_eq!(Recorded::of(&container::write(blob)), Recorded::default());
     }
@@ -2207,7 +2203,7 @@ mod tests {
         std::fs::write(paths.aws_env(), &aws).unwrap();
         std::fs::write(paths.combined_env(), container::write(blob)).unwrap();
         assert_eq!(combined_state(&paths), CombinedState::Stale("it records no hash of aws.env".into()));
-        std::fs::write(paths.combined_env(), "AWS_ACCESS_KEY_ID=x\n").unwrap();
+        std::fs::write(paths.combined_env(), format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id())).unwrap();
         assert!(matches!(combined_state(&paths), CombinedState::NotSealed(_)));
         assert!(remove_combined(&paths) && !paths.combined_env().exists() && !remove_combined(&paths));
     }
@@ -2461,7 +2457,7 @@ mod tests {
         assert!(!still("work", false) && !still("work", true), "another account is installed");
         std::fs::remove_file(paths.setup_token_env()).unwrap();
         assert!(still("work", true) && !still("work", false), "absent: only when it was at the start");
-        std::fs::write(paths.setup_token_env(), "CLAUDE_CODE_OAUTH_TOKEN=placeholder\n").unwrap();
+        std::fs::write(paths.setup_token_env(), format!("{TOKEN_VAR}={}\n", anthropic_token("oat01", 80))).unwrap();
         assert!(still("work", false), "the install refuses it, saying why");
         assert_eq!(install_sealed(&paths, "work", Install::No).map(|r| r.is_ok()), None);
         std::fs::write(paths.setup_token_env(), &spare).unwrap();
@@ -2480,7 +2476,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::from_root_and_env(d.path().join("bridge"), None);
         std::fs::create_dir_all(paths.accounts_dir()).unwrap();
-        std::fs::write(paths.account_env("spare"), "CLAUDE_CODE_OAUTH_TOKEN=placeholder\n").unwrap();
+        std::fs::write(paths.account_env("spare"), format!("{TOKEN_VAR}={}\n", anthropic_token("oat01", 80))).unwrap();
         std::fs::write(paths.accounts_dir().join("Bad.env"), "x").unwrap();
         let seen = AccountsSeen::read(&paths);
         let says = format!("{} is not an ai-env container (plaintext?): it is no Claude account; move it away (and revoke what it holds)", paths.account_env("spare").display());
@@ -2502,15 +2498,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::from_root_and_env(d.path().join("bridge"), None);
         std::fs::create_dir_all(paths.credentials()).unwrap();
-        let (id, secret) = (format!("AKIA{}", "RQ7Z".repeat(4)), format!("{}rq7z", "Rq7+".repeat(9)));
+        let AwsKey { id, secret } = aws_key("RQ7Z");
         std::fs::write(paths.aws_env(), format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\n")).unwrap();
-        let t = shaped("Rq");
+        let t = setup_token("Rq");
         let token = parse_token(&t).unwrap();
         let store = Keystore::resolve(Some(d.path().join("keys"))).unwrap();
         let CombinedOutcome::Failed { why, removed: false } = rebuild_with_token(&store, &paths, "rq7", &token, &"0".repeat(64), false, false, &CombinedFor::account(&paths, accounts::DEFAULT)) else {
             panic!("the rebuild was not refused");
         };
-        assert!(![&id, &secret, &t].iter().any(|s| why.contains(s.as_str())), "the line holds a credential ({} bytes)", why.len());
+        assert!(![&id[4..], &secret, random_part(&t)].iter().any(|s| echoes(&why, s)), "the line holds a credential ({} bytes)", why.len());
         let says = format!("{} is not an ai-env container (plaintext?): move it away (and rotate the key it holds), then seal the runtime key with `make runtime-key`", paths.aws_env().display());
         assert_eq!(why, says);
         assert!(!paths.combined_env().exists(), "nothing built");

@@ -456,6 +456,7 @@ pub fn running_extensions(rows: &[serde_json::Value], identity: &dyn Fn(u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, github_token, random_alnum, random_part, random_words, temp_secret};
     use crate::wire::argv::classify;
 
     const WRAPPER: &str = "/Users/mike/.cargo/bin/ai-env-claude";
@@ -484,7 +485,7 @@ mod tests {
 
     #[test]
     fn note_and_cwd_are_scrubbed() {
-        let token = format!("{}oat01-{}", "sk-ant-", "Y".repeat(20));
+        let token = anthropic_token("oat01", 20);
         let argv = [OsString::from("w"), OsString::from("/b/claude"), OsString::from("--version")];
         let cwd = std::path::PathBuf::from(format!("/ws/{token}"));
         let row = build_row(&argv, &Route::Local(crate::wire::argv::LocalReason::Version), Some(&cwd), Some(format!("config: bridge.toml: bad {token}")));
@@ -492,7 +493,7 @@ mod tests {
         assert_eq!(row.cwd.as_deref(), Some(format!("/ws/{masked}").as_str()));
         assert_eq!(row.note.as_deref(), Some(format!("config: bridge.toml: bad {masked}").as_str()));
         let line = serde_json::to_string(&row).unwrap();
-        assert!(!line.contains(&token), "{line}");
+        assert!(!echoes(&line, random_part(&token)), "{line}");
     }
 
     #[test]
@@ -507,35 +508,36 @@ mod tests {
 
     #[test]
     fn mcp_add_stdio_masks_env_and_drops_the_tail() {
-        let xs = "x".repeat(40);
-        let api_key = format!("k-{}", "y".repeat(24));
+        // 40 characters long, as the value behind the fixture's mask.
+        let token = github_token();
+        let api_key = temp_secret("k");
         let argv = v(&[
             "w", "/b/claude", "mcp", "add", "--scope", "user", "--transport", "stdio",
-            "--env", &format!("GITHUB_TOKEN={xs}"),
+            "--env", &format!("GITHUB_TOKEN={token}"),
             "--", "github", "npx", "-y", "@x/server", "--api-key", &api_key,
         ]);
         let got = redact_argv(&argv);
         assert_eq!(got, v(&["w", "/b/claude", "mcp", "add", "--scope", "user", "--transport", "stdio", "--env", "GITHUB_TOKEN=[redacted:len=40]", "--", "github", "\u{2026}"]));
         let joined = got.join(" ");
-        assert!(!joined.contains(&xs) && !joined.contains(&api_key), "{joined}");
+        assert!(!echoes(&joined, &token) && !echoes(&joined, &api_key), "{joined}");
         let fixture = fixture_argv(include_str!("../../tests/fixtures/argv/mcp_add.json"));
         assert_eq!(got[2..], fixture[..], "the fixture is the census-redacted form");
     }
 
     #[test]
     fn mcp_add_http_keeps_header_name_and_server_name_only() {
-        let tok = format!("t-{}", "z".repeat(30));
+        let tok = temp_secret("t");
         let header = format!("Authorization: Bearer {tok}");
         let argv = v(&["w", "/b/claude", "mcp", "add", "--scope", "user", "--transport", "http", "--header", &header, "--", "github", "https://mcp.example.test/sse?k=1"]);
         let got = redact_argv(&argv);
         let n = format!("Bearer {tok}").len();
         assert_eq!(got, v(&["w", "/b/claude", "mcp", "add", "--scope", "user", "--transport", "http", "--header", &format!("Authorization: [redacted:len={n}]"), "--", "github", "\u{2026}"]));
-        assert!(!got.join(" ").contains(&tok));
+        assert!(!echoes(&got.join(" "), &tok));
     }
 
     #[test]
     fn env_and_header_alternate_forms() {
-        let secret = "s".repeat(16);
+        let secret = random_alnum(16);
         // `--env=K=V`, `-e K=V`, a value without `=`, `--header=`, `-H`, a header without `:`.
         let argv = v(&[
             "w", "/b/claude", "mcp", "add",
@@ -550,7 +552,7 @@ mod tests {
             "--header=X-Api: [redacted:len=16]", "-H", "[redacted:len=16]",
             "--", "name",
         ]));
-        assert!(!got.join(" ").contains(&secret));
+        assert!(!echoes(&got.join(" "), &secret));
         // `mcp remove -- name`: nothing after the name, so no `…`.
         let remove = fixture_argv(include_str!("../../tests/fixtures/argv/mcp_remove.json"));
         let mut full = v(&["w", "/b/claude"]);
@@ -583,12 +585,13 @@ mod tests {
 
     #[test]
     fn sk_ant_tokens_are_masked_anywhere() {
-        let tok = format!("sk-ant-oat01-{}", "X".repeat(20));
+        let tok = anthropic_token("oat01", 20);
         let got = redact_argv(&v(&[&format!("/w/{tok}"), "/b/claude", "--print", &tok, &format!("--resume={tok}")]));
-        assert!(!got.join(" ").contains(&tok), "{got:?}");
-        assert_eq!(got[3], "sk-ant-[redacted:len=33]");
-        assert_eq!(got[0], "/w/sk-ant-[redacted:len=33]", "argv[0] gets rule 4 too");
-        assert_eq!(got[4], "--resume=sk-ant-[redacted:len=33]");
+        assert!(!echoes(&got.join(" "), random_part(&tok)), "{got:?}");
+        let masked = format!("sk-ant-[redacted:len={}]", tok.len());
+        assert_eq!(got[3], masked);
+        assert_eq!(got[0], format!("/w/{masked}"), "argv[0] gets rule 4 too");
+        assert_eq!(got[4], format!("--resume={masked}"));
     }
 
     /// S10 F7: the panel's thinking budget is a number, never a credential:
@@ -607,13 +610,15 @@ mod tests {
         for kept in ["--max-thinking-tokens=31999", "--max-thinking-tokens=0", "--max-thinking-tokens=1234567", "--max-thinking-tokens="] {
             assert_eq!(one(kept), kept);
         }
-        let tok = format!("{}oat01-{}", "sk-ant-", "Q".repeat(20));
+        let tok = anthropic_token("oat01", 20);
+        let [word, key] = random_words();
+        let masked = |value: &str| format!("[redacted:len={}]", value.len());
         for (given, want) in [
             ("--max-thinking-tokens=12a".to_string(), "--max-thinking-tokens=[redacted:len=3]".to_string()),
             ("--max-thinking-tokens=-1".to_string(), "--max-thinking-tokens=[redacted:len=2]".to_string()),
             ("--max-thinking-tokens=12345678".to_string(), "--max-thinking-tokens=[redacted:len=8]".to_string()),
             ("--max-thinking-tokens=３１９９９".to_string(), "--max-thinking-tokens=[redacted:len=15]".to_string()),
-            (format!("--max-thinking-tokens={tok}"), format!("--max-thinking-tokens=[redacted:len={}]", tok.len())),
+            (format!("--max-thinking-tokens={tok}"), format!("--max-thinking-tokens={}", masked(&tok))),
             ("--max-thinking-tokens==1".to_string(), "--max-thinking-tokens=[redacted:len=2]".to_string()),
             ("--max-thinking-tokens=1,2345678".to_string(), "--max-thinking-tokens=[redacted:len=9]".to_string()),
             ("--max-thinking-tokens=31999,--x=y".to_string(), "--max-thinking-tokens=[redacted:len=11]".to_string()),
@@ -626,22 +631,23 @@ mod tests {
         for (given, want) in [
             ("12345678".to_string(), "[redacted:len=8]".to_string()),
             ("-1".to_string(), "[redacted:len=2]".to_string()),
-            ("hunter2".to_string(), "[redacted:len=7]".to_string()),
+            (word.clone(), masked(&word)),
             ("1,--x=y".to_string(), "[redacted:len=7]".to_string()),
-            (tok.clone(), format!("[redacted:len={}]", tok.len())),
+            (tok.clone(), masked(&tok)),
             ("1234567".to_string(), "1234567".to_string()),
             (String::new(), String::new()),
         ] {
             assert_eq!(redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", &given, "--verbose"]))[2..], v(&["--max-thinking-tokens", &want, "--verbose"]), "2.1.278's spelling: {given:?}");
         }
         assert_eq!(redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", "--", "github", "npx", "x"]))[2..], v(&["--max-thinking-tokens", "--", "github", "\u{2026}"]), "a bare -- is rule 2's, never the budget");
-        assert_eq!(redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", "--env", "FOO=hunter2"]))[2..], v(&["--max-thinking-tokens", "--env", "FOO=[redacted:len=7]"]), "--env is rule 1's, never the budget");
-        assert_eq!(redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", "-H", "X-Api-Key: abc123"]))[2..], v(&["--max-thinking-tokens", "-H", "X-Api-Key: [redacted:len=6]"]), "-H is rule 1's, never the budget");
-        let mcp = r#"{"mcpServers":{"github":{"command":"npx","env":{"GITHUB_TOKEN":"hunter2"}}}}"#;
-        for (flag, value) in [("--env", "FOO=hunter2"), ("-e", "FOO=hunter2"), ("--header", "X-Api-Key: abc123"), ("-H", "X-Api-Key: abc123"), ("--mcp-config", mcp)] {
+        let (env, header) = (format!("FOO={word}"), format!("X-Api-Key: {key}"));
+        assert_eq!(redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", "--env", &env]))[2..], v(&["--max-thinking-tokens", "--env", &format!("FOO={}", masked(&word))]), "--env is rule 1's, never the budget");
+        assert_eq!(redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", "-H", &header]))[2..], v(&["--max-thinking-tokens", "-H", &format!("X-Api-Key: {}", masked(&key))]), "-H is rule 1's, never the budget");
+        let mcp = serde_json::json!({"mcpServers": {"github": {"command": "npx", "env": {"GITHUB_TOKEN": &word}}}}).to_string();
+        for (flag, value) in [("--env", &env), ("-e", &env), ("--header", &header), ("-H", &header), ("--mcp-config", &mcp)] {
             let after = redact_argv(&v(&["w", "/b/claude", "--max-thinking-tokens", flag, value]));
             assert_eq!(after[3..], redact_argv(&v(&["w", "/b/claude", flag, value]))[2..], "{flag} keeps its rule after --max-thinking-tokens");
-            assert!(!after.iter().any(|t| t.contains("hunter2") || t.contains("abc123")), "{after:?}");
+            assert!(!after.iter().any(|t| echoes(t, &word) || echoes(t, &key)), "{after:?}");
         }
         for (name, text) in [
             ("session", include_str!("../../tests/fixtures/argv/session.json")),

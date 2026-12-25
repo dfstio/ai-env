@@ -112,6 +112,7 @@ pub fn session_env(cfg: &BridgeConfig, ext_env: &dyn Fn(&str) -> Option<OsString
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, aws_secret, temp_secret};
 
     fn cfg(toml: &str) -> BridgeConfig {
         BridgeConfig::parse(toml).unwrap()
@@ -132,7 +133,7 @@ mod tests {
     /// `CLAUDE_CODE_STARTUP_FAILURE_RESULTS` do not (reviewed, never forwarded by default).
     #[test]
     fn the_vm_env_is_the_allowlist_plus_the_wrapper_names() {
-        let token = format!("{}-{}-{}", "sk", "ant", "x".repeat(40));
+        let (token, secret) = (anthropic_token("oat01", 40), aws_secret());
         let ext = env_of(&[
             ("CLAUDE_CODE_ENTRYPOINT", "claude-vscode"),
             ("LANG", "en_US.UTF-8"),
@@ -145,7 +146,7 @@ mod tests {
             ("CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH", "1"),
             ("CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH", "1"),
             ("CLAUDE_CODE_OAUTH_TOKEN", &token),
-            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_SECRET_ACCESS_KEY", &secret),
             ("HOME", "/Users/mike"),
             ("PATH", "/usr/bin"),
             ("DEBUG", "1"),
@@ -196,7 +197,7 @@ mod tests {
     /// naming the key and the name, never a value, whatever the environment holds.
     #[test]
     fn a_refused_name_is_never_forwarded_and_named_in_the_refusal() {
-        let secret = format!("{}{}", "AKIA", "Q".repeat(16));
+        let secret = aws_key_id();
         for (toml, name) in [
             ("[wrapper]\nenv_extra = [\"GITHUB_TOKEN\"]\n", "GITHUB_TOKEN"),
             ("[wrapper]\nenv_extra = [\"aws_profile\"]\n", "aws_profile"),
@@ -224,7 +225,7 @@ mod tests {
     #[test]
     fn a_host_refresh_name_is_refused_in_env_forward_and_env_extra() {
         assert_eq!(HOST_REFRESH_NAMES, ["CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH"]);
-        let value = format!("{}-{}", "refresh", "Zq9".repeat(8));
+        let value = temp_secret("refresh");
         let ext = |_: &str| Some(OsString::from(value.clone()));
         for name in HOST_REFRESH_NAMES {
             assert_eq!(refused_name(name), None, "{name}: vm exec --env is unchanged");

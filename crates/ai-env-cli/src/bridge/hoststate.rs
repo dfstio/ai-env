@@ -613,6 +613,7 @@ impl HostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, echoes, random_part};
     use crate::wire::claude::{classify_child, classify_host};
 
     fn host(st: &mut HostState, line: &str) {
@@ -864,7 +865,7 @@ mod tests {
     #[test]
     fn snapshot_keeps_digests_and_a_summary_never_bodies() {
         let mut st = HostState::new();
-        let secret = format!("sk-ant-oat01-{}", "Q".repeat(24));
+        let secret = anthropic_token("oat01", 24);
         let servers = format!(r#"{{"request_id":"s1","type":"control_request","request":{{"subtype":"mcp_set_servers","servers":{{"github":{{"type":"stdio","command":"x","env":{{"OPENAI_API_KEY":"{secret}"}}}}}}}}}}"#);
         host(&mut st, INIT);
         host(&mut st, PERM);
@@ -881,7 +882,7 @@ mod tests {
         assert!(snap.initialize_sha256.as_deref().is_some_and(|h| h.len() == 64));
         assert!(snap.recorded["mcp_set_servers"].starts_with("sha256:"));
         let toml = toml::to_string(&snap).unwrap();
-        assert!(!toml.contains(&secret) && !toml.contains("OPENAI_API_KEY") && !toml.contains("command"), "{toml}");
+        assert!(!echoes(&toml, random_part(&secret)) && !toml.contains("OPENAI_API_KEY") && !toml.contains("command"), "{toml}");
     }
 
     #[test]

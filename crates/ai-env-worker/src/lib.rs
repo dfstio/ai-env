@@ -43,3 +43,6 @@ mod worker;
 pub use crate::endpoint::{Dial, EndpointError, Io, RelayEndpoint};
 #[cfg(feature = "runtime")]
 pub use crate::worker::{BuildError, CheckReport, Tuning, Worker, WorkerBuilder, WorkerError};
+
+#[cfg(test)]
+mod test_keys;

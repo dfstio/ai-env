@@ -179,10 +179,10 @@ impl crate::files::Entries for Access {
 mod tests {
     use super::*;
     use crate::files::{Poll, Watched};
-    use ai_env_worker::keys::SigningKey;
+    use crate::test_keys::test_key;
 
     fn key_b64(seed: u8) -> String {
-        SigningKey::from_seed(&[seed; 32]).unwrap().public_key().b64()
+        test_key(seed).public_key().b64()
     }
 
     /// Standard base64 with padding: a key of the wrong length, built at run time.
@@ -289,10 +289,10 @@ mod tests {
             ],
         };
         let k = signers.key("mac").expect("mac is a signer");
-        assert_eq!(k.public_key, SigningKey::from_seed(&[7; 32]).unwrap().public_key());
+        assert_eq!(k.public_key, test_key(7).public_key());
         assert_eq!(k.not_after, policy::unix_of("2027-01-01T23:59:59Z").unwrap());
         let k2 = signers.key("mac-2").expect("mac-2 is a signer");
-        assert_eq!(k2.public_key, SigningKey::from_seed(&[8; 32]).unwrap().public_key());
+        assert_eq!(k2.public_key, test_key(8).public_key());
         assert!(signers.key("mac-9").is_none());
     }
 
@@ -305,7 +305,7 @@ mod tests {
         let signers = parse_signers(text.as_bytes()).expect("W/M's rendering loads");
         let bound = signers.key("mac-b").expect("mac-b is a signer");
         assert_eq!(bound.grants, Some(vec!["g-a".to_string(), "g-z".to_string()]));
-        assert_eq!(bound.public_key, SigningKey::from_seed(&[8; 32]).unwrap().public_key());
+        assert_eq!(bound.public_key, test_key(8).public_key());
         assert_eq!(signers.key("mac").expect("mac is a signer").grants, None);
         assert!(signers.key("mac-9").is_none());
         let bad = text.replace("g-z", "G-Z");

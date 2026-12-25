@@ -1615,6 +1615,8 @@ fn print_report(dir: &Path, files: usize, findings: &[Finding], json: bool) -> c
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::age_material::stand_in_identity;
+    use crate::temp_values::{anthropic_token, aws_key_id, db_url, echoes, github_token, pem_block, random_alnum, random_bytes, random_part, random_words, slack_token, temp_jwt, temp_secret, KEY_LABEL};
     use std::time::{Duration, Instant};
 
     fn p(src: &str) -> Pattern {
@@ -1784,27 +1786,35 @@ mod tests {
         assert_eq!(Rules::defaults().ids().collect::<Vec<_>>(), ids);
     }
 
-    /// One or more runtime-built positives per built-in rule.
+    /// A JWT's first two parts, cut to `header` characters after its `eyJ` and `claims` after its dot.
+    fn cut_jwt(header: usize, claims: usize) -> String {
+        let jwt = temp_jwt();
+        let (first, rest) = jwt.split_once('.').unwrap();
+        format!("{}.{}", &first[..3 + header], &rest[..claims])
+    }
+
+    /// One or more samples per built-in rule.
     fn positives() -> Vec<(&'static str, String)> {
-        let sep = "://";
-        let dashes = "-".repeat(5);
+        let [a, b, c] = random_words();
+        let variable = "MYSQL_PWD";
         vec![
-            ("anthropic-key", format!("{}oat01-{}", "sk-ant-", "Q".repeat(20))),
-            ("anthropic-key", format!("{}api03-{}", "sk-ant-", "a_-9".repeat(5))),
-            ("aws-access-key-id", format!("{}{}", "AKIA", "Q7".repeat(8))),
-            ("private-key-block", format!("{dashes}BEGIN OPENSSH PRIVATE KEY{dashes}")),
-            ("private-key-block", format!("{dashes}BEGIN PRIVATE KEY{dashes}")),
-            ("age-identity", format!("{}{}", "AGE-SECRET-KEY-1", "Q".repeat(20))),
-            ("mysql-pwd", format!("export {}_PWD=x", "MYSQL")),
-            ("github-pat", format!("{}{}", "ghp_", "q".repeat(20))),
-            ("slack-token", format!("{}{}", "xoxb-", "1".repeat(10))),
-            ("slack-token", format!("{}{}", "xoxp-", "a-".repeat(5))),
-            ("jwt", format!("{}{}.{}", "eyJ", "a".repeat(20), "b".repeat(20))),
-            // The shape of a standard HS256 token: 33 header characters after `eyJ`.
-            ("jwt", format!("{}{}.{}{}.{}", "eyJ", "h".repeat(33), "eyJ", "p".repeat(60), "s".repeat(43))),
-            ("url-credentials", format!("postgres{sep}{}:{}@db", "user", "pw")),
+            ("anthropic-key", anthropic_token("oat01", 20)),
+            ("anthropic-key", anthropic_token("api03", 20)),
+            ("aws-access-key-id", aws_key_id()),
+            ("private-key-block", pem_block("OPENSSH PRIVATE KEY", &random_bytes(48))),
+            ("private-key-block", pem_block(KEY_LABEL, &random_bytes(48))),
+            ("age-identity", stand_in_identity("AGE-SECRET-KEY-1")),
+            ("mysql-pwd", format!("export {variable}={}", temp_secret("db"))),
+            ("github-pat", github_token()),
+            ("slack-token", slack_token()),
+            // Letters and a dash among the ten characters the rule counts.
+            ("slack-token", format!("xoxp-{}-{}", random_alnum(4), random_alnum(20))),
+            ("jwt", cut_jwt(20, 20)),
+            // A whole one: the standard header has 33 characters after `eyJ`.
+            ("jwt", temp_jwt()),
+            ("url-credentials", db_url("postgres", "user", &a, "db")),
             // Punctuation-heavy userinfo still matches (the classes are RFC 3986's: unreserved, `%`, the sub-delims).
-            ("url-credentials", format!("https{sep}{}:{}@host.test", "a.b-c_1", "p+w%21$=")),
+            ("url-credentials", db_url("https", "a.b-c_1", &format!("{b}+{c}%21$="), "host.test")),
         ]
     }
 
@@ -1844,36 +1854,55 @@ mod tests {
 
     #[test]
     fn built_ins_miss_their_near_misses() {
-        let sep = "://";
-        let dashes = "-".repeat(5);
+        let (token, aws, age, github, slack) = (anthropic_token("oat01", 40), aws_key_id(), stand_in_identity("AGE-SECRET-KEY-1"), github_token(), slack_token());
+        // What each rule counts after its prefix: a sample cut there is caught, one character shorter it is not.
+        for (id, sample, prefix, count) in [
+            ("anthropic-key", &token, "sk-ant-oat01-", 20),
+            ("aws-access-key-id", &aws, "AKIA", 16),
+            ("age-identity", &age, "AGE-SECRET-KEY-1", 20),
+            ("github-pat", &github, "ghp_", 20),
+            ("slack-token", &slack, "xoxb-", 10),
+        ] {
+            let end = prefix.len() + count;
+            assert_eq!(hits(&sample[..end]), [id], "{id} with {count}");
+            assert!(hits(&sample[..end - 1]).is_empty(), "{id} with one of its {count} less");
+        }
+        assert_eq!(hits(&cut_jwt(20, 20)), ["jwt"]);
+        // An age key with one character its alphabet leaves out.
+        let outside = |c: &str| {
+            let mut key = age.clone();
+            key.replace_range(26..27, c);
+            key
+        };
+        let (key, public, rsa) = (pem_block(KEY_LABEL, &random_bytes(48)), pem_block("PUBLIC KEY", &random_bytes(48)), pem_block("RSA PRIVATE KEY", &random_bytes(48)));
+        let [a, b] = random_words();
+        let variable = "MYSQL_PWD";
         let misses = [
             "sk-ant-".to_string(),
-            format!("{}oat01-{}", "sk-ant-", "Q".repeat(19)),
-            format!("{}OAT01-{}", "sk-ant-", "Q".repeat(20)),
-            format!("{}oat1-{}", "sk-ant-", "Q".repeat(20)),
-            format!("{}[redacted:len=40]", "sk-ant-"),
-            format!("{}{}", "AKIA", "Q".repeat(15)),
-            format!("{}{}", "AKIA", "q".repeat(16)),
-            format!("{dashes}BEGIN PUBLIC KEY{dashes}"),
-            format!("{dashes}BEGIN RSA\nPRIVATE KEY"),
-            format!("{}BEGIN PRIVATE KEY", "-".repeat(4)),
-            format!("{}{}", "AGE-SECRET-KEY-1", "Q".repeat(19)),
-            format!("{}{}", "AGE-SECRET-KEY-1", "q".repeat(20)),
-            format!("{}{}", "AGE-SECRET-KEY-1", "GETTRACEPUTPATCHOPTIONS"),
-            format!("{}{}", "AGE-SECRET-KEY-1", "B".repeat(20)),
-            format!("{}_PWD", "MYSQL"),
-            format!("{}_PWD =x", "MYSQL"),
-            format!("{}{}", "ghp_", "q".repeat(19)),
-            format!("{}{}", "ghp-", "q".repeat(20)),
-            format!("{}{}", "xoxa-", "1".repeat(10)),
-            format!("{}{}", "xoxb-", "1".repeat(9)),
-            format!("{}{}.{}", "eyJ", "a".repeat(19), "b".repeat(20)),
-            format!("{}{}{}", "eyJ", "a".repeat(20), "b".repeat(20)),
-            format!("{}{}.{}", "eyJ", "a".repeat(20), "b".repeat(19)),
-            format!("https{sep}example.com/path"),
-            format!("https{sep}user@example.com"),
-            format!("https{sep}a:b/c@d"),
-            format!("https{sep}a :b@d"),
+            token.replacen("oat01", "OAT01", 1),
+            token.replacen("oat01", "oat1", 1),
+            "sk-ant-[redacted:len=40]".to_string(),
+            aws.to_ascii_lowercase().replacen("akia", "AKIA", 1),
+            public,
+            rsa.replacen("RSA ", "RSA\n", 1),
+            key[1..].to_string(),
+            age.to_ascii_lowercase().replacen("age-secret-key-1", "AGE-SECRET-KEY-1", 1),
+            age.replace(&age[16..], "GETTRACEPUTPATCHOPTIONS"),
+            outside("1"),
+            outside("B"),
+            outside("I"),
+            outside("O"),
+            variable.to_string(),
+            format!("{variable} ={a}"),
+            github.replacen("ghp_", "ghp-", 1),
+            slack.replacen("xoxb-", "xoxa-", 1),
+            cut_jwt(19, 20),
+            cut_jwt(20, 20).replace('.', ""),
+            cut_jwt(20, 19),
+            "https://example.com/path".to_string(),
+            "https://user@example.com".to_string(),
+            db_url("https", "a", &format!("{a}/{b}"), "d"),
+            db_url("https", "a ", &b, "d"),
         ];
         for m in &misses {
             assert!(hits(m).is_empty(), "near-miss {m:?} tripped {:?}", hits(m));
@@ -1921,12 +1950,12 @@ mod tests {
             usize::try_from(x % bound as u64).unwrap()
         };
         // Bare prefixes everywhere, so the per-line pass runs on many lines ...
-        let bare = [format!("{}BEGIN ", "-".repeat(5)), "://".into(), "eyJ".into(), "xoxb-".into(), "sk-ant-".into(), "AKIA".into()];
+        let bare = ["-----BEGIN ", "://", "eyJ", "xoxb-", "sk-ant-", "AKIA"];
         for pre in bare.iter().cycle().take(6000) {
             let at = next(buf.len() - 16);
             buf[at..at + pre.len()].copy_from_slice(pre.as_bytes());
         }
-        // ... and one real positive per rule, each on a line of its own.
+        // ... and every positive, each starting a line of its own.
         let cases = positives();
         for (k, (_, positive)) in cases.iter().enumerate() {
             let line = format!("\n{positive}\n");
@@ -2111,9 +2140,8 @@ mod tests {
         // an MCP server whose env names a password, none of which the
         // settings rules see; one finding per entry, at its key.
         let example = format!(
-            "{{\"hasCompletedOnboarding\":true,\"projects\":{{\n\"/Users/mike/work\":{{\"hasTrustDialogAccepted\":true,\"allowedTools\":[\"Bash(*)\"],\"mcpServers\":{{\"db\":{{\"command\":\"sh\",\"env\":{{\"DB_{}\":\"{}\"}}}}}}}},\n\"/Users/mike/other\": {{}}}}}}",
-            "PASSWORD",
-            "x".repeat(8)
+            "{{\"hasCompletedOnboarding\":true,\"projects\":{{\n\"/Users/mike/work\":{{\"hasTrustDialogAccepted\":true,\"allowedTools\":[\"Bash(*)\"],\"mcpServers\":{{\"db\":{{\"command\":\"sh\",\"env\":{{\"DB_PASSWORD\":\"{}\"}}}}}}}},\n\"/Users/mike/other\": {{}}}}}}",
+            temp_secret("db")
         );
         assert_eq!(rules_of(".claude.json", &example, &[]), vec![(2, "project-entry"), (3, "project-entry")]);
     }
@@ -2262,12 +2290,12 @@ mod tests {
             keys("{\"permissions\": {\"allow\": [\"Bash(ls:*)\",\n\"Bash(*)\"]},\n\"env\": {\"API_KEY\": \"v\"}}"),
             vec![(1, "allow-not-in-policy", "permissions.allow[0]".to_string()), (2, "broad-allow", "permissions.allow[1]".to_string()), (3, "secret-env-name", "env.API_KEY".to_string())]
         );
-        let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(24));
+        let token = anthropic_token("oat01", 24);
         let weird = format!("{{\"bad\\u0007key\": 1, \"{token}\": 2}}");
         let found = keys(&weird);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|(_, r, k)| *r == "unexpected-key" && k == "bad?key"), "{found:?}");
-        assert!(found.iter().all(|(_, _, k)| !k.contains(&token)), "a key is scrubbed: {found:?}");
+        assert!(found.iter().all(|(_, _, k)| !echoes(k, random_part(&token))), "a key is scrubbed: {found:?}");
         let long = format!("{{\"{}\": 1}}", "k".repeat(500));
         assert_eq!(keys(&long)[0].2.chars().count(), KEY_MAX, "cut");
         // The old view is the same findings without keys.
@@ -2325,7 +2353,7 @@ mod tests {
         let root = tmp.path();
         std::fs::create_dir_all(root.join("b/c")).unwrap();
         std::fs::write(root.join("a.txt"), "plain\n").unwrap();
-        std::fs::write(root.join("b/c/key.pem"), format!("x\n{}BEGIN EC PRIVATE KEY{}\n", "-".repeat(5), "-".repeat(5))).unwrap();
+        std::fs::write(root.join("b/c/key.pem"), format!("x\n{}", pem_block("EC PRIVATE KEY", &random_bytes(48)))).unwrap();
         std::os::unix::fs::symlink(root.join("a.txt"), root.join("b/link")).unwrap();
         let _sock = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
         let (findings, files) = scan_dir(root, Profile::Repo, &Rules::defaults(), &[]).unwrap();
@@ -2345,7 +2373,7 @@ mod tests {
         let root = tmp.path();
         std::fs::create_dir(root.join("real")).unwrap();
         std::fs::create_dir(root.join("other")).unwrap();
-        std::fs::write(root.join("real/t.txt"), format!("{}oat01-{}\n", "sk-ant-", "Q".repeat(20))).unwrap();
+        std::fs::write(root.join("real/t.txt"), format!("{}\n", anthropic_token("oat01", 20))).unwrap();
         std::os::unix::fs::symlink(root.join("real"), root.join("dlink")).unwrap();
         std::os::unix::fs::symlink(root.join("real/t.txt"), root.join("flink")).unwrap();
         let fd = std::fs::File::open(root).unwrap();
@@ -2404,35 +2432,32 @@ mod tests {
     /// positive) never reads as one, and a user never starts at an IPv6 `[`.
     #[test]
     fn url_credentials_is_one_url_token() {
-        let sep = "://";
+        let [a, b] = random_words();
         for hit in [
-            format!(r#"{{"remote":"https{sep}{}:{}@github.com/o/r.git"}}"#, "user", "s3cret"),
-            format!("git clone 'https{sep}{}:{}@example.invalid/r'", "u", "p%40ss"),
-            format!("redis{sep}{}:{}@cache:6379/0", "default", "a:b;c=d"),
-            format!("x=ftp{sep}{}:{}@h", "o'brien", "(pass)*+!$&,~"),
-            format!("DATABASE_URL=postgres{sep}{}:{}@db.internal/app", "app", "Pa^ss{1}"),
-            format!("amqp{sep}{}:{}@mq", "svc", "a|b[2]c"),
-            format!("https{sep}h:1^x@y"),
-            format!("https{sep}h:1{{x@y"),
-            format!("https{sep}h:1|x@y"),
-            format!("https{sep}h:1}}x@y"),
+            format!(r#"{{"remote":"{}"}}"#, db_url("https", "user", &a, "github.com/o/r.git")),
+            format!("git clone '{}'", db_url("https", "u", &format!("{a}%40{b}"), "example.invalid/r")),
+            db_url("redis", "default", &format!("{a}:{b};c=d"), "cache:6379/0"),
+            format!("x={}", db_url("ftp", "o'brien", &format!("({a})*+!$&,~"), "h")),
+            format!("DATABASE_URL={}", db_url("postgres", "app", &format!("{a}^{b}{{1}}"), "db.internal/app")),
+            db_url("amqp", "svc", &format!("{a}|{b}[2]c"), "mq"),
         ] {
             assert_eq!(hits(&hit), ["url-credentials"], "{hit}");
         }
+        // The same URL with one character more in its password.
+        let with = |c: char| db_url("https", "h", &format!("{a}{c}{b}"), "y");
+        for inside in ['^', '{', '|', '}', '[', ']'] {
+            assert_eq!(hits(&with(inside)), ["url-credentials"], "{inside:?}");
+        }
+        for outside in ['>', '<', '\\', '`', '"', ' ', '\t'] {
+            assert!(hits(&with(outside)).is_empty(), "{outside:?}");
+        }
         for miss in [
-            format!(r#"{{"url":"https{sep}host:8080","email":"a@b.example"}}"#),
-            format!(r#"{{"url":"https{sep}host:8080/x","by":"me@example.invalid"}}"#),
-            format!("https{sep}host:8080?user=a@b"),
-            format!("https{sep}host:1#frag@x"),
-            format!("https{sep}[::1]:80@x"),
-            format!("https{sep}h:1>x@y"),
-            format!("https{sep}h:1<x@y"),
-            format!("https{sep}h:1\\x@y"),
-            format!("https{sep}h:1`x@y"),
-            format!("https{sep}h:1\"x@y"),
-            format!("https{sep}h:1 x@y"),
-            format!("https{sep}h:1\tx@y"),
-            format!("https{sep}h\u{e9}:p@y"),
+            r#"{"url":"https://host:8080","email":"a@b.example"}"#.to_string(),
+            r#"{"url":"https://host:8080/x","by":"me@example.invalid"}"#.to_string(),
+            db_url("https", "host", &format!("8080?user={a}"), "b"),
+            db_url("https", "host", &format!("1#{a}"), "x"),
+            db_url("https", "[::1]", &a, "x"),
+            db_url("https", "h\u{e9}", &a, "y"),
         ] {
             assert!(hits(&miss).is_empty(), "{miss:?} tripped {:?}", hits(&miss));
         }

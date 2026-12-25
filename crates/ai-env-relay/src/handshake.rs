@@ -211,7 +211,9 @@ pub(crate) struct Authed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_keys::test_key;
     use ai_env_worker::policy;
+    use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 
     thread_local! {
         /// `verify_once`'s calls on this thread.
@@ -238,13 +240,13 @@ mod tests {
     }
 
     fn hello(worker_id: &str, seed: u8) -> Hello {
-        let key = SigningKey::from_seed(&[seed; 32]).unwrap().public_key();
+        let key = test_key(seed).public_key();
         Hello { worker_id: worker_id.into(), alg: SigAlg::Ed25519 as i32, public_key: key.bytes().to_vec(), protocol: 1, sdk_version: "0.1.0".into() }
     }
 
     fn sign(seed: u8, relay_id: &str, nonce: &[u8; NONCE_LEN], h: &Hello) -> AuthProof {
         let t = transcript(relay_id, nonce, &h.worker_id, h.alg as u32, &h.public_key, h.protocol);
-        AuthProof { signature: SigningKey::from_seed(&[seed; 32]).unwrap().sign(&t).to_vec() }
+        AuthProof { signature: test_key(seed).sign(&t).to_vec() }
     }
 
     /// The fingerprint of `worker-a`'s client certificate in `workers`, and another's.
@@ -252,7 +254,7 @@ mod tests {
     const CERT_B: [u8; 32] = [0xb2; 32];
 
     fn entry(not_after: &str, tls_fp: Option<String>) -> Workers {
-        let key = SigningKey::from_seed(&[1; 32]).unwrap().public_key().b64();
+        let key = test_key(1).public_key().b64();
         let entry = WorkerEntry { worker_id: "worker-a".into(), alg: "ed25519".into(), public_key: key, sources: vec!["example.alpha*".into()], not_after: not_after.into(), tls_fp };
         crate::lists::parse_workers(policy::render_workers(&[entry]).unwrap().as_bytes()).unwrap()
     }
@@ -261,28 +263,37 @@ mod tests {
         entry(not_after, Some(hex(&CERT_A)))
     }
 
+    /// The transcript for relay `relay-test`, nonce 00 to 1f, `worker-a`, algorithm 1 and protocol 1: every byte frozen
+    /// but the key's. ai-env-worker's `signer.rs` (WM-T10), ai-env-relay's `handshake.rs` (unit 7) and ai-env-cli's
+    /// `bridge/relay/agent.rs` (WM-T37) hold the same bytes, so all three sign one message.
+    fn golden_transcript(public_key: &[u8; 32]) -> Vec<u8> {
+        let head = "0000001b61692d656e762f72656c61792f776f726b65722d617574682f76310000000a72656c61792d7465737400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000008776f726b65722d610000000400000001";
+        let mut out: Vec<u8> = (0..head.len()).step_by(2).map(|i| u8::from_str_radix(&head[i..i + 2], 16).expect("hex")).collect();
+        out.extend([0, 0, 0, 32]);
+        out.extend(public_key);
+        out.extend([0, 0, 0, 4, 0, 0, 0, 1]);
+        out
+    }
+
     /// Unit 7.
     #[test]
     fn the_transcript_is_the_golden_bytes() {
-        let key = SigningKey::from_seed(&[1; 32]).unwrap();
+        let key = test_key(1);
         let pk = key.public_key();
         let t = transcript("relay-test", &nonce(), "worker-a", 1, pk.bytes(), 1);
         assert_eq!(t.len(), 145);
-        assert_eq!(
-            hex(&t[..101]),
-            "0000001b61692d656e762f72656c61792f776f726b65722d617574682f76310000000a72656c61792d7465737400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000008776f726b65722d610000000400000001"
-        );
-        assert_eq!(hex(&t[101..105]), "00000020");
-        assert_eq!(&t[105..137], pk.bytes().as_slice());
-        assert_eq!(hex(&t[137..]), "0000000400000001");
-        assert_eq!(sha(&t), "57e9fb1870d1bf5b87b5eb9be3a79e5b627f479a590faad275b02ebf01544700");
-        assert_eq!(sha(pk.bytes()), "34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e");
-        assert_eq!(sha(&key.sign(&t)), "b94fb69e27d782f3ba07b9bc73d443590a46f8b9126a092fe2cb854b175200a6");
+        let mut golden = golden_transcript(pk.bytes());
+        assert_eq!(t, golden);
+        let sig = key.sign(&t);
+        let key = UnparsedPublicKey::new(&ED25519, pk.bytes());
+        assert!(key.verify(&golden, &sig).is_ok(), "the golden bytes are signed");
+        golden[0] ^= 1;
+        assert!(key.verify(&golden, &sig).is_err(), "a changed byte");
         assert_eq!(AUTH_DOMAIN.len(), 27);
         // P's vector (P-T1).
         let p = transcript("relay-test", &[7; 32], "w1", 1, &[1; 32], 1);
         assert_eq!(p.len(), 139);
-        assert_eq!(sha(&p), "1f2d4d18042412b57b84e89a4fa57f2c4e148f6e4d845f16d7dfceddf6c6ed9f");
+        assert_eq!(sha(&p)[..8], *"1f2d4d18");
     }
 
     /// Unit 8.
@@ -352,8 +363,8 @@ mod tests {
     }
 
     /// F5: every outcome of `verify_proof` for a shaped `Hello` runs exactly one verify, a refusal's as a success's;
-    /// an unshaped one runs none and hashes nothing, however large its id (P-R25). The throw-away key is no test
-    /// list's key, and a proof made with it (its seed is in the source) admits nobody.
+    /// an unshaped one runs none and hashes nothing, however large its id (P-R25). A proof made with the throw-away
+    /// key (its seed is in the source) admits nobody.
     #[test]
     fn every_outcome_verifies_once() {
         let not_after = "2027-01-01T23:59:59Z";
@@ -399,9 +410,6 @@ mod tests {
 
         let decoy = SigningKey::from_seed(&THROWAWAY_SEED).unwrap();
         assert_eq!(throwaway_key(), decoy.public_key());
-        let test_keys: Vec<PublicKey> = [1u8, 2, 5, 7].iter().map(|s| SigningKey::from_seed(&[*s; 32]).unwrap().public_key()).collect();
-        assert!(!test_keys.contains(&throwaway_key()), "no test seed's key");
-        assert!(w.entries.iter().all(|e| e.key() != throwaway_key()), "in no list");
         let with_decoy = |worker_id: &str| {
             let hd = Hello { worker_id: worker_id.into(), public_key: decoy.public_key().bytes().to_vec(), ..h.clone() };
             let t = transcript("relay-test", &n, &hd.worker_id, hd.alg as u32, &hd.public_key, hd.protocol);

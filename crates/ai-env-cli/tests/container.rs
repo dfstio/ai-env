@@ -1,12 +1,16 @@
 //! Container format tests — the G6-frozen behavior, exercised through the
 //! `ai_env_cli` library (no `#[path]` includes of src/).
+#[path = "common/age_material.rs"]
+mod age_material;
+
+use age_material::{age_file, random_bytes, stanza};
 use ai_env_cli::container;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 
-/// A syntactically valid binary age blob (header only) for payload tests.
+/// A syntactically valid binary age blob for payload tests, new at each call.
 fn fake_age_blob() -> Vec<u8> {
-    b"age-encryption.org/v1\n-> X25519 khoXd2sWaTNKEb7dTUL87qKzHuBEz1RiXAiy+qglEUs\njHicmFkEVk3BVJetg/2AO9wwNegUrXDk9QASQ4tjyt0\n--- pNfQeiGYtytc9efKtA2pqwr6uCCweANDDaxRZgjCy64\npayload".to_vec()
+    age_file(&[stanza("X25519", &[&random_bytes(32)], 32)])
 }
 
 #[test]

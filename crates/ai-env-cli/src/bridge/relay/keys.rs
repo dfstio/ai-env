@@ -365,13 +365,14 @@ fn matches_notes(notes: &MacKeyNotes, worker: &SigningKey, session: &SigningKey,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::key_seed;
 
     fn der_b64(seed: u8) -> String {
-        B64.encode(SigningKey::from_seed(&[seed; 32]).unwrap().to_pkcs8_der().unwrap().as_slice())
+        B64.encode(SigningKey::from_seed(&key_seed(seed)).unwrap().to_pkcs8_der().unwrap().as_slice())
     }
 
     fn public(seed: u8) -> PublicKey {
-        SigningKey::from_seed(&[seed; 32]).unwrap().public_key()
+        SigningKey::from_seed(&key_seed(seed)).unwrap().public_key()
     }
 
     /// The plaintext is exactly the two variables, in their order, each a PKCS#8 key; anything else is exit 5
@@ -381,7 +382,7 @@ mod tests {
         let (w, s) = (der_b64(1), der_b64(7));
         let good = format!("{WORKER_KEY_VAR}={w}\n{SESSION_KEY_VAR}={s}\n");
         let (worker, session, sole) = parse_plaintext(good.as_bytes()).unwrap();
-        assert_eq!((worker.public_key(), session.public_key()), (SigningKey::from_seed(&[1; 32]).unwrap().public_key(), SigningKey::from_seed(&[7; 32]).unwrap().public_key()));
+        assert_eq!((worker.public_key(), session.public_key()), (public(1), public(7)));
         assert!(sole.is_none(), "two lines: no sole key");
         for bad in [
             format!("{SESSION_KEY_VAR}={s}\n{WORKER_KEY_VAR}={w}\n"),
@@ -428,7 +429,7 @@ mod tests {
     /// match (`unseal`'s exit 9).
     #[test]
     fn the_sole_key_must_be_the_one_the_notes_record() {
-        let key = |seed: u8| SigningKey::from_seed(&[seed; 32]).unwrap();
+        let key = |seed: u8| SigningKey::from_seed(&key_seed(seed)).unwrap();
         let notes = |sole: Option<u8>| MacKeyNotes { worker_id: "mac".into(), worker_key: public(1), session_key: public(7), sole_key: sole.map(public), sealed_at: None };
         let (worker, session, sole, other) = (key(1), key(7), key(8), key(9));
         assert!(matches_notes(&notes(None), &worker, &session, None));

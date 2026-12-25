@@ -163,6 +163,7 @@ impl std::fmt::Debug for RelaySpawn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, relay_token};
 
     /// The client's fixture (`crates/ai-env-relay-client/tests/fixtures/session-v1.json`): one line and its newline.
     const FIXTURE: &str = include_str!("../../../ai-env-relay-client/tests/fixtures/session-v1.json");
@@ -190,7 +191,7 @@ mod tests {
         assert_eq!(RelaySpawn { server_name: "relay.internal.test".into(), ..fixture() }.check(), Ok(()));
         assert_eq!(RelaySpawn { token: Secret::new("A".repeat(TOKEN_MAX)), ..fixture() }.check(), Ok(()), "2048 bytes");
         assert_eq!(RelaySpawn { ca_der_b64: b64(&[0x30; CA_DER_MAX]), ..fixture() }.check(), Ok(()), "4096 bytes");
-        let token = format!("relay-test-{}", "0199a1b2-0000-7000-8000-00000000000c");
+        let token = relay_token();
         let with_token = |t: &str| RelaySpawn { token: Secret::new(t.to_string()), ..fixture() };
         let cases: Vec<(RelaySpawn, &str)> = vec![
             (with_token(""), "token is 0 bytes (1 to 2048)"),
@@ -216,7 +217,7 @@ mod tests {
             let e = r.check().unwrap_err();
             assert!(e.starts_with(want), "{want}: {e}");
             let t = r.token.expose();
-            assert!(!e.contains(&token) && (t.is_empty() || !e.contains(t.as_str())), "no message holds the token: {e}");
+            assert!(!echoes(&e, &token) && (t.is_empty() || !e.contains(t.as_str())), "no message holds the token: {e}");
         }
     }
 

@@ -402,13 +402,13 @@ impl AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::SigningKey;
+    use crate::test_keys::test_key;
 
     /// Set (to a `;`-joined list of `NAME=value`) only in the child process the env test re-executes.
     const CHILD: &str = "AI_ENV_WORKER_AGENT_ENV_CHILD";
 
     fn key(seed: u8) -> PublicKey {
-        SigningKey::from_seed(&[seed; 32]).expect("seed").public_key()
+        test_key(seed).public_key()
     }
 
     fn requests() -> Vec<Request> {

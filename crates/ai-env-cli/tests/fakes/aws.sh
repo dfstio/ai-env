@@ -2,8 +2,8 @@
 # Fake `aws` CLI for the S3 and S4 tests: never talks to AWS. Copied into a
 # temp bin dir as `aws`. Every call except `--version` must carry `--region
 # eu-central-1` (the house rule for every aws call), else it fails with 252
-# like the real CLI's usage errors. Access key ids and secrets are built at
-# run time (AKIAFAKE + a 12-digit counter; a repeated 4-character block).
+# like the real CLI's usage errors. An access key id is AKIAFAKE + a 12-digit
+# counter; the secret of a key it creates is the harness's, else random.
 #   aws --version
 #   aws iam list-access-keys --user-name U ...   FAKE_AWS_KEYS keys of U
 #   aws iam create-access-key --user-name U ...  the create-access-key JSON of
@@ -43,6 +43,8 @@
 # Environment:
 #   FAKE_AWS_LOG    when set, each call's argv is appended here, one line
 #   FAKE_AWS_KEYS   access keys the user already has (default 0)
+#   FAKE_AWS_SECRET the secret create-access-key prints (unset: 40 random
+#                   characters)
 #   FAKE_AWS_FAIL   =1: every call except --version fails like an expired
 #                   session (exit 255); =nouser: the iam *-access-key calls
 #                   fail like the real CLI for a user that does not exist yet
@@ -451,7 +453,7 @@ case "${1:-} ${2:-}" in
     done
     printf '\n    ]\n}\n' ;;
   "iam create-access-key")
-    secret=$(printf 'Fk9/%.0s' 1 2 3 4 5 6 7 8 9 10)
+    secret=${FAKE_AWS_SECRET:-$(head -c 30 /dev/urandom | base64)}
     printf '{\n    "AccessKey": {\n        "UserName": "%s",\n        "AccessKeyId": "%s",\n        "Status": "Active",\n        "SecretAccessKey": "%s",\n        "CreateDate": "%s"\n    }\n}\n' \
       "$user" "$(key_id $((keys + 1)))" "$secret" "$created" ;;
   "iam delete-access-key") ;;

@@ -174,7 +174,6 @@ impl World {
         for k in common::REMOVED_ENV {
             cmd.env_remove(k);
         }
-        let token = format!("{}-{}-{}", "sk", "ant", "p".repeat(40));
         cmd.env("HOME", &self.root)
             .env("ARGV_LOG", self.root.join("argv.log"))
             .env("FAKE_STDIN_LOG", self.root.join("stdin.log"))
@@ -186,8 +185,8 @@ impl World {
             .env("PREWARM_LOG", self.log())
             .env("PREWARM_SLEEP", "0")
             .env("FAKE_STDOUT", r#"{"loggedIn":true}"#)
-            .env("CLAUDE_CODE_OAUTH_TOKEN", token)
-            .env("MY_SERVICE_API_KEY", "a-dummy-value");
+            .env("CLAUDE_CODE_OAUTH_TOKEN", common::temp_values::anthropic_token("oat01", 40))
+            .env("MY_SERVICE_API_KEY", common::temp_values::temp_secret("service"));
         for (k, v) in envs {
             cmd.env(k, v);
         }

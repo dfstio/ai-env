@@ -19,6 +19,7 @@ use common::green_world::age_material;
 mod age_material;
 
 use ai_env_cli::bridge::census::CENSUS_VALUE_ALLOWLIST;
+use common::temp_values::{anthropic_token, echoes, random_part, temp_secret};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -354,15 +355,14 @@ fn kill_switch_env_execs_locally_silently() {
 #[test]
 fn census_records_env_names_only() {
     let fake = FakeClaude::new();
-    // Built at runtime so no token-shaped literal lives in the source.
-    let canary = format!("{}oat01-{}", "sk-ant-", "X".repeat(20));
+    let canary = anthropic_token("oat01", 20);
     let out = fake.run(&AUTH_STATUS, &[("AI_ENV_TEST_CANARY", &canary)]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(fake.logged(), AUTH_STATUS);
 
     let file = fake.census_text();
     assert!(!file.contains(&canary), "the canary value reached the census file");
-    assert!(!file.contains(&"X".repeat(20)), "a fragment of the canary value reached the census file");
+    assert!(!echoes(&file, random_part(&canary)), "a fragment of the canary value reached the census file");
     assert!(!file.contains("argv.log"), "ARGV_LOG is not allowlisted: its value must not be recorded either");
 
     let row = fake.only_row();
@@ -496,8 +496,7 @@ fn local_fallback_ignores_relative_path_entries() {
 #[test]
 fn census_redacts_mcp_add_tail() {
     let fake = FakeClaude::new();
-    let env_value = format!("v-{}", "q".repeat(24));
-    let api_key = format!("k-{}", "y".repeat(24));
+    let (env_value, api_key) = (temp_secret("v"), temp_secret("k"));
     let env_pair = format!("K={env_value}");
     let args = ["mcp", "add", "--scope", "user", "--transport", "stdio", "--env", &env_pair, "--", "github", "npx", "-y", "@x/server", "--api-key", &api_key];
     let out = fake.run(&args, &[]);
@@ -506,7 +505,7 @@ fn census_redacts_mcp_add_tail() {
     assert_eq!(text(&out.stderr), "ai-env-claude: mcp add edits the Mac's ~/.claude.json; VM sessions see committed .mcp.json\n");
 
     let file = fake.census_text();
-    assert!(!file.contains(&env_value) && !file.contains(&api_key), "a credential reached the census file");
+    assert!(!echoes(&file, &env_value) && !echoes(&file, &api_key), "a credential reached the census file");
     let row = fake.only_row();
     assert_eq!(row["route"], "local");
     assert_eq!(row["reason"], "subcommand:mcp");
@@ -726,6 +725,7 @@ fn t1_2_wrapper_overhead_median_100_runs() {
 // ---- T0.5: logging scrubs and caps -------------------------------------------
 
 mod logging {
+    use super::common::temp_values::{anthropic_token, echoes, random_part, temp_secret};
     use ai_env_cli::bridge::logging::build_subscriber_for_test;
     use ai_env_cli::wire::redact::register_secret;
     use std::sync::{Arc, Mutex};
@@ -738,38 +738,34 @@ mod logging {
         String::from_utf8(bytes).unwrap()
     }
 
-    /// The token prefix the scrubber keys on. Fixtures are assembled at
-    /// runtime so no token-shaped literal lives in the source.
-    const TOKEN_PREFIX: &str = "sk-ant-";
-
     #[test]
     fn logging_scrubs_registered_token() {
-        let tok = format!("{TOKEN_PREFIX}oat01-{}", "X".repeat(20));
+        let tok = anthropic_token("oat01", 20);
         register_secret(&tok);
         let text = captured("ai_env_cli=trace", || {
             tracing::info!(target: "ai_env_cli::bridge", token = tok.as_str(), "unseal");
         });
         assert!(text.contains("unseal"), "{text}");
         assert!(text.contains("[redacted"), "{text}");
-        assert!(!text.contains("XXXXXXXX"), "{text}");
+        assert!(!echoes(&text, random_part(&tok)), "{text}");
     }
 
     #[test]
     fn logging_scrubs_registered_value_via_subscriber() {
         // Registered: masked wherever it appears, message text included.
-        let secret = format!("hunter{}-{}", 2, "quiet".repeat(4));
+        let secret = temp_secret("quiet");
         register_secret(&secret);
         // Never registered, but token-shaped: the shape rule catches it.
-        let shaped = format!("{TOKEN_PREFIX}api03-{}", "Y".repeat(24));
+        let shaped = anthropic_token("api03", 24);
         let text = captured("ai_env_cli=trace", || {
             tracing::info!(target: "ai_env_cli::bridge", "before {secret} after");
             tracing::info!(target: "ai_env_cli::bridge", "left {shaped} right");
         });
         assert!(!text.contains(&secret), "{text}");
         assert!(!text.contains(&shaped), "{text}");
-        assert!(!text.contains("YYYYYYYY"), "{text}");
+        assert!(!echoes(&text, random_part(&shaped)), "{text}");
         assert!(text.contains(&format!("before [redacted:len={}] after", secret.len())), "{text}");
-        assert!(text.contains(&format!("left {TOKEN_PREFIX}[redacted:len={}] right", shaped.len())), "{text}");
+        assert!(text.contains(&format!("left sk-ant-[redacted:len={}] right", shaped.len())), "{text}");
     }
 
     #[test]
@@ -1224,6 +1220,7 @@ fn a_broken_bridge_toml_still_execs_what_is_not_a_remote_session_under_its_roots
 /// `the_vm_argv_has_session_mirror_and_no_add_dir_or_debug_and_one_touch_id`
 /// and `a_resume_miss_retries_on_the_same_vm_with_its_transcript_and_no_second_touch_id`.
 mod s7 {
+    use super::common::temp_values::{random_part, setup_token as token};
     use super::common::{env_log_field, is_init, is_response_to, is_result_for, note_has, uuid, Harness, Prepared};
     use crate::on_links;
     use ai_env_cli::bridge::pump::{INITIALIZE_WINDOW, SYNTHETIC_OAUTH_KNOB, UNSEAL_TIMEOUT_KNOB};
@@ -1248,16 +1245,6 @@ mod s7 {
     const DROPPED: &str = "the setup-token copy was dropped (";
     /// A descriptor number a developer's shell might carry: no descriptor of the wrapper's.
     const STALE_FD: &str = "7";
-
-    /// A token of the setup-token shape, built at run time, ending in `tail`.
-    fn token(tail: &str) -> String {
-        format!("{}{}{tail}", PREFIX, "Wr8_".repeat(20))
-    }
-
-    /// All of a token but its kind prefix: what must never be seen.
-    fn random_part(t: &str) -> &str {
-        &t[PREFIX.len()..]
-    }
 
     /// The first 8 hex digits of the token's sha256: what the fake logs.
     fn sha8(t: &str) -> String {

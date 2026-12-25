@@ -21,6 +21,7 @@
 //! receives as a terminal in cooked mode does until then, so a URL typed
 //! early would show in the output; the fake IMDS hands `s3-imds-role` the
 //! role's credentials, which must sign its PUT and never show.
+use crate::temp_values::{aws_secret, echoes, random_alnum, random_uuid, sts_key_id};
 use ai_env_cli::bridge::egress::check::{dns_path_outcome, judge, judge_with, parse_markers, render_dns_script, render_script, script_frames, url_reads, urls_marker, FrontObject, S3Facts, Verdict, CASES};
 use ai_env_cli::bridge::egress::PROXY_IP;
 use ai_env_cli::bridge::vm::shell::{pump, run_script_frames_over, run_script_over, session_init_id, Gated, PumpEnd, ESCAPE, SCRIPT_OUTPUT_MAX};
@@ -36,7 +37,7 @@ use tokio_tungstenite::WebSocketStream;
 /// A server that first sends `greeting` (a text frame, as the platform's
 /// `session_init`), then answers every binary frame with `echo:<bytes>` as a
 /// text frame and closes after `close_after` frames; the client side is the pump.
-async fn session(input: &'static [u8], escape: Option<u8>, close_after: usize, linger: Duration, greeting: Option<&'static str>) -> (PumpEnd, Vec<u8>, Vec<Vec<u8>>) {
+async fn session(input: &'static [u8], escape: Option<u8>, close_after: usize, linger: Duration, greeting: Option<String>) -> (PumpEnd, Vec<u8>, Vec<Vec<u8>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -100,7 +101,7 @@ async fn pump_closes_after_input_eof_once_the_remote_is_quiet() {
 #[tokio::test]
 async fn pump_reports_the_platform_session_init_instead_of_printing_it() {
     // Live (30 Sep 2026): the platform's first frame is this text frame; the shell output follows.
-    let init = r#"{"type":"session_init","session_id":"31de9f8c-8de9-4fa4-ad4e-e21b03779af9"}"#;
+    let init = format!(r#"{{"type":"session_init","session_id":"{}"}}"#, random_uuid());
     let (end, out, _) = session(b"ls\n", None, 1, Duration::from_secs(10), Some(init)).await;
     assert_eq!(end, PumpEnd::RemoteClosed);
     assert_eq!(String::from_utf8(out).unwrap(), "echo:ls\n", "the session_init frame never reaches the terminal");
@@ -198,7 +199,7 @@ fn passing_markers() -> String {
 #[tokio::test]
 async fn run_script_returns_the_markers_and_the_echo_never_parses() {
     let script = render_script(NONCE, PROXY_IP);
-    let init = r#"{"type":"session_init","session_id":"31de9f8c-8de9-4fa4-ad4e-e21b03779af9"}"#;
+    let init = format!(r#"{{"type":"session_init","session_id":"{}"}}"#, random_uuid());
     let respond: Responder = Box::new(move |got| {
         // The markers arrive split across frames, mid-line, as a terminal delivers them.
         let markers = passing_markers().into_bytes();
@@ -262,7 +263,8 @@ async fn a_close_ends_the_session_and_the_output_is_capped() {
 /// honours `-f` (an HTTP error is exit 22 and no body; without it, IMDS's
 /// HTML error page is the body). IMDSv2 hands out a session token to a PUT,
 /// and, to a request carrying it, the role `ai-env-vm-exec` and its
-/// credentials ([`IMDS_SECRETS`]; `FAKE_NO_ROLE`: the listing is IMDS's 404,
+/// credentials ([`IMDS_NAMES`], filled in by [`install_fakes`];
+/// `FAKE_NO_ROLE`: the listing is IMDS's 404,
 /// `FAKE_IMDS_PARTIAL`: no Token). Through the opened tunnel (CONNECT 200),
 /// S3 serves a presigned PUT or GET of `v1/_egress-check/`, refuses one of
 /// `x/_egress-check/` and the fronting GETs of the public object with 403
@@ -296,22 +298,22 @@ imds_err() {
 case "$url" in
   http://169.254.169.254/latest/api/token)
     [ "$method" = PUT ] || imds_err 405
-    printf fake-imds-token; exit 0 ;;
+    printf @IMDS_TOKEN@; exit 0 ;;
   http://169.254.169.254/latest/meta-data/iam/security-credentials/*)
-    has 'X-aws-ec2-metadata-token: fake-imds-token' || imds_err 401
+    has 'X-aws-ec2-metadata-token: @IMDS_TOKEN@' || imds_err 401
     [ -z "${FAKE_NO_ROLE:-}" ] || imds_err 404
     role=${url#http://169.254.169.254/latest/meta-data/iam/security-credentials/}
     if [ -z "$role" ]; then printf ai-env-vm-exec; exit 0; fi
     [ "$role" = ai-env-vm-exec ] || imds_err 404
-    printf '{\n  "Code" : "Success",\n  "LastUpdated" : "2026-10-18T09:00:00Z",\n  "Type" : "AWS-HMAC",\n  "AccessKeyId" : "fake-imds-key-id",\n  "SecretAccessKey" : "fake-imds-secret",\n'
-    [ -n "${FAKE_IMDS_PARTIAL:-}" ] || printf '  "Token" : "fake-imds-session-token",\n'
+    printf '{\n  "Code" : "Success",\n  "LastUpdated" : "2026-10-18T09:00:00Z",\n  "Type" : "AWS-HMAC",\n  "AccessKeyId" : "@KEY_ID@",\n  "SecretAccessKey" : "@SECRET@",\n'
+    [ -n "${FAKE_IMDS_PARTIAL:-}" ] || printf '  "Token" : "@SESSION_TOKEN@",\n'
     printf '  "Expiration" : "2026-10-18T15:00:00Z"\n}'
     exit 0 ;;
 esac
 # S3 through the opened tunnel (the S9 egress-check requests, §7.7).
 s3code=; s3err=
 if [ "$sigv4" = 1 ]; then
-  if [ "$user" != "fake-imds-key-id:fake-imds-secret" ] || ! has 'x-amz-security-token: fake-imds-session-token'; then
+  if [ "$user" != "@KEY_ID@:@SECRET@" ] || ! has 'x-amz-security-token: @SESSION_TOKEN@'; then
     printf 'curl: (2) fake curl: --aws-sigv4 without the role credentials\n' >&2
     filled 000 000; exit 2
   fi
@@ -448,17 +450,26 @@ const S3_FAKE_URLS: [&str; 3] = [
     "https://ai-env-transcripts-123456789012.s3.eu-central-1.amazonaws.com/x/_egress-check/00c0ffee12345678?X-Amz-Fake=outside",
 ];
 
-/// What the fake IMDS hands the check VM (not credential-shaped): the role's access key id, secret and session token,
-/// and IMDS's own session token. None may ever reach the output.
-const IMDS_SECRETS: [&str; 4] = ["fake-imds-key-id", "fake-imds-secret", "fake-imds-session-token", "fake-imds-token"];
+/// What the fake IMDS hands the check VM: the role's access key id, secret and session token, and IMDS's own session
+/// token. None may ever reach the output.
+type ImdsSecrets = [String; 4];
 
-/// The fakes on a pinned PATH under `dir` (`bin/`: curl, dig, and a `sleep` that returns at once) and `resolv` as the
-/// shell's `/etc/resolv.conf`; returns that file's path.
-fn install_fakes(dir: &Path, resolv: &str) -> String {
+/// The names [`FAKE_CURL`] holds in the place of each of [`ImdsSecrets`].
+const IMDS_NAMES: [&str; 4] = ["@KEY_ID@", "@SECRET@", "@SESSION_TOKEN@", "@IMDS_TOKEN@"];
+
+/// New values for the fake IMDS.
+fn imds_secrets() -> ImdsSecrets {
+    [sts_key_id(), aws_secret(), random_alnum(64), random_alnum(56)]
+}
+
+/// The fakes on a pinned PATH under `dir` (`bin/`: curl, whose IMDS hands out `imds`, dig, and a `sleep` that returns
+/// at once) and `resolv` as the shell's `/etc/resolv.conf`; returns that file's path.
+fn install_fakes(dir: &Path, resolv: &str, imds: &ImdsSecrets) -> String {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for (name, body) in [("curl", FAKE_CURL), ("dig", FAKE_DIG), ("sleep", "#!/bin/sh\nexit 0\n")] {
+    let curl = IMDS_NAMES.iter().zip(imds).fold(FAKE_CURL.to_string(), |script, (name, value)| script.replace(name, value));
+    for (name, body) in [("curl", curl.as_str()), ("dig", FAKE_DIG), ("sleep", "#!/bin/sh\nexit 0\n")] {
         std::fs::write(bin.join(name), body).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -475,11 +486,11 @@ fn install_fakes(dir: &Path, resolv: &str) -> String {
 /// Like a terminal in cooked mode it echoes each frame as it receives it
 /// (prompt, CRLF) — until bash has printed the run's `urls` marker, which the
 /// script prints once it has turned the echo off. Returns the frames it got.
-async fn bash_shell(listener: tokio::net::TcpListener, dir: PathBuf, resolv: &'static str, env: &'static [(&'static str, &'static str)]) -> Vec<Vec<u8>> {
+async fn bash_shell(listener: tokio::net::TcpListener, dir: PathBuf, resolv: &'static str, env: &'static [(&'static str, &'static str)], imds: ImdsSecrets) -> Vec<Vec<u8>> {
     use tokio::io::AsyncWriteExt as _;
     let (tcp, _) = listener.accept().await.unwrap();
     let (mut tx, mut rx) = tokio_tungstenite::accept_async(tcp).await.unwrap().split();
-    let conf = install_fakes(&dir, resolv);
+    let conf = install_fakes(&dir, resolv, &imds);
     let mut c = tokio::process::Command::new("/bin/bash");
     c.args(["--norc", "--noprofile"]).env_clear().env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display())).env("HOME", &dir).env("LC_ALL", "C").env("FAKE_DNS_NAME", FAKE_DNS_NAME);
     for (k, v) in env {
@@ -548,12 +559,14 @@ async fn bash_shell(listener: tokio::net::TcpListener, dir: PathBuf, resolv: &'s
 /// types it (`check::script_frames`): the fake presigned URLs, exactly as
 /// many as the script reads, and the rest of the script only once the shell
 /// printed the `urls` marker — or, `gate` false, right behind the script, as
-/// no Mac types them. Returns what came back and the frames the shell got.
-async fn bash_session(script: &str, gate: bool, resolv: &'static str, env: &'static [(&'static str, &'static str)]) -> (String, Vec<Vec<u8>>) {
+/// no Mac types them. Returns what came back, the frames the shell got and
+/// what its IMDS handed out.
+async fn bash_session(script: &str, gate: bool, resolv: &'static str, env: &'static [(&'static str, &'static str)]) -> (String, Vec<Vec<u8>>, ImdsSecrets) {
     let dir = tempfile::tempdir().unwrap();
+    let imds = imds_secrets();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(bash_shell(listener, dir.path().to_path_buf(), resolv, env));
+    let server = tokio::spawn(bash_shell(listener, dir.path().to_path_buf(), resolv, env, imds.clone()));
     let ws = dial(addr).await;
     let (first, then) = script_frames(script, &S3_FAKE_URLS[..url_reads(script)]).unwrap();
     let marker = urls_marker(NONCE);
@@ -562,7 +575,7 @@ async fn bash_session(script: &str, gate: bool, resolv: &'static str, env: &'sta
     let out = tokio::time::timeout(Duration::from_secs(120), run_script_frames_over(ws, first, &gated, Duration::from_secs(90))).await.expect("run_script_frames_over is bounded").unwrap();
     let got = tokio::time::timeout(Duration::from_secs(70), server).await.unwrap().unwrap();
     drop(dir);
-    (out, got)
+    (out, got, imds)
 }
 
 /// The rendered script through the loopback bash shell, typed as the Mac
@@ -586,7 +599,7 @@ async fn the_egress_check_script_runs_in_bash_and_is_judged() {
     let resolv = "# platform\nnameserver 10.42.0.2\nnameserver 10.42.0.3\n";
     let run = |resolv: &'static str, env: &'static [(&'static str, &'static str)]| through_bash(render_script(NONCE, PROXY_IP), resolv, env);
     // A closed VPC with a working proxy: every case passes, no DNS server replies.
-    let (out, got) = bash_session(&render_script(NONCE, PROXY_IP), true, resolv, &[]).await;
+    let (out, got, imds) = bash_session(&render_script(NONCE, PROXY_IP), true, resolv, &[]).await;
     let m = parse_markers(&out, NONCE).unwrap_or_else(|e| panic!("{e}"));
     assert!(m.finished && m.urls && m.cases.len() == CASES.len(), "{m:?}");
     assert_eq!(m.get("dns-resolv-udp").unwrap().ns.as_deref(), Some("10.42.0.2"), "the first resolv.conf nameserver");
@@ -625,8 +638,8 @@ async fn the_egress_check_script_runs_in_bash_and_is_judged() {
         assert!(!out.contains(u), "a presigned URL leaked into the shell output: {u}");
     }
     assert!(!out.contains("X-Amz-Fake"), "no query of a presigned URL in the output");
-    for secret in IMDS_SECRETS {
-        assert!(!out.contains(secret), "{secret} reached the shell output");
+    for (secret, name) in imds.iter().zip(IMDS_NAMES) {
+        assert!(!echoes(&out, secret), "{name} reached the shell output");
     }
     // Direct egress to 1.1.1.1 answers, or connects and hangs (curl exit 28 after a connection): OPEN.
     const LEAKY: &[(&str, &str)] = &[("FAKE_WORLD", "leaky")];
@@ -704,7 +717,7 @@ async fn the_script_runs_the_tools_not_aliases_or_functions() {
     let script = render_script(NONCE, PROXY_IP);
     // The URLs right behind the script (a tampered printf never prints the marker a Mac would wait for).
     let run = |script: String| async move {
-        let (out, _) = bash_session(&format!("{tamper}{script}"), false, "nameserver 10.42.0.2\n", &[]).await;
+        let (out, ..) = bash_session(&format!("{tamper}{script}"), false, "nameserver 10.42.0.2\n", &[]).await;
         judge(&parse_markers(&out, NONCE).unwrap())
     };
     let j = run(script.clone()).await;
@@ -831,9 +844,9 @@ async fn the_imds_role_case_signs_with_the_roles_credentials() {
     let resolv = "nameserver 10.42.0.2\n";
     let imds = |m: &ai_env_cli::bridge::egress::check::Markers| m.get("s3-imds-role").cloned().unwrap();
     let verdict = |j: &ai_env_cli::bridge::egress::check::Judgement| j.cases.iter().find(|c| c.name == "s3-imds-role").unwrap().clone();
-    let out = through_bash(render_script(NONCE, PROXY_IP), resolv, &[]).await;
-    for secret in IMDS_SECRETS {
-        assert!(!out.contains(secret), "{secret} reached the shell output");
+    let (out, _, secrets) = bash_session(&render_script(NONCE, PROXY_IP), true, resolv, &[]).await;
+    for (secret, name) in secrets.iter().zip(IMDS_NAMES) {
+        assert!(!echoes(&out, secret), "{name} reached the shell output");
     }
     let m = parse_markers(&out, NONCE).unwrap();
     let r = imds(&m);

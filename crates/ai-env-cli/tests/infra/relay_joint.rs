@@ -6,10 +6,11 @@
 //! `state/relay-ca.der`, a worker (W) verifies `ai-env-relay` under `state/relay-ca.pem` and presents the client
 //! certificate `relay allow … --tls-key …` issued under that CA (R-124 to R-127), and another CA or another name
 //! fails. WM-J6 (R-155): the two token signers `relay allow` writes for this Mac, `mac` and `mac-sole`, loaded by that
-//! relay, split one chat's catalog. No key, token or certificate is committed: each comes from a low-entropy seed at
-//! run time or from the run itself; every name is generic.
+//! relay, split one chat's catalog. No key, token or certificate is committed: each is made at run time or comes from
+//! the run itself; every name is generic.
 use super::common::{stderr, stdout};
 use super::relay_mac::{Who, World};
+use crate::temp_values::key_seed;
 use ai_env_cli::bridge::relay::tls::ca_der_b64;
 use ai_env_cli::wire::redact::Secret;
 use ai_env_cli::wire::relay::RelaySpawn;
@@ -50,7 +51,7 @@ fn code(o: &Ran) -> i32 {
 }
 
 fn key_of(seed: u8) -> PublicKey {
-    SigningKey::from_seed(&[seed; 32]).unwrap().public_key()
+    SigningKey::from_seed(&key_seed(seed)).unwrap().public_key()
 }
 
 /// The UTC day `days` after today, `YYYY-MM-DD` (`allow`'s default is 365).
@@ -211,14 +212,14 @@ struct ClientCert {
     key_pem: Vec<u8>,
 }
 
-/// `worker-a` (seed 1, the key `allow` whitelisted) serving [`Example`], dialing `public` pinning `ca_pem`, checking
+/// `worker-a` (key 1, the one `allow` whitelisted) serving [`Example`], dialing `public` pinning `ca_pem`, checking
 /// the certificate against `name`, presenting `client` if any.
 fn worker_a(public: std::net::SocketAddr, ca_pem: &[u8], name: &str, client: Option<&ClientCert>) -> Worker {
     let mut endpoint = RelayEndpoint::new(&public.to_string()).expect("the public face").ca_pem(ca_pem).expect("a CA").server_name(name).expect("a name");
     if let Some(c) = client {
         endpoint = endpoint.client_identity(&c.cert_pem, &c.key_pem).expect("the key is the certificate's");
     }
-    let signer = Arc::new(FileSigner::from_key(SigningKey::from_seed(&[1; 32]).unwrap()));
+    let signer = Arc::new(FileSigner::from_key(SigningKey::from_seed(&key_seed(1)).unwrap()));
     Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer).source(Arc::new(Example)).build().expect("a worker")
 }
 
@@ -229,7 +230,7 @@ fn vm_link(spawn: &RelaySpawn) -> RelayLink {
     RelayLink::new(&session, Duration::from_secs(60)).expect("a link")
 }
 
-/// A session token of the token signer `mac` (seed 7) for the grant `default`, an hour from now.
+/// A session token of the token signer `mac` (key 7) for the grant `default`, an hour from now.
 fn session_token() -> String {
     let now = unix_now();
     let claims = SessionClaims {
@@ -243,7 +244,7 @@ fn session_token() -> String {
         iat: now,
         exp: now + 3600,
     };
-    session::mint(&SigningKey::from_seed(&[7; 32]).unwrap(), &claims, now).expect("W/M's mint")
+    session::mint(&SigningKey::from_seed(&key_seed(7)).unwrap(), &claims, now).expect("W/M's mint")
 }
 
 /// `f` polled every 10 ms until it gives a value; a panic naming `what` after 20 s.
@@ -305,7 +306,7 @@ async fn serve_both_faces(w: &World, live: &Path, client: &ClientCert, point: &c
         // A Ping each second, so a worker's `check` hears the relay at once; no HTTP/2 keepalive (R's own tests').
         limits: Limits { h2_keepalive_s: 0, ping_interval_ms: 1000, ..Limits::default() },
     };
-    let deps = Deps { clock: Arc::new(SystemClock), sink: sink.clone(), params_key: [9; 32], notifier: Notifier::disabled() };
+    let deps = Deps { clock: Arc::new(SystemClock), sink: sink.clone(), params_key: key_seed(9), notifier: Notifier::disabled() };
     let app = RelayApp::new(cfg, deps).expect("a valid config");
     let running = tokio::spawn({
         let app = app.clone();
@@ -478,16 +479,16 @@ async fn split_catalog(w: &World, live: &Path, client: &ClientCert) {
         request_log: live.join("requests.log"),
         limits: Limits { h2_keepalive_s: 0, ping_interval_ms: 1000, ..Limits::default() },
     };
-    let deps = Deps { clock: Arc::new(SystemClock), sink: Arc::new(MemorySink::default()), params_key: [9; 32], notifier: Notifier::disabled() };
+    let deps = Deps { clock: Arc::new(SystemClock), sink: Arc::new(MemorySink::default()), params_key: key_seed(9), notifier: Notifier::disabled() };
     let app = RelayApp::new(cfg, deps).expect("a valid config");
     let running = tokio::spawn({
         let app = app.clone();
         async move { app.run().await }
     });
     let (public, private) = until("both faces bound", || app.bound()).await;
-    // worker-a (seed 1) serving one source under each grant, with the certificate M issued.
+    // worker-a (key 1) serving one source under each grant, with the certificate M issued.
     let endpoint = RelayEndpoint::new(&public.to_string()).expect("the public face").ca_pem(&ca_pem).expect("a CA").server_name("ai-env-relay").expect("a name").client_identity(&client.cert_pem, &client.key_pem).expect("the key is the certificate's");
-    let signer = Arc::new(FileSigner::from_key(SigningKey::from_seed(&[1; 32]).unwrap()));
+    let signer = Arc::new(FileSigner::from_key(SigningKey::from_seed(&key_seed(1)).unwrap()));
     let worker = Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer).source(Arc::new(Named("example-open"))).source(Arc::new(Named("example-closed"))).build().expect("a worker");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(worker.run_until(async move {
@@ -513,7 +514,7 @@ async fn split_catalog(w: &World, live: &Path, client: &ClientCert) {
             iat: now,
             exp: now + 3600,
         };
-        let token = session::mint(&SigningKey::from_seed(&[seed; 32]).unwrap(), &claims, now).expect("W/M's mint");
+        let token = session::mint(&SigningKey::from_seed(&key_seed(seed)).unwrap(), &claims, now).expect("W/M's mint");
         vm_link(&RelaySpawn { token: Secret::new(token), addr: format!("127.0.0.1:{}", private.port()), server_name: VM_SERVER_NAME.into(), ca_der_b64: ca_b64.clone() })
     };
     let shared = link(7, "mac", "0199a1b2-0000-7000-8000-0000000012b1");

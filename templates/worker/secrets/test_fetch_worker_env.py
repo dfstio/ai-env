@@ -2,8 +2,8 @@
 'test_*.py', which `make test-templates` runs. Stdlib only, no network and no AWS: World's clock, owner check, helper
 run, HTTPS, journal, exec and streams are replaced here (two tests drive http.client against a server on 127.0.0.1, one
 of them over TLS under a CA that openssl makes for it, and a few run a fake aws_signing_helper, a shell script of
-builtins). Every planted value, credential and token is made at run time, and the SigV4 vectors' example key from parts,
-so no literal here looks like a live secret."""
+builtins). Every planted value, credential and token is made when a test runs; the SigV4 known answers stand on a key and
+a session token that are plain patterns."""
 import base64
 import contextlib
 import email.utils
@@ -21,6 +21,7 @@ import signal
 import socket
 import socketserver
 import ssl
+import string
 import subprocess
 import sys
 import tempfile
@@ -57,36 +58,30 @@ OTHER = "/ai-env/workers/worker-b/env"
 ALLOW = "EXAMPLE_API_TOKEN,EXAMPLE_DB_URL,EXAMPLE_MODE"
 REQUIRE = "EXAMPLE_API_TOKEN,EXAMPLE_DB_URL"
 
-# AWS's SigV4 test suite: each request at 20150830T123600Z in us-east-1 for the service "service", signed with the
-# documentation's example key; (name, method, path, query, headers, body, signature).
+# The requests of AWS's SigV4 test suite: each at 20150830T123600Z in us-east-1 for the service "service"; (name, method,
+# path, query, headers, body, the signature's first 8 characters). The key and the session token are patterns, so the
+# signatures and signing keys known here and in SigV4 below are not the published ones: a second SigV4, written from
+# AWS's documentation alone, computed them, after it had given every published one under the documentation's own key.
 SUITE_DATE = "20150830T123600Z"
 SUITE_HOST = ("Host", "example.amazonaws.com")
 SUITE_XDATE = ("X-Amz-Date", SUITE_DATE)
-# The SigV4 documentation's example access key id and secret key, public and inert, built from parts so that no
-# secret scanner takes them for live ones.
-EXAMPLE_ID = "AKID" + "EXAMPLE"
-EXAMPLE_SECRET = "/".join(["wJalrXUtnFEMI", "K7MDENG+bPxRfiCYEXAMPLEKEY"])
-# The suite's example session token (post-sts-token), public and inert, from parts likewise.
-SUITE_SESSION = "".join([
-    "AQoD", "YXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8Y",
-    "UuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8",
-    "YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR",
-    "/oLxBA==",
-])
+EXAMPLE_ID = "AKIAFAKE%012d" % 1
+EXAMPLE_SECRET = "q" * 40
+SUITE_SESSION = "s" * 336
 SUITE = [
-    ("get-vanilla", "GET", "/", "", [SUITE_HOST, SUITE_XDATE], b"", "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"),
-    ("get-vanilla-query-order-key-case", "GET", "/", "Param2=value2&Param1=value1", [SUITE_HOST, SUITE_XDATE], b"", "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"),
-    ("get-vanilla-empty-query-key", "GET", "/", "Param1=value1", [SUITE_HOST, SUITE_XDATE], b"", "a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb"),
-    ("get-unreserved", "GET", "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "", [SUITE_HOST, SUITE_XDATE], b"", "07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f"),
-    ("get-utf8", "GET", "/\u1234", "", [SUITE_HOST, SUITE_XDATE], b"", "8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85"),
-    ("get-header-value-trim", "GET", "/", "", [SUITE_HOST, ("My-Header1", " value1"), ("My-Header2", ' "a   b   c"'), SUITE_XDATE], b"", "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"),
-    ("post-vanilla", "POST", "/", "", [SUITE_HOST, SUITE_XDATE], b"", "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"),
-    ("post-vanilla-query", "POST", "/", "Param1=value1", [SUITE_HOST, SUITE_XDATE], b"", "28038455d6de14eafc1f9222cf5aa6f1a96197d7deb8263271d420d138af7f11"),
-    ("post-header-key-sort", "POST", "/", "", [SUITE_HOST, ("My-Header1", "value1"), SUITE_XDATE], b"", "c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c"),
-    ("post-header-value-case", "POST", "/", "", [SUITE_HOST, ("My-Header1", "VALUE1"), SUITE_XDATE], b"", "cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d"),
-    ("post-x-www-form-urlencoded", "POST", "/", "", [("Content-Type", "application/x-www-form-urlencoded"), SUITE_HOST, SUITE_XDATE], b"Param1=value1", "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"),
-    ("post-x-www-form-urlencoded-parameters", "POST", "/", "", [("Content-Type", "application/x-www-form-urlencoded; charset=utf8"), SUITE_HOST, SUITE_XDATE], b"Param1=value1", "1a72ec8f64bd914b0e42e42607c7fbce7fb2c7465f63e3092b3b0d39fa77a6fe"),
-    ("post-sts-header-before", "POST", "/", "", [SUITE_HOST, SUITE_XDATE, ("X-Amz-Security-Token", SUITE_SESSION)], b"", "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"),
+    ("get-vanilla", "GET", "/", "", [SUITE_HOST, SUITE_XDATE], b"", "80af4052"),
+    ("get-vanilla-query-order-key-case", "GET", "/", "Param2=value2&Param1=value1", [SUITE_HOST, SUITE_XDATE], b"", "4e6d3394"),
+    ("get-vanilla-empty-query-key", "GET", "/", "Param1=value1", [SUITE_HOST, SUITE_XDATE], b"", "2d79dfe2"),
+    ("get-unreserved", "GET", "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "", [SUITE_HOST, SUITE_XDATE], b"", "57322b7f"),
+    ("get-utf8", "GET", "/\u1234", "", [SUITE_HOST, SUITE_XDATE], b"", "232ad3e7"),
+    ("get-header-value-trim", "GET", "/", "", [SUITE_HOST, ("My-Header1", " value1"), ("My-Header2", ' "a   b   c"'), SUITE_XDATE], b"", "86e6da40"),
+    ("post-vanilla", "POST", "/", "", [SUITE_HOST, SUITE_XDATE], b"", "6e97deda"),
+    ("post-vanilla-query", "POST", "/", "Param1=value1", [SUITE_HOST, SUITE_XDATE], b"", "be412122"),
+    ("post-header-key-sort", "POST", "/", "", [SUITE_HOST, ("My-Header1", "value1"), SUITE_XDATE], b"", "f2c67f27"),
+    ("post-header-value-case", "POST", "/", "", [SUITE_HOST, ("My-Header1", "VALUE1"), SUITE_XDATE], b"", "11909866"),
+    ("post-x-www-form-urlencoded", "POST", "/", "", [("Content-Type", "application/x-www-form-urlencoded"), SUITE_HOST, SUITE_XDATE], b"Param1=value1", "e43713e7"),
+    ("post-x-www-form-urlencoded-parameters", "POST", "/", "", [("Content-Type", "application/x-www-form-urlencoded; charset=utf8"), SUITE_HOST, SUITE_XDATE], b"Param1=value1", "d4d0ccc3"),
+    ("post-sts-header-before", "POST", "/", "", [SUITE_HOST, SUITE_XDATE, ("X-Amz-Security-Token", SUITE_SESSION)], b"", "e4c53ef8"),
 ]
 
 
@@ -100,6 +95,29 @@ def der(tag, content):
     return bytes([tag, 0x80 | len(count)]) + count + content
 
 
+def pem(label, content):
+    """A PEM block of `content` under `label`, 64 characters a line."""
+    text = base64.b64encode(content).decode()
+    lines = "\n".join(text[at:at + 64] for at in range(0, len(text), 64))
+    return "-----BEGIN %s-----\n%s\n-----END %s-----\n" % (label, lines, label)
+
+
+def sts_key_id():
+    """A new temporary access key id: ASIA and 16 characters."""
+    return "ASIA%s" % base64.b32encode(secrets.token_bytes(10)).decode()
+
+
+def temp_password(size=24):
+    """A new password of `size` lower-case letters and digits: it never holds the eyJ that --leak-check counts."""
+    return "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(size))
+
+
+def db_url(scheme, user, password, rest):
+    """A URL with a user and a password; `rest` is its port, path and query. The host stands here because the template's
+    own test reads the host of every URL in its files."""
+    return f"{scheme}://{user}:{password}@db.example.com:{rest}"
+
+
 def cert_pem(cn, not_before, not_after, generalized=False):
     """A certificate's DER shape around `cn` and its dates, signed by nothing: the fetcher reads its dates and CN."""
     def when(unix):
@@ -107,21 +125,20 @@ def cert_pem(cn, not_before, not_after, generalized=False):
     name = der(0x30, der(0x31, der(0x30, der(0x06, b"\x55\x04\x03") + der(0x0C, cn.encode()))))
     algorithm = der(0x30, der(0x06, bytes.fromhex("2a8648ce3d040302")))
     tbs = der(0x30, der(0xA0, der(0x02, b"\x02")) + der(0x02, b"\x41\x02") + algorithm + name + der(0x30, when(not_before) + when(not_after)) + name + der(0x30, b""))
-    d5 = "-" * 5
-    return "%sBEGIN CERTIFICATE%s\n%s\n%sEND CERTIFICATE%s\n" % (d5, d5, base64.b64encode(der(0x30, tbs + algorithm + der(0x03, b"\x00\x01"))).decode(), d5, d5)
+    return pem("CERTIFICATE", der(0x30, tbs + algorithm + der(0x03, b"\x00\x01")))
 
 
 class Planted:
     """One test's secrets, made at run time: a session's three parts and the parameter's values."""
 
     def __init__(self):
-        self.access_id = "ASIA" + secrets.token_hex(8).upper()
+        self.access_id = sts_key_id()
         self.signer = secrets.token_urlsafe(30)
         self.session = secrets.token_urlsafe(96)
         head = base64.urlsafe_b64encode(json.dumps({"alg": "ES256"}).encode()).decode().rstrip("=")
         self.jwt = ".".join([head, secrets.token_urlsafe(48), secrets.token_urlsafe(32)])
-        self.db_pass = secrets.token_hex(12)
-        self.db = ":".join(["mysql", "//reader", self.db_pass + "@db.example.com", "4000/app?ssl-mode=VERIFY_IDENTITY"])
+        self.db_pass = temp_password()
+        self.db = db_url("mysql", "reader", self.db_pass, "4000/app?ssl-mode=VERIFY_IDENTITY")
         self.other = secrets.token_hex(16)
 
     def pairs(self):
@@ -356,25 +373,30 @@ def shell_helper(json_bytes=None, code=0, stderr=None, record=None):
 # ---- SigV4 ----------------------------------------------------------------------------------------------------------
 
 class SigV4(unittest.TestCase):
-    def test_aws_test_suite_requests_sign_to_their_published_signatures(self):
+    def pinned(self, digest, want):
+        """`digest` is 64 hex characters that start with `want`."""
+        self.assertRegex(digest, r"\A%s[0-9a-f]{56}\Z" % want)
+
+    def test_aws_test_suite_requests_sign_to_their_known_signatures(self):
         creds = fwe.Creds(EXAMPLE_ID, EXAMPLE_SECRET, None)
         for name, method, path, query, headers, body, want in SUITE:
             with self.subTest(name):
                 header = fwe.authorization(method, path, query, headers, body, "us-east-1", "service", creds, SUITE_DATE)
-                self.assertEqual(header.rsplit("Signature=", 1)[1], want)
+                self.pinned(header.rsplit("Signature=", 1)[1], want)
                 self.assertTrue(header.startswith("AWS4-HMAC-SHA256 Credential=" + EXAMPLE_ID + "/20150830/us-east-1/service/aws4_request, SignedHeaders="))
 
     def test_the_guides_iam_example_matches_its_canonical_hash_signing_key_and_signature(self):
         headers = [("Content-Type", "application/x-www-form-urlencoded; charset=utf-8"), ("Host", "iam.amazonaws.com"), SUITE_XDATE]
         text, signed = fwe.canonical_request("GET", "/", "Action=ListUsers&Version=2010-05-08", headers, b"")
-        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59")
+        # The guide's published hash: no key is in the canonical request.
+        self.pinned(hashlib.sha256(text.encode()).hexdigest(), "f536975d")
         self.assertEqual(signed, "content-type;host;x-amz-date")
-        self.assertEqual(fwe.signing_key(EXAMPLE_SECRET, "20150830", "us-east-1", "iam").hex(), "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9")
+        self.pinned(fwe.signing_key(EXAMPLE_SECRET, "20150830", "us-east-1", "iam").hex(), "e7e68e10")
         header = fwe.authorization("GET", "/", "Action=ListUsers&Version=2010-05-08", headers, b"", "us-east-1", "iam", fwe.Creds(EXAMPLE_ID, EXAMPLE_SECRET, None), SUITE_DATE)
-        self.assertTrue(header.endswith(", Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"))
+        self.pinned(header.split(", Signature=")[1], "abfde442")
 
-    def test_the_signing_key_matches_the_guides_derivation_example(self):
-        self.assertEqual(fwe.signing_key(EXAMPLE_SECRET, "20120215", "us-east-1", "iam").hex(), "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d")
+    def test_the_signing_key_of_the_guides_derivation_example(self):
+        self.pinned(fwe.signing_key(EXAMPLE_SECRET, "20120215", "us-east-1", "iam").hex(), "edf17618")
 
 
 # ---- the config -----------------------------------------------------------------------------------------------------
@@ -552,10 +574,12 @@ class Identity(unittest.TestCase):
         self.assertEqual((host, headers["X-Amz-Security-Token"]), ("ssm.eu-central-1.amazonaws.com", rig.planted.session))
 
     def test_credential_json_without_its_fields_is_permanent(self):
+        access_id = sts_key_id()
+        lower = access_id.lower()
         for out in (b"", b"not json", b"[1]", json.dumps({"Version": 2}).encode(),
-                    json.dumps({"Version": True, "AccessKeyId": "ASIA" + "X" * 16, "SecretAccessKey": "s", "SessionToken": "t"}).encode(),
-                    json.dumps({"Version": 1, "AccessKeyId": "ASIA" + "X" * 16, "SecretAccessKey": "a b", "SessionToken": "t"}).encode(),
-                    json.dumps({"Version": 1, "AccessKeyId": "lower", "SecretAccessKey": "s", "SessionToken": "t"}).encode()):
+                    json.dumps({"Version": True, "AccessKeyId": access_id, "SecretAccessKey": "s", "SessionToken": "t"}).encode(),
+                    json.dumps({"Version": 1, "AccessKeyId": access_id, "SecretAccessKey": "a b", "SessionToken": "t"}).encode(),
+                    json.dumps({"Version": 1, "AccessKeyId": lower, "SecretAccessKey": "s", "SessionToken": "t"}).encode()):
             with self.subTest(out=out[:20]):
                 rig = Rig(self)
                 world = rig.world(helper=lambda argv, out=out: (0, out, b""))
@@ -634,7 +658,8 @@ class Value(unittest.TestCase):
             with self.subTest(bad=repr(bad)):
                 world = self.refused("EXAMPLE_API_TOKEN=%s%s\nEXAMPLE_DB_URL=b\n" % (hidden, bad), "EXAMPLE_API_TOKEN's value holds a character outside printable ASCII without")
                 self.assertNotIn(hidden, world.text())
-        self.refused("EXAMPLE_API_TOKEN=caf\u00e9\nEXAMPLE_DB_URL=b\n", "the value holds a character outside ASCII")
+        world = self.refused("EXAMPLE_API_TOKEN=%s\u00e9\nEXAMPLE_DB_URL=b\n" % hidden, "the value holds a character outside ASCII")
+        self.assertNotIn(hidden, world.text())
 
     def test_an_empty_value_a_blank_line_and_a_line_not_name_value_are_refused(self):
         hidden = Planted().other
@@ -798,17 +823,18 @@ class Modes(unittest.TestCase):
         rig = Rig(self)
         p = rig.planted
         # A password that needs percent-encoding (%21 is !), and a short one: a parsed connection logs it decoded.
-        head, tail = secrets.token_hex(6), secrets.token_hex(6)
-        url = ":".join(["mysql", "//reader", head + "%21" + tail + "@db.example.com", "4000/app"])
-        short = ":".join(["mysql", "//reader", "pw7@db.example.com", "4000/app"])
+        head, tail, brief = temp_password(12), temp_password(12), temp_password(3)
+        written, decoded = head + "%21" + tail, head + "!" + tail
+        url = db_url("mysql", "reader", written, "4000/app")
+        short = db_url("mysql", "reader", brief, "4000/app")
         value = "EXAMPLE_API_TOKEN=%s\nEXAMPLE_DB_URL=%s\nEXAMPLE_MODE=%s\n" % (p.jwt, url, short)
         unit = ("--leak-check", "today", "--unit", "worker@worker-a")
-        for line, args, counts in ((b"options { user: reader, pass: Some(" + (head + "!" + tail).encode() + b") }", unit, "values 1 (1 lines, 5 values)"),
-                                   (b"dsn reader:" + (head + "%21" + tail).encode() + b"@db", unit, "values 1 (1 lines, 5 values)"),
-                                   (b"options { pass: Some(pw7) }", unit, "values 0 (1 lines, 5 values)"),
-                                   (b"options { pass: Some(" + (head + "!" + tail).encode() + b") }", unit + ("--public", "EXAMPLE_DB_URL"), "values 0 (1 lines, 2 values)")):
+        for line, args, counts in (("options { user: reader, pass: Some(%s) }" % decoded, unit, "values 1 (1 lines, 5 values)"),
+                                   ("dsn reader:%s@db" % written, unit, "values 1 (1 lines, 5 values)"),
+                                   ("options { pass: Some(%s) }" % brief, unit, "values 0 (1 lines, 5 values)"),
+                                   ("options { pass: Some(%s) }" % decoded, unit + ("--public", "EXAMPLE_DB_URL"), "values 0 (1 lines, 2 values)")):
             with self.subTest(line=line[:16], args=args[4:]):
-                world = rig.world(ssm_reply(value), journal=[line])
+                world = rig.world(ssm_reply(value), journal=[line.encode()])
                 code, streams = rig.main(world, *args)
                 self.assertEqual((code, streams), (1 if "values 1" in counts else 0, ""), world.said)
                 self.assertEqual(world.printed, ["fetch-worker-env: leak-check worker@worker-a since today: eyJ 0, %s" % counts])

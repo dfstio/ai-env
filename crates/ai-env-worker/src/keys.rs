@@ -360,6 +360,7 @@ pub struct KeyFileError(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_keys::{key_seed, test_key};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -391,8 +392,8 @@ mod tests {
 
         let mut v1 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
         assert_eq!(hex(&v1), "302e020100300506032b657004220420");
-        v1.extend_from_slice(&[7u8; 32]);
-        let seven = SigningKey::from_seed(&[7u8; 32]).expect("seed");
+        v1.extend_from_slice(&key_seed(7));
+        let seven = test_key(7);
         assert_eq!(SigningKey::from_pkcs8_der(&v1).expect("a v1 DER").public_key(), seven.public_key());
         for len in [v1.len() - 1, v1.len() + 1] {
             let mut other = v1.clone();
@@ -403,14 +404,22 @@ mod tests {
 
     /// WM-T4.
     #[test]
-    fn the_seed_seven_key_has_its_known_answers() {
-        let key = SigningKey::from_seed(&[7u8; 32]).expect("seed");
+    fn a_public_keys_text_and_fingerprint_are_made_of_its_bytes() {
+        let key = test_key(7);
         let public = key.public_key();
-        assert_eq!(public.fingerprint(), "fe812c12f3ab4ce6");
+        let pair = Ed25519KeyPair::from_seed_unchecked(&key_seed(7)).expect("a key pair");
+        let raw = pair.public_key().as_ref();
+        assert_eq!(public.bytes().as_slice(), raw);
+        let fingerprint = sha256(raw)[..16].to_string();
+        assert_eq!(public.fingerprint(), fingerprint);
         let text = public.text();
         assert_eq!(text.len(), 52);
         assert!(text.starts_with("ed25519:"));
-        assert_eq!(sha256(text.as_bytes()), "303b977bd6197b3c1d2f1135dfc0ce187f1613b2358f9dfe7dee26e1433372ce");
+        assert_eq!(text, format!("ed25519:{}", STANDARD.encode(raw)));
+        // A fixed answer too, for bytes that are no key: a random key's text need not hold the standard alphabet's `/`.
+        let ones = PublicKey::from_bytes(&[0xff; 32]).expect("32 bytes");
+        assert_eq!(ones.text(), format!("ed25519:{}8=", "/".repeat(42)));
+        assert_eq!(ones.fingerprint(), "af9613760f72635f");
         assert_eq!(PublicKey::parse_text(&text), Ok(public));
         assert_eq!(PublicKey::parse_b64(&public.b64()), Ok(public));
         let b64 = public.b64();
@@ -424,7 +433,7 @@ mod tests {
             assert!(PublicKey::parse_text(&bad).is_err(), "{bad} refused");
         }
         let shown = format!("{key:?} {public:?}");
-        assert!(shown.contains("fp fe812c12f3ab4ce6"), "{shown}");
+        assert!(shown.contains(&format!("fp {fingerprint}")), "{shown}");
         assert!(!shown.contains(&b64), "{shown}");
         assert_eq!(Alg::parse("ed25519"), Some(Alg::Ed25519));
         assert_eq!(Alg::parse("Ed25519"), None);

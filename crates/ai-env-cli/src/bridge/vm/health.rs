@@ -545,6 +545,7 @@ mod tests {
     use crate::bridge::api::{Call, FakeMicrovmApi, IdleSpec, RunSpec, ENDPOINT_SUFFIX, FAKE_IMAGE_ARN};
     use crate::bridge::vm::registry::{read_row, write_row, RowStatus, VmRow};
     use crate::errors::CliError;
+    use crate::temp_values::{echoes, temp_secret};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
 
@@ -560,6 +561,11 @@ mod tests {
 
     fn paths(dir: &std::path::Path) -> Paths {
         Paths::from_root_and_env(dir.to_path_buf(), None)
+    }
+
+    /// A MicroVM endpoint's host, a new one each call.
+    fn host() -> String {
+        format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7())
     }
 
     fn spec(token: &str) -> RunSpec {
@@ -637,7 +643,7 @@ mod tests {
 
     #[test]
     fn endpoint_url_pins_host_scheme_and_path() {
-        let host = format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{ENDPOINT_SUFFIX}");
+        let host = host();
         assert_eq!(endpoint_url(&host, "/health").unwrap(), format!("https://{host}/health"));
         assert_eq!(endpoint_url(&format!("https://{host}/"), "/health").unwrap(), format!("https://{host}/health"));
         let e = endpoint_url(&format!("http://{host}"), "/health").unwrap_err();
@@ -659,7 +665,7 @@ mod tests {
     #[test]
     fn endpoint_url_query_encodes_the_pairs_and_keeps_the_pins() {
         use crate::wire::workspace::{SeedMode, SeedQuery};
-        let host = format!("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{ENDPOINT_SUFFIX}");
+        let host = host();
         let none: [(&str, &str); 0] = [];
         assert_eq!(endpoint_url_query(&host, "/seed", &none).unwrap().as_str(), format!("https://{host}/seed"));
         let url = endpoint_url_query(&host, "/seed", &[("path", "/Users/mike/\u{0419}\u{043e}\u{0433}\u{0430} x&y=z?#"), ("mode", "clone")]).unwrap();
@@ -786,11 +792,11 @@ mod tests {
 
     #[test]
     fn the_bearer_header_is_sensitive() {
-        let token = "bearer-header-secret-0001";
-        let v = bearer_header(&Secret::new(token.into())).unwrap();
+        let token = temp_secret("bearer");
+        let v = bearer_header(&Secret::new(token.clone())).unwrap();
         assert!(v.is_sensitive());
         assert_eq!(v.to_str().unwrap(), format!("Bearer {token}"));
-        assert!(!format!("{v:?}").contains(token));
+        assert!(!echoes(&format!("{v:?}"), &token));
         assert!(matches!(bearer_header(&Secret::new("bad\nvalue".into())), Err(BridgeError::Sdk { .. })));
     }
 
@@ -810,7 +816,8 @@ mod tests {
     #[test]
     fn redirects_are_refused_naming_only_the_location_origin() {
         use reqwest::header::HeaderValue;
-        let url = format!("https://bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{ENDPOINT_SUFFIX}/health");
+        let host = host();
+        let url = format!("https://{host}/health");
         for status in [200, 204, 403, 404, 502] {
             assert!(redirect_refusal(&url, status, Some(&HeaderValue::from_static("http://127.0.0.1:1/"))).is_none(), "{status}");
         }
@@ -821,7 +828,7 @@ mod tests {
         assert!(text.contains("HTTP 302 redirecting to http://127.0.0.1:9999: refused") && !text.contains("elsewhere") && !text.contains("session"), "{text}");
         assert_eq!(exit(e), 7);
         let relative = redirect_refusal(&url, 307, Some(&HeaderValue::from_static("/other"))).unwrap().to_string();
-        assert!(relative.contains(&format!("redirecting to https://bed07657-5d0f-abe5-1e5e-6bc7bcb0b637{ENDPOINT_SUFFIX}: refused")), "{relative}");
+        assert!(relative.contains(&format!("redirecting to https://{host}: refused")), "{relative}");
         for (status, loc) in [(301, None), (308, Some(HeaderValue::from_static("data:text/plain,x")))] {
             assert!(redirect_refusal(&url, status, loc.as_ref()).unwrap().to_string().contains("no usable Location"), "{status}");
         }

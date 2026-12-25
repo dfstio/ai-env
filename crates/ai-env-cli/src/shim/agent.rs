@@ -1076,6 +1076,7 @@ where
 mod tests {
     use super::*;
     use crate::shim::state::RunRecord;
+    use crate::temp_values::temp_secret;
     use crate::wire::frame::{ws_config, EventKind, ResumeStatus, RunHookPayload, CLOSE_NORMAL};
     use std::path::PathBuf;
     use tokio::io::DuplexStream;
@@ -1084,8 +1085,10 @@ mod tests {
 
     const FAST: Timing = Timing { hello: Duration::from_millis(300), idle_unit: Duration::from_millis(10), send: Duration::from_secs(5) };
 
+    /// The session token, one per test process.
     fn token() -> String {
-        format!("agent-unit-{}", "k".repeat(24))
+        static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TOKEN.get_or_init(|| temp_secret("agent-unit")).clone()
     }
 
     /// A state after `/run`: with the commitment to [`token`], or fail-closed.
@@ -1175,7 +1178,7 @@ mod tests {
     async fn hello_refusals_close_4403_and_4426() {
         let s = state(true);
         let mut c = connect(&s, FAST).await;
-        send(&mut c, &hello_frame("not-the-token", vec![], None)).await;
+        send(&mut c, &hello_frame(&temp_secret("agent-unit"), vec![], None)).await;
         assert!(matches!(next(&mut c).await, Ok(Frame::HelloErr { code: HelloErrCode::BadToken, .. })));
         assert_eq!(next(&mut c).await, Err(Some(CLOSE_HELLO_REFUSED)));
         let fail_closed = state(false);

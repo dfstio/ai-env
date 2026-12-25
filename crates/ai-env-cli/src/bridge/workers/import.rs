@@ -409,21 +409,17 @@ fn checked(id: &str, name: &str, raw: Zeroizing<String>, origin: String, file: O
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A URL with a user and a password, `rest` after its `@` (host, path, query), built from its parts: the pre-push
-    /// review's `url-credentials` rule refuses one written out in any pushed file.
-    fn db_url(scheme: &str, user: &str, password: &str, rest: &str) -> String {
-        format!("{scheme}://{user}:{password}@{rest}")
-    }
+    use crate::temp_values::{db_url, echoes, random_words, temp_jwt};
 
     #[test]
     fn a_source_is_looked_up_once_and_a_duplicate_of_it_is_refused() {
-        let text = "export JWT_EXTERNAL='aaa.bbb.ccc'\nOTHER=x\nOTHER=y\nEMPTY=\n";
-        assert_eq!(lookup(text, "JWT_EXTERNAL").unwrap().as_deref().map(String::as_str), Some("aaa.bbb.ccc"));
-        assert!(lookup(text, "MISSING").unwrap().is_none());
-        assert!(lookup(text, "EMPTY").unwrap().is_none(), "an empty value is none: the next line is tried");
+        let jwt = temp_jwt();
+        let text = format!("export JWT_EXTERNAL='{jwt}'\nOTHER=x\nOTHER=y\nEMPTY=\n");
+        assert_eq!(lookup(&text, "JWT_EXTERNAL").unwrap().as_deref(), Some(&jwt));
+        assert!(lookup(&text, "MISSING").unwrap().is_none());
+        assert!(lookup(&text, "EMPTY").unwrap().is_none(), "an empty value is none: the next line is tried");
         assert_eq!(
-            lookup(text, "OTHER").unwrap_err(),
+            lookup(&text, "OTHER").unwrap_err(),
             "OTHER is set twice (lines 2 and 3): dotenv readers disagree on which one wins (dotenvy keeps the first, ai-env's parser the last): keep one"
         );
         // A line ai-env's parser refuses elsewhere in the file never stops the lookup of another name.
@@ -489,17 +485,18 @@ mod tests {
             e.to_string(),
             "worker import: renew.map reads standard input (its FILE -), which is a terminal: pipe the dotenv text in, as ssh SERVER \"grep -E '^(export +)?NAME=' PATH\" | ai-env worker import … does: a secret typed at a terminal would show; nothing read"
         );
-        let db = db_url("mysql", "u", "p", "h/db");
-        let text = format!("# from the server\nexport TOKEN='aaa.bbb.ccc'\nDB_URL=\"{db}\"\nEMPTY=\n");
+        let ([password, first, second], jwt) = (random_words(), temp_jwt());
+        let db = db_url("mysql", "u", &password, "h/db");
+        let text = format!("# from the server\nexport TOKEN='{jwt}'\nDB_URL=\"{db}\"\nEMPTY=\n");
         let p = piped(&["TOKEN", "DB_URL", "EMPTY", "MISSING"], "m", false, &mut Trickle { data: text.as_bytes(), chunk: 3, interrupted: false }).unwrap();
         assert!(!p.empty);
-        assert_eq!([p.value("TOKEN"), p.value("DB_URL"), p.value("EMPTY"), p.value("MISSING")], [Some("aaa.bbb.ccc"), Some(db.as_str()), None, None]);
-        let e = piped(&["TOKEN"], "m", false, &mut &b"TOKEN=first\nOTHER=x\nexport TOKEN=second\n"[..]).err().unwrap();
+        assert_eq!([p.value("TOKEN"), p.value("DB_URL"), p.value("EMPTY"), p.value("MISSING")], [Some(jwt.as_str()), Some(db.as_str()), None, None]);
+        let e = piped(&["TOKEN"], "m", false, &mut format!("TOKEN={first}\nOTHER=x\nexport TOKEN={second}\n").as_bytes()).err().unwrap();
         assert_eq!(
             e.to_string(),
             "worker import: standard input: TOKEN is set twice (lines 1 and 3): dotenv readers disagree on which one wins (dotenvy keeps the first, ai-env's parser the last): keep one; nothing sealed"
         );
-        assert_eq!(piped(&["OTHER"], "m", false, &mut &b"TOKEN=first\nTOKEN=second\nOTHER=x\n"[..]).unwrap().value("OTHER"), Some("x"), "a name no line reads is never judged");
+        assert_eq!(piped(&["OTHER"], "m", false, &mut format!("TOKEN={first}\nTOKEN={second}\nOTHER=x\n").as_bytes()).unwrap().value("OTHER"), Some("x"), "a name no line reads is never judged");
         let p = piped(&["TOKEN"], "m", false, &mut &b""[..]).unwrap();
         assert!(p.empty && p.value("TOKEN").is_none());
         let p = piped(&["TOKEN"], "m", false, &mut &b"\n"[..]).unwrap();
@@ -516,25 +513,25 @@ mod tests {
         );
         let e = read_text(&mut &b"TOKEN=\xff\n"[..]).err().unwrap();
         assert_eq!(e.to_string(), "worker import: standard input is not UTF-8 text; nothing sealed");
-        let e = piped(&["TOKEN"], "m", false, &mut Broken { head: b"TOKEN=part" }).err().unwrap();
+        let e = piped(&["TOKEN"], "m", false, &mut Broken { head: format!("TOKEN={first}").as_bytes() }).err().unwrap();
         assert_eq!(e.to_string(), "worker import: cannot read standard input: the pipe broke; nothing sealed", "a broken read is no end of the text");
     }
 
     #[test]
     fn a_value_is_encoded_checked_and_its_jwt_judged_never_shown() {
         let now = 1_800_000_000;
-        let ok = checked("worker-a", "DB_URL", Zeroizing::new(db_url("mysql", "u", "p w", "h/db")), "from .env:DB".into(), None, now).unwrap();
-        assert!(ok.encoded && ok.value.as_str() == db_url("mysql", "u", "p%20w", "h/db"));
+        let [a, b] = random_words();
+        let ok = checked("worker-a", "DB_URL", Zeroizing::new(db_url("mysql", "u", &format!("{a} {b}"), "h/db")), "from .env:DB".into(), None, now).unwrap();
+        assert!(ok.encoded && ok.value.as_str() == db_url("mysql", "u", &format!("{a}%20{b}"), "h/db"));
         // A password's double braces, which SSM refuses in a parameter value, are encoded: the password stays.
-        let ok = checked("worker-a", "DB_URL", Zeroizing::new(db_url("mysql", "u", "p{{w}}", "h/db")), "from .env:DB".into(), None, now).unwrap();
-        assert!(ok.encoded && ok.value.as_str() == db_url("mysql", "u", "p%7B%7Bw%7D%7D", "h/db"), "{}", ok.value.as_str());
-        let e = checked("worker-a", "TOKEN", Zeroizing::new("Secret{{Value}}".into()), "from .env:T".into(), None, now).err().unwrap().to_string();
-        assert!(e.starts_with("worker import: TOKEN (from .env:T): its value holds a double brace, which a worker's config cannot hold") && !e.contains("Secret"), "{e}");
-        let e = checked("worker-a", "TOKEN", Zeroizing::new("Secret Value$1".into()), "from .env:T".into(), None, now).err().unwrap().to_string();
-        assert!(e.starts_with("worker import: TOKEN (from .env:T): its value holds a space and a dollar sign, which a worker's config cannot hold") && !e.contains("Secret"), "{e}");
-        use base64::Engine as _;
-        let b = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
-        let jwt = |exp: u64| format!("{}.{}.{}", b(r#"{"alg":"RS256"}"#), b(&format!(r#"{{"exp":{exp}}}"#)), b("sig"));
+        let braced = [a.as_str(), "{{", &b, "}}"].concat();
+        let ok = checked("worker-a", "DB_URL", Zeroizing::new(db_url("mysql", "u", &braced, "h/db")), "from .env:DB".into(), None, now).unwrap();
+        assert!(ok.encoded && ok.value.as_str() == db_url("mysql", "u", &format!("{a}%7B%7B{b}%7D%7D"), "h/db"), "{}", ok.value.as_str());
+        let e = checked("worker-a", "TOKEN", Zeroizing::new(braced), "from .env:T".into(), None, now).err().unwrap().to_string();
+        assert!(e.starts_with("worker import: TOKEN (from .env:T): its value holds a double brace, which a worker's config cannot hold") && !echoes(&e, &a) && !echoes(&e, &b), "{e}");
+        let e = checked("worker-a", "TOKEN", Zeroizing::new(format!("{a} {b}$1")), "from .env:T".into(), None, now).err().unwrap().to_string();
+        assert!(e.starts_with("worker import: TOKEN (from .env:T): its value holds a space and a dollar sign, which a worker's config cannot hold") && !echoes(&e, &a) && !echoes(&e, &b), "{e}");
+        let jwt = |exp: u64| crate::temp_values::jwt(r#"{"alg":"RS256"}"#, &format!(r#"{{"exp":{exp}}}"#));
         let e = checked("worker-a", "JWT_READER_DEVNET", Zeroizing::new(jwt(now - 1)), "const".into(), None, now).err().unwrap().to_string();
         assert_eq!(e, format!("worker import: JWT_READER_DEVNET (const): a JWT that expired {} (0 d ago): renew it at its source; nothing sealed", rfc3339_utc(now - 1)));
         assert!(checked("worker-a", "JWT_READER_DEVNET", Zeroizing::new(jwt(now + DAY_S)), "const".into(), None, now).is_ok(), "a day left warns, never refuses");

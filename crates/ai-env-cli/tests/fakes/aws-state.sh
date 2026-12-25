@@ -4,7 +4,7 @@
 # Copied into a temp bin dir as `aws`. The
 # state lives in plain files under FAKE_AWS_STATE, which the test seeds and
 # reads. Every call must carry `--region eu-central-1` (else exit 252). Key
-# ids are AKIAFAKE + a 12-digit counter; the secret is built at run time.
+# ids are AKIAFAKE + a 12-digit counter.
 #   iam list-access-keys --query 'AccessKeyMetadata[].AccessKeyId'  the ids in
 #       $S/keys, tab-separated (the text output); a `sort_by(...)[-1]...`
 #       query prints the newest id
@@ -101,6 +101,8 @@
 # Environment:
 #   FAKE_AWS_LOG     when set, each call's argv is appended here, one line
 #   FAKE_AWS_STATE   the state directory (required)
+#   FAKE_AWS_SECRET  the secret create-access-key prints (unset: 40 random
+#                    characters)
 #   FAKE_AWS_KEY_USERS  space-separated TAIL:USER or TAIL:USER@ACCOUNT (S8, as
 #                    tests/fakes/aws.sh; default 9001:ai-env-deployer
 #                    9002:ai-env-ops 9003:ai-env-runtime)
@@ -287,7 +289,7 @@ case "${1:-} ${2:-}" in
     id=$(key_id "$n")
     echo "$id" >>"$kf"
     test "${FAKE_AWS_CREATE:-}" != lost || exit 255
-    secret=$(printf 'Fk9/%.0s' 1 2 3 4 5 6 7 8 9 10)
+    secret=${FAKE_AWS_SECRET:-$(head -c 30 /dev/urandom | base64)}
     printf '{\n    "AccessKey": {\n        "UserName": "%s",\n        "AccessKeyId": "%s",\n        "Status": "Active",\n        "SecretAccessKey": "%s",\n        "CreateDate": "2026-09-29T10:00:00+00:00"\n    }\n}\n' \
       "$user" "$id" "$secret" ;;
   "iam delete-access-key")

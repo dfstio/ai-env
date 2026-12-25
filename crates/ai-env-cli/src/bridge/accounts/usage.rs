@@ -811,12 +811,12 @@ mod tests {
     /// CLI's words, nothing known of it, no session id (no move offered).
     #[test]
     fn every_note_variant_reads_as_written() {
-        let sid = "0a403528-1afc-4bdf-97a7-d9a67c42d89a";
+        let sid = "00000000-0000-4000-8000-000000000001";
         let free = |name: &str, weekly: Option<f64>| Standing { name: name.into(), limited: false, weekly, seen: true };
         let hit = b2();
         assert_eq!(
             note_usage_limit("work", &hit, &[free("spare", Some(0.2))], Some(sid), NOW),
-            "ai-env: account work hit its weekly limit (it resets 10am (UTC)); to go on now with account spare: ai-env creds account use spare, then reopen this chat or run ai-env session migrate 0a403528-1afc-4bdf-97a7-d9a67c42d89a"
+            "ai-env: account work hit its weekly limit (it resets 10am (UTC)); to go on now with account spare: ai-env creds account use spare, then reopen this chat or run ai-env session migrate 00000000-0000-4000-8000-000000000001"
         );
         let limited = Standing { name: "spare".into(), limited: true, weekly: Some(1.0), seen: true };
         assert_eq!(
@@ -833,7 +833,7 @@ mod tests {
         let several = [free("b", Some(0.7)), free("c", None), free("a", Some(0.3)), Standing { name: "d".into(), limited: false, weekly: None, seen: false }];
         assert_eq!(
             note_usage_limit("work", &hit, &several, Some(sid), NOW),
-            "ai-env: account work hit its weekly limit (it resets 10am (UTC)); to go on now with account a: ai-env creds account use a, then reopen this chat or run ai-env session migrate 0a403528-1afc-4bdf-97a7-d9a67c42d89a; ai-env creds account check shows every account's limits"
+            "ai-env: account work hit its weekly limit (it resets 10am (UTC)); to go on now with account a: ai-env creds account use a, then reopen this chat or run ai-env session migrate 00000000-0000-4000-8000-000000000001; ai-env creds account check shows every account's limits"
         );
         let never = Standing { name: "spare".into(), limited: false, weekly: None, seen: false };
         let timed = LimitHit { resets_at: Some(THU_10), ..hit.clone() };

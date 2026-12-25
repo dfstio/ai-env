@@ -3,13 +3,14 @@
 //! (`creds setup-token`, `creds aws-set`, `creds status`, `creds forget`),
 //! through the binary on the `creds aws-set` harness (tests/infra/creds.rs):
 //! the fake age (hex "encryption", one `age -d` log line per Touch ID), a
-//! fake keystore key, one temp tree. Every token is built at run time with a
+//! fake keystore key, one temp tree. Every token is a random one with a
 //! per-test tail; every test ends by checking that no token's random part,
 //! nor any 16-byte piece of it, is on disk in the clear or in an output of a
 //! run that held it. Assertion messages print lengths, or text the scrubber
 //! has masked, never a value.
 use super::common::*;
-use super::creds::{assert_nowhere, assert_unprinted, audit_rows, key_json, mode, piped, test_key, wait_bounded, Env, TestKey, KEY, USER};
+use super::creds::{assert_nowhere, assert_unprinted, audit_rows, key_json, mode, piped, wait_bounded, Env, KEY, USER};
+use super::temp_values::{anthropic_token, aws_key, random_part, setup_token, AwsKey};
 use ai_env_cli::bridge::config::Paths;
 use std::fs;
 use std::io::Write as _;
@@ -18,16 +19,6 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 const PREFIX: &str = "sk-ant-oat01-";
-
-/// A token of the setup-token shape, ending in `tail`.
-fn token(tail: &str) -> String {
-    format!("{PREFIX}{}{tail}", "Ac7_".repeat(20))
-}
-
-/// The part of `t` after its kind prefix: what must never be seen.
-fn random_part(t: &str) -> &str {
-    &t[PREFIX.len()..]
-}
 
 /// `text` for an assertion message: the scrubber masks any token or key in it.
 fn shown(text: &str) -> String {
@@ -58,7 +49,7 @@ fn seal(env: &Env, t: &str) -> Output {
 }
 
 /// `creds aws-set` with `key` on the pipe.
-fn aws_set(env: &Env, key: &TestKey) -> Output {
+fn aws_set(env: &Env, key: &AwsKey) -> Output {
     piped(&mut env.creds(&["aws-set"]), key_json(USER, key, "Active").as_bytes())
 }
 
@@ -110,9 +101,9 @@ fn swept(env: &Env, outs: &[Output], tokens: &[&String]) {
 fn world(tail: &str) -> (Env, String, Vec<Output>) {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let key = test_key("ACC1");
+    let key = aws_key("ACC1");
     let mut outs = vec![aws_set(&env, &key)];
-    let t = token(tail);
+    let t = setup_token(tail);
     outs.push(seal(&env, &t));
     outs.iter().for_each(ok);
     (env, t, outs)
@@ -163,7 +154,7 @@ fn add_costs_one_touch_id_and_use_none() {
     let (env, t1, mut outs) = world("Ad");
     let p = paths(&env);
     let default = (bytes(&p.setup_token_env()), bytes(&p.combined_env()));
-    let t2 = token("Wk");
+    let t2 = setup_token("Wk");
     let before = decrypts(&env);
     let out = add(&env, "work", &t2, &[]);
     ok(&out);
@@ -229,7 +220,7 @@ fn add_costs_one_touch_id_and_use_none() {
 fn rename_and_note_take_no_touch_id_and_keep_the_seal() {
     let (env, t1, mut outs) = world("Rn");
     let p = paths(&env);
-    let t2 = token("Sp");
+    let t2 = setup_token("Sp");
     let out = add(&env, "spare", &t2, &["--note", "second seat"]);
     ok(&out);
     assert!(stdout(&out).contains("Claude account spare's note is kept"), "{}", shown(&stdout(&out)));
@@ -297,12 +288,12 @@ fn rename_and_note_take_no_touch_id_and_keep_the_seal() {
 fn aws_set_rebuilds_every_account_one_touch_id_each() {
     let (env, t1, mut outs) = world("Rb");
     let p = paths(&env);
-    let (t2, t3) = (token("Rc"), token("Rd"));
+    let (t2, t3) = (setup_token("Rc"), setup_token("Rd"));
     outs.push(add(&env, "spare", &t2, &[]));
     outs.push(add(&env, "work", &t3, &["--use"]));
     outs.iter().for_each(ok);
     std::thread::sleep(Duration::from_millis(1100));
-    let key = test_key("ACC2");
+    let key = aws_key("ACC2");
     let before = (decrypts(&env), rows(&env, "creds_combined").len());
     let out = aws_set(&env, &key);
     ok(&out);
@@ -324,7 +315,7 @@ fn aws_set_rebuilds_every_account_one_touch_id_each() {
     // A dismissed dialog: every combined container goes before any prompt, none is built. (The backup of
     // aws.env is named by a second of its own.)
     std::thread::sleep(Duration::from_millis(1100));
-    let key3 = test_key("ACC3");
+    let key3 = aws_key("ACC3");
     let out = piped(env.creds(&["aws-set"]).env("FAKE_AGE_FAIL", "cancel"), key_json(USER, &key3, "Active").as_bytes());
     ok(&out);
     assert!(!p.combined_env().exists() && ["default", "spare", "work"].iter().all(|n| !p.account_combined_env(n).exists()), "none left pairing the replaced key");
@@ -348,11 +339,11 @@ fn aws_set_rebuilds_every_account_one_touch_id_each() {
 fn setup_token_seals_the_active_account_anew() {
     let (env, t1, mut outs) = world("Sa");
     let p = paths(&env);
-    let t2 = token("Sb");
+    let t2 = setup_token("Sb");
     outs.push(add(&env, "work", &t2, &["--use"]));
     ok(&outs[2]);
     let default = bytes(&p.account_env("default"));
-    let t3 = token("Sc");
+    let t3 = setup_token("Sc");
     // The backup of work.env is named by a second of its own.
     std::thread::sleep(Duration::from_millis(1100));
     let out = seal(&env, &t3);
@@ -371,7 +362,7 @@ fn setup_token_seals_the_active_account_anew() {
     ok(&out);
     assert!(!p.setup_token_env().exists() && stdout(&out).ends_with("no Claude account is active: new chats and moves refuse (exit 5) until `ai-env creds account use OTHER` (`ai-env creds account list` names them)\n"), "{}", shown(&stdout(&out)));
     outs.push(out);
-    let t4 = token("Sd");
+    let t4 = setup_token("Sd");
     let out = seal(&env, &t4);
     assert_eq!(out.status.code(), Some(9), "{}", shown(&stderr(&out)));
     assert!(stderr(&out).contains("no Claude account is active (credentials/setup-token.env is absent; Claude accounts: default): `ai-env creds account use NAME` makes one active"), "{}", shown(&stderr(&out)));
@@ -390,7 +381,7 @@ fn forget_lists_then_deletes_one_account_and_creds_forget_all() {
     use ai_env_cli::bridge::vm::registry::{write_row, RowStatus, VmRow};
     let (env, t1, mut outs) = world("Fa");
     let p = paths(&env);
-    let t2 = token("Fb");
+    let t2 = setup_token("Fb");
     outs.push(add(&env, "work", &t2, &["--use"]));
     ok(&outs[2]);
     let work_tag = tag(&p.account_env("work"));
@@ -453,7 +444,7 @@ fn forgetting_another_account_leaves_the_installed_one() {
     use ai_env_cli::bridge::vm::registry::{write_row, RowStatus, VmRow};
     let (env, t1, mut outs) = world("Fn");
     let p = paths(&env);
-    let t2 = token("Fo");
+    let t2 = setup_token("Fo");
     outs.push(add(&env, "spare", &t2, &[]));
     ok(&outs[2]);
     let (default_tag, spare_tag) = (tag(&p.account_env("default")), tag(&p.account_env("spare")));
@@ -513,7 +504,7 @@ fn forgetting_another_account_leaves_the_installed_one() {
 fn a_use_made_while_the_token_is_asked_for_stays() {
     let (env, t1, mut outs) = world("Ws");
     let p = paths(&env);
-    let t2 = token("Wt");
+    let t2 = setup_token("Wt");
     outs.push(add(&env, "spare", &t2, &[]));
     ok(&outs[2]);
     let probes = || fs::read_to_string(env.age_log()).unwrap_or_default().lines().filter(|l| *l == "age --version").count();
@@ -528,7 +519,7 @@ fn a_use_made_while_the_token_is_asked_for_stays() {
     let out = account(&env, &["use", "spare"]);
     ok(&out);
     outs.push(out);
-    let t3 = token("Wu");
+    let t3 = setup_token("Wu");
     child.stdin.take().unwrap().write_all(format!("{t3}\n").as_bytes()).unwrap();
     let out = wait_bounded(child, "creds setup-token with a piped stdin");
     ok(&out);
@@ -556,7 +547,7 @@ fn a_use_made_while_the_token_is_asked_for_stays() {
 fn a_refused_account_is_never_made_active() {
     let (env, t1, mut outs) = world("Ra");
     let p = paths(&env);
-    let t2 = token("Rx");
+    let t2 = setup_token("Rx");
     outs.push(add(&env, "old", &t2, &[]));
     ok(&outs[2]);
     let old = tag(&p.account_env("old"));
@@ -583,7 +574,9 @@ fn a_refused_account_is_never_made_active() {
     assert!(stderr(&out).contains("which tokens Anthropic refused is unknown, so Claude account default is not made active"), "{}", shown(&stderr(&out)));
     outs.push(out);
     fs::remove_file(&creds_toml).unwrap();
-    fs::write(p.account_env("bad"), "CLAUDE_CODE_OAUTH_TOKEN=placeholder\n").unwrap();
+    // A token of its own: it stays in this file, which the last sweep reads.
+    let bad = anthropic_token("oat01", 80);
+    fs::write(p.account_env("bad"), format!("CLAUDE_CODE_OAUTH_TOKEN={bad}\n")).unwrap();
     let out = account(&env, &["use", "bad"]);
     assert_eq!(out.status.code(), Some(5), "{}", shown(&stderr(&out)));
     assert!(stderr(&out).contains("is not an ai-env container (plaintext?): move it away (and revoke what it holds)"), "{}", shown(&stderr(&out)));
@@ -601,6 +594,9 @@ fn a_refused_account_is_never_made_active() {
     assert!(stderr(&out).contains("no Claude account nope (Claude accounts: default, old): `ai-env creds account add nope` seals one"), "{}", shown(&stderr(&out)));
     outs.push(out);
     assert_eq!(bytes(&p.setup_token_env()), installed);
+    for out in &outs {
+        assert_unprinted(out, random_part(&bad), "the token in the clear");
+    }
     swept(&env, &outs, &[&t1, &t2]);
 }
 
@@ -615,7 +611,7 @@ fn an_unreadable_store_is_never_written() {
     let p = paths(&env);
     fs::write(p.accounts_state(), "[[account]\n").unwrap();
     let pair = (bytes(&p.setup_token_env()), bytes(&p.combined_env()));
-    let t2 = token("Ub");
+    let t2 = setup_token("Ub");
     let hint = "Claude account names are unknown; remove it, and `ai-env creds account list` rebuilds it from credentials/accounts/ (without its usage)";
     for out in [add(&env, "work", &t2, &[]), account(&env, &["use", "default"]), account(&env, &["forget", "default", "--yes"]), seal(&env, &t2)] {
         assert_eq!(out.status.code(), Some(1), "{}", shown(&stderr(&out)));
@@ -648,7 +644,7 @@ fn an_unreadable_store_is_never_written() {
 fn a_bad_name_is_refused_before_anything_is_read() {
     let env = Env::new(false);
     env.keystore(KEY, true);
-    let t = token("Bn");
+    let t = setup_token("Bn");
     let mut outs = vec![add(&env, "Work", &t, &[]), add(&env, "unknown", &t, &[]), account(&env, &["use", "a.b"]), account(&env, &["forget", "../x"]), account(&env, &["check", "UP"])];
     for out in &outs {
         assert_eq!(out.status.code(), Some(2), "{}", shown(&stderr(out)));
@@ -667,7 +663,7 @@ fn a_bad_name_is_refused_before_anything_is_read() {
 fn an_account_added_again_is_sealed_anew_and_its_usage_cleared() {
     let (env, t1, mut outs) = world("Aa");
     let p = paths(&env);
-    let t2 = token("Ab");
+    let t2 = setup_token("Ab");
     outs.push(add(&env, "work", &t2, &[]));
     ok(&outs[2]);
     ai_env_cli::bridge::accounts::update(&p, |s| {
@@ -676,7 +672,7 @@ fn an_account_added_again_is_sealed_anew_and_its_usage_cleared() {
     })
     .unwrap();
     std::thread::sleep(Duration::from_millis(1100));
-    let t3 = token("Ac");
+    let t3 = setup_token("Ac");
     let out = add(&env, "work", &t3, &[]);
     ok(&out);
     assert!(stdout(&out).contains("previous container kept as "), "{}", shown(&stdout(&out)));
@@ -686,7 +682,7 @@ fn an_account_added_again_is_sealed_anew_and_its_usage_cleared() {
     outs.push(out);
     // The active one added again: its installed copy follows.
     std::thread::sleep(Duration::from_millis(1100));
-    let t4 = token("Ad");
+    let t4 = setup_token("Ad");
     let out = add(&env, "default", &t4, &[]);
     ok(&out);
     assert_eq!(bytes(&p.setup_token_env()), bytes(&p.account_env("default")));
@@ -747,10 +743,10 @@ fn use_names_the_live_chats_on_another_account() {
     let entry = toml::Value::try_from(VmEntry { gen: 1, vm: "microvm-1".into(), from: "2026-10-21T10:00:00Z".into(), pid: live.0.id(), tag: Some(default_tag), account: Some("default".into()), ..VmEntry::default() }).unwrap();
     let now = ai_env_cli::wire::time::rfc3339_utc(ai_env_cli::wire::time::unix_now());
     let row = |sid: &str, pid: u32| SessionRow { v: registry::REGISTRY_SCHEMA_V, session_id: sid.into(), cwd: Some("/w/project".into()), created: now.clone(), last_seen: now.clone(), status: "active".into(), mode: "remote".into(), pid, vms: vec![entry.clone()], ..SessionRow::default() };
-    let sid = "0a403528-1afc-4bdf-97a7-d9a67c42d89a";
+    let sid = "00000000-0000-4000-8000-000000000001";
     registry::write(&p, &row(sid, live.0.id())).unwrap();
-    registry::write(&p, &row("0a403528-1afc-4bdf-97a7-d9a67c42d89b", 1)).unwrap();
-    let t2 = token("Ld");
+    registry::write(&p, &row("00000000-0000-4000-8000-000000000002", 1)).unwrap();
+    let t2 = setup_token("Ld");
     let out = add(&env, "work", &t2, &["--use"]);
     ok(&out);
     let text = stdout(&out);

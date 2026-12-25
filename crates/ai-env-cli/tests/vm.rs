@@ -37,3 +37,5 @@ mod exec_cli;
 mod fake_endpoint;
 #[path = "common/aws_keys.rs"]
 mod aws_keys;
+#[path = "common/temp_values.rs"]
+mod temp_values;

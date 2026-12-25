@@ -611,7 +611,7 @@ pub(crate) mod tests {
     }
 
     fn key_of(seed: u8) -> ai_env_worker::keys::PublicKey {
-        ai_env_worker::keys::SigningKey::from_seed(&[seed; 32]).unwrap().public_key()
+        crate::test_keys::test_key(seed).public_key()
     }
 
     /// `worker_id`'s whitelist entry: a seed's key, these globs, in force through 2027-01-01.

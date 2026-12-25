@@ -15,6 +15,8 @@
 // Every wait bounded (S8 phase 4); this binary has no `common`.
 #[path = "common/bounded.rs"]
 mod bounded;
+#[path = "common/temp_values.rs"]
+mod temp_values;
 
 use ai_env_cli::bridge::census::{CensusRow, MAX_ROW_BYTES};
 use ai_env_cli::bridge::doctor::{PERMISSION_SETTING, WRAPPER_SETTING};
@@ -23,6 +25,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use temp_values::{anthropic_token, echoes, random_part, temp_secret};
 
 /// How long one `ai-env` run may take here (every wait bounded).
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -334,10 +337,10 @@ fn an_installed_sibling_in_remote_mode_shows_ok_rows() {
 #[test]
 fn cursor_variables_print_their_rows_and_never_another_variable() {
     let home = Home::new();
-    let secret_name = format!("{}_{}", "PLANTED", "API_KEY");
-    let secret_value = format!("pv-{}", "q".repeat(40));
-    let other_name = format!("{}_TOKEN", "GITHUB");
-    let token = format!("{}oat01-{}", "sk-ant-", "Z".repeat(30));
+    let secret_name = "PLANTED_API_KEY";
+    let secret_value = temp_secret("pv");
+    let other_name = "GITHUB_TOKEN";
+    let token = anthropic_token("oat01", 30);
     let elsewhere = home.path().join("elsewhere");
     let vars = serde_json::json!([
         {"name": secret_name, "value": secret_value},
@@ -363,8 +366,8 @@ fn cursor_variables_print_their_rows_and_never_another_variable() {
         assert_eq!(out.status.code(), Some(0), "{what}: {}", text(&out.stderr));
         assert!(out.stderr.is_empty(), "{what}: stderr {}", text(&out.stderr));
         let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
-        for never in [&secret_name, &secret_value, &other_name, &token] {
-            assert!(!all.contains(never.as_str()), "{what} shows {never}: {all}");
+        for never in [secret_name, secret_value.as_str(), other_name, token.as_str()] {
+            assert!(!all.contains(never), "{what} shows {never}: {all}");
         }
     }
 }
@@ -916,7 +919,7 @@ fn a_secret_looking_mode_is_never_printed_raw() {
     let root = home.path().join("work");
     std::fs::create_dir_all(&root).unwrap();
     let roots = format!("\n[workspaces]\nroots = [{}]\n", json_str(&root.display().to_string()));
-    let token = format!("{}oat01-{}", "sk-ant-", "Q".repeat(40));
+    let token = anthropic_token("oat01", 40);
     let masked = format!("\"sk-ant-[redacted:len={}]\"", token.len());
     let not_now = "not what Cursor's chats get now (the effective mode below)";
     // (bridge.toml, its mode row with the wrapper set, with no wrapper)
@@ -946,7 +949,7 @@ fn a_secret_looking_mode_is_never_printed_raw() {
             for (what, out) in [("text", plain), ("--json", home.status(&["--json"]))] {
                 assert_eq!(out.status.code(), Some(1), "{what}: {}", text(&out.stderr));
                 let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
-                assert!(!all.contains(&token) && !all.contains("QQQQ"), "{toml:?} {settings} {what}: {all}");
+                assert!(!echoes(&all, random_part(&token)), "{toml:?} {settings} {what}: {all}");
             }
         }
     }

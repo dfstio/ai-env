@@ -221,9 +221,15 @@ impl CredentialCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{echoes, temp_secret};
 
     fn s(v: &str) -> Secret<String> {
         Secret::new(v.to_string())
+    }
+
+    /// A value of its own, for the tests that never compare it.
+    fn fresh() -> Secret<String> {
+        s(&temp_secret("value"))
     }
 
     thread_local! {
@@ -246,17 +252,18 @@ mod tests {
     #[test]
     fn put_copy_replace_and_forget() {
         let c = CredentialCache::new();
+        let (first, second) = (temp_secret("first"), temp_secret("second"));
         assert!(!c.has() && c.copy("A_TOKEN").is_none());
-        c.put("A_TOKEN", s("first-value"), Some("seal-1".into())).unwrap();
+        c.put("A_TOKEN", s(&first), Some("seal-1".into())).unwrap();
         assert!(c.has());
-        assert_eq!(c.copy("A_TOKEN").unwrap().expose(), "first-value");
+        assert_eq!(c.copy("A_TOKEN").unwrap().expose(), &first);
         assert!(c.copy("OTHER").is_none(), "only the name it holds");
         let v = c.view(2);
         assert_eq!((v.credential_name.as_deref(), v.credential_tag.as_deref(), v.credential_holders), (Some("A_TOKEN"), Some("seal-1"), 2));
         assert!(v.credential_at.is_some());
         // One slot: a second put replaces the first, whatever its name.
-        c.put("B_TOKEN", s("second-value"), None).unwrap();
-        assert!(c.copy("A_TOKEN").is_none() && c.copy("B_TOKEN").unwrap().expose() == "second-value");
+        c.put("B_TOKEN", s(&second), None).unwrap();
+        assert!(c.copy("A_TOKEN").is_none() && *c.copy("B_TOKEN").unwrap().expose() == second);
         assert!(!c.forget(Some("A_TOKEN"), "test"), "forgetting another name drops nothing");
         assert!(c.forget(Some("B_TOKEN"), "test") && !c.has());
         assert!(!c.forget(None, "test"), "nothing left");
@@ -265,19 +272,19 @@ mod tests {
     #[test]
     fn bad_requests_name_the_field_never_the_value() {
         let c = CredentialCache::new();
-        let secret_text = "not-to-be-echoed-value";
+        let secret_text = temp_secret("hidden");
         for (name, value, tag, says) in [
-            ("1BAD", secret_text.to_string(), None, "environment name"),
-            ("HOME", secret_text.to_string(), None, "set by the shim"),
+            ("1BAD", secret_text.clone(), None, "environment name"),
+            ("HOME", secret_text.clone(), None, "set by the shim"),
             ("A", String::new(), None, "0 bytes"),
             ("A", "x".repeat(crate::shim::spawn::SECRET_FD_MAX_BYTES + 1), None, "4097 bytes"),
             ("A", format!("{secret_text}\0"), None, "NUL"),
-            ("A", secret_text.to_string(), Some("has space".to_string()), "tag"),
-            ("A", secret_text.to_string(), Some("t".repeat(CREDENTIAL_TAG_MAX + 1)), "tag"),
+            ("A", secret_text.clone(), Some("has space".to_string()), "tag"),
+            ("A", secret_text.clone(), Some("t".repeat(CREDENTIAL_TAG_MAX + 1)), "tag"),
         ] {
             let (code, msg) = c.put(name, Secret::new(value), tag).unwrap_err();
             assert_eq!(code, CredentialErrCode::BadRequest, "{name}: {msg}");
-            assert!(msg.contains(says) && !msg.contains(secret_text), "{name}: {msg}");
+            assert!(msg.contains(says) && !echoes(&msg, &secret_text), "{name}: {msg}");
         }
         assert!(!c.has(), "nothing refused was cached");
         c.put("A", Secret::new("x".repeat(crate::shim::spawn::SECRET_FD_MAX_BYTES)), Some("a".repeat(CREDENTIAL_TAG_MAX))).unwrap();
@@ -288,18 +295,18 @@ mod tests {
     #[test]
     fn suspend_closes_and_resume_reopens_empty() {
         let c = CredentialCache::new();
-        c.put("A_TOKEN", s("value"), None).unwrap();
+        c.put("A_TOKEN", fresh(), None).unwrap();
         c.close(CredentialErrCode::Suspended, "suspend");
         assert!(!c.has());
-        let (code, msg) = c.put("A_TOKEN", s("value"), None).unwrap_err();
+        let (code, msg) = c.put("A_TOKEN", fresh(), None).unwrap_err();
         assert_eq!(code, CredentialErrCode::Suspended, "{msg}");
         c.reopen("resume");
         assert!(!c.has());
-        c.put("A_TOKEN", s("value"), None).unwrap();
+        c.put("A_TOKEN", fresh(), None).unwrap();
         // A resume with no suspend before it (the hook never ran): the copy goes anyway.
         c.reopen("resume");
         assert!(!c.has(), "resume never keeps a copy");
-        c.put("A_TOKEN", s("value"), None).unwrap();
+        c.put("A_TOKEN", fresh(), None).unwrap();
     }
 
     /// `/terminate` and the shutdown close for good: a later `/resume` does
@@ -309,11 +316,11 @@ mod tests {
     #[test]
     fn stopping_closes_for_good() {
         let c = CredentialCache::new();
-        c.put("A_TOKEN", s("value"), None).unwrap();
+        c.put("A_TOKEN", fresh(), None).unwrap();
         c.close(CredentialErrCode::Draining, "terminate");
         assert!(!c.has());
         let refused = |after: &str| {
-            let (code, msg) = c.put("A_TOKEN", s("value"), None).unwrap_err();
+            let (code, msg) = c.put("A_TOKEN", fresh(), None).unwrap_err();
             assert_eq!(code, CredentialErrCode::Draining, "after {after}: {msg}");
             assert!(!c.has(), "after {after}");
         };
@@ -349,7 +356,7 @@ mod tests {
                         if seen.get() == at {
                             let c = putter.clone();
                             std::thread::spawn(move || {
-                                let _ = c.put("A_TOKEN", s("value"), None);
+                                let _ = c.put("A_TOKEN", fresh(), None);
                             })
                             .join()
                             .unwrap();

@@ -3,6 +3,9 @@
 //! and reconciled with `wire::argv::FIXTURE_NAMES` (one source of truth), then
 //! run through `bridge::route::decide` inside a real workspace root, outside
 //! it, and without a config. Nothing here touches the process environment.
+#[path = "common/temp_values.rs"]
+mod temp_values;
+
 use ai_env_cli::bridge::config::BridgeConfig;
 use ai_env_cli::bridge::route::{cwd_under_roots, decide};
 use ai_env_cli::wire::argv::{flag_class, takes_value, FlagClass, LocalReason, Route, FIXTURE_EXT_VERSION, FIXTURE_NAMES, KEPT_FIXTURES};
@@ -491,6 +494,19 @@ fn row_args(row: &serde_json::Value) -> Option<Vec<String>> {
     (argv.len() >= 2).then(|| argv.iter().skip(2).filter_map(|a| a.as_str().map(str::to_string)).collect())
 }
 
+/// `args` with the chat `own` (a fixture's argv) resumes in place of the one
+/// the census row resumed, in either spelling: no fixture names a real chat.
+fn with_own_resume_id(own: &[String], args: &[String]) -> Vec<String> {
+    let id = |argv: &[String]| {
+        let value = argv.iter().enumerate().find_map(|(i, a)| if a == "--resume" { argv.get(i + 1).cloned() } else { a.strip_prefix("--resume=").map(str::to_string) });
+        value.filter(|v| !v.is_empty())
+    };
+    match (id(own), id(args)) {
+        (Some(ours), Some(theirs)) => args.iter().map(|a| a.replace(&theirs, &ours)).collect(),
+        _ => args.to_vec(),
+    }
+}
+
 /// Whether census arguments carry a thinking budget the census masked: S9's
 /// census masked every `--max-thinking-tokens=` (`[redacted:len=5]` for
 /// 31999), S10's (F7) only a value that is not 1 to 7 digits, in either
@@ -544,8 +560,9 @@ struct Capture {
 /// budget the census masked ([`budget_masked`]: an S9 census's row, written
 /// before S10 F7). Each fixture takes the newest row of its shape
 /// ([`argv_shape`]), its `argv` and `ext_version` rewritten
-/// ([`rewritten`]); with none, a kept fixture (a shape `ext` makes no more)
-/// stays as it is and any other is missing, left as it is too.
+/// ([`rewritten`]) and the chat it resumes kept ([`with_own_resume_id`]);
+/// with none, a kept fixture (a shape `ext` makes no more) stays as it is and
+/// any other is missing, left as it is too.
 fn capture(fixtures: &[(&'static str, String)], rows: &[serde_json::Value], ext: &str) -> Capture {
     let mut out = Capture::default();
     for (name, text) in fixtures {
@@ -559,6 +576,7 @@ fn capture(fixtures: &[(&'static str, String)], rows: &[serde_json::Value], ext:
             }
             continue;
         };
+        let args = with_own_resume_id(&fixture.argv, &args);
         let new = rewritten(text, ext, &args);
         let parsed: Fixture = serde_json::from_str(&new).unwrap_or_else(|e| panic!("{name}: the rewrite does not parse ({e})"));
         assert_eq!((parsed.ext_version.as_str(), &parsed.argv, parsed.route.as_str()), (ext, &args, fixture.route.as_str()), "{name}: the rewrite");
@@ -631,6 +649,30 @@ fn the_capture_reports_the_kept_fixtures_as_kept_never_missing() {
     }
     let other = capture(&fixtures, &rows, "9.9.7");
     assert_eq!((other.found.len(), other.kept.as_slice(), other.missing.as_slice()), (0, &KEPT_FIXTURES[..], others.as_slice()), "another extension's rows count for nothing");
+}
+
+/// A capture takes the flags of the census row, never the id of the chat it
+/// resumed: the fixture keeps its placeholder, in both spellings of `--resume`.
+#[test]
+fn a_capture_keeps_the_fixtures_own_resume_id() {
+    let text = std::fs::read_to_string(Path::new(FIXTURE_DIR).join("session_resume.json")).unwrap();
+    let fixture: Fixture = serde_json::from_str(&text).unwrap();
+    let own = fixture.argv.iter().find_map(|a| a.strip_prefix("--resume=")).expect("the fixture resumes a chat");
+    let real = temp_values::random_uuid();
+    for joined in [true, false] {
+        let args = fixture.argv.iter().flat_map(|a| match a.starts_with("--resume=") {
+            true if joined => vec![format!("--resume={real}")],
+            true => vec!["--resume".to_string(), real.clone()],
+            false => vec![a.clone()],
+        });
+        let argv: Vec<String> = ["/w/ai-env-claude".to_string(), "/b/claude".to_string()].into_iter().chain(args).collect();
+        let row = serde_json::json!({"ext": "9.9.9", "pid": 7, "ts": "2026-10-20T10:00:00Z", "argv": argv});
+        let got = capture(&[("session_resume", text.clone())], &[row], "9.9.9");
+        let [(_, new, _)] = got.found.as_slice() else { panic!("joined {joined}: {got:?}") };
+        assert!(!new.contains(&real), "joined {joined}: the row's chat id in the fixture");
+        let parsed: Fixture = serde_json::from_str(new).unwrap();
+        assert!(parsed.argv.iter().any(|a| a.ends_with(own)), "joined {joined}: {new}");
+    }
 }
 
 /// S9 M7 (`make argv-fixtures EXT=2.1.302`; gated: AI_ENV_ARGV_CAPTURE=1

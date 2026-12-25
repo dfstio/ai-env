@@ -919,8 +919,7 @@ on_links!(
     /// token in the child's environment and an API key inside the host's MCP and
     /// flag-settings requests never reach wrapper.log (even at trace level), the
     /// census, audit.jsonl or the registry — the only secret-bearing inputs S2
-    /// sees. The values are built at runtime (no credential-looking literals).
-    /// On the remote link the same holds for every record of the remote
+    /// sees. On the remote link the same holds for every record of the remote
     /// session (its VM and workspace rows, the agent transport's trace at
     /// `AI_ENV_BRIDGE_TRACE=2`, its frames file included), none of which
     /// holds the session's own secrets either (the sealed setup-token, the
@@ -929,8 +928,8 @@ on_links!(
     /// its environment.
     secrets_never_reach_the_log_census_audit_or_registry,
     |link| {
-        let token = format!("sk-ant-oat01-{}", "Q".repeat(40));
-        let api_key = format!("proj-{}", "Z".repeat(32));
+        let token = common::temp_values::anthropic_token("oat01", 40);
+        let api_key = common::temp_values::temp_secret("proj");
         let p = Harness::prepare();
         let token_log = p.root.join("token.log").display().to_string();
         let mut envs = vec![("CLAUDE_CODE_OAUTH_TOKEN", token.as_str()), ("RUST_LOG", "ai_env_cli=trace"), ("FAKE_OAUTH_REFRESH", "1")];

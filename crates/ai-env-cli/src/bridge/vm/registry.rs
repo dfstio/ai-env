@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn ids_are_path_safe() {
-        assert!(is_vm_id("microvm-8448b786-57b0-3fd2-9e06-b107353bc6ec"));
+        assert!(is_vm_id(&format!("microvm-{}", crate::temp_values::random_uuid())));
         for bad in ["", "..", "a/b", "-x", "pending-x", "a.toml", &"a".repeat(129)] {
             assert!(!is_vm_id(bad), "{bad}");
         }

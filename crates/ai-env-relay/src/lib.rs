@@ -33,3 +33,8 @@ pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(test)]
 #[path = "../tests/common/certs.rs"]
 mod test_certs;
+
+/// The integration tests' keys (`tests/common/keys.rs`), for the unit tests too.
+#[cfg(test)]
+#[path = "../tests/common/keys.rs"]
+mod test_keys;

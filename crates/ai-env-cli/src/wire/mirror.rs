@@ -101,14 +101,6 @@ pub fn is_unmirrored(line: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    const R: &str = "/Users/mike/.claude/projects";
-    const P: &str = "-Users-mike-Documents-DeFi-ai-env";
-    const S: &str = "0fc50cce-c5c3-418e-980e-ff1861ab423d";
-
-    fn key(sub: Option<&str>) -> Option<MirrorKey> {
-        Some(MirrorKey { project_key: P.to_string(), session_id: S.to_string(), subpath: sub.map(str::to_string) })
-    }
-
     #[test]
     fn node_relative_kats() {
         assert_eq!(node_relative("/a/b", "/a/b/c"), "c");
@@ -117,28 +109,37 @@ mod tests {
         assert_eq!(node_relative("/a/b/", "/a//b/./c"), "c");
     }
 
+    /// Under a home of the test's own; the project is named as the extension
+    /// names one: its path, every character but a letter or a digit a dash.
     #[test]
     fn mirror_key_kats() {
-        assert_eq!(mirror_key(R, &format!("{R}/{P}/{S}.jsonl")), key(None));
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let root = format!("{home}/.claude/projects");
+        let project: String = format!("{home}/work").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let session = uuid::Uuid::now_v7().to_string();
+        let agent = format!("agent-a{}", crate::temp_values::random_hex(16));
+        let key = |sub: Option<&str>| Some(MirrorKey { project_key: project.clone(), session_id: session.clone(), subpath: sub.map(str::to_string) });
+        assert_eq!(mirror_key(&root, &format!("{root}/{project}/{session}.jsonl")), key(None));
         assert_eq!(
-            mirror_key(R, &format!("{R}/{P}/{S}/subagents/agent-a34bd0532e489ebd0.jsonl")),
-            key(Some("subagents/agent-a34bd0532e489ebd0"))
+            mirror_key(&root, &format!("{root}/{project}/{session}/subagents/{agent}.jsonl")),
+            key(Some(&format!("subagents/{agent}")))
         );
         assert_eq!(
-            mirror_key(R, &format!("{R}/{P}/{S}/subagents/workflows/x.jsonl")),
+            mirror_key(&root, &format!("{root}/{project}/{session}/subagents/workflows/x.jsonl")),
             key(Some("subagents/workflows/x"))
         );
         assert_eq!(
-            mirror_key(R, &format!("{R}/{P}/{S}/subagents/agent-a1.meta.json")),
+            mirror_key(&root, &format!("{root}/{project}/{session}/subagents/agent-a1.meta.json")),
             key(Some("subagents/agent-a1.meta.json"))
         );
-        assert_eq!(mirror_key(R, &format!("{R}/{P}/{S}/subagents")), None);
-        assert_eq!(mirror_key(R, &format!("{R}/{P}/{S}.meta.json")), None);
-        assert_eq!(mirror_key(R, &format!("{R}/{P}")), None);
-        assert_eq!(mirror_key(R, &format!("/Users/mike/other/{P}/{S}.jsonl")), None);
-        assert_eq!(mirror_key(R, &format!("{R}/../projects/{P}/{S}.jsonl")), key(None));
-        assert_eq!(mirror_key(R, &format!("{R}/{P}/{S}/x.jsonl")), None);
-        assert_eq!(mirror_key(R, R), None);
+        assert_eq!(mirror_key(&root, &format!("{root}/{project}/{session}/subagents")), None);
+        assert_eq!(mirror_key(&root, &format!("{root}/{project}/{session}.meta.json")), None);
+        assert_eq!(mirror_key(&root, &format!("{root}/{project}")), None);
+        assert_eq!(mirror_key(&root, &format!("{home}/other/{project}/{session}.jsonl")), None);
+        assert_eq!(mirror_key(&root, &format!("{root}/../projects/{project}/{session}.jsonl")), key(None));
+        assert_eq!(mirror_key(&root, &format!("{root}/{project}/{session}/x.jsonl")), None);
+        assert_eq!(mirror_key(&root, &root), None);
     }
 
     /// 2.1.302's `api-request` records are the transcript's own; every other

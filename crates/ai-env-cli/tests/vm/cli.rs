@@ -9,6 +9,7 @@
 //! keystore and HOME under one temp tree; polls are scaled to milliseconds
 //! (`AI_ENV_BRIDGE_LAB_BACKOFF_MS=1`).
 use crate::common::CONNECTOR;
+use crate::temp_values::{aws_key, aws_key_id, aws_secret, echoes, AwsKey};
 use ai_env_cli::bridge::api::{FakeState, IdleSpec, VmInfo, VmState, FAKE_IMAGE_ARN, ENDPOINT_SUFFIX};
 use ai_env_cli::bridge::infra::InfraState;
 use ai_env_cli::wire::frame::{Health, HealthStatus};
@@ -581,8 +582,7 @@ fn cli_container_unseal_one_age_call_no_plaintext_anywhere() {
     let bin = install_age_and_keystore(&w);
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let age_log = w.root().join("age.log");
-    let id = format!("AKIA{}{}", "CRED".repeat(2), "VMTS".repeat(2));
-    let secret = format!("{}{}", "Tq8+".repeat(9), "vmts");
+    let AwsKey { id, secret } = aws_key("VMTS");
     let json = format!("{{\"AccessKey\": {{\"UserName\": \"ai-env-runtime\", \"AccessKeyId\": \"{id}\", \"Status\": \"Active\", \"SecretAccessKey\": \"{secret}\", \"CreateDate\": \"2026-09-29T10:00:00+00:00\"}}}}");
     let mut seal = w.cmd(&["creds", "aws-set", "--user", "ai-env-runtime"]);
     seal.env("PATH", &path).env("TMPDIR", w.root()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -599,8 +599,8 @@ fn cli_container_unseal_one_age_call_no_plaintext_anywhere() {
     assert_eq!(decrypts.len(), 1, "exactly one decrypt (one Touch ID): {log}");
     assert_eq!(decrypts[0].matches(" -i ").count(), 1, "exactly one identity: {log}");
     let everything = format!("{}{}{}{log}", stdout(&o), stderr(&o), w.all_files_except_rows());
-    assert!(!everything.contains(&id) && !everything.contains(&id[4..]), "the access key id leaked");
-    assert!(!everything.contains(&secret), "the secret leaked");
+    assert!(!echoes(&everything, &id[4..]), "the access key id leaked");
+    assert!(!echoes(&everything, &secret), "the secret leaked");
 }
 
 #[test]
@@ -616,11 +616,11 @@ fn cli_with_plaintext_aws_env_exits_5() {
     let w = World::new("");
     let creds = w.bridge().join("credentials");
     fs::create_dir_all(&creds).unwrap();
-    let id = format!("AKIA{}", "PLAIN".repeat(3) + "X");
-    fs::write(creds.join("aws.env"), format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={}\n", "p".repeat(40))).unwrap();
+    let (id, secret) = (aws_key_id(), aws_secret());
+    fs::write(creds.join("aws.env"), format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\n")).unwrap();
     let o = w.cmd(&["vm", "images"]).env("AI_ENV_BRIDGE_LAB_FAKE_API_UNSEAL", "1").output().unwrap();
     assert_eq!(code(&o), 5, "{}", stderr(&o));
-    assert!(!stderr(&o).contains(&id[4..]), "the plaintext is never echoed: {}", stderr(&o));
+    assert!(!echoes(&stderr(&o), &id[4..]) && !echoes(&stderr(&o), &secret), "the plaintext is never echoed: {}", stderr(&o));
 }
 
 // ---- review fixes (plan S4 §16) ------------------------------------------------------------------

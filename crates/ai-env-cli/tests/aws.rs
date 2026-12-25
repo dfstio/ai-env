@@ -2,8 +2,12 @@
 //! path (`--features bridge`). Offline unless marked `#[ignore]`. Nothing
 //! here mutates the process environment: the region test that does lives
 //! alone in `tests/aws_region.rs`.
+#[path = "common/temp_values.rs"]
+mod temp_values;
+
 use ai_env_cli::bridge::api::{
-    hooks_config, idle_policy, managed_connector_arn, normalize_endpoint, sdk_config, Call, EndpointClient, FakeMicrovmApi, IdleSpec, MicrovmApi, RunSpec, VmState, FAKE_IMAGE_ARN,
+    hooks_config, idle_policy, managed_connector_arn, normalize_endpoint, sdk_config, Call, EndpointClient, FakeMicrovmApi, IdleSpec, MicrovmApi, RunSpec, VmState, ENDPOINT_SUFFIX,
+    FAKE_IMAGE_ARN,
 };
 use ai_env_cli::bridge::errors::BridgeError;
 use ai_env_cli::bridge::tls;
@@ -17,6 +21,7 @@ use ai_env_cli::bridge::vm::client::{connect, run_request, sdk_config_for, Runti
 use ai_env_cli::bridge::vm::health::HttpsEndpoint;
 use ai_env_cli::errors::CliError;
 use aws_sdk_lambdamicrovms::config::Credentials;
+use temp_values::{anthropic_token, aws_key_id, aws_secret, random_hex, temp_secret};
 
 #[test]
 fn idle_policy_builder_missing_fields_is_err() {
@@ -86,12 +91,13 @@ fn derive_accept_key_kat() {
 fn ws_request_bytes() {
     use tokio_tungstenite::tungstenite::handshake::client::generate_request;
     // The real host shape: agent_request pins the endpoint suffix (S6).
-    let req = agent_request("bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws", &Secret::new("tok".into()), 8080).unwrap();
+    let host = format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7());
+    let req = agent_request(&host, &Secret::new("tok".into()), 8080).unwrap();
     let (bytes, _key) = generate_request(req).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.starts_with("GET /agent HTTP/1.1\r\n"), "{text}");
     let lower = text.to_ascii_lowercase();
-    assert!(lower.contains("host: bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws"), "{text}");
+    assert!(lower.contains(&format!("host: {host}")), "{text}");
     assert!(lower.contains("x-aws-proxy-auth: tok"), "{text}");
     assert!(lower.contains("x-aws-proxy-port: 8080"), "{text}");
     assert!(lower.contains("sec-websocket-version: 13"), "{text}");
@@ -249,11 +255,9 @@ async fn fake_endpoint_checks_port_vm_and_expiry() {
 
 // ---- S4: the SDK client, request shape, managed connectors (offline) -----------------
 
-/// Static credentials of the right shape, built at run time (no credential-shaped literal).
+/// Static credentials of the right shape, new at each call.
 fn test_creds() -> RuntimeCreds {
-    let id = format!("AKIA{}", "TEST".repeat(4));
-    let secret = format!("{}{}", "aB1/".repeat(9), "cD2+");
-    RuntimeCreds::Static(Credentials::new(id, secret, None, None, "ai-env-test"))
+    RuntimeCreds::Static(Credentials::new(aws_key_id(), aws_secret(), None, None, "ai-env-test"))
 }
 
 /// Every `RunSpec` field reaches `RunMicrovmInput` (inspected offline through the
@@ -332,7 +336,7 @@ async fn reqwest_client_refuses_plaintext_before_connecting() {
             seen.fetch_add(1, Ordering::SeqCst);
         }
     });
-    let token = format!("probe-token-{}", "7".repeat(20));
+    let token = temp_secret("probe");
     let result = tls::reqwest_client().unwrap().get(format!("http://{addr}/health")).header("x-aws-proxy-auth", token).send().await;
     assert!(result.is_err(), "a plaintext request must be refused");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -350,8 +354,7 @@ async fn profile_mode_never_logs_the_access_key_id() {
     use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
     use aws_config::profile::ProfileFileCredentialsProvider;
     use aws_sdk_lambdamicrovms::config::ProvideCredentials;
-    let id = format!("AKIA{}", "LOGS".repeat(4));
-    let secret = format!("{}{}", "hJ5+".repeat(9), "kL6/");
+    let (id, secret) = (aws_key_id(), aws_secret());
     let files = ProfileFiles::builder()
         .with_contents(ProfileFileKind::Config, "[profile ai-env-logs]\nregion = eu-central-1\n")
         .with_contents(ProfileFileKind::Credentials, format!("[ai-env-logs]\naws_access_key_id = {id}\naws_secret_access_key = {secret}\n"))
@@ -423,7 +426,7 @@ async fn readonly_endpoint_tls_unauthenticated_403() {
     }
     let ep = HttpsEndpoint::new().unwrap();
     let mut headers = std::collections::BTreeMap::new();
-    headers.insert(TOKEN_HEADER.to_string(), Secret::new(format!("probe-{}", "0".repeat(26))));
+    headers.insert(TOKEN_HEADER.to_string(), Secret::new(temp_secret("probe")));
     let token = AuthToken { headers, port: 8080, expires_at_unix: 0 };
     let r = ep.get_health("probe-nonexistent.lambda-microvm.eu-central-1.on.aws", &token, 8080).await.unwrap();
     eprintln!("readonly_endpoint_tls_unauthenticated_403: HTTP {} x-aws-proxy-error={:?} body={:?}", r.status, r.proxy_error, no_account(&r.body));
@@ -569,8 +572,7 @@ fn dropping_a_live_keeps_its_stripped_cost_rows_in_its_keep_root() {
     const X: &str = "microvm-0d570000-0000-4000-8000-00000000000d";
     // What the VM row plants, each made at run time: none may reach the run's VM row.
     let nonce = uuid::Uuid::now_v7().simple().to_string();
-    let token = format!("{}{nonce}", "9f".repeat(16));
-    let commit = format!("{}{nonce}", "8e".repeat(16));
+    let (token, commit) = (random_hex(64), random_hex(64));
     let client_token = uuid::Uuid::now_v7().to_string();
     let (owner, endpoint, tag) = (format!("owner-{nonce}@host"), format!("{nonce}.lambda-microvm.eu-central-1.on.aws"), format!("tag-{nonce}"));
     // The test root's audit as a live test writes it: `vm_run` with the row's own client token, the delivery of its seal.
@@ -1786,7 +1788,7 @@ fn token_shapes(hay: &[u8]) -> usize {
 /// less: the setup-token's metadata line and a masked token are no tokens.
 #[test]
 fn token_shapes_are_what_the_leak_grep_matches() {
-    let tok = format!("sk-ant-oat01-{}", "Xy9_".repeat(5));
+    let tok = anthropic_token("oat01", 20);
     assert_eq!(token_shapes(format!("a {tok} b").as_bytes()), 1);
     assert_eq!(token_shapes(tok.as_bytes()), 1, "at the very end");
     assert_eq!(token_shapes(&tok.as_bytes()[..tok.len() - 1]), 0, "19 characters");
@@ -1995,7 +1997,7 @@ async fn live_credential_garbage_token_is_refused_with_exit_5() {
     let live = cred_world();
     let key = live.cfg.creds.key.clone();
     let store = ai_env_cli::store::Keystore::resolve(None).expect("keystore");
-    let garbage = format!("sk-ant-oat01-{}", "Gq7_".repeat(24));
+    let garbage = anthropic_token("oat01", 96);
     let sealed = ai_env_cli::age_cmd::AgeTool::probe().unwrap().encrypt(&store.recipients_path(&key), format!("CLAUDE_CODE_OAUTH_TOKEN={garbage}\n").as_bytes()).unwrap();
     let file = live.paths.root.join("garbage.env");
     std::fs::write(&file, ai_env_cli::container::write(&sealed)).unwrap();
@@ -2971,7 +2973,7 @@ fn live_wrapper_seed_refuses_a_planted_secret_before_any_vm() {
     let ws = s8_fixture(&live, "live-wrapper-secret");
     // The planted value never outlives the test: the fixture goes on every path, after the chat (made later) ended.
     let _planted = RemoveOnDrop(ws.clone());
-    let key = format!("{}{}", "AKIA", "Q7ZT".repeat(4));
+    let key = aws_key_id();
     std::fs::write(ws.join("deploy.conf"), format!("aws_access_key_id = {key}\n")).unwrap();
     let mut chat = Chat::open(TEST, &live, &ws, &[]);
     chat.send(&serde_json::json!({"type": "control_request", "request_id": "live-init", "request": {"subtype": "initialize"}}));
@@ -3418,7 +3420,7 @@ fn live_review_loop_and_tag_leak() {
     outs.push(o);
     assert_eq!((code, reviewed["verdict"].as_str()), (Some(0), Some("pass")), "{TEST}: {reviewed}");
     // A key shape, built here: the fetch quarantines it, the review names where it is.
-    let key = format!("{}{}", "AKIA", "Q7ZT".repeat(4));
+    let key = aws_key_id();
     let (planted, o) = vm_sh(TEST, &live, &vm, &path, &format!("printf 'aws_access_key_id = %s\\n' {key} > leak.txt && git add leak.txt && {VM_GIT} commit -q -m 'a planted key' && git rev-parse HEAD"));
     outs.push(o);
     let (code, fetched, o) = box_json(TEST, &live, &["fetch", &path, "--smart-http"]);

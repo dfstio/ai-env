@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use ai_env_relay_proto::v1::{relay_frame, worker_frame, Chunk, SigAlg};
 use ai_env_worker::ai_env_source::redact::Rule;
-use ai_env_worker::ai_env_source::testkit::{sample, EchoSource, Scripted, ScriptedSource};
+use ai_env_worker::ai_env_source::testkit::{sample, temp::echoes, EchoSource, Scripted, ScriptedSource};
 use ai_env_worker::ai_env_source::{
     wire, BoxFuture, CallContext, CallRequest, DataSource, OpDescriptor, Output, OutputKind, Redactor, SourceDescriptor, SourceError, TextStream,
 };
@@ -588,13 +588,19 @@ async fn nothing_leaves_unredacted() {
     let mut relay = FakeRelay::start(&pki().relay_a);
     let samples: Vec<(String, String)> = [Rule::Jwt, Rule::Dsn, Rule::Pem, Rule::Bearer].into_iter().map(sample).collect();
     let mixed = samples.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n");
-    let jwt = &samples[0].0["token ".len()..];
-    let dsn_part = "placeholder-1";
-    let pem_body = "A".repeat(64);
-    let bearer_token = format!("{}-{}", "0".repeat(8), "a".repeat(8));
-    let hex = sample(Rule::Hex64).0["key ".len()..].to_string();
-    let secrets = [jwt.to_string(), dsn_part.to_string(), pem_body.clone(), bearer_token.clone(), hex.clone()];
-    let pem_lines = vec!["-----BEGIN TEST KEY-----".to_string(), pem_body.clone(), "-----END TEST KEY-----".to_string(), "after".to_string()];
+    // Each secret as its sample's own text has it, between `before` and `after`.
+    let secret = |rule: Rule, before: &str, after: &str| {
+        let text = sample(rule).0;
+        text.split_once(before).and_then(|(_, t)| t.strip_suffix(after)).unwrap_or_else(|| panic!("{rule:?}: {text:?}")).to_string()
+    };
+    let jwt = secret(Rule::Jwt, "token ", "");
+    let password = secret(Rule::Dsn, "reader:", "@db.example.com:5432/app");
+    let bearer_token = secret(Rule::Bearer, "Authorization: Bearer ", "");
+    let hex = secret(Rule::Hex64, "key ", "");
+    let pem = sample(Rule::Pem).0;
+    let [begin, pem_body, _] = pem.lines().collect::<Vec<_>>()[..] else { panic!("a block of three lines: {pem}") };
+    let secrets = [jwt.as_str(), &password, pem_body, &bearer_token, &hex];
+    let pem_lines: Vec<String> = pem.lines().chain(["after"]).map(str::to_string).collect();
     let error_text = format!("upstream answered: Bearer {bearer_token}");
     let plain = Arc::new(ScriptedSource::new(sources::descriptor("test-plain", OutputKind::Text)).with_redactor(Redactor::none()).then(Scripted::Text(mixed.clone())));
     let worker = builder(&relay)
@@ -606,7 +612,7 @@ async fn nothing_leaves_unredacted() {
             "test-json",
             // Each string is masked on its own. In the JSON text, the escapes `\n` and `\t` glue a letter to
             // the digest and the JWT, and neither rule would mask them there (M-WM52).
-            serde_json::json!({ "note": format!("-----BEGIN TEST KEY-----\n{pem_body}"), "digest": format!("\n{hex}"), "jwt": format!("\t{jwt}") }),
+            serde_json::json!({ "note": format!("{begin}\n{pem_body}"), "digest": format!("\n{hex}"), "jwt": format!("\t{jwt}") }),
         ))
         .build()
         .expect("builds");
@@ -614,8 +620,8 @@ async fn nothing_leaves_unredacted() {
     let mut tunnel = relay.tunnel(WAIT).await;
     let no_secret = |what: &str, bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes);
-        for s in &secrets {
-            assert!(!text.contains(s.as_str()), "{what} holds a secret: {text}");
+        for s in secrets {
+            assert!(!echoes(&text, s), "{what} holds a secret: {text}");
         }
     };
 

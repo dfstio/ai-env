@@ -1973,7 +1973,7 @@ mod tests {
 
     #[test]
     fn run_reports_give_env_disk_and_boot_ids() {
-        let secret_value = format!("{}{}", "AKIA", "Q".repeat(16));
+        let secret_value = crate::temp_values::aws_key_id();
         // The shim's shape: `aws_credential_env` at the top level, beside `env`.
         let r1 = serde_json::json!({"hook":"run","microvm_id":"microvm-a","boot_id":"b-1","disk_total_bytes": 8u64<<30, "disk_used_bytes": 300u64<<20,
             "env":{"names":["HOME","PATH"],"values":{"HOME":"/root"}},"aws_credential_env":[],"zombies":0});
@@ -1987,7 +1987,7 @@ mod tests {
         assert_eq!(reports.len(), 2);
         let (v, note) = verdict_runtime_env(&reports).unwrap();
         assert_eq!(v, "aws-credentials:AWS_ACCESS_KEY_ID", "the newest run report");
-        assert!(!note.contains(&secret_value) && !v.contains(&secret_value), "{note}");
+        assert!(![&note, &v].iter().any(|text| crate::temp_values::echoes(text, &secret_value[4..])), "{note}");
         assert!(note.contains("HOME=/root"), "{note}");
         assert_eq!(verdict_runtime_env(&reports[..1]).unwrap().0, "aws-credentials:absent");
         assert_eq!(verdict_disk_budget(&reports[..1]).unwrap().0, "used=300MiB total=8192MiB");

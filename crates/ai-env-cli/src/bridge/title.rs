@@ -288,6 +288,7 @@ pub fn set_row(row: &mut SessionRow, t: Option<&SessionTitle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{aws_key_id, echoes, random_alnum, random_word, random_words};
 
     const SID: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 
@@ -303,7 +304,7 @@ mod tests {
     #[test]
     fn clean_takes_what_the_cli_would_and_drops_the_rest() {
         let rules = Rules::defaults();
-        let key = format!("{}{}", "AKIA", "Q".repeat(16));
+        let (word, key) = (random_word(), aws_key_id());
         // The tag characters spell ASCII no page shows (U+E0000 plus the byte): hidden text riding on a name.
         let tags = |text: &str| text.bytes().filter_map(|b| char::from_u32(0xe0000 + u32::from(b))).collect::<String>();
         let kept: [(String, String); 12] = [
@@ -341,22 +342,23 @@ mod tests {
         }
         assert_eq!(clean(&tags("hidden"), &rules), Err(Dropped::Empty), "tag characters alone are no name");
         assert_eq!(clean(&format!("deploy {key} now"), &rules), Err(Dropped::Scrubbed));
-        assert_eq!(clean("token: abc12345", &rules), Err(Dropped::Scrubbed));
-        let extra = Rules::with_extras("swordfish\n", "tripwires.txt").unwrap();
-        assert_eq!(clean("the swordfish plan", &extra), Err(Dropped::Tripwire("tripwire:1".into())));
-        assert_eq!(clean("the swordfish plan", &rules), Ok("the swordfish plan".into()), "the built-ins alone take it");
+        assert_eq!(clean(&format!("token: {}", random_alnum(8)), &rules), Err(Dropped::Scrubbed));
+        let extra = Rules::with_extras(&format!("{word}\n"), "tripwires.txt").unwrap();
+        let plan = format!("the {word} plan");
+        assert_eq!(clean(&plan, &extra), Err(Dropped::Tripwire("tripwire:1".into())));
+        assert_eq!(clean(&plan, &rules), Ok(plan.clone()), "the built-ins alone take it");
         // The cut makes a key: 201 characters, the key glued to a `Z` in the full text, whole in the cut one.
-        let made = format!("{} {}{}Z", "x".repeat(179), "AKIA", "Q".repeat(16));
+        let made = format!("{} {key}Z", "x".repeat(179));
         assert_eq!(made.chars().count(), 201);
         assert_eq!(scrub(&made), made.as_str(), "no key in the full text");
         assert_eq!(clean(&made, &rules), Err(Dropped::Scrubbed), "the boundary row");
         // The cut splits a key (nine of its characters before it) and a tripwire: the full text holds them whole.
         let split = format!("{} {key}", "x".repeat(190));
-        assert_eq!(normalize(&split), format!("{} AKIAQQQQQ", "x".repeat(190)), "what the cut alone would keep");
+        assert_eq!(normalize(&split), format!("{} {}", "x".repeat(190), &key[..9]), "what the cut alone would keep");
         assert_eq!(clean(&split, &rules), Err(Dropped::Scrubbed), "a key split by the cut");
-        let fish = format!("{} swordfish", "x".repeat(195));
-        assert_eq!(normalize(&fish), format!("{} swor", "x".repeat(195)));
-        assert_eq!(clean(&fish, &extra), Err(Dropped::Tripwire("tripwire:1".into())), "a tripwire split by the cut");
+        let split = format!("{} {word}", "x".repeat(195));
+        assert_eq!(normalize(&split), format!("{} {}", "x".repeat(195), &word[..4]));
+        assert_eq!(clean(&split, &extra), Err(Dropped::Tripwire("tripwire:1".into())), "a tripwire split by the cut");
         // RAW_MAX: what lies past it is never read; the cut goes back to a character boundary.
         assert_eq!(clean(&format!("{} {key}", "a".repeat(RAW_MAX)), &rules), Ok("a".repeat(200)), "the key is past RAW_MAX");
         assert_eq!(clean(&format!("{}é {key}", "a".repeat(RAW_MAX - 1)), &rules), Ok("a".repeat(200)), "RAW_MAX inside a character");
@@ -465,14 +467,17 @@ mod tests {
     fn the_rules_without_a_bridge_toml_are_the_roots_file() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::from_root_and_env(d.path().to_path_buf(), None);
+        let [word, broken] = random_words();
+        let plan = format!("the {word} plan");
         let none = rules_for(&paths, None).unwrap();
-        assert_eq!(clean("the swordfish plan", &none), Ok("the swordfish plan".into()), "no file: the built-ins");
-        std::fs::write(d.path().join("tripwires.txt"), "# ours\nswordfish\n").unwrap();
+        assert_eq!(clean(&plan, &none), Ok(plan.clone()), "no file: the built-ins");
+        std::fs::write(d.path().join("tripwires.txt"), format!("# ours\n{word}\n")).unwrap();
         let rules = rules_for(&paths, None).unwrap();
-        assert_eq!(clean("the swordfish plan", &rules), Err(Dropped::Tripwire("tripwire:2".into())));
-        assert_eq!(clean("the sword plan", &rules), Ok("the sword plan".into()));
-        std::fs::write(d.path().join("tripwires.txt"), "swordfish\n(hunter2\n").unwrap();
+        assert_eq!(clean(&plan, &rules), Err(Dropped::Tripwire("tripwire:2".into())));
+        let piece = format!("the {} plan", &word[..5]);
+        assert_eq!(clean(&piece, &rules), Ok(piece.clone()));
+        std::fs::write(d.path().join("tripwires.txt"), format!("{word}\n({broken}\n")).unwrap();
         let e = rules_for(&paths, None).unwrap_err();
-        assert!(e.contains("tripwires.txt:2") && !e.contains("hunter2"), "{e}");
+        assert!(e.contains("tripwires.txt:2") && !echoes(&e, &broken), "{e}");
     }
 }

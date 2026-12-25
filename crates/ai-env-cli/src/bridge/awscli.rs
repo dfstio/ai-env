@@ -171,6 +171,7 @@ pub fn require_operator_account(arn: &str) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{aws_key_id, aws_secret};
 
     #[test]
     fn every_service_is_pinned_to_eu_central_1() {
@@ -203,7 +204,7 @@ mod tests {
         use crate::bridge::identity::{EnvKey, Operator, Role};
         let env = |cmd: &Command, name: &str| cmd.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
         let args = |cmd: &Command| cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let (id, secret) = (format!("{}FAKE{}9002", "AKIA", "0".repeat(8)), "Kq3+".repeat(10));
+        let (id, secret) = (aws_key_id(), aws_secret());
         let sealed = Operator::Sealed { key: EnvKey::new(id.clone(), zeroize::Zeroizing::new(secret.clone())).unwrap() };
         let list = ["iam", "list-access-keys", "--user-name", "ai-env-ops", "--region", "eu-central-1", "--output", "json"];
         let plain = program_cmd(&list);

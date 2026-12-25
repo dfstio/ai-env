@@ -45,23 +45,23 @@ sha=$(printf '%s' "$tok" | shasum -a 256 | cut -c1-8)
   printf 'token %s %s\n' "$how" "$sha"
 } >> "$log"
 now=$(date +%s)
-init='{"type":"system","subtype":"init","session_id":"0a403528-1afc-4bdf-97a7-d9a67c42d89a","tools":[],"model":"claude-haiku-4-5","claude_code_version":"2.1.305"}'
+init='{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001","tools":[],"model":"claude-haiku-4-5","claude_code_version":"2.1.305"}'
 case "$tok" in
   *ok)
     printf '%s\n' "$init"
-    printf '%s\n' '{"type":"assistant","message":{"model":"claude-haiku-4-5","id":"msg_01","type":"message","role":"assistant","content":[{"type":"text","text":"OK"}]},"parent_tool_use_id":null,"session_id":"0a403528-1afc-4bdf-97a7-d9a67c42d89a"}'
+    printf '%s\n' '{"type":"assistant","message":{"model":"claude-haiku-4-5","id":"msg_01","type":"message","role":"assistant","content":[{"type":"text","text":"OK"}]},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001"}'
     if [ -f "$here/rate_limit_info.json" ]; then
       info=$(cat "$here/rate_limit_info.json")
     else
       info="{\"status\":\"allowed\",\"unifiedWindows\":{\"five_hour\":{\"utilization\":0.23,\"resetsAt\":$((now + 7200))},\"seven_day\":{\"utilization\":0.81,\"resetsAt\":$((now + 259200))}}}"
     fi
-    printf '{"type":"rate_limit_event","rate_limit_info":%s,"uuid":"5e1b0c2e-0000-4000-8000-000000000001","session_id":"0a403528-1afc-4bdf-97a7-d9a67c42d89a"}\n' "$info"
-    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":912,"num_turns":1,"result":"OK","session_id":"0a403528-1afc-4bdf-97a7-d9a67c42d89a"}'
+    printf '{"type":"rate_limit_event","rate_limit_info":%s,"uuid":"5e1b0c2e-0000-4000-8000-000000000001","session_id":"00000000-0000-4000-8000-000000000001"}\n' "$info"
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":912,"num_turns":1,"result":"OK","session_id":"00000000-0000-4000-8000-000000000001"}'
     exit 0 ;;
   *limited)
     printf '%s\n' "$init"
-    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":%s},"uuid":"5e1b0c2e-0000-4000-8000-000000000002","session_id":"0a403528-1afc-4bdf-97a7-d9a67c42d89a"}\n' "$((now + 259200))"
-    printf '%s\n' '{"api_error":"usage_limit_reached","api_error_status":429,"duration_api_ms":0,"duration_ms":1361,"is_error":true,"num_turns":1,"result":"You'"'"'ve hit your weekly limit · resets 10am (UTC)","session_id":"0a403528-1afc-4bdf-97a7-d9a67c42d89a","subtype":"success","type":"result"}'
+    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":%s},"uuid":"5e1b0c2e-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000001"}\n' "$((now + 259200))"
+    printf '%s\n' '{"api_error":"usage_limit_reached","api_error_status":429,"duration_api_ms":0,"duration_ms":1361,"is_error":true,"num_turns":1,"result":"You'"'"'ve hit your weekly limit · resets 10am (UTC)","session_id":"00000000-0000-4000-8000-000000000001","subtype":"success","type":"result"}'
     exit 1 ;;
   *refused)
     cat "$here/refused.jsonl"

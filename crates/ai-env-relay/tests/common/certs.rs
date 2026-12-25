@@ -1,8 +1,7 @@
 //! The run-time CA of the relay's tests (LD-R23): a small DER writer for X.509 v3 certificates with Ed25519 keys
 //! from aws-lc-rs, so no key or certificate is committed and no crate is added. Every key comes from a seed at run
-//! time, and the PEM markers are assembled from parts, so no source file holds a private-key marker. The
-//! production profile (ECDSA P-256) is W's `certs`; this one only has to satisfy rustls's verifier, of server and
-//! client certificates alike (R-129).
+//! time. The production profile (ECDSA P-256) is W's `certs`; this one only has to satisfy rustls's verifier, of
+//! server and client certificates alike (R-129).
 //!
 //! Also compiled into the crate's unit tests (`src/lib.rs`, `#[path]`).
 #![allow(dead_code)]
@@ -216,11 +215,13 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// One PEM block, its markers assembled at run time.
-pub fn pem(label: &str, der: &[u8]) -> String {
-    let dashes = "-".repeat(5);
+/// The PEM label of a PKCS#8 key.
+pub const KEY_LABEL: &str = "PRIVATE KEY";
+
+/// A PEM block of `der` under `label`, 64 characters a line.
+pub fn pem_block(label: &str, der: &[u8]) -> String {
     let body: Vec<String> = b64(der).as_bytes().chunks(64).map(|l| String::from_utf8_lossy(l).into_owned()).collect();
-    format!("{dashes}BEGIN {label}{dashes}\n{}\n{dashes}END {label}{dashes}\n", body.join("\n"))
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", body.join("\n"))
 }
 
 /// `tls.pem` as I's reload writes it: the leaf, the CA, then the PKCS#8 key (§R-relay.3.5).
@@ -230,10 +231,10 @@ pub fn tls_pem(leaf: &Leaf, ca: &Ca) -> String {
 
 /// `tls.pem` with another leaf's key (refused by `server_config`).
 pub fn tls_pem_with_key(leaf: &Leaf, ca: &Ca, key_of: &Leaf) -> String {
-    [pem("CERTIFICATE", &leaf.cert_der), pem("CERTIFICATE", &ca.cert_der), pem(&["PRIVATE", "KEY"].join(" "), &key_of.key_pkcs8)].concat()
+    [pem_block("CERTIFICATE", &leaf.cert_der), pem_block("CERTIFICATE", &ca.cert_der), pem_block(KEY_LABEL, &key_of.key_pkcs8)].concat()
 }
 
 /// The CA's certificate as a PEM, for a client's roots.
 pub fn ca_pem(ca: &Ca) -> String {
-    pem("CERTIFICATE", &ca.cert_der)
+    pem_block("CERTIFICATE", &ca.cert_der)
 }

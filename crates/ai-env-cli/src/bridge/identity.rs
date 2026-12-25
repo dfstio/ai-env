@@ -925,24 +925,16 @@ fn unseal_key_with(store: &Keystore, paths: &Paths, file: KeyFile, probe: &dyn F
 #[allow(clippy::items_after_test_module)]
 mod foundation_tests {
     use super::*;
+    use crate::temp_values::{aws_key, aws_key_id, aws_secret, echoes, sts_key_id, temp_secret, AwsKey};
     use std::path::Path;
 
     const STACK: &str = "123456789012";
     const OTHER: &str = "999999999999";
 
-    /// `AKIA`, `FAKE`, eight zeros and `tail`: the shape `tests/fakes/aws.sh`
-    /// builds, made at run time (no key-shaped literal in the sources).
-    fn key_id(tail: &str) -> String {
-        format!("{}FAKE{}{tail}", "AKIA", "0".repeat(8))
-    }
-
-    /// 40 characters of the secret alphabet: `block` ten times.
-    fn secret(block: &str) -> String {
-        block.repeat(10)
-    }
-
-    fn env_key(tail: &str, block: &str) -> EnvKey {
-        EnvKey::new(key_id(tail), Zeroizing::new(secret(block))).unwrap()
+    /// The key [`aws_key`] names `tail`, the same at every call.
+    fn env_key(tail: &str) -> EnvKey {
+        let AwsKey { id, secret } = aws_key(tail);
+        EnvKey::new(id, Zeroizing::new(secret)).unwrap()
     }
 
     fn user_arn(account: &str, path: &str) -> String {
@@ -989,9 +981,9 @@ mod foundation_tests {
         }
         assert_eq!(Marker::parse("runtime:9003").unwrap_err(), "AI_ENV_BRIDGE_AS=runtime:9003 is not one ai-env sets (deployer:XXXX, ops:XXXX, root or ambient): unset it");
         // The value is scrubbed, has no control character left, and is cut to 40 characters.
-        let id = format!("{}{}", "AKIA", "QZ".repeat(8));
+        let id = aws_key_id();
         let e = Marker::parse(&format!("deployer:{id}")).unwrap_err();
-        assert!(!e.contains(&id) && e.contains("AKIA[redacted:len=20]"), "{e}");
+        assert!(!echoes(&e, &id[4..]) && e.contains("AKIA[redacted:len=20]"), "{e}");
         let e = Marker::parse(&format!("x\ny{}", "z".repeat(60))).unwrap_err();
         assert_eq!(e, format!("AI_ENV_BRIDGE_AS=x?y{} is not one ai-env sets (deployer:XXXX, ops:XXXX, root or ambient): unset it", "z".repeat(37)));
         // From the environment: unset and empty are no marker; a value that is not UTF-8 is refused.
@@ -1020,7 +1012,7 @@ mod foundation_tests {
         assert_eq!((Role::Deployer.identity(), Role::Ops.identity()), (Deployer, Ops));
         // The operators: their role and the phrases the runner and the resolver print.
         let runner = Operator::Runner { role: Role::Deployer, tail: "9001".into() };
-        let sealed = Operator::Sealed { key: env_key("T002", "Kv6+") };
+        let sealed = Operator::Sealed { key: env_key("T002") };
         assert_eq!((runner.role(), sealed.role(), Operator::Ambient { root: true }.role()), (Some(Role::Deployer), Some(Role::Ops), None));
         assert_eq!(runner.describe(), "ai-env-deployer (key ...9001, ai-env as deployer)");
         assert_eq!(Operator::Runner { role: Role::Ops, tail: "9002".into() }.describe(), "ai-env-ops (key ...9002, ai-env as ops)");
@@ -1054,7 +1046,7 @@ mod foundation_tests {
         for (op, want) in [
             (Operator::Runner { role: Role::Deployer, tail: "9001".into() }, "ai-env as deployer -- "),
             (Operator::Runner { role: Role::Ops, tail: "9002".into() }, "ai-env as deployer -- "),
-            (Operator::Sealed { key: env_key("T003", "Wr5+") }, "ai-env as deployer -- "),
+            (Operator::Sealed { key: env_key("T003") }, "ai-env as deployer -- "),
             (Operator::Ambient { root: true }, "ai-env as root -- "),
             (Operator::Ambient { root: false }, "ai-env as ambient -- "),
         ] {
@@ -1064,12 +1056,13 @@ mod foundation_tests {
 
     #[test]
     fn a_key_marker_needs_its_key_in_the_environment() {
-        let (id, other_id, sec) = (key_id("9001"), key_id("9009"), secret("Jm4/"));
+        let AwsKey { id, secret: sec } = aws_key("9001");
+        // A temporary id with the marker's four characters: only its prefix is wrong.
+        let (other_id, sts) = (aws_key("9009").id, format!("{}9001", &sts_key_id()[..16]));
         let deployer = Marker::Key { role: Role::Deployer, tail: "9001".into() };
         assert_eq!(deployer.check_env(Some(&id), Some(&sec)), Ok(()));
         let wrong_id = "AI_ENV_BRIDGE_AS names the deployer key ...9001, but AWS_ACCESS_KEY_ID holds another key (or none): something between ai-env as and this command changed it; run the command directly under ai-env as deployer --";
-        let asia = format!("{}{}", "ASIA", &id[4..]);
-        for bad_id in [None, Some(other_id.as_str()), Some(asia.as_str()), Some(&id[..19]), Some("9001")] {
+        for bad_id in [None, Some(other_id.as_str()), Some(sts.as_str()), Some(&id[..19]), Some("9001")] {
             assert_eq!(deployer.check_env(bad_id, Some(&sec)).unwrap_err(), wrong_id, "{bad_id:?}");
         }
         let wrong_secret = "AI_ENV_BRIDGE_AS names the deployer key ...9001, but AWS_SECRET_ACCESS_KEY is missing or not a secret access key: run the command directly under ai-env as deployer --";
@@ -1080,10 +1073,10 @@ mod foundation_tests {
         // The id is checked first; the ops marker names its own role.
         let ops = Marker::Key { role: Role::Ops, tail: "9002".into() };
         assert!(ops.check_env(None, None).unwrap_err().starts_with("AI_ENV_BRIDGE_AS names the ops key ...9002, but AWS_ACCESS_KEY_ID"));
-        assert!(ops.check_env(Some(&key_id("9002")), None).unwrap_err().ends_with("run the command directly under ai-env as ops --"));
+        assert!(ops.check_env(Some(&aws_key("9002").id), None).unwrap_err().ends_with("run the command directly under ai-env as ops --"));
         // The values read are registered with the scrubber, a refused one too.
-        assert!(!scrub(&format!("x {short} y")).contains(&short), "the refused secret is masked");
-        assert!(!scrub(&sec).contains(&sec));
+        assert!(!echoes(&scrub(&format!("x {short} y")), &short), "the refused secret is masked");
+        assert!(!echoes(&scrub(&sec), &sec));
         // root and ambient need nothing.
         for marker in [Marker::Root, Marker::Ambient] {
             assert_eq!(marker.check_env(None, None), Ok(()));
@@ -1117,10 +1110,10 @@ mod foundation_tests {
             assert!(!touched(&e, name), "{name} stays inherited: {e:?}");
         }
         // The sealed key's child gets that key and loses the marker.
-        let key = env_key("T003", "Kv6+");
+        let key = env_key("T003");
         let mut cmd = Command::new("aws");
         cmd.arg("sts").arg("get-caller-identity");
-        apply_with(&mut cmd, &Operator::Sealed { key: env_key("T003", "Kv6+") }, names());
+        apply_with(&mut cmd, &Operator::Sealed { key: env_key("T003") }, names());
         let e = envs(&cmd);
         selectors_gone(&e);
         pins_set(&e, &IDENTITY_PINS);
@@ -1155,29 +1148,29 @@ mod foundation_tests {
 
     #[test]
     fn env_keys_are_shape_checked_registered_and_never_shown() {
-        let (id, sec) = (key_id("T001"), secret("Jm4/"));
+        let AwsKey { id, secret: sec } = aws_key("T001");
         let key = EnvKey::new(id.clone(), Zeroizing::new(sec.clone())).unwrap();
         assert_eq!((key.id(), key.tail(), key.expose_secret()), (id.as_str(), "T001", sec.as_str()));
         assert_eq!(format!("{key:?}"), "EnvKey(...T001)", "Debug shows the tail only");
-        assert!(!scrub(&format!("[{sec}]")).contains(&sec), "the secret is registered with the scrubber");
-        let asia = format!("{}{}", "ASIA", &id[4..]);
+        assert!(!echoes(&scrub(&format!("[{sec}]")), &sec), "the secret is registered with the scrubber");
+        let (sts, dashed) = (sts_key_id(), temp_secret("odd"));
         let cases = [
-            (asia.as_str(), sec.as_str(), "access key id is a temporary STS key id (ASIA…), not a long-term IAM user key (AKIA…)"),
+            (sts.as_str(), sec.as_str(), "access key id is a temporary STS key id (ASIA…), not a long-term IAM user key (AKIA…)"),
             ("ZKIA", sec.as_str(), "access key id does not start with AKIA"),
             (&id[..19], sec.as_str(), "access key id has 19 characters, expected 20"),
             (&sec[..39], sec.as_str(), "access key id does not start with AKIA"),
             (id.as_str(), &sec[..39], "secret access key has 39 characters, expected 40"),
-            (id.as_str(), "short-secret-of-the-test", "secret access key has a character outside A-Z a-z 0-9 / +"),
+            (id.as_str(), dashed.as_str(), "secret access key has a character outside A-Z a-z 0-9 / +"),
         ];
         for (bad_id, bad_secret, want) in cases {
             let e = EnvKey::new(bad_id.to_string(), Zeroizing::new(bad_secret.to_string())).unwrap_err();
             assert_eq!(e, want);
-            assert!(!e.contains(bad_secret) && (bad_id.len() < 8 || !e.contains(bad_id)), "never a value: {e}");
+            assert!(!echoes(&e, bad_secret) && !echoes(&e, bad_id), "never a value: {e}");
         }
-        let odd = format!("{}x{}", &sec[..20], &sec[21..]);
-        let refused = EnvKey::new(id.clone(), Zeroizing::new(format!("{}é", &odd[..38]))).unwrap_err();
+        let odd = format!("{}é", &aws_secret()[..38]);
+        let refused = EnvKey::new(id.clone(), Zeroizing::new(odd.clone())).unwrap_err();
         assert!(refused.starts_with("secret access key has a character outside"), "{refused}");
-        assert!(!scrub(&format!("{}é", &odd[..38])).contains(&odd[..38]), "a refused secret is registered too");
+        assert!(!echoes(&scrub(&odd), &odd[..38]), "a refused secret is registered too");
     }
 
     #[test]
@@ -1351,7 +1344,7 @@ mod foundation_tests {
 
     #[test]
     fn check_key_retries_per_its_wait_and_classifies() {
-        let key = env_key("T004", "Kv6+");
+        let key = env_key("T004");
         let exp = Expected { account: Some(STACK.into()), source: Some("--account"), ..Expected::default() };
         let wait = KeyWait { tries: 4, step: Duration::from_millis(7), refused_is_final: false };
 
@@ -1468,7 +1461,7 @@ mod foundation_tests {
         let e = unseal(KeyFile::Runtime).unwrap_err();
         assert_eq!(e.to_string(), format!("{} does not exist: seal the runtime key with make runtime-key", paths.aws_env().display()));
         std::fs::create_dir_all(paths.credentials()).unwrap();
-        std::fs::write(&ops, "AWS_ACCESS_KEY_ID=plaintext\n").unwrap();
+        std::fs::write(&ops, format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id())).unwrap();
         let e = unseal(KeyFile::Ops).unwrap_err();
         assert_eq!(
             (e.exit_code(), e.to_string()),
@@ -1476,9 +1469,9 @@ mod foundation_tests {
         );
 
         // Sealed to the [creds].key the keystore lacks: exit 4, before any dialog.
-        let (id, sec) = (key_id("T006"), secret("Op7/"));
+        let AwsKey { id, secret: sec } = aws_key("T006");
         let recipients = t.path().join("recipients.txt");
-        std::fs::write(&recipients, "age1fake\n").unwrap();
+        std::fs::write(&recipients, format!("{}\n", crate::age_material::x25519_recipient())).unwrap();
         let seal = |plain: &str| {
             let ct = AgeTool::for_tests(age.clone(), keygen.clone(), (1, 3, 2)).encrypt(&recipients, plain.as_bytes()).unwrap();
             let notes = KeyNotes::pairs(OPS_USER, "T006", 1_789_804_800);
@@ -1488,7 +1481,7 @@ mod foundation_tests {
         seal(&format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={sec}\n"));
         assert_eq!(unseal(KeyFile::Ops).unwrap_err().exit_code(), 4);
         std::fs::create_dir_all(store.key_dir("ai-env-bridge")).unwrap();
-        std::fs::write(store.identity_path("ai-env-bridge"), "AGE-PLUGIN-SE-FAKE\n").unwrap();
+        std::fs::write(store.identity_path("ai-env-bridge"), format!("{}\n", crate::age_material::stand_in_identity("AGE-PLUGIN-SE-1"))).unwrap();
 
         // One unseal gives the key.
         let key = unseal(KeyFile::Ops).unwrap();
@@ -1506,7 +1499,7 @@ mod foundation_tests {
             let e = unseal(KeyFile::Ops).unwrap_err();
             assert_eq!(e.exit_code(), 5, "{why}");
             assert_eq!(e.to_string(), format!("credentials unavailable: credentials/ops.env: {why} (re-seal it with ai-env as deployer -- make ops-key ROTATE=1)"));
-            assert!(!e.to_string().contains(&sec[..39]), "never a value: {e}");
+            assert!(!echoes(&e.to_string(), &sec), "never a value: {e}");
         }
     }
 }
@@ -2143,18 +2136,10 @@ fn as_ambient(command: &[String], shown: &str) -> Result<()> {
 #[cfg(test)]
 mod runner_tests {
     use super::*;
+    use crate::temp_values::{aws_key, aws_key_id, aws_secret, echoes, AwsKey};
 
     const STACK: &str = "123456789012";
     const OTHER: &str = "999999999999";
-
-    /// `AKIA`, `FAKE`, eight zeros and `tail`, built at run time (no key-shaped literal in the sources).
-    fn key_id(tail: &str) -> String {
-        format!("{}FAKE{}{tail}", "AKIA", "0".repeat(8))
-    }
-
-    fn secret(block: &str) -> String {
-        block.repeat(10)
-    }
 
     fn caller(arn: &str, account: &str) -> Verified {
         parse_caller(&format!("{{\"UserId\": \"AIDAEXAMPLE\", \"Account\": \"{account}\", \"Arn\": \"{arn}\"}}")).unwrap()
@@ -2177,7 +2162,7 @@ mod runner_tests {
     #[test]
     fn check_follows_the_coverage_and_refuses_a_bad_marker() {
         use Identity::{Ambient, Deployer, Ops, Root};
-        let (d, o, s) = (key_id("9001"), key_id("9002"), secret("Dm7/"));
+        let (d, o, s) = (aws_key("9001").id, aws_key("9002").id, aws_secret());
         let deployer = || key(Role::Deployer, "9001");
         let ops = || key(Role::Ops, "9002");
         for (marker, id, covered) in [
@@ -2216,7 +2201,7 @@ mod runner_tests {
     #[test]
     fn a_covering_marker_execs_at_once_and_an_escalation_asks() {
         use Identity::{Ambient, Deployer, Ops, Root};
-        let (d, o, s) = (key_id("9001"), key_id("9002"), secret("Dm7/"));
+        let (d, o, s) = (aws_key("9001").id, aws_key("9002").id, aws_secret());
         let covered = |who, marker, id: &str| match start(who, marker, Some(id), Some(&s), "make deploy") {
             Ok(Start::Covered { note, runner }) => (note, runner.map(|r| r.describe())),
             other => panic!("{other:?}"),
@@ -2254,7 +2239,8 @@ mod runner_tests {
     #[test]
     fn the_operator_must_answer_as_its_user_and_never_as_the_wrong_root() {
         let runner = |role, tail: &str| Operator::Runner { role, tail: tail.into() };
-        let sealed = Operator::Sealed { key: EnvKey::new(key_id("9002"), Zeroizing::new(secret("Kq3+"))).unwrap() };
+        let AwsKey { id, secret } = aws_key("9002");
+        let sealed = Operator::Sealed { key: EnvKey::new(id, Zeroizing::new(secret)).unwrap() };
         let (ops, deployer, rust, root) = (caller(&user(OPS_USER), STACK), caller(&user(DEPLOYER_USER), STACK), caller(&user("rust"), STACK), caller(&root_arn(STACK), STACK));
         assert_eq!(judge_operator(&runner(Role::Ops, "9002"), &ops), Ok(()));
         assert_eq!(judge_operator(&runner(Role::Deployer, "9001"), &deployer), Ok(()));
@@ -2295,7 +2281,8 @@ mod runner_tests {
     /// in its environment only.
     #[test]
     fn verify_classifies_refusals_failures_and_other_principals() {
-        let sealed = Operator::Sealed { key: EnvKey::new(key_id("9002"), Zeroizing::new(secret("Kq3+"))).unwrap() };
+        let AwsKey { id, secret } = aws_key("9002");
+        let sealed = Operator::Sealed { key: EnvKey::new(id.clone(), Zeroizing::new(secret.clone())).unwrap() };
         let runner = Operator::Runner { role: Role::Ops, tail: "9002".into() };
         let answer = |arn: &str, account: &str| format!("{{\"UserId\": \"AIDAEXAMPLE\", \"Account\": \"{account}\", \"Arn\": \"{arn}\"}}");
         let refused = "An error occurred (InvalidClientTokenId) when calling the GetCallerIdentity operation: The security token included in the request is invalid.";
@@ -2314,9 +2301,9 @@ mod runner_tests {
         assert_eq!(seen.len(), 1, "one call");
         let (argv, envs) = &seen[0];
         assert_eq!(argv, &["sts", "get-caller-identity", "--region", "eu-central-1", "--endpoint-url", "https://sts.eu-central-1.amazonaws.com", "--output", "json"]);
-        assert!(envs.iter().any(|(k, v)| k == "AWS_ACCESS_KEY_ID" && v.as_deref() == Some(key_id("9002").as_str())), "the sealed key goes in the environment");
+        assert!(envs.iter().any(|(k, v)| k == "AWS_ACCESS_KEY_ID" && v.as_deref() == Some(id.as_str())), "the sealed key goes in the environment");
         assert!(envs.iter().any(|(k, v)| k == "AWS_CONFIG_FILE" && v.as_deref() == Some("/dev/null")), "{envs:?}");
-        assert!(!argv.iter().any(|a| a.contains(&key_id("9002")) || a.contains(&secret("Kq3+"))), "never in argv");
+        assert!(!argv.iter().any(|a| echoes(a, &id) || echoes(a, &secret)), "never in argv");
         let (got, seen) = verify(&runner, Ok(answer(&user(OPS_USER), STACK)));
         assert!(got.is_ok());
         assert!(!seen[0].1.iter().any(|(k, _)| k == "AWS_ACCESS_KEY_ID" || k == "AWS_SECRET_ACCESS_KEY"), "a runner's key stays inherited");
@@ -2380,17 +2367,17 @@ mod runner_tests {
         let shown = shown_command(&long);
         assert_eq!(shown.chars().count(), 120);
         assert!(shown.ends_with('…') && shown.starts_with("arg00 arg01"), "{shown}");
-        let id = key_id("9007");
+        let id = aws_key_id();
         register_secret(&id);
         let shown = shown_command(&["aws".into(), format!("--key={id}"), "a\nb".into()]);
-        assert!(!shown.contains(&id) && shown.ends_with("a?b"), "scrubbed, one line: {shown}");
+        assert!(!echoes(&shown, &id[4..]) && shown.ends_with("a?b"), "scrubbed, one line: {shown}");
     }
 
     /// The marker's operator: a key marker with its key is the runner, `root` and `ambient` the aws CLI's own
     /// chain; anything else is the §2.5 refusal.
     #[test]
     fn declared_operators_follow_the_marker() {
-        let (id, s) = (key_id("9001"), secret("Dm7/"));
+        let AwsKey { id, secret: s } = aws_key("9001");
         let runner = declared_operator(Marker::parse("deployer:9001"), Some(&id), Some(&s)).unwrap();
         assert_eq!((runner.role(), runner.describe()), (Some(Role::Deployer), "ai-env-deployer (key ...9001, ai-env as deployer)".to_string()));
         assert!(matches!(declared_operator(Ok(Marker::Root), None, None), Ok(Operator::Ambient { root: true })));
@@ -2405,7 +2392,7 @@ mod runner_tests {
     /// id, from its zeroizing buffer).
     #[test]
     fn a_pasted_key_of_the_wrong_shape_names_its_fault_never_the_value() {
-        let (id, s) = (key_id("9001"), secret("Pq7+"));
+        let AwsKey { id, secret: s } = aws_key("9001");
         let pasted = |id: &str, s: &str| pasted_key(Zeroizing::new(id.to_string()), Zeroizing::new(s.to_string()));
         assert_eq!(pasted(&id, &s).unwrap().tail(), "9001");
         for (pid, ps, fault) in [
@@ -2415,7 +2402,7 @@ mod runner_tests {
         ] {
             let e = pasted(pid, ps).unwrap_err();
             assert_eq!((e.exit_code(), e.to_string()), (1, format!("as deployer: the pasted {fault} (not echoed): nothing was run")));
-            assert!(!e.to_string().contains(&s[..16]) && !e.to_string().contains(&id[..16]), "never a value: {e}");
+            assert!(!echoes(&e.to_string(), &s) && !echoes(&e.to_string(), &id), "never a value: {e}");
         }
     }
 }

@@ -24,6 +24,9 @@
 //! the networks' IPv4 /24s ([`DEFAULT_SUBNET`], [`DEFAULT_ECHO_SUBNET`]).
 //! Every docker call has a deadline; what a test creates is removed on drop,
 //! and what a dead earlier run left is swept before the first lab.
+#[path = "common/temp_values.rs"]
+mod temp_values;
+
 use ai_env_cli::bridge::egress::{self, is_valid_host, parse_extras, parse_hosts, parse_reload_status, parse_squid_line, value_sha256, SquidLine, GOLDEN};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -833,13 +836,14 @@ fn a_denied_name_is_never_resolved() {
 #[ignore = "Docker: make test-proxy"]
 fn the_access_log_has_hosts_and_ports_only() {
     let Some(lab) = Lab::up() else { return };
-    let path = "/very-private/path?token=abc123";
+    let token = temp_values::random_alnum(16);
+    let path = format!("/very-private/path?token={token}");
     lab.curl("vm", &format!("http://example.com:8080{path}"));
     lab.curl("vm", &format!("https://example.com{path}"));
     lab.curl("vm", &format!("https://meta.rebind.test{path}"));
     lab.curl_with("vm", &["-p"], &format!("http://{ECHO_HOST}:443{path}"));
     let log = lab.access_log();
-    assert!(!log.contains("very-private") && !log.contains("token") && !log.contains('?'), "no path or query:\n{log}");
+    assert!(!log.contains("very-private") && !log.contains("token") && !log.contains('?') && !temp_values::echoes(&log, &token), "no path or query:\n{log}");
     let lines = lab.lines();
     assert!(lines.len() >= 4, "{log}");
     for l in &lines {
@@ -939,8 +943,10 @@ fn golden_hashes_and_the_status_line() {
     let (line, st) = lab.status();
     let keys: Vec<&str> = line.split(' ').map(|t| t.split_once('=').map_or(t, |(k, _)| k)).collect();
     assert_eq!(keys, STATUS_KEYS, "{line}");
-    assert_eq!(st["sha256_allow"], GOLDEN[0].1, "the golden vector (plain)");
-    assert_eq!(st["sha256_extras"], GOLDEN[1].1, "the golden vector (with a TAB)");
+    for (key, (value, first8), what) in [("sha256_allow", GOLDEN[0], "plain"), ("sha256_extras", GOLDEN[1], "with a TAB")] {
+        assert_eq!(&st[key][..8], first8, "the golden vector ({what})");
+        assert_eq!(st[key], value_sha256(value), "{what}");
+    }
     assert_eq!(st["sha256_squid.conf"], value_sha256(&conf));
     assert_eq!(st["sha256_suspended"], value_sha256(NO_SUSPENDED));
     for (k, v) in [("squid", "active"), ("allowed", "2"), ("extras", "1"), ("suspended", "0"), ("parse", "ok"), ("applied", "yes")] {
@@ -952,7 +958,7 @@ fn golden_hashes_and_the_status_line() {
     lab.put("allow", trimmed);
     let (_, st) = lab.status();
     assert_eq!(st["sha256_allow"], value_sha256(trimmed));
-    assert_ne!(st["sha256_allow"], GOLDEN[0].1);
+    assert_ne!(&st["sha256_allow"][..8], GOLDEN[0].1);
     assert_eq!((st["allowed"].as_str(), st["applied"].as_str()), ("2", "no"));
 }
 

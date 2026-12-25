@@ -9,6 +9,8 @@
 // S9: the fake curl (`tests/common/curl.rs`, self-contained: `mod common` needs the bridge) and G5's transfers.
 #[path = "common/curl.rs"]
 mod curl;
+#[path = "common/temp_values.rs"]
+mod temp_values;
 #[path = "shim_local/transcript_s3.rs"]
 mod transcript_s3;
 // S11 (wave 1): A1's claude cache, C1's code-out manifest, view parent and gzip pull.
@@ -39,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use temp_values::temp_secret;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ---- fakes ------------------------------------------------------------------
@@ -232,11 +235,14 @@ async fn hook(addr: SocketAddr, name: &str, body: &[u8]) -> (u16, String) {
     (s, b)
 }
 
-/// The session token every `/run` payload here commits to.
-const TOKEN: &str = "test-token";
+/// The session token every `/run` payload here commits to, one for the test process.
+fn token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| temp_secret("shim"))
+}
 
 fn payload_json(owner: &str) -> String {
-    RunHookPayload::new(&Secret::new(TOKEN.into()), owner, "2026-09-29T08:00:00Z").to_json().unwrap()
+    RunHookPayload::new(&Secret::new(token().into()), owner, "2026-09-29T08:00:00Z").to_json().unwrap()
 }
 
 fn bearer_header(token: &str) -> String {
@@ -353,7 +359,7 @@ async fn hooks_run_bad_payload_is_400() {
     let addr = serve_hooks(state.clone()).await;
     let bad_commit = payload_json("mike@mbp").replace("\"commit\":\"", "\"commit\":\"x");
     // 'é' straddles byte 19 of `created`: a 400, not a panicked connection.
-    let multibyte = RunHookPayload::new(&Secret::new("test-token".into()), "mike@mbp", "2026-09-25T01:39:3\u{e9}Z").to_json().unwrap();
+    let multibyte = RunHookPayload::new(&Secret::new(token().into()), "mike@mbp", "2026-09-25T01:39:3\u{e9}Z").to_json().unwrap();
     for (body, want) in [
         (run_body("mvm-c", Some("not json")), "bad_payload"),
         (run_body("mvm-c", Some(&bad_commit)), "bad_payload"),
@@ -838,7 +844,7 @@ impl Stack {
         stack(opts(None, HookSource::Log, 0)).await
     }
 
-    /// `/run` committing to [`TOKEN`], or fail-closed (no payload).
+    /// `/run` committing to [`token`], or fail-closed (no payload).
     async fn run(&self, commit: bool) {
         let payload = commit.then(|| payload_json("mike@mbp"));
         assert_eq!(hook(self.hooks, "run", &run_body("mvm-agent", payload.as_deref())).await.0, 200);
@@ -846,7 +852,7 @@ impl Stack {
 
     /// `GET /health/detail` with the bearer.
     async fn detail(&self) -> (HealthDetail, String) {
-        let (st, _, body) = http_with(self.app, "GET", "/health/detail", &bearer_header(TOKEN), b"").await;
+        let (st, _, body) = http_with(self.app, "GET", "/health/detail", &bearer_header(token()), b"").await;
         assert_eq!(st, 200, "{body}");
         (serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}")), body)
     }
@@ -913,7 +919,7 @@ async fn next_frame(w: &mut Ws) -> Result<Frame, Option<u16>> {
 /// A socket past `hello`.
 async fn ws_hello_ok(app: SocketAddr) -> Ws {
     let mut w = ws(app).await;
-    send_frame(&mut w, &hello(TOKEN)).await;
+    send_frame(&mut w, &hello(token())).await;
     match next_frame(&mut w).await {
         Ok(Frame::HelloOk { wire, run_hook_seen, has_credentials, owner, .. }) => assert_eq!((wire, run_hook_seen, has_credentials, owner.as_deref()), (1, true, false, Some("mike@mbp"))),
         other => panic!("hello_ok, got {other:?}"),
@@ -976,7 +982,7 @@ async fn agent_hello_after_a_fail_closed_run_is_no_commitment_4403() {
     let s = Stack::log().await;
     s.run(false).await;
     let mut w = ws(s.app).await;
-    send_frame(&mut w, &hello(TOKEN)).await;
+    send_frame(&mut w, &hello(token())).await;
     assert!(matches!(next_frame(&mut w).await, Ok(Frame::HelloErr { code: HelloErrCode::NoCommitment, .. })));
     assert_eq!(next_frame(&mut w).await, Err(Some(CLOSE_HELLO_REFUSED)));
     s.wait_no_sockets().await;
@@ -987,7 +993,7 @@ async fn agent_hello_with_another_token_is_bad_token_4403() {
     let s = Stack::log().await;
     s.run(true).await;
     let mut w = ws(s.app).await;
-    send_frame(&mut w, &hello("not-the-token")).await;
+    send_frame(&mut w, &hello(&temp_secret("other"))).await;
     assert!(matches!(next_frame(&mut w).await, Ok(Frame::HelloErr { code: HelloErrCode::BadToken, .. })));
     assert_eq!(next_frame(&mut w).await, Err(Some(CLOSE_HELLO_REFUSED)));
     let mut ok = ws_hello_ok(s.app).await;
@@ -1049,7 +1055,7 @@ async fn a_spawn_survives_a_1009_close_and_resumes_on_a_new_socket() {
         assert!(matches!(end, Err(Some(CLOSE_TOO_BIG) | None)), "{what}: {end:?}");
         drop(w);
         w = ws(s.app).await;
-        send_frame(&mut w, &hello_resuming(TOKEN, vec![ResumePoint { spawn_id: id.clone(), from_seq: None, err_from_seq: None }])).await;
+        send_frame(&mut w, &hello_resuming(token(), vec![ResumePoint { spawn_id: id.clone(), from_seq: None, err_from_seq: None }])).await;
         match next_frame(&mut w).await {
             Ok(Frame::HelloOk { resumed, spawns, .. }) => {
                 assert_eq!(resumed, vec![Resumed { spawn_id: id.clone(), status: ResumeStatus::Ok }], "{what}");
@@ -1147,7 +1153,7 @@ async fn side_port_answers_read_the_body_first() {
     let s = Stack::log().await;
     s.run(true).await;
     let body = vec![b'x'; DRAIN_MAX - 1024];
-    let bearer = bearer_header(TOKEN);
+    let bearer = bearer_header(token());
     let mut lost = Vec::new();
     for (addr, method, path, extra, want) in [
         (s.app, "PUT", "/transcript", bearer.as_str(), 404),
@@ -1175,7 +1181,7 @@ async fn guard_on_refuses_a_local_agent_client_before_the_bearer() {
     s.run(true).await;
     let want = if cfg!(target_os = "linux") { "agent_uid" } else { "no_row" };
     for (addr, path) in [(s.app, "/health"), (s.app, "/health/detail"), (s.code, "/seed")] {
-        let (st, _, b) = http_with(addr, "GET", path, &bearer_header(TOKEN), b"").await;
+        let (st, _, b) = http_with(addr, "GET", path, &bearer_header(token()), b"").await;
         assert_eq!(st, 403, "{path}: {b}");
         assert!(b.contains("\"forbidden_peer\"") && b.contains(want), "{b}");
     }
@@ -1460,7 +1466,7 @@ async fn a_resuming_hello_supersedes_and_the_old_socket_end_detaches_nothing() {
     let id = SpawnId::new_v7();
     start(&mut a, &id, &["/bin/sleep", "30"], Some(60)).await;
     let mut b = ws(s.app).await;
-    send_frame(&mut b, &hello_resuming(TOKEN, vec![ResumePoint { spawn_id: id.clone(), from_seq: None, err_from_seq: None }])).await;
+    send_frame(&mut b, &hello_resuming(token(), vec![ResumePoint { spawn_id: id.clone(), from_seq: None, err_from_seq: None }])).await;
     match next_frame(&mut b).await {
         Ok(Frame::HelloOk { resumed, spawns, .. }) => {
             assert_eq!(resumed, vec![Resumed { spawn_id: id.clone(), status: ResumeStatus::Ok }]);
@@ -1534,7 +1540,7 @@ async fn deliver(w: &mut Ws, value: &str, tag: Option<&str>) {
 /// `has_credentials`, the caps and the view.
 async fn hello_view(app: SocketAddr) -> (Ws, bool, Vec<String>, CredentialView) {
     let mut w = ws(app).await;
-    send_frame(&mut w, &hello(TOKEN)).await;
+    send_frame(&mut w, &hello(token())).await;
     match next_frame(&mut w).await {
         Ok(Frame::HelloOk { has_credentials, caps, credential, .. }) => (w, has_credentials, caps, credential),
         other => panic!("hello_ok, got {other:?}"),
@@ -2600,7 +2606,7 @@ fn update_body(mac: &Path, base: &SeedManifest, tip: &str, seeded: &str) -> (See
 async fn request(addr: SocketAddr, method: &str, path: &str, extra: &str, body: Option<&[u8]>) -> (u16, String, Vec<u8>) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let len = body.map_or(String::new(), |b| format!("Content-Length: {}\r\n", b.len()));
-    let head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{}{extra}{len}Connection: close\r\n\r\n", bearer_header(TOKEN));
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{}{extra}{len}Connection: close\r\n\r\n", bearer_header(token()));
     s.write_all(head.as_bytes()).await.unwrap();
     if let Some(b) = body {
         // A refusal may come before the whole body was read; what came back is still read.
@@ -2778,7 +2784,7 @@ async fn code_port_answers_401_then_the_seed_routes_with_the_bearer() {
     let seed = format!("/seed?path={WS}");
     let paths = [("GET", seed.as_str()), ("PUT", "/seed"), ("POST", "/codeout"), ("GET", "/bundle?since=x"), ("GET", GIT_ADVERTISE), ("POST", GIT_RECEIVE_PACK_ROUTE)];
     for (m, p) in paths {
-        let (st, head, b) = http_with(s.code, m, p, &bearer_header(TOKEN), b"").await;
+        let (st, head, b) = http_with(s.code, m, p, &bearer_header(token()), b"").await;
         assert_eq!(st, 401, "before /run, no commitment: {m} {p}: {b}");
         assert!(head.to_ascii_lowercase().contains("www-authenticate: bearer"), "{head}");
     }
@@ -2786,18 +2792,18 @@ async fn code_port_answers_401_then_the_seed_routes_with_the_bearer() {
     for (m, p) in paths {
         let (st, _, b) = http(s.code, m, p, b"x", Some("text/plain")).await;
         assert!(st == 401 && b.contains("unauthorized"), "{m} {p}: {st} {b}");
-        assert_eq!(http_with(s.code, m, p, &bearer_header("not-the-token"), b"").await.0, 401, "{m} {p}: a wrong token");
+        assert_eq!(http_with(s.code, m, p, &bearer_header(&temp_secret("other")), b"").await.0, 401, "{m} {p}: a wrong token");
     }
-    let (st, _, b) = http_with(s.code, "GET", &seed, &bearer_header(TOKEN), b"").await;
+    let (st, _, b) = http_with(s.code, "GET", &seed, &bearer_header(token()), b"").await;
     assert_eq!(st, 200, "{b}");
     assert_eq!(serde_json::from_str::<SeedState>(&b).unwrap(), SeedState::default(), "never seeded");
-    let (st, _, b) = http_with(s.code, "GET", "/seed?path=relative", &bearer_header(TOKEN), b"").await;
+    let (st, _, b) = http_with(s.code, "GET", "/seed?path=relative", &bearer_header(token()), b"").await;
     assert!(st == 400 && b.contains("\"bad_request\""), "{st} {b}");
     for p in ["/", "/bundle?since=x", "/workspace.git/HEAD"] {
-        let (st, _, b) = http_with(s.code, "GET", p, &bearer_header(TOKEN), b"").await;
+        let (st, _, b) = http_with(s.code, "GET", p, &bearer_header(token()), b"").await;
         assert!(st == 404 && b == NO_SUCH_ROUTE, "{p}: {st} {b}");
     }
-    let (st, _, _) = http_with(s.code, "DELETE", &seed, &bearer_header(TOKEN), b"").await;
+    let (st, _, _) = http_with(s.code, "DELETE", &seed, &bearer_header(token()), b"").await;
     assert_eq!(st, 405);
     let health: Health = serde_json::from_str(&http(s.app, "GET", "/health", b"", None).await.2).unwrap();
     assert_eq!(health.caps, shim_caps());
@@ -2807,7 +2813,7 @@ async fn code_port_answers_401_then_the_seed_routes_with_the_bearer() {
     let old = Stack::log().await;
     old.run(true).await;
     for p in [seed.as_str(), GIT_ADVERTISE] {
-        let (st, _, b) = http_with(old.code, "GET", p, &bearer_header(TOKEN), b"").await;
+        let (st, _, b) = http_with(old.code, "GET", p, &bearer_header(token()), b"").await;
         assert!(st == 404 && b == NO_SUCH_ROUTE, "{p}: {st} {b}");
     }
     assert_eq!(serde_json::from_str::<Health>(&http(old.app, "GET", "/health", b"", None).await.2).unwrap().caps, bare_caps());
@@ -2828,15 +2834,15 @@ async fn app_port_bearer() {
         let (st, head, b) = http(s.app, m, p, body, Some("application/json")).await;
         assert_eq!(st, 401, "{m} {p}: {b}");
         assert!(b.contains("\"unauthorized\"") && head.to_ascii_lowercase().contains("www-authenticate: bearer"), "{head}{b}");
-        assert_eq!(http_with(s.app, m, p, &bearer_header("not-the-token"), body).await.0, 401, "{m} {p}: a wrong token");
+        assert_eq!(http_with(s.app, m, p, &bearer_header(&temp_secret("other")), body).await.0, 401, "{m} {p}: a wrong token");
     }
-    let (st, _, b) = http_with(s.app, "GET", &stat, &bearer_header(TOKEN), b"").await;
+    let (st, _, b) = http_with(s.app, "GET", &stat, &bearer_header(token()), b"").await;
     assert_eq!(st, 200, "{b}");
     assert!(!serde_json::from_str::<TranscriptStat>(&b).unwrap().present, "{b}");
-    let (st, _, b) = http_with(s.app, "PUT", &stat, &bearer_header(TOKEN), b"{}\n").await;
+    let (st, _, b) = http_with(s.app, "PUT", &stat, &bearer_header(token()), b"{}\n").await;
     assert_eq!(st, 405, "S8's upload is gone: {b}");
     assert!(!vm.disk(&format!("{VM_HOME}/.claude/projects/{rel}")).exists(), "nothing written");
-    let (st, _, b) = http_with(s.app, "PUT", "/nope", &bearer_header(TOKEN), b"{}").await;
+    let (st, _, b) = http_with(s.app, "PUT", "/nope", &bearer_header(token()), b"{}").await;
     assert!(st == 404 && b == NO_SUCH_ROUTE, "{b}");
     let (d, body) = s.detail().await;
     for key in ["\"hook_source\":\"log\"", "\"agent_guard\":\"off\"", "\"listeners\":", "\"refused_peers\":", "\"hook_peers\":", "\"wire\":1", "\"workspace\":{"] {
@@ -2844,7 +2850,7 @@ async fn app_port_bearer() {
     }
     assert!(d.health.run_hook_seen && !d.has_credentials && d.spawns.is_empty());
     assert_eq!(d.listeners.is_empty(), !cfg!(target_os = "linux"), "the LISTEN inventory exists on Linux only: {:?}", d.listeners);
-    assert!(!body.contains(TOKEN) && !body.contains("commit"), "{body}");
+    assert!(!body.contains(token()) && !body.contains("commit"), "{body}");
 }
 
 /// T8.1 on the shim's side: a first seed of a dirty Mac through `PUT
@@ -2921,7 +2927,7 @@ async fn a_bad_seed_is_refused_and_leaves_nothing_behind() {
     }
     // Chunked: no length.
     let mut s = tokio::net::TcpStream::connect(vm.s.code).await.unwrap();
-    let head = format!("PUT /seed?{q} HTTP/1.1\r\nHost: x\r\n{}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", bearer_header(TOKEN));
+    let head = format!("PUT /seed?{q} HTTP/1.1\r\nHost: x\r\n{}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", bearer_header(token()));
     s.write_all(head.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).await.unwrap();
@@ -2929,7 +2935,7 @@ async fn a_bad_seed_is_refused_and_leaves_nothing_behind() {
     assert!(st == 411 && b.contains("\"bad_request\""), "{st} {b}");
     // A length over the cap: refused on its head (the body read up to the drain's bound, not the cap).
     let mut s = tokio::net::TcpStream::connect(vm.s.code).await.unwrap();
-    let head = format!("PUT /seed?{q} HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", bearer_header(TOKEN), (1u64 << 30) + 1);
+    let head = format!("PUT /seed?{q} HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", bearer_header(token()), (1u64 << 30) + 1);
     s.write_all(head.as_bytes()).await.unwrap();
     let _ = s.write_all(&vec![b'z'; DRAIN_MAX + 1]).await;
     let mut buf = Vec::new();
@@ -3203,7 +3209,7 @@ async fn a_helper_outlives_a_spawn_that_ends_meanwhile() {
     let vm = Vm::new().await;
     let (_, body) = clone_body(&vm.mac(), Some("main"));
     let mut s = tokio::net::TcpStream::connect(vm.s.code).await.unwrap();
-    let head = format!("PUT /seed?path={WS}&mode=clone&branch=main HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", bearer_header(TOKEN), body.len());
+    let head = format!("PUT /seed?path={WS}&mode=clone&branch=main HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", bearer_header(token()), body.len());
     s.write_all(head.as_bytes()).await.unwrap();
     let half = body.len() / 2;
     s.write_all(&body[..half]).await.unwrap();
@@ -3283,7 +3289,7 @@ async fn workspace_refusals_read_the_body_first() {
     let mut lost = Vec::new();
     for (addr, path, want) in [(vm.s.code, "/seed?path=relative&mode=clone&branch=main", 400), (vm.s.app, "/transcript?rel=nope", 405), (vm.s.code, "/seed?path=/Users/agent/ws&mode=update&branch=main&expect=0123456789abcdef0123456789abcdef01234567", 409)] {
         for i in 0..5 {
-            match try_http_with(addr, "PUT", path, &bearer_header(TOKEN), &body).await {
+            match try_http_with(addr, "PUT", path, &bearer_header(token()), &body).await {
                 Ok((st, _, b)) => assert_eq!(st, want, "{path} #{i}: {b}"),
                 Err(e) => lost.push(format!("{path} #{i}: {e}")),
             }
@@ -3315,7 +3321,7 @@ async fn a_seed_whose_client_goes_away_still_goes_in() {
     let (m, body) = clone_body(&vm.mac(), Some("main"));
     let q = format!("path={WS}&mode=clone&branch=main");
     let mut s = tokio::net::TcpStream::connect(vm.s.code).await.unwrap();
-    let head = format!("PUT /seed?{q} HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", bearer_header(TOKEN), body.len());
+    let head = format!("PUT /seed?{q} HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", bearer_header(token()), body.len());
     s.write_all(head.as_bytes()).await.unwrap();
     s.write_all(&body).await.unwrap();
     // The clone is under way (its git dir is there, its checkout waits): the client goes.
@@ -3354,7 +3360,7 @@ async fn a_codeout_read_only_to_its_head_leaves_nothing_behind() {
     std::fs::write(vm.ws().join("noise.bin"), &noise).unwrap();
     let req = serde_json::json!({"path": WS, "haves": [], "wip": true, "max_bytes": 64 << 20}).to_string();
     let mut s = tokio::net::TcpStream::connect(vm.s.code).await.unwrap();
-    s.write_all(format!("POST /codeout HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{req}", bearer_header(TOKEN), req.len()).as_bytes()).await.unwrap();
+    s.write_all(format!("POST /codeout HTTP/1.1\r\nHost: x\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{req}", bearer_header(token()), req.len()).as_bytes()).await.unwrap();
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     while !got.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -3383,7 +3389,7 @@ async fn a_helper_refusal_still_reads_the_rest_of_the_body() {
     let path = format!("/seed?path={WS}&mode=clone&branch=main");
     let mut lost = Vec::new();
     for i in 0..5 {
-        match try_http_with(vm.s.code, "PUT", &path, &bearer_header(TOKEN), &body).await {
+        match try_http_with(vm.s.code, "PUT", &path, &bearer_header(token()), &body).await {
             Ok((st, _, b)) => assert!(st == 409 && b.contains("\"path_occupied\""), "#{i}: {st} {b}"),
             Err(e) => lost.push(format!("#{i}: {e}")),
         }
@@ -3409,7 +3415,7 @@ async fn a_helper_that_cannot_start_still_reads_the_body() {
     let mut lost = Vec::new();
     for (addr, path) in [(s.code, format!("/seed?path={WS}&mode=clone&branch=main"))] {
         for i in 0..5 {
-            match try_http_with(addr, "PUT", &path, &bearer_header(TOKEN), &body).await {
+            match try_http_with(addr, "PUT", &path, &bearer_header(token()), &body).await {
                 Ok((st, _, b)) => assert!(st == 500 && b.contains("\"git_failed\""), "{path} #{i}: {st} {b}"),
                 Err(e) => lost.push(format!("{path} #{i}: {e}")),
             }
@@ -3673,7 +3679,7 @@ async fn a_chunked_upload_pack_post_is_411() {
     vm.clone_mac().await;
     let log = vm.root.join("git.log");
     let before = git_log(&log).len();
-    let bearer = bearer_header(TOKEN);
+    let bearer = bearer_header(token());
     let chunked = format!("POST {GIT_UPLOAD_PACK_ROUTE} HTTP/1.1\r\nHost: x\r\n{bearer}{UPLOAD_PACK_TYPE}Git-Protocol: version=2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n0014command=ls-refs\n\r\n8\r\n00010000\r\n0\r\n\r\n");
     let lengthless = format!("POST {GIT_UPLOAD_PACK_ROUTE} HTTP/1.1\r\nHost: x\r\n{bearer}{UPLOAD_PACK_TYPE}Git-Protocol: version=2\r\nConnection: close\r\n\r\n");
     for raw in [chunked, lengthless] {
@@ -3751,7 +3757,7 @@ async fn a_real_git_clones_the_workspace_through_the_code_port() {
     assert!(st == 200 && listed.contains(&format!("{} refs/heads/main", seed.head)), "{st} {listed}");
     let dest = vm.root.join("cloned");
     let out = tokio::process::Command::new(git_real())
-        .args(["-c", &format!("http.extraHeader=Authorization: Bearer {TOKEN}"), "clone", "-q", &format!("http://{}/workspace.git", vm.s.code)])
+        .args(["-c", &format!("http.extraHeader=Authorization: Bearer {}", token()), "clone", "-q", &format!("http://{}/workspace.git", vm.s.code)])
         .arg(&dest)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -3785,7 +3791,7 @@ async fn a_real_git_clones_the_workspace_through_the_code_port() {
     for (_, names, args) in &calls {
         let carrier = |n: &String| ["HTTP_AUTHORIZATION", "REMOTE_USER", "HTTP_COOKIE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"].contains(&n.as_str()) || n.starts_with("GIT_CONFIG_KEY_") || n.starts_with("GIT_CONFIG_VALUE_") || n.starts_with("HTTP_X_AWS");
         assert!(!names.iter().any(carrier), "{names:?}");
-        assert!(!args.iter().any(|a| a.contains(TOKEN) || a.contains("Bearer") || a.contains("://")), "{args:?}");
+        assert!(!args.iter().any(|a| a.contains(token()) || a.contains("Bearer") || a.contains("://")), "{args:?}");
     }
 }
 
@@ -3918,7 +3924,7 @@ async fn the_park_golden_replays_against_the_shim() {
             let frame = match golden {
                 Frame::Hello { client, resume, idle_s, .. } => {
                     sockets.push(ws(s.app).await);
-                    Frame::Hello { session_token: Secret::new(TOKEN.into()), client, resume, idle_s }
+                    Frame::Hello { session_token: Secret::new(token().into()), client, resume, idle_s }
                 }
                 Frame::Park { spawn_id, grace_s, min_quiet_s, cpu_busy_ms, hold_output, owner } => {
                     parks += 1;
@@ -4106,7 +4112,7 @@ async fn a_lost_parked_socket_uses_the_park_grace() {
     let d = wait_detail(&s, &id, 5, "the park grace", |d| d.detach_left_s.is_some()).await;
     assert!(d.detach_left_s.is_some_and(|left| (890..=900).contains(&left)) && d.parked == Some(PARK_OWNER) && !d.status.attached, "{d:?}");
     let mut b = ws(s.app).await;
-    send_frame(&mut b, &hello_resuming(TOKEN, vec![ResumePoint { spawn_id: id.clone(), from_seq: None, err_from_seq: None }])).await;
+    send_frame(&mut b, &hello_resuming(token(), vec![ResumePoint { spawn_id: id.clone(), from_seq: None, err_from_seq: None }])).await;
     match next_frame(&mut b).await {
         Ok(Frame::HelloOk { resumed, .. }) => assert_eq!(resumed, [Resumed { spawn_id: id.clone(), status: ResumeStatus::Ok }]),
         other => panic!("hello_ok, got {other:?}"),
@@ -4174,7 +4180,7 @@ async fn a_parked_sockets_idle_timer_is_off() {
     let (s, _home) = spawning_stack().await;
     s.state.agents.set_idle_unit(Duration::from_millis(20));
     let mut w = ws(s.app).await;
-    send_frame(&mut w, &Frame::Hello { session_token: Secret::new(TOKEN.into()), client: ClientInfo { name: "shim_local".into(), version: "0.0.1".into(), host: "test@host".into() }, resume: vec![], idle_s: Some(30) }).await;
+    send_frame(&mut w, &Frame::Hello { session_token: Secret::new(token().into()), client: ClientInfo { name: "shim_local".into(), version: "0.0.1".into(), host: "test@host".into() }, resume: vec![], idle_s: Some(30) }).await;
     assert!(matches!(next_frame(&mut w).await, Ok(Frame::HelloOk { .. })));
     let id = SpawnId::new_v7();
     start(&mut w, &id, &["/bin/sleep", "60"], Some(60)).await;

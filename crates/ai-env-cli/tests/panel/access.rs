@@ -67,7 +67,7 @@ fn world() -> World {
         seal.env(k, v);
     }
     seal.env("AI_ENV_PASTE_STDIN", "1").envs(aws_keys::identity_env("ops", aws_keys::OPS_TAIL));
-    let paste = aws_keys::create_access_key_json("ai-env-ops", &aws_keys::key_id(aws_keys::OPS_TAIL), &aws_keys::secret("Op7/"));
+    let paste = aws_keys::create_access_key_json("ai-env-ops", &aws_keys::key_id(aws_keys::OPS_TAIL), &aws_keys::secret("ops"));
     let o = crate::common::bounded::run_within(seal, Some(paste.as_bytes()), T, "creds aws-set");
     assert_eq!(o.status.code(), Some(0), "creds aws-set: {}", String::from_utf8_lossy(&o.stderr));
     set_param(&w, GRANTS, &grants(&["g-a", "g-b"]), 4);

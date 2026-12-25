@@ -1148,6 +1148,7 @@ mod tests {
     use super::*;
     use crate::bridge::api::AuthToken;
     use crate::bridge::dataplane::{CodeoutBody, DpReply};
+    use crate::temp_values::{anthropic_token, aws_key_id, random_alnum, temp_secret};
     use crate::wire::redact::Secret;
     use crate::wire::workspace::{CodeoutRequest, SeedQuery, SeedReply, SeedState, TranscriptStat, WsRefusal};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1445,7 +1446,7 @@ mod tests {
     /// shown diff but the rules, and a rule a tripwire matches is masked.
     #[test]
     fn the_diff_names_rules_modes_keys_and_env_names_never_values() {
-        let secret = format!("{}{}", "sk-ant-api03-", "Q".repeat(24));
+        let secret = anthropic_token("api03", 24);
         let start_local = r#"{"permissions":{"allow":["Read","Bash(ls)"],"deny":["Bash(rm:*)"],"defaultMode":"default"},"env":{"KEEP":"same","OLD":"gone"},"model":"x"}"#;
         let latest_local = format!(r#"{{"permissions":{{"allow":["Read","Bash(git status)","Bash(curl -H {secret})"],"ask":["WebFetch(domain:example.com)"],"defaultMode":"acceptEdits","additionalDirectories":["/tmp"]}},"env":{{"KEEP":"same","NEW":"value-never-shown"}},"model":"y","hooks":{{}}}}"#);
         let start = capture_of(Some("{}"), None, Some(start_local), "2026-10-12T10:00:00Z");
@@ -1518,7 +1519,7 @@ mod tests {
         for (kind, rule) in [(RuleKind::Allow, "Bash(git status)"), (RuleKind::Allow, "Read"), (RuleKind::Allow, "WebFetch(domain:docs.rs)"), (RuleKind::Deny, "Write"), (RuleKind::Ask, "Bash(*)"), (RuleKind::Deny, "mcp__github")] {
             assert_eq!(rule_refusal(kind, rule, &rules), None, "{kind:?} {rule}");
         }
-        let token = format!("{}{}", "AKIA", "Q".repeat(16));
+        let (key, header) = (aws_key_id(), random_alnum(8));
         for (kind, rule, why) in [
             (RuleKind::Allow, "Bash(*)", "broad-allow"),
             (RuleKind::Allow, "Bash", "broad-allow"),
@@ -1529,13 +1530,13 @@ mod tests {
             (RuleKind::Allow, " Read", "not a one-line rule"),
             (RuleKind::Allow, "Bash(a\nb)", "not a one-line rule"),
             (RuleKind::Allow, "", "not a one-line rule"),
-            (RuleKind::Allow, &format!("Bash(aws --key {token})"), "aws-access-key-id"),
-            (RuleKind::Allow, "Bash(curl -H authorization=abc)", "secret-shaped"),
+            (RuleKind::Allow, &format!("Bash(aws --key {key})"), "aws-access-key-id"),
+            (RuleKind::Allow, &format!("Bash(curl -H authorization={header})"), "secret-shaped"),
             (RuleKind::Allow, "(masked: anthropic-key, sha256:0123456789abcdef)", "masked in the quarantine"),
         ] {
             let got = rule_refusal(kind, rule, &rules).unwrap_or_else(|| panic!("{rule:?} passed"));
             assert!(got.contains(why), "{rule:?}: {got}");
-            assert!(!got.contains(&token), "never the value: {got}");
+            assert!(!got.contains(&key) && !got.contains(&header), "never the value: {got}");
         }
     }
 
@@ -1548,10 +1549,9 @@ mod tests {
     async fn the_quarantine_keeps_no_secret_of_the_vms_settings() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_root_and_env(dir.path().to_path_buf(), None);
-        let (key, key2) = (format!("{}{}", "AKIA", "Q".repeat(16)), format!("{}{}", "AKIA", "R".repeat(16)));
-        let token = format!("{}{}", "sk-ant-api03-", "Q".repeat(24));
+        let (key, key2, token) = (aws_key_id(), aws_key_id(), anthropic_token("api03", 24));
         // An env value of no secret shape is a secret all the same (the plan masks every one).
-        let plain = "plain-value-never-kept";
+        let plain = temp_secret("plain-value");
         let start_local = format!(r#"{{"env":{{"AWS_ACCESS_KEY_ID":"{key}","PLAIN":"{plain}"}},"permissions":{{"allow":["Read"]}}}}"#);
         let latest_local = format!("{{\n  \"env\": {{\"AWS_ACCESS_KEY_ID\": \"{key2}\", \"PLAIN\": \"{plain}\"}},\n  \"permissions\": {{\"allow\": [\"Read\", \"Bash(git status)\", \"Bash(curl -H {token})\"]}}\n}}\n");
         let not_json = format!("{{\"env\": {{\"K\": \"{key}\"}},}}");
@@ -1563,7 +1563,7 @@ mod tests {
         assert!(capture(&vm, &vm, &target(), &paths, ID, VM_ROOT, CapturePhase::Turn).await.unwrap());
         for phase in [CapturePhase::Start, CapturePhase::Turn] {
             let bytes = std::fs::read_to_string(capture_path(&paths, ID, phase).unwrap()).unwrap();
-            for secret in [key.as_str(), key2.as_str(), token.as_str(), plain] {
+            for secret in [&key, &key2, &token, &plain] {
                 assert!(!bytes.contains(secret), "{phase:?}: {bytes}");
             }
         }

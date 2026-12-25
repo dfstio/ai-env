@@ -2,8 +2,12 @@
 //! `AWS_DEFAULT_REGION`, the endpoint, FIPS/dual-stack and profile variables).
 //! It lives alone in this binary, as ONE test fn, so it can never race the
 //! other `aws` tests, which share a process and read the environment through
-//! `sdk_config()`. Declared in Cargo.toml (`autotests = false`) with
+//! `sdk_config()` (the one test temp_values.rs brings along reads none of it).
+//! Declared in Cargo.toml (`autotests = false`) with
 //! `required-features = ["bridge"]`.
+#[path = "common/temp_values.rs"]
+mod temp_values;
+
 use ai_env_cli::bridge::api::{sdk_config, IdleSpec, MicrovmApi, RunSpec, FAKE_IMAGE_ARN};
 use ai_env_cli::bridge::errors::BridgeError;
 use ai_env_cli::bridge::vm::client::{connect, sdk_config_for, RuntimeCreds, CONTROL_PLANE_URL};
@@ -12,6 +16,7 @@ use aws_sdk_lambdamicrovms::config::interceptors::BeforeTransmitInterceptorConte
 use aws_sdk_lambdamicrovms::config::{ConfigBag, Credentials, Intercept, RuntimeComponents};
 use aws_sdk_lambdamicrovms::error::BoxError;
 use std::sync::{Arc, Mutex};
+use temp_values::{aws_key_id, aws_secret};
 
 /// Everything aws-config would otherwise honour to move a request (plan §3
 /// "SDK environment leaks"), set to hostile values.
@@ -72,14 +77,8 @@ fn assert_pinned(cfg: &aws_config::SdkConfig, what: &str) {
     assert!(cfg.http_client().is_some(), "{what}: the bridge's TLS client");
 }
 
-/// An access key id and a secret of the right shapes, built at run time (no credential-shaped literal).
-fn key_pair() -> (String, String) {
-    (format!("AKIA{}", "RGON".repeat(4)), format!("{}{}", "eF3+".repeat(9), "gH4/"))
-}
-
 fn static_creds() -> RuntimeCreds {
-    let (id, secret) = key_pair();
-    RuntimeCreds::Static(Credentials::new(id, secret, None, None, "ai-env-test"))
+    RuntimeCreds::Static(Credentials::new(aws_key_id(), aws_secret(), None, None, "ai-env-test"))
 }
 
 /// A request through `client` resolves to the pinned control plane.
@@ -143,9 +142,8 @@ async fn sdk_config_region_pinned_despite_env() {
         ),
     )
     .unwrap();
-    let (id, secret) = key_pair();
     let credentials = dir.path().join("credentials");
-    let keys = format!("aws_access_key_id = {id}\naws_secret_access_key = {secret}\n");
+    let keys = format!("aws_access_key_id = {}\naws_secret_access_key = {}\n", aws_key_id(), aws_secret());
     std::fs::write(&credentials, format!("[ai-env-src]\n{keys}\n[ai-env-src-services]\n{keys}")).unwrap();
     let _guard = EnvGuard;
     for (k, v) in HOSTILE_ENV {

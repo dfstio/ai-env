@@ -1017,10 +1017,11 @@ mod tests {
     /// certificate is one rustls refuses, even after the CA.
     #[test]
     fn server_config_builds_a_config_for_each_face() {
-        use crate::test_certs::{pem, tls_pem, Ca};
-        let ca = Ca::new("test relay CA", [11; 32]);
-        let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], [12; 32]);
-        let client = ca.client_leaf(2, "worker-a", [31; 32]);
+        use crate::test_certs::{pem_block, tls_pem, Ca, KEY_LABEL};
+        use crate::test_keys::key_seed;
+        let ca = Ca::new("test relay CA", key_seed(11));
+        let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(12));
+        let client = ca.client_leaf(2, "worker-a", key_seed(31));
         let configs = server_config(tls_pem(&leaf, &ca).as_bytes()).expect("both configs");
         assert!(matches!(handshake_with(Arc::clone(&configs.public), &ca, None), Err(rustls::Error::NoCertificatesPresented)));
         assert_eq!(handshake_with(Arc::clone(&configs.public), &ca, Some(&client)).unwrap(), Some(client.sha256()));
@@ -1032,16 +1033,15 @@ mod tests {
         }
 
         let refused = |text: String| server_config(text.as_bytes()).err();
-        let private_key = ["PRIVATE", "KEY"].join(" ");
-        let (cert, key) = (pem("CERTIFICATE", &leaf.cert_der), pem(&private_key, &leaf.key_pkcs8));
+        let (cert, key) = (pem_block("CERTIFICATE", &leaf.cert_der), pem_block(KEY_LABEL, &leaf.key_pkcs8));
         assert_eq!(refused(format!("{cert}{key}")).as_deref(), Some("tls.pem: no issuer for client certificates"));
-        let (real, added) = (pem("CERTIFICATE", &ca.cert_der), pem("CERTIFICATE", &Ca::new("another CA", [13; 32]).cert_der));
+        let (real, added) = (pem_block("CERTIFICATE", &ca.cert_der), pem_block("CERTIFICATE", &Ca::new("another CA", key_seed(13)).cert_der));
         assert_eq!(refused(format!("{cert}{real}{added}{key}")).as_deref(), Some("tls.pem: more than one issuer for client certificates"));
         assert_eq!(refused(key.clone()).as_deref(), Some("tls.pem: no certificate"));
         assert_eq!(refused(cert.clone()).as_deref(), Some("tls.pem: no private key"));
-        let not_a_ca = refused(format!("{cert}{}{key}", pem("CERTIFICATE", b"not a certificate"))).expect("refused");
+        let not_a_ca = refused(format!("{cert}{}{key}", pem_block("CERTIFICATE", b"not a certificate"))).expect("refused");
         assert!(not_a_ca.starts_with("tls.pem: a CA certificate rustls refuses ("), "{not_a_ca}");
-        let third = refused(format!("{cert}{real}{}{key}", pem("CERTIFICATE", b"not a certificate"))).expect("refused");
+        let third = refused(format!("{cert}{real}{}{key}", pem_block("CERTIFICATE", b"not a certificate"))).expect("refused");
         assert!(third.starts_with("tls.pem: a CA certificate rustls refuses ("), "a block rustls refuses keeps its own text: {third}");
     }
 
@@ -1052,7 +1052,8 @@ mod tests {
     fn the_client_verifier_reads_the_leaf_alone() {
         use rustls::server::danger::ClientCertVerifier as _;
         use crate::test_certs::Ca;
-        let ca = Ca::new("test relay CA", [11; 32]);
+        use crate::test_keys::key_seed;
+        let ca = Ca::new("test relay CA", key_seed(11));
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -1060,13 +1061,13 @@ mod tests {
         let only = LeafOnly(Arc::clone(&whole));
         let now = rustls_pki_types::UnixTime::since_unix_epoch(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap());
 
-        let sub = ca.sub_ca(2, "a sub-CA", [13; 32]);
-        let (under_sub, sub_der) = (CertificateDer::from(sub.client_leaf(3, "worker-a", [31; 32]).cert_der), CertificateDer::from(sub.cert_der.clone()));
+        let sub = ca.sub_ca(2, "a sub-CA", key_seed(13));
+        let (under_sub, sub_der) = (CertificateDer::from(sub.client_leaf(3, "worker-a", key_seed(31)).cert_der), CertificateDer::from(sub.cert_der.clone()));
         whole.verify_client_cert(&under_sub, std::slice::from_ref(&sub_der), now).expect("a sound chain to the CA, for a verifier that reads it");
         let refused = only.verify_client_cert(&under_sub, std::slice::from_ref(&sub_der), now).expect_err("the leaf alone has no path");
         assert!(matches!(refused, rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)), "{refused:?}");
 
-        let leaf = CertificateDer::from(ca.client_leaf(4, "worker-a", [31; 32]).cert_der);
+        let leaf = CertificateDer::from(ca.client_leaf(4, "worker-a", key_seed(31)).cert_der);
         let ca_der = CertificateDer::from(ca.cert_der.clone());
         only.verify_client_cert(&leaf, &[], now).expect("a leaf under the CA");
         only.verify_client_cert(&leaf, std::slice::from_ref(&ca_der), now).expect("whatever follows it");

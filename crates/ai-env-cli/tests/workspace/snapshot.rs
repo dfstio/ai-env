@@ -5,6 +5,7 @@
 //! repositories are noted, the `[seed]` caps refuse naming the largest (a
 //! path a rule matches never, nor a failure's text), the same dirty state
 //! gives the same commits, and the user's repository is never touched.
+use super::common::temp_values::{echoes, github_token};
 use super::fixture::{api, caps, ensure_ctx, git, target, FakeVm, Repo, World};
 use ai_env_cli::bridge::errors::BridgeError;
 use ai_env_cli::bridge::workspace::{code, ensure_workspace, prepare, prepare_cancellable, resolve, EnsureOutcome, SeedLimits, SeedProgress, SeedWant};
@@ -181,7 +182,8 @@ fn an_over_cap_refusal_never_shows_a_tripping_path() {
     std::fs::write(w.paths().root.join("tripwires.txt"), "zq[0-9]{6}\n").unwrap();
     let repo = w.repo("app");
     repo.write("notes/zq123456.txt", &"x".repeat(24));
-    repo.write(&format!("cache/{}{}.json", "ghp_", "q".repeat(20)), &"y".repeat(20));
+    let token = github_token();
+    repo.write(&format!("cache/{token}.json"), &"y".repeat(20));
     repo.write("b.txt", "bb");
     let (paths, cfg) = (w.paths(), w.cfg(""));
     let ws = resolve(&cfg, &repo.dir, None).unwrap();
@@ -190,7 +192,7 @@ fn an_over_cap_refusal_never_shows_a_tripping_path() {
     let mut wrong = Vec::new();
     let mut refused = |lim: SeedLimits, tail: &str| {
         let text = refused_wip(prepare(&paths, &cfg, &ws, &lim).unwrap_err());
-        if !text.ends_with(tail) || text.contains("zq1") || text.contains("ghp_") {
+        if !text.ends_with(tail) || text.contains("zq1") || text.contains("ghp_") || echoes(&text, &token[4..]) {
             wrong.push(text);
         }
     };

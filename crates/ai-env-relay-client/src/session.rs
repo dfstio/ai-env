@@ -212,7 +212,6 @@ mod tests {
         assert!(Session::parse(with("server_name", "\"relay.internal.test\"").as_bytes()).is_ok());
         assert!(Session::parse(with("token", &format!("\"{}\"", "A".repeat(TOKEN_MAX))).as_bytes()).is_ok(), "2048 bytes");
         assert!(Session::parse(with("ca_der_b64", &b64(&[0x30; CA_DER_MAX])).as_bytes()).is_ok(), "4096 bytes");
-        let token = format!("relay-test-{}", "0199a1b2-0000-7000-8000-00000000000b");
         let cases: Vec<(String, SessionError)> = vec![
             (format!("{}{}", FIXTURE.trim_end(), " ".repeat(SESSION_MAX + 1 - FIXTURE.trim_end().len())), SessionError::TooLarge),
             ("{".to_string(), SessionError::NotJson),
@@ -224,8 +223,8 @@ mod tests {
             (with("v", "2"), SessionError::Version),
             (with("token", "\"\""), SessionError::Token),
             (with("token", &format!("\"{}\"", "A".repeat(TOKEN_MAX + 1))), SessionError::Token),
-            (with("token", &format!("\"{token} x\"")), SessionError::Token),
-            (with("token", &format!("\"{token}\\\"\"")), SessionError::Token),
+            (with("token", &format!("\"{PLACEHOLDER} x\"")), SessionError::Token),
+            (with("token", &format!("\"{PLACEHOLDER}\\\"\"")), SessionError::Token),
             (with("addr", "\"10.42.0.20\""), SessionError::Addr),
             (with("addr", "\"10.42.0.20:0\""), SessionError::Addr),
             (with("addr", "\"203.0.113.7:443\""), SessionError::Addr),

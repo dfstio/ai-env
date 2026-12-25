@@ -41,6 +41,12 @@ pub mod shim;
 #[path = "../tests/common/age_material.rs"]
 mod age_material;
 
+/// Test-only credential shapes made at run time (tokens, keys, passwords),
+/// shared with the integration tests: none is committed.
+#[cfg(test)]
+#[path = "../tests/common/temp_values.rs"]
+mod temp_values;
+
 /// Test-only serialisation of two operations the macOS kernel races: a
 /// fork in one thread (the shim's spawns use `pre_exec`, which forces fork
 /// over posix_spawn) can undo another thread's concurrent `mprotect`, and

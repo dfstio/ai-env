@@ -819,6 +819,7 @@ fn classify_failure(stderr: &[u8], what: &str) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, aws_secret, temp_secret};
 
     /// The builders every call here starts `age` and `age-keygen` with (S7):
     /// each removes the credentials ai-env handles, whatever this process's
@@ -850,7 +851,7 @@ mod tests {
     /// the version probe, both encrypts, the four decrypts (to memory,
     /// killable, to stdout, with an identity string) and age-keygen's two.
     /// The test runs itself again as its child half, whose environment holds
-    /// a dummy for each of [`CHILD_ENV_REMOVED`] (built here) and whose PATH
+    /// a dummy for each of [`CHILD_ENV_REMOVED`] (made per run) and whose PATH
     /// finds logging fakes first: each logs which of those it sees set (never
     /// a value), then answers as the tool would. The child makes every call;
     /// this half reads the log: every call is in it, none saw a variable, and
@@ -887,9 +888,9 @@ mod tests {
             std::fs::write(bin.join(name), text).unwrap();
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // The dummies the child's environment holds, built here: a setup-token, an API key, a runtime key, a session
-        // token, and the stack's passphrase and a passphrase file's path.
-        let dummies = [format!("sk-ant-oat01-{}F28a", "Cs7_".repeat(20)), format!("sk-ant-api03-{}F28b", "Cs7_".repeat(20)), format!("AKIA{}", "F28C".repeat(4)), format!("{}f28d", "Cs7+".repeat(9)), format!("session-{}F28e", "Cs7x".repeat(16)), format!("{}f28f", "Cs7/".repeat(8)), format!("/nonexistent/passphrase-{}f28g", "Cs7x".repeat(4))];
+        // The dummies the child's environment holds, in the list's order: a setup-token, an API key, a runtime key, a
+        // session token, and the stack's passphrase and a passphrase file's path.
+        let dummies = [anthropic_token("oat01", 84), anthropic_token("api03", 84), aws_key_id(), aws_secret(), temp_secret("session"), temp_secret("passphrase"), format!("/nonexistent/{}", temp_secret("passphrase"))];
         let name = format!("{}::no_call_that_starts_age_or_age_keygen_hands_it_a_credential", module_path!().split_once("::").map_or("", |(_, m)| m));
         let (out_path, err_path) = (d.path().join("child.out"), d.path().join("child.err"));
         let mut cmd = Command::new(std::env::current_exe().unwrap());

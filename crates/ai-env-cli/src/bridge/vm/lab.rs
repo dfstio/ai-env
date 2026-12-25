@@ -3069,6 +3069,7 @@ async fn protocol_v2<A: MicrovmApi + 'static, E: EndpointClient>(ctx: &Ctx, api:
 #[allow(clippy::items_after_test_module)]
 mod g8_tests {
     use super::*;
+    use crate::temp_values::{aws_key_id, echoes};
 
     /// A pkt-line of `text`.
     fn pkt(text: &str) -> Vec<u8> {
@@ -3092,10 +3093,10 @@ mod g8_tests {
         assert_eq!(first_line(b""), "none");
         assert_eq!(first_line(&pkt("a\tb\u{1b}c\n")), "a?b?c", "control characters never reach the note");
         // S9 phase 4 (F3): scrubbed before the cut, so a key id at the start or across the 80th character never shows.
-        let key = format!("{}{}", "AKIA", "Q7".repeat(8));
+        let key = aws_key_id();
         for line in [format!("{key} version 2\n"), format!("{} {key}\n", "x".repeat(69))] {
             let shown = first_line(&pkt(&line));
-            assert!(shown.chars().count() <= 80 && !shown.contains("AKIAQ7"), "{shown}");
+            assert!(shown.chars().count() <= 80 && !echoes(&shown, &key), "{shown}");
         }
         let odd = Answer { status: 409, body: serde_json::json!({"code": format!("{key}\u{1b}[2J"), "message": "x"}).to_string().into_bytes(), ..Answer::default() };
         assert_eq!(odd.words(), "HTTP 409 unknown", "a code this build does not know is never echoed");
@@ -3164,11 +3165,12 @@ mod tests {
         platform_shell_note, platform_shell_script, proc_net_addr, refused_8080, seed_request, shell8022_note, transport, upgraded, AgentConn, AgentDial, AgentTarget, AuthToken, BridgeError, Ctx, Duration, Frame, HealthDetailReply, Instant, MicrovmApi, Secret, UpgradeAuth,
         HealthDetail, VmInfo, VmState, APP_PORT, FD_SCAN, FIREWALL_COMMON, FIREWALL_FOREIGN, FIREWALL_RST, REATTACH_PRODUCER,
     };
-    use crate::bridge::api::{EndpointClient, FakeMicrovmApi, HealthReply, IdleSpec, ImageInfo, ImageVersion, ManagedImage, RunSpec, VmSummary, FAKE_IMAGE_ARN, TOKEN_HEADER};
+    use crate::bridge::api::{EndpointClient, FakeMicrovmApi, HealthReply, IdleSpec, ImageInfo, ImageVersion, ManagedImage, RunSpec, VmSummary, ENDPOINT_SUFFIX, FAKE_IMAGE_ARN, TOKEN_HEADER};
     use crate::bridge::config::{BridgeConfig, Paths};
     use crate::bridge::egress::check::FAKE_SHELL_NOTE;
     use crate::bridge::lab::VmKnobs;
     use crate::bridge::probes::{verdict_e0, verdict_e1, verdict_in_vm_firewall};
+    use crate::temp_values::{anthropic_token, echoes, random_part, temp_secret};
     use crate::wire::time::unix_now_ms;
     use futures_util::{SinkExt, StreamExt};
     use std::collections::BTreeMap;
@@ -3176,8 +3178,10 @@ mod tests {
     use std::sync::Arc;
     use tokio_tungstenite::tungstenite::Message;
 
-    /// A host the endpoint pin accepts; the loopback dials (`AgentDial::local`) never resolve it.
-    const ENDPOINT: &str = "bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws";
+    /// A host the endpoint pin accepts, a new one each call; the loopback dials (`AgentDial::local`) never resolve it.
+    fn endpoint() -> String {
+        format!("{}{ENDPOINT_SUFFIX}", uuid::Uuid::now_v7())
+    }
 
     /// A `/health/detail` body: a minimal one with `patch`'s fields over it.
     fn detail(patch: serde_json::Value) -> HealthDetail {
@@ -3496,7 +3500,7 @@ mod tests {
     #[tokio::test]
     async fn e0_counts_a_101_only_when_the_client_took_it() {
         use tokio::io::AsyncWriteExt as _;
-        let auth = || UpgradeAuth::Header { token: Secret::new("endpoint-token-for-e0".into()), port: APP_PORT };
+        let auth = || UpgradeAuth::Header { token: Secret::new(temp_secret("endpoint-token")), port: APP_PORT };
         let refusing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = refusing.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -3505,7 +3509,7 @@ mod tests {
             tcp.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade, keep-alive\r\nSec-WebSocket-Accept: x\r\n\r\n").await.unwrap();
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
-        let probe = transport::upgrade_probe(&AgentDial { local: Some(at) }, ENDPOINT, auth()).await.unwrap();
+        let probe = transport::upgrade_probe(&AgentDial { local: Some(at) }, &endpoint(), auth()).await.unwrap();
         assert!(probe.status == 101 && probe.refused.is_some() && !upgraded(&probe), "status {} refused {:?}", probe.status, probe.refused);
         assert_eq!(verdict_e0(probe.status, upgraded(&probe), &probe.version, 403, 403, 403), "101-refused HTTP/1.1 403 403 403");
         task.abort();
@@ -3516,7 +3520,7 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let _ = ws.next().await;
         });
-        let probe = transport::upgrade_probe(&AgentDial { local: Some(at) }, ENDPOINT, auth()).await.unwrap();
+        let probe = transport::upgrade_probe(&AgentDial { local: Some(at) }, &endpoint(), auth()).await.unwrap();
         assert!(upgraded(&probe), "status {} refused {:?}", probe.status, probe.refused);
         assert_eq!(verdict_e0(probe.status, upgraded(&probe), &probe.version, 403, 403, 403), "101 HTTP/1.1 403 403 403");
         drop(probe);
@@ -3578,8 +3582,8 @@ mod tests {
     async fn e0_reads_the_socket_count_once_one_held_socket_closed() {
         let open = Arc::new(AtomicU32::new(0));
         let addr = hello_server(open.clone()).await;
-        let target = AgentTarget { vm_id: "microvm-e0".into(), endpoint: ENDPOINT.into(), session_token: Secret::new("session-token-for-e0".into()), vpc: false, shell: false };
-        let tok = AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("endpoint-token-for-e0".into()))]), port: APP_PORT, expires_at_unix: 0 };
+        let target = AgentTarget { vm_id: "microvm-e0".into(), endpoint: endpoint(), session_token: Secret::new(temp_secret("session-token")), vpc: false, shell: false };
+        let tok = AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(temp_secret("endpoint-token")))]), port: APP_PORT, expires_at_unix: 0 };
         let note = e0_sockets(&CappedEndpoint { open: open.clone() }, &AgentDial { local: Some(addr) }, &target, &tok, Duration::from_secs(5)).await.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             note,
@@ -3620,7 +3624,7 @@ mod tests {
         let hold = |quiet_in: Duration, close: bool| async move {
             let expiry_ms = i64::try_from(unix_now_ms()).unwrap() + 400;
             let addr = pong_server(tokio::time::Instant::now() + quiet_in, close).await;
-            let mut conn = AgentConn::open(&AgentDial { local: Some(addr) }, ENDPOINT, &Secret::new("endpoint-token-for-e1".into())).await.unwrap_or_else(|e| panic!("{e}"));
+            let mut conn = AgentConn::open(&AgentDial { local: Some(addr) }, &endpoint(), &Secret::new(temp_secret("endpoint-token"))).await.unwrap_or_else(|e| panic!("{e}"));
             e1_hold(&mut conn, expiry_ms, Duration::from_millis(2500), Duration::from_millis(50), Duration::from_millis(700)).await
         };
         assert_eq!(hold(Duration::from_secs(60), false).await, (None, None), "pongs all along");
@@ -3639,7 +3643,7 @@ mod tests {
     async fn e1_names_a_silence_from_before_the_expiry_that_the_hold_outlasted() {
         let expiry_ms = i64::try_from(unix_now_ms()).unwrap() + 600;
         let addr = pong_server(tokio::time::Instant::now() + Duration::from_millis(200), false).await;
-        let mut conn = AgentConn::open(&AgentDial { local: Some(addr) }, ENDPOINT, &Secret::new("endpoint-token-for-e1".into())).await.unwrap_or_else(|e| panic!("{e}"));
+        let mut conn = AgentConn::open(&AgentDial { local: Some(addr) }, &endpoint(), &Secret::new(temp_secret("endpoint-token"))).await.unwrap_or_else(|e| panic!("{e}"));
         let (cut, silent) = e1_hold(&mut conn, expiry_ms, Duration::from_millis(1500), Duration::from_millis(50), Duration::from_secs(5)).await;
         assert!(cut.is_none() && silent.is_some_and(|s| s <= 0), "quiet from before the expiry, never dead within the hold: {cut:?} {silent:?}");
         assert_eq!(verdict_e1(cut, silent), "silent-at-expiry:0");
@@ -3748,7 +3752,7 @@ mod tests {
             ws.send(Message::from(&ok)).await.unwrap();
             while let Some(Ok(_)) = ws.next().await {}
         });
-        let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new("session-token-for-e5".into()), vpc: false, shell: false };
+        let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(temp_secret("session-token")), vpc: false, shell: false };
         let note = e5_reconnect(&ctx(dir.path(), 20), &*api, &AgentDial { local: Some(addr) }, &target, &vm.id).await;
         assert!(note.starts_with("reconnect to the SUSPENDED VM: hello_ok after ") && note.ends_with(" ms, then RUNNING"), "{note}");
         server.await.unwrap();
@@ -3785,7 +3789,7 @@ mod tests {
         let fake = FakeMicrovmApi::new();
         let vm = running_vm(&fake).await;
         let tok = fake.create_auth_token(&vm.id, 60, APP_PORT).await.unwrap();
-        let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new("session-token-for-e5".into()), vpc: false, shell: false };
+        let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(temp_secret("session-token")), vpc: false, shell: false };
         let ep = SuspendsAfterFirstGet { fake: &fake, id: vm.id.clone(), gets: AtomicU32::new(0) };
         let (kept, note) = e5_http_phase(&fake, &ep, &target, &tok, Duration::from_millis(300), Duration::from_millis(100), Duration::from_millis(10)).await.unwrap();
         assert!(!kept && note.starts_with("http: SUSPENDED at +0 s") && note.contains("RUNNING at the end"), "{note}");
@@ -3806,7 +3810,7 @@ mod tests {
         let fake = FakeMicrovmApi::new();
         let vm = running_vm(&fake).await;
         let tok = fake.create_auth_token(&vm.id, 60, APP_PORT).await.unwrap();
-        let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new("session-token-for-e5".into()), vpc: false, shell: false };
+        let target = AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(temp_secret("session-token")), vpc: false, shell: false };
         let phase = |ms: u64| e5_http_phase(&fake, &fake, &target, &tok, Duration::from_millis(ms), Duration::from_millis(100), Duration::from_millis(10));
         let get_timeout = || BridgeError::Sdk { op: "get_microvm", message: "dispatch failure: operation timeout".into() };
         // The first two polls fail; every later one, and the final read, says RUNNING.
@@ -3871,12 +3875,13 @@ mod tests {
     /// no `Authorization` at all.
     #[test]
     fn the_seed_put_carries_the_port_9418_token_and_no_bearer() {
-        let token = AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new("endpoint-token-for-seed".into()))]), port: 9418, expires_at_unix: 0 };
-        let url = crate::bridge::vm::health::endpoint_url(ENDPOINT, "/seed").unwrap();
+        let (host, value) = (endpoint(), temp_secret("endpoint-token"));
+        let token = AuthToken { headers: BTreeMap::from([(TOKEN_HEADER.to_string(), Secret::new(value.clone()))]), port: 9418, expires_at_unix: 0 };
+        let url = crate::bridge::vm::health::endpoint_url(&host, "/seed").unwrap();
         let req = seed_request(&url, &token).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((req.method().as_str(), req.url().as_str()), ("PUT", format!("https://{ENDPOINT}/seed").as_str()));
+        assert_eq!((req.method().as_str(), req.url().as_str()), ("PUT", format!("https://{host}/seed").as_str()));
         let auth = req.headers().get("x-aws-proxy-auth").expect("the endpoint token");
-        assert!(auth.is_sensitive() && auth.to_str().unwrap() == "endpoint-token-for-seed");
+        assert!(auth.is_sensitive() && auth.to_str().unwrap() == value);
         assert_eq!(req.headers().get("x-aws-proxy-port").map(|v| v.to_str().unwrap()), Some("9418"));
         assert!(req.headers().get(reqwest::header::AUTHORIZATION).is_none() && req.body().is_none(), "no bearer, no body: {:?}", req.headers());
         assert_eq!(req.headers().get(reqwest::header::CONTENT_LENGTH).map(|v| v.to_str().unwrap()), Some("0"), "the empty body is said: {:?}", req.headers());
@@ -3909,13 +3914,13 @@ mod tests {
         });
         let target = AgentTarget {
             vm_id: "microvm-stall".into(),
-            endpoint: "bed07657-5d0f-abe5-1e5e-6bc7bcb0b637.lambda-microvm.eu-central-1.on.aws".into(),
-            session_token: Secret::new("session-token-for-open-hello".into()),
+            endpoint: endpoint(),
+            session_token: Secret::new(temp_secret("session-token")),
             vpc: false,
             shell: false,
         };
         let dial = AgentDial { local: Some(addr) };
-        let token = Secret::new("endpoint-token-for-open-hello".into());
+        let token = Secret::new(temp_secret("endpoint-token"));
         // The outer 5 s timeout fails the test if open_hello itself did not return.
         let r = tokio::time::timeout(Duration::from_secs(5), open_hello(&dial, &target, &token, vec![], Some(3600), Duration::from_millis(150))).await;
         let Ok(inner) = r else { panic!("open_hello did not return within 5 s — the hello was not bounded") };
@@ -3971,11 +3976,10 @@ mod tests {
     /// fd-delivery's scan also counts an entry holding a value of the
     /// token's kind under any other name (`=sk-ant-`, as the scan while
     /// claude runs does), so its first count of 0 rules out the token under
-    /// another name, not only under its own. A stand-in value built at run
-    /// time; fd 3 holds 7 bytes.
+    /// another name, not only under its own. fd 3 holds 7 bytes.
     #[test]
     fn the_fd_scan_counts_a_value_of_the_tokens_kind_under_any_name() {
-        let value = format!("{}{}{}", "sk-", "ant-", "oat01-fd-scan-kind");
+        let value = anthropic_token("oat01", 12);
         let o = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("exec 3<<EOF\nabcdef\nEOF\n{FD_SCAN}"))
@@ -4260,12 +4264,12 @@ mod tests {
     /// credential, and the note is printed and recorded as it is).
     #[test]
     fn the_fresh_probe_notes_the_project_keys_scrubbed() {
-        let token = format!("sk-ant-oat01-{}", "Zx9_".repeat(20));
+        let token = anthropic_token("oat01", 80);
         let rule = format!("Bash(curl -H 'Authorization: Bearer {token}' https://api.example.invalid/v1)");
         let keys = BTreeMap::from([("allowedTools".to_string(), serde_json::json!([rule])), ("hasTrustDialogAccepted".to_string(), serde_json::json!(false))]);
         let words = super::project_words(&Ok(keys));
         assert!(words.starts_with("allowedTools=[\"Bash(curl -H 'Authorization: Bearer [redacted:len=") && words.ends_with(", hasTrustDialogAccepted=false"), "{words}");
-        assert!(!words.contains(&token[13..29]), "a piece of the credential in the note: {words}");
+        assert!(!echoes(&words, random_part(&token)), "a piece of the credential in the note: {words}");
         assert_eq!(super::project_words(&Ok(BTreeMap::new())), "none (fresh)");
     }
 

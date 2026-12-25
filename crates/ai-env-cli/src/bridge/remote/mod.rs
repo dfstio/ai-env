@@ -905,6 +905,7 @@ fn cut(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp_values::{anthropic_token, aws_key_id, echoes, random_part};
 
     /// v6 §2.8: CLOSE within 1.5 s of host EOF, the race suite's bound.
     #[test]
@@ -1079,8 +1080,7 @@ mod tests {
     /// quoted part holds one (a long first line, a token, an access key id).
     #[test]
     fn every_failure_names_its_fix_in_one_short_secret_free_line() {
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "c".repeat(60));
-        let key_id = format!("{}{}", "AKIA", "Z".repeat(16));
+        let (token, key_id) = (anthropic_token("oat01", 60), aws_key_id());
         let long = format!("aws run_microvm: {} holds {token} and {key_id}\nsecond line", "x".repeat(400));
         let vm = format!("microvm-{}", "f".repeat(100));
         let cases: Vec<(Failure, i32)> = vec![
@@ -1151,11 +1151,11 @@ mod tests {
             assert_eq!(f.exit_code(), *code, "{f:?}");
             assert!(printed.chars().count() <= LINE_MAX, "{} chars: {printed}", printed.chars().count());
             assert!(!printed.contains('\n') && !printed.contains("second line"), "one line: {printed}");
-            assert!(!printed.contains(&token) && !printed.contains(&key_id), "no secret: {printed}");
+            assert!(!echoes(&printed, random_part(&token)) && !echoes(&printed, &key_id[4..]), "no secret: {printed}");
             assert!(printed.contains(fix_of(f)), "{} names its fix ({}): {printed}", f.word(), fix_of(f));
             // The fork gap (option B): only a refusal that is the CLI's own miss prints the CLI's line too.
             match (f, f.cli_line()) {
-                (Failure::NothingToResume { .. }, Some(raw)) => assert!(raw.starts_with("No conversation found with session ID: ") && !raw.contains('\n') && !raw.contains(&token), "{raw}"),
+                (Failure::NothingToResume { .. }, Some(raw)) => assert!(raw.starts_with("No conversation found with session ID: ") && !raw.contains('\n') && !echoes(&raw, random_part(&token)), "{raw}"),
                 (Failure::NothingToResume { .. }, None) => panic!("no CLI line for {f:?}"),
                 (_, raw) => assert_eq!(raw, None, "{f:?}"),
             }
@@ -1295,7 +1295,7 @@ mod tests {
         use crate::bridge::workspace::code as ws;
         use crate::wire::workspace::refusal;
         use StartStep::*;
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "e".repeat(60));
+        let token = anthropic_token("oat01", 60);
         let vm = Some("microvm-1");
         let cases: Vec<(StartStep, BridgeError, &str, i32)> = vec![
             (TouchId, BridgeError::Cli(CliError::Cancelled), "touchid_cancelled", 3),
@@ -1342,7 +1342,7 @@ mod tests {
             let f = Failure::from_error(step, e, vm);
             assert_eq!((f.word(), f.exit_code()), (word, code), "{step:?}: {shown}");
             let printed = format!("{PREFIX}{}", f.line());
-            assert!(printed.chars().count() <= LINE_MAX && !printed.contains('\n') && !printed.contains(&token), "{printed}");
+            assert!(printed.chars().count() <= LINE_MAX && !printed.contains('\n') && !echoes(&printed, random_part(&token)), "{printed}");
         }
         assert!(Failure::from_error(Spawn, BridgeError::SpawnRefused { code: "limit", message: String::new() }, vm).line().starts_with("microvm-1 runs 8 commands already"));
         assert_eq!(Failure::from_error(SelectVm, BridgeError::MaxConcurrent(3), vm), Failure::MaxConcurrent { running: 3, parked: Vec::new() }, "S10: the pipeline fills the parked VMs at P2");
@@ -1370,8 +1370,8 @@ mod tests {
         assert_eq!(note_stayed("microvm-1", "Touch ID was cancelled", StayedThen::Retry), "ai-env: the chat stays on microvm-1 (Touch ID was cancelled); it tries again after the next turn");
         assert_eq!(note_stayed("microvm-1", "3 VMs already run", StayedThen::AtWall), "ai-env: the chat stays on microvm-1 (3 VMs already run); it moves when the VM reaches its wall");
         assert_eq!(note_stayed("microvm-1", "the gate refused it", StayedThen::Nothing), "ai-env: the chat stays on microvm-1 (the gate refused it)");
-        let token = format!("{}-{}-{}-{}", "sk", "ant", "oat01", "d".repeat(60));
-        assert!(!note_stayed("microvm-1", &format!("a failure that quoted {token}"), StayedThen::Nothing).contains(&token), "a why is scrubbed");
+        let token = anthropic_token("oat01", 60);
+        assert!(!echoes(&note_stayed("microvm-1", &format!("a failure that quoted {token}"), StayedThen::Nothing), random_part(&token)), "a why is scrubbed");
         // A1: a moved chat that runs as another Claude account says so, after `note_continues`.
         assert_eq!(note_account("work", "default"), "ai-env: the chat now runs as Claude account work (it ran as default): the active account since ai-env creds account use");
     }

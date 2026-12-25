@@ -5,11 +5,13 @@
 //! sha8, never the token) and the fake age (one `age -d` log line per Touch
 //! ID). The accounts are sealed by the real `creds account add`, with no
 //! runtime key (so no combined container and no Touch ID of their own). No
-//! test reaches Anthropic, AWS or the real keystore; every token is built at
-//! run time, and none is in an output, the fake's log or a file under the
+//! test reaches Anthropic, AWS or the real keystore; every token is a random
+//! one, and none sealed is in an output, the fake's log or a file under the
 //! tree. Assertion messages print lengths, or text the scrubber has masked.
 #[path = "common/green_world.rs"]
 mod green_world;
+#[path = "common/temp_values.rs"]
+mod temp_values;
 
 use ai_env_cli::bridge::config::Paths;
 use std::fs;
@@ -18,8 +20,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use temp_values::{anthropic_token, echoes, random_part, setup_token};
 
-const PREFIX: &str = "sk-ant-oat01-";
 /// How long one `ai-env` run may take.
 const LIMIT: Duration = Duration::from_secs(120);
 /// The Cursor bundle the check finds (`lab_mac::mac_claude`).
@@ -27,10 +29,10 @@ const BUNDLE: &str = "anthropic.claude-code-2.1.305-darwin-arm64";
 /// Where the check records a refusal it saw.
 const WHERE: &str = "this Mac (creds account check)";
 
-/// A token of the setup-token shape: `seed` tells two apart, `outcome` (its
-/// tail) picks what the fake claude does with it.
+/// A setup-token: `seed` tells two apart, `outcome` (its tail) picks what the
+/// fake claude does with it.
 fn token(seed: &str, outcome: &str) -> String {
-    format!("{PREFIX}{}{seed}-{outcome}", "Kc4_".repeat(20))
+    setup_token(&format!("{seed}-{outcome}"))
 }
 
 /// The first 8 hex digits of `t`'s sha256: how the fake logs a token.
@@ -207,8 +209,7 @@ impl World {
         }
         walk(self.root(), &mut files);
         for t in tokens {
-            let secret = &t[PREFIX.len()..];
-            let pieces: Vec<&[u8]> = secret.as_bytes().windows(16).collect();
+            let pieces: Vec<&[u8]> = random_part(t).as_bytes().windows(16).collect();
             let holds = |hay: &[u8]| pieces.iter().any(|p| hay.windows(16).any(|w| w == *p));
             for o in outs {
                 assert!(!holds(&o.stdout) && !holds(&o.stderr), "a token is in an output");
@@ -323,7 +324,9 @@ fn a_file_that_is_no_container_is_not_checked() {
     let w = World::new(true);
     let a = w.add("aa", "ok");
     let p = w.paths();
-    fs::write(p.account_env("pp"), "CLAUDE_CODE_OAUTH_TOKEN=placeholder\n").unwrap();
+    // A token of its own: it stays in this file, which the sweep reads.
+    let clear = anthropic_token("oat01", 80);
+    fs::write(p.account_env("pp"), format!("CLAUDE_CODE_OAUTH_TOKEN={clear}\n")).unwrap();
     let says = format!("pp: not checked: {} is not an ai-env container (plaintext?): it is no Claude account; move it away (and revoke what it holds); no Touch ID asked\n", p.account_env("pp").display());
     let out = w.check(&[]);
     assert_eq!(out.status.code(), Some(5), "{}", shown(&stderr(&out)));
@@ -334,6 +337,9 @@ fn a_file_that_is_no_container_is_not_checked() {
     assert_eq!((w.decrypts(), stdout(&out2)), (1, says), "no Touch ID for it");
     let out3 = w.check(&["qq"]);
     assert_eq!(out3.status.code(), Some(2), "{}", shown(&stderr(&out3)));
+    for out in [&out, &out2, &out3] {
+        assert!(!echoes(&(stdout(out) + &stderr(out)), random_part(&clear)), "the token in the clear is in an output");
+    }
     w.swept(&[&out, &out2, &out3], &[&a]);
 }
 

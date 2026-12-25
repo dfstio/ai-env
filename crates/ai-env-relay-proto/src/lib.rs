@@ -35,7 +35,7 @@ mod tests {
         assert_eq!(bytes[0], 0x0a, "the Challenge arm keeps tag 1");
         assert_eq!(RelayFrame::decode(bytes.as_slice()).expect("decodes"), frame);
 
-        let hello = WorkerFrame { msg: Some(worker_frame::Msg::Hello(Hello { worker_id: "w1".into(), alg: SigAlg::Ed25519 as i32, public_key: vec![1; 32], protocol: 1, sdk_version: "0.1.0".into() })) };
+        let hello = WorkerFrame { msg: Some(worker_frame::Msg::Hello(Hello { worker_id: "w1".into(), alg: SigAlg::Ed25519 as i32, public_key: vec![0; 32], protocol: 1, sdk_version: "0.1.0".into() })) };
         let back = WorkerFrame::decode(hello.encode_to_vec().as_slice()).expect("decodes");
         assert_eq!(back, hello);
     }
