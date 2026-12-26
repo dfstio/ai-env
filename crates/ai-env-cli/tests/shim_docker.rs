@@ -3459,8 +3459,9 @@ fn l2_the_pinned_claude_starts_the_relay_mcp_server() {
         found = started(c, 30);
     }
     assert!(found, "claude started no ai-env-relay-mcp as 1000:1000: {}\n{}", children(c), c.logs());
-    // It runs in claude's own directory, the chat's: the server finds the project's .env from there.
-    let cwds = c.sh(&format!("for p in {0} $(ps -o pid=,comm= --ppid {0} | awk '$2 == \"ai-env-relay-mc\" {{ print $1 }}'); do readlink /proc/$p/cwd; done", l.pid));
+    // It runs in claude's own directory, the chat's: the server finds the project's .env from there. Read as the agent:
+    // Docker's root has no CAP_SYS_PTRACE, so another user's /proc/<pid>/cwd is closed to it.
+    let cwds = c.sh_as("1000", &format!("for p in {0} $(ps -o pid=,comm= --ppid {0} | awk '$2 == \"ai-env-relay-mc\" {{ print $1 }}'); do readlink /proc/$p/cwd; done", l.pid));
     let cwds: Vec<&str> = cwds.lines().collect();
     assert!(cwds.len() >= 2 && cwds.iter().all(|d| *d == cwds[0]), "claude's directory, then its MCP server's: {cwds:?}");
     // mcp_status, when this claude answers it.
