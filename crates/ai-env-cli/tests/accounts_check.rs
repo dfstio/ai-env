@@ -103,7 +103,7 @@ impl World {
         let (se_rec, x_rec) = green_world::age_material::keystore_recipients();
         fs::write(key.join("identity.txt"), green_world::age_material::keystore_identity(se_rec)).unwrap();
         fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-        fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+        fs::write(key.join("meta.toml"), green_world::age_material::keystore_meta(Some(x_rec))).unwrap();
         if with_claude {
             let dir = w.claude_dir();
             fs::create_dir_all(&dir).unwrap();

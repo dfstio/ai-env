@@ -1069,7 +1069,8 @@ pub(crate) mod tests {
         // Past the cooldown: once more.
         let old = crate::wire::time::unix_now() - ADMIT_COOLDOWN.as_secs() - 60;
         std::fs::write(&lock, format!("finished_at={old}\noutcome=error(fetch)\n")).unwrap();
-        assert!(matches!(auto_admit_with(&p, &cfg, &knobs, "2.1.310", &sibling), AutoAdmit::Spawned(_)));
+        // `settled`: the lock was let go just now, and a child another test spawns holds a copy of it until its exec.
+        assert!(matches!(settled("2.1.310"), AutoAdmit::Spawned(_)));
         assert_eq!(settled("2.1.310"), AutoAdmit::Skipped("recent"));
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
         // Another holds the lock (an admission or a stage of it runs): never a second.

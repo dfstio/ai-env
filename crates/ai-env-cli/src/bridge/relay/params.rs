@@ -18,6 +18,8 @@
 //!   otherwise: another writer). The lists are created at their first write, never by Pulumi (B-4).
 //! - One key, one id and one role (WM-R43, Q-WM18): a key another id holds in the same list, or that the other
 //!   list holds, is refused (exit 9): a worker key allowed as a token signer would let a server mint tokens.
+//! - A worker's key is Ed25519, or ML-DSA-65 and named by its SHA-256 (`--key mldsa65:<64 hex>`); a token signer's is
+//!   Ed25519. A relay older than [`PQ_RELAY`] refuses a list that names an ML-DSA-65 key, which the write's note says.
 //! - A worker's client certificate (§RS.4.2, R-131): `allow --tls-key` unseals the relay CA's key (one Touch ID, the
 //!   deployer alone: a root or ambient marker is refused too), issues a certificate for the worker's P-256 point up
 //!   to the entry's `not_after`, prints it on stdout and writes its SHA-256 as the entry's `tls_fp`; stdout holds the
@@ -44,6 +46,7 @@
 //!   it would write, a signer other than `<worker_id>-sole` that reaches a restricted grant (no `grants`, or a glob matching
 //!   one); and `<worker_id>-sole` with no `grants` or a glob of `*` alone, whatever `restricted` names.
 use super::cli::{audit, note, runtime, say, shell_word, RelayCtx};
+use super::keys::PQ_RELAY;
 use crate::bridge::audit::event::{RELAY_ACCESS, RELAY_ALLOW, RELAY_ALLOW_IP, RELAY_GRANT, RELAY_REVOKE, RELAY_REVOKE_IP};
 use crate::bridge::awscli::{aws_cmd_as, CALL_TIMEOUT};
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
@@ -58,7 +61,7 @@ use crate::store::Keystore;
 use crate::wire::time::{parse_rfc3339_utc, rfc3339_utc, unix_now};
 use ai_env_worker::certs::{self, ClientPoint};
 use ai_env_worker::globs::{glob_match, valid_glob, valid_id, valid_rule};
-use ai_env_worker::keys::PublicKey;
+use ai_env_worker::keys::{Alg, KeyRef, PublicKey};
 use ai_env_worker::policy::{self, AccessEntry, Grant, PeerEntry, SignerEntry, WorkerEntry, ACCESS, ENTRIES_MAX, GRANTS, PARAMETER_MAX, PEERS, RULES_MAX, SIGNER_GRANTS_MAX, SOURCES_MAX, TOKEN_SIGNERS, WORKERS};
 use serde_json::Value;
 use std::io::Write as _;
@@ -225,15 +228,17 @@ fn tls_key_gate(args: &[String]) -> Result<()> {
 /// A list entry of `workers` or `token-signers`.
 pub(crate) trait Entry: Clone + PartialEq {
     fn id(&self) -> &str;
-    fn key_b64(&self) -> &str;
+    /// The key it names; an entry of a parsed list always names one.
+    fn key_ref(&self) -> Option<KeyRef>;
 }
 
 impl Entry for WorkerEntry {
     fn id(&self) -> &str {
         &self.worker_id
     }
-    fn key_b64(&self) -> &str {
-        &self.public_key
+    fn key_ref(&self) -> Option<KeyRef> {
+        // The entry's own method, not this one.
+        WorkerEntry::key_ref(self)
     }
 }
 
@@ -241,8 +246,8 @@ impl Entry for SignerEntry {
     fn id(&self) -> &str {
         &self.signer_id
     }
-    fn key_b64(&self) -> &str {
-        &self.public_key
+    fn key_ref(&self) -> Option<KeyRef> {
+        PublicKey::parse_b64(&self.public_key).ok().map(|key| key.key_ref())
     }
 }
 
@@ -251,7 +256,7 @@ impl Entry for SignerEntry {
 pub(crate) enum Allowed {
     Added,
     /// The id's entry changed; its old key when the key itself changed.
-    Replaced { old_key: Option<PublicKey> },
+    Replaced { old_key: Option<KeyRef> },
     Unchanged,
 }
 
@@ -268,13 +273,13 @@ impl Allowed {
 /// `entry` in `list` (WM-R43): a key another id holds is refused (`Err` that id: one key, one id); the id's entry
 /// is replaced, or the entry added; the same entry again changes nothing.
 pub(crate) fn upsert<E: Entry>(list: &mut Vec<E>, entry: E) -> std::result::Result<Allowed, String> {
-    if let Some(other) = list.iter().find(|e| e.key_b64() == entry.key_b64() && e.id() != entry.id()) {
+    if let Some(other) = list.iter().find(|e| e.key_ref() == entry.key_ref() && e.id() != entry.id()) {
         return Err(other.id().to_string());
     }
     match list.iter_mut().find(|e| e.id() == entry.id()) {
         Some(e) if *e == entry => Ok(Allowed::Unchanged),
         Some(e) => {
-            let old_key = (e.key_b64() != entry.key_b64()).then(|| PublicKey::parse_b64(e.key_b64()).ok()).flatten();
+            let old_key = if e.key_ref() == entry.key_ref() { None } else { e.key_ref() };
             *e = entry;
             Ok(Allowed::Replaced { old_key })
         }
@@ -285,9 +290,9 @@ pub(crate) fn upsert<E: Entry>(list: &mut Vec<E>, entry: E) -> std::result::Resu
     }
 }
 
-/// The id of the entry of `list` holding `key_b64`, if any (Q-WM18: the other list's).
-pub(crate) fn holder<E: Entry>(list: &[E], key_b64: &str) -> Option<String> {
-    list.iter().find(|e| e.key_b64() == key_b64).map(|e| e.id().to_string())
+/// The id of the entry of `list` holding `key`, if any (Q-WM18: the other list's).
+pub(crate) fn holder<E: Entry>(list: &[E], key: &KeyRef) -> Option<String> {
+    list.iter().find(|e| e.key_ref() == Some(*key)).map(|e| e.id().to_string())
 }
 
 /// `id`'s entry out of `list`: whether there was one.
@@ -775,7 +780,11 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
     if !valid_id(id) {
         return Err(usage(format!("{id:?} is not an id ({})", ai_env_worker::ai_env_source::names::NAME_RULE)));
     }
-    let public = PublicKey::parse_text(key).map_err(|_| usage("--key is not a public key's text, ed25519:<base64 of 32 bytes> (52 characters), as keygen prints it".into()))?;
+    let public = KeyRef::parse_text(key).map_err(|_| usage("--key is not a public key's text, ed25519:<base64 of 32 bytes> (52 characters) or mldsa65:<64 hex> (72), as keygen prints it".into()))?;
+    let not_ed25519 = || usage("--key mldsa65:… and --token-signer: a token signer's key is Ed25519".into());
+    if token_signer && public.alg() != Alg::Ed25519 {
+        return Err(not_ed25519());
+    }
     if token_signer && !sources.is_empty() {
         return Err(usage("--sources and --token-signer: a token signer registers no source".into()));
     }
@@ -822,8 +831,8 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
         let (mine, theirs) = (&lists[0], &lists[1]);
         // Q-WM18: one key, one role: the other list must not hold this key.
         let elsewhere = match kind {
-            Kind::Worker => holder(&policy::parse_signers(&theirs.value).map_err(|e| unparsed("allow", theirs.name, &e))?, &public.b64()),
-            Kind::TokenSigner => holder(&policy::parse_workers(&theirs.value).map_err(|e| unparsed("allow", theirs.name, &e))?, &public.b64()),
+            Kind::Worker => holder(&policy::parse_signers(&theirs.value).map_err(|e| unparsed("allow", theirs.name, &e))?, &public),
+            Kind::TokenSigner => holder(&policy::parse_workers(&theirs.value).map_err(|e| unparsed("allow", theirs.name, &e))?, &public),
         };
         if let Some(other) = elsewhere {
             return Err(CliError::Policy(format!("relay allow: the key fp {fp} is already allowed as {} {other}: one key, one role", kind.other().noun())));
@@ -835,7 +844,8 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
                 let old = list.iter().find(|w| w.worker_id == id);
                 let old_end = old.map(WorkerEntry::not_after_unix);
                 let held = old.and_then(|w| w.tls_fp.clone());
-                let mut entry = WorkerEntry { worker_id: id.to_string(), alg: "ed25519".into(), public_key: public.b64(), sources: globs.clone(), not_after: until.clone(), tls_fp: held.clone() };
+                let (alg, public_key, key_fp) = policy::key_fields(&public);
+                let mut entry = WorkerEntry { worker_id: id.to_string(), alg, public_key, key_fp, sources: globs.clone(), not_after: until.clone(), tls_fp: held.clone() };
                 let cert = match &point {
                     Some(point) => {
                         // WM-R43's checks and the limits on the entry as it will be, so a refusal costs no Touch ID.
@@ -857,7 +867,7 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
                 // `--grants` is the whole set; without it the entry keeps its own (a key rotation).
                 let set = if grant_set.is_empty() { list.iter().find(|s| s.signer_id == id).and_then(|s| s.grants.clone()) } else { Some(grant_set.clone()) };
                 signer_guard(&ctx.cfg, args, set.as_deref())?;
-                let entry = SignerEntry { signer_id: id.to_string(), alg: "ed25519".into(), public_key: public.b64(), not_after: until.clone(), grants: set.clone() };
+                let entry = SignerEntry { signer_id: id.to_string(), alg: "ed25519".into(), public_key: public.b64().ok_or_else(not_ed25519)?, not_after: until.clone(), grants: set.clone() };
                 let outcome = upsert(&mut list, entry).map_err(one_id)?;
                 (outcome, rendered("allow", mine.name, &list, policy::render_signers)?, list.len(), WorkerCert::None, set)
             }
@@ -877,6 +887,11 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
             WorkerCert::None if kind == Kind::Worker => side_note(&format!("worker {id} has no client certificate: a relay that requires one refuses it (ai-env relay allow {id} … --tls-key p256:…, after tls-keygen on the worker)")),
             WorkerCert::Kept { outrun: true, .. } => side_note(&format!("worker {id}: this moves the entry's end to {day}, not its client certificate's, which keeps the end it was issued with (ai-env relay allow {id} … --tls-key p256:… issues a new one)")),
             _ => {}
+        };
+        let relay_note = || {
+            if public.alg() == Alg::MlDsa65 {
+                side_note(&format!("a relay before {PQ_RELAY} refuses this list whole, and every worker loses its tunnel: ai-env relay revoke {id} undoes it"));
+            }
         };
         let mut pairs = vec![("kind", kind.word().to_string()), ("id", id.to_string()), ("fp", fp.clone()), ("outcome", outcome.word().to_string())];
         if kind == Kind::Worker {
@@ -922,6 +937,7 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
             if old.is_some() && !matches!(outcome, Allowed::Replaced { old_key: Some(_) }) {
                 side_note(&format!("worker {id}: a live tunnel stays up on the old certificate until it next connects (LD-R61): if its keys may be stolen, rotate --key too, or revoke"));
             }
+            relay_note();
             // The only copy, its serial random, and the list already names it. Never `?`: `From<io::Error>` makes a
             // closed pipe exit 0.
             let mut out = std::io::stdout().lock();
@@ -934,6 +950,7 @@ pub fn cmd_allow(store: &Keystore, args: &AllowArgs<'_>) -> Result<()> {
                 say("this worker may register any source name");
             }
             cert_note();
+            relay_note();
             if !grant_set.is_empty() {
                 side_note("a relay before part H refuses this list whole and every token then fails (RO-6): ai-env relay status's relay row must say client certificates required first");
             }
@@ -1637,7 +1654,7 @@ mod tests {
     }
 
     fn worker(id: &str, seed: u8, sources: &[&str]) -> WorkerEntry {
-        WorkerEntry { worker_id: id.into(), alg: "ed25519".into(), public_key: key(seed).b64(), sources: sources.iter().map(|s| (*s).to_string()).collect(), not_after: "2027-10-29T23:59:59Z".into(), tls_fp: None }
+        WorkerEntry { worker_id: id.into(), alg: "ed25519".into(), public_key: Some(key(seed).b64()), key_fp: None, sources: sources.iter().map(|s| (*s).to_string()).collect(), not_after: "2027-10-29T23:59:59Z".into(), tls_fp: None }
     }
 
     fn signer(id: &str, seed: u8) -> SignerEntry {
@@ -1658,7 +1675,7 @@ mod tests {
     fn edits_upsert_remove_and_set_exactly() {
         let mut workers = Vec::new();
         assert_eq!(upsert(&mut workers, worker("worker-a", 1, &["example-*"])), Ok(Allowed::Added));
-        assert_eq!(upsert(&mut workers, worker("worker-a", 2, &["example-*"])), Ok(Allowed::Replaced { old_key: Some(key(1)) }), "a new key replaces, naming the old");
+        assert_eq!(upsert(&mut workers, worker("worker-a", 2, &["example-*"])), Ok(Allowed::Replaced { old_key: Some(key(1).key_ref()) }), "a new key replaces, naming the old");
         assert_eq!(workers, [worker("worker-a", 2, &["example-*"])]);
         assert_eq!(upsert(&mut workers, worker("worker-a", 2, &["example-*"])), Ok(Allowed::Unchanged));
         assert_eq!(upsert(&mut workers, worker("worker-a", 2, &["other-*"])), Ok(Allowed::Replaced { old_key: None }), "new globs, the same key");
@@ -1667,9 +1684,9 @@ mod tests {
         assert_eq!(upsert(&mut workers, worker("worker-b", 3, &["example-*"])), Ok(Allowed::Added));
         // Q-WM18: a worker key is not a token signer's, nor the reverse.
         let signers = vec![signer("mac", 7)];
-        assert_eq!(holder(&signers, &key(7).b64()), Some("mac".to_string()));
-        assert_eq!(holder(&workers, &key(3).b64()), Some("worker-b".to_string()));
-        assert_eq!(holder(&signers, &key(3).b64()), None);
+        assert_eq!(holder(&signers, &key(7).key_ref()), Some("mac".to_string()));
+        assert_eq!(holder(&workers, &key(3).key_ref()), Some("worker-b".to_string()));
+        assert_eq!(holder(&signers, &key(3).key_ref()), None);
         let mut signers = signers;
         assert_eq!(upsert(&mut signers, signer("mac", 7)), Ok(Allowed::Unchanged));
         // R-134: a signer's grants are part of its entry: another set, the same key, is a replacement.
@@ -1705,6 +1722,27 @@ mod tests {
             assert!(tls_refused(Some(&declared_operator(Marker::parse(word), None, None))), "tls as {word}");
         }
         assert!(!tls_refused(Some(&key_env("deployer"))) && !tls_refused(Some(&Err("a refused marker".to_string()))), "tls: the deployer, and a marker left to its own refusal");
+    }
+
+    /// One key, one id, whatever its algorithm: an ML-DSA-65 key replaces a worker's Ed25519 key, naming the old one, and is
+    /// replaced by one the same way; a second id is refused; the other list's holder is found. The two keys of one seed are
+    /// two keys.
+    #[test]
+    fn an_entry_names_a_key_of_either_algorithm() {
+        let named = |seed: u8| ai_env_worker::keys::WorkerKey::from(crate::temp_values::test_mldsa_key(seed)).public_key().key_ref();
+        let pq = |id: &str, seed: u8| {
+            let (alg, public_key, key_fp) = policy::key_fields(&named(seed));
+            WorkerEntry { alg, public_key, key_fp, ..worker(id, seed, &["example-*"]) }
+        };
+        let mut workers = vec![worker("worker-a", 1, &["example-*"])];
+        assert_eq!(upsert(&mut workers, pq("worker-a", 1)), Ok(Allowed::Replaced { old_key: Some(key(1).key_ref()) }));
+        assert_eq!(workers, [pq("worker-a", 1)]);
+        assert_eq!(upsert(&mut workers, pq("worker-a", 1)), Ok(Allowed::Unchanged));
+        assert_eq!(upsert(&mut workers, pq("worker-b", 1)), Err("worker-a".to_string()), "one key, one id");
+        assert_eq!(upsert(&mut workers, worker("worker-b", 1, &["example-*"])), Ok(Allowed::Added), "the seed's other key");
+        assert_eq!([named(1), key(1).key_ref(), named(2)].map(|key| holder(&workers, &key)), [Some("worker-a".to_string()), Some("worker-b".to_string()), None]);
+        assert_eq!(upsert(&mut workers, worker("worker-a", 2, &["example-*"])), Ok(Allowed::Replaced { old_key: Some(named(1)) }));
+        assert_eq!(workers, [worker("worker-a", 2, &["example-*"]), worker("worker-b", 1, &["example-*"])]);
     }
 
     fn peer(cidr: &str, label: &str, not_after: &str) -> PeerEntry {

@@ -622,6 +622,7 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
     let now = unix_now();
     let expired = |t: u64| if now > t { " EXPIRED" } else { "" };
     let fp = |b64: &str| PublicKey::parse_b64(b64).map_or_else(|_| "?".to_string(), |k| k.fingerprint());
+    let worker_fp = |w: &policy::WorkerEntry| w.key_ref().map_or_else(|| "?".to_string(), |k| k.fingerprint());
     let value = |name: &str| got.get(name).map(|p| (p.value.clone(), p.version));
     // workers
     match value(WORKERS).map(|(v, n)| (policy::parse_workers(&v), n)) {
@@ -634,7 +635,7 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
             report.row(Mark::Ok, format!("{WORKERS} v{n}: {} worker(s)", list.len()));
             for w in &list {
                 let cert = w.tls_fp.as_deref().map_or_else(|| "no cert fp".to_string(), |t| format!("cert fp {}", fp16(t)));
-                report.row(Mark::Note, format!("  worker {} (key fp {}, {cert}) for sources {} until {}{}", w.worker_id, fp(&w.public_key), w.sources.join(","), w.not_after, expired(w.not_after_unix())));
+                report.row(Mark::Note, format!("  worker {} (key fp {}, {cert}) for sources {} until {}{}", w.worker_id, worker_fp(w), w.sources.join(","), w.not_after, expired(w.not_after_unix())));
                 if w.tls_fp.is_none() && now <= w.not_after_unix() {
                     let (mark, text) = no_cert_row(w, stance);
                     report.row(mark, text);
@@ -644,7 +645,7 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
             if stance == CertStance::Unasked && holding > 0 {
                 report.row(Mark::Warn, format!("relay: this relay asks for no client certificate, though {holding} worker(s) hold one: part D's relay is not running (make relay-logs: rollback=)"));
             }
-            let docs: Vec<Value> = list.iter().map(|w| json!({"id": w.worker_id, "fp": fp(&w.public_key), "cert_fp": w.tls_fp.as_deref().map(fp16), "sources": w.sources, "not_after": w.not_after, "expired": now > w.not_after_unix()})).collect();
+            let docs: Vec<Value> = list.iter().map(|w| json!({"id": w.worker_id, "fp": worker_fp(w), "cert_fp": w.tls_fp.as_deref().map(fp16), "sources": w.sources, "not_after": w.not_after, "expired": now > w.not_after_unix()})).collect();
             report.doc.insert("workers".into(), Value::Array(docs));
         }
     }
@@ -733,7 +734,7 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
 /// worker's key and globs from the list; its P-256 point only the worker holds. A relay from before the plan gets no
 /// command at all: running it now would unload that relay's whole whitelist (RO-3).
 fn no_cert_row(w: &policy::WorkerEntry, stance: CertStance) -> (Mark, String) {
-    let key = PublicKey::parse_b64(&w.public_key).map_or_else(|_| "<its key>".to_string(), |k| k.text());
+    let key = w.key_ref().map_or_else(|| "<its key>".to_string(), |k| k.text());
     // Its day: with no `--not-after`, `allow` would move the entry and the new certificate a year from today (WM-R43).
     let day = entry_day(&w.not_after);
     let command = format!("on the worker: tls-keygen; then ai-env as deployer -- ai-env relay allow {} --key {key} --sources {} --tls-key <its p256 text> --not-after {day}", w.worker_id, shell_word(&w.sources.join(",")));

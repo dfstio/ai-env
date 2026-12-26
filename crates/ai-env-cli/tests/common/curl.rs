@@ -1,42 +1,18 @@
 //! S9's fake curl (`tests/fakes/s3-curl.sh`, plans/s9-contracts.md §8.2):
-//! its cached master, [`install_fake_curl`] (a hard link and its knobs file,
-//! as the fake git's), and its log read back ([`curl_calls`]: who ran it,
+//! [`install_fake_curl`] (a hard link and its knobs file, as the fake
+//! git's), and its log read back ([`curl_calls`]: who ran it,
 //! the descriptors it started with, the configuration it got on fd 3, its
 //! argv), and [`without_stray_fds`] for a test that runs it itself.
-//! Self-contained (std, `libc`, `sha2` and `hex`, never a `super::` path):
-//! `tests/common/mod.rs` declares it (`pub use curl::*`), and the shim-only
-//! `tests/shim_local.rs` includes the same file by `#[path]`, where `mod
-//! common` cannot compile.
+//! It needs std, `libc` and `super::program` alone: `tests/common/mod.rs`
+//! declares both (`pub use curl::*`), and the shim-only
+//! `tests/shim_local.rs`, where `mod common` cannot compile, and the Docker
+//! tests include the same two files by `#[path]`.
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::Path;
 
 /// The fake curl, hard-linked where a test's shim runs it (`ShimOpts.curl`).
 pub const FAKE_CURL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/s3-curl.sh");
-
-/// The fake's cached master: one 0755 copy per content under
-/// `CARGO_TARGET_TMPDIR` (macOS assesses each new executable's first exec;
-/// a hard link shares the inode).
-fn curl_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| {
-        use sha2::Digest as _;
-        use std::os::unix::fs::PermissionsExt as _;
-        let bytes = std::fs::read(FAKE_CURL).unwrap_or_else(|e| panic!("read {FAKE_CURL}: {e}"));
-        let digest = hex::encode(sha2::Sha256::digest(&bytes));
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-s3-curl");
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
-        let path = dir.join(format!("curl-{}", &digest[..16]));
-        if !path.exists() {
-            let tmp = dir.join(format!(".curl-{}.{}.tmp", &digest[..16], std::process::id()));
-            std::fs::write(&tmp, &bytes).expect("write the fake curl");
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).expect("chmod the fake curl");
-            std::fs::rename(&tmp, &path).expect("install the fake curl");
-        }
-        path
-    })
-}
 
 /// `vars` as the knobs file the fake sources: one `export NAME='value'`
 /// line each, in order (a later line wins), the value single-quoted.
@@ -50,17 +26,14 @@ fn write_curl_knobs(path: &Path, vars: &[(&str, &str)]) {
     std::fs::write(path, text).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
-/// Install the fake curl at `dest`: a hard link of its cached master (a
-/// copy on another filesystem; an existing `dest` is kept, never written
-/// over) and beside it `<dest>.knobs`: `S3CURL_LOG` at `log`, then `knobs`
-/// (`S3CURL_REAL`, `S3CURL_FAIL`, `S3CURL_STATUS`, …): the shim clears
-/// curl's environment, so they reach it only through this file. Read the
-/// calls back with [`curl_calls`].
+/// Install the fake curl at `dest` (`program::install_fake`; an existing
+/// `dest` is kept, never written over) and beside it `<dest>.knobs`:
+/// `S3CURL_LOG` at `log`, then `knobs` (`S3CURL_REAL`, `S3CURL_FAIL`,
+/// `S3CURL_STATUS`, …): the shim clears curl's environment, so they reach
+/// it only through this file. Read the calls back with [`curl_calls`].
 pub fn install_fake_curl(dest: &Path, log: &Path, knobs: &[(&str, &str)]) {
-    if std::fs::symlink_metadata(dest).is_err() && std::fs::hard_link(curl_master(), dest).is_err() {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::copy(FAKE_CURL, dest).unwrap_or_else(|e| panic!("copy {FAKE_CURL}: {e}"));
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).expect("chmod the fake curl");
+    if std::fs::symlink_metadata(dest).is_err() {
+        super::program::install_fake(FAKE_CURL, dest);
     }
     let log = log.display().to_string();
     let mut vars = vec![("S3CURL_LOG", log.as_str())];

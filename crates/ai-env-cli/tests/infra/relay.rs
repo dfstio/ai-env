@@ -3084,6 +3084,61 @@ fn the_crate_targets_name_both_locks_and_hand_over_the_switches_as_typed() {
     }
 }
 
+// ---- make wycheproof ----
+
+/// The hash tools and the cargo that `make wycheproof` runs, faked: a hash tool prints `FAKE_SHA256` as the hash of the
+/// one file it is asked for, in its own way of asking; cargo adds its `AI_ENV_WYCHEPROOF` and its arguments to
+/// `FAKE_LOG`, one a line.
+const FAKE_SHA256SUM: &str = "#!/bin/sh\n[ $# = 1 ] && echo \"$FAKE_SHA256  $1\"\n";
+const FAKE_SHASUM: &str = "#!/bin/sh\n[ \"$# $1 $2\" = '3 -a 256' ] && echo \"$FAKE_SHA256  $3\"\n";
+const FAKE_CARGO_TEST: &str = "#!/bin/sh\nprintf '%s\\n' \"$AI_ENV_WYCHEPROOF\" \"$@\" >> \"$FAKE_LOG\"\n";
+
+/// `make wycheproof` hashes its file with sha256sum or with shasum, whichever the system has, and starts the tests for
+/// the pinned hash alone. Only another hash is blamed on the file, never a system with neither tool. The tree is
+/// planted, the file in it, so nothing is fetched; the PATH leads to no other hash tool.
+#[test]
+fn the_wycheproof_file_is_checked_with_the_hash_tool_at_hand() {
+    const FILE: &str = "target/wycheproof/mldsa_65_verify_test.json";
+    let t = tempfile::tempdir().unwrap();
+    let w = t.path().canonicalize().unwrap().join("w");
+    for rel in ["infra/infra.mk", "infra/image-config.json", "image/Dockerfile", "Cargo.toml"] {
+        std::fs::create_dir_all(w.join(rel).parent().unwrap()).unwrap();
+        std::fs::copy(Path::new(REPO).join(rel), w.join(rel)).unwrap();
+    }
+    std::fs::create_dir_all(w.join(FILE).parent().unwrap()).unwrap();
+    std::fs::write(w.join(FILE), "{}").unwrap();
+    let makefile = text(&Path::new(REPO).join("Makefile"));
+    let pinned = makefile.lines().find_map(|l| l.strip_prefix("WYCHEPROOF_SHA256 := ")).expect("the pinned hash");
+    let other = hex::encode(Sha256::digest(b"another file"));
+    let tests = format!("{} +9.9.9 test -p ai-env-worker --test mldsa -- --nocapture", w.join(FILE).display());
+    let another_file = format!("wycheproof: {FILE} is not the pinned file: delete it and run again\n");
+    let cases = [
+        ("sha256sum alone", Some(("sha256sum", FAKE_SHA256SUM)), pinned, None),
+        ("shasum alone", Some(("shasum", FAKE_SHASUM)), pinned, None),
+        ("sha256sum, another file", Some(("sha256sum", FAKE_SHA256SUM)), &other, Some(another_file.as_str())),
+        ("shasum, another file", Some(("shasum", FAKE_SHASUM)), &other, Some(another_file.as_str())),
+        ("neither", None, pinned, Some("wycheproof: neither sha256sum nor shasum works here\n")),
+    ];
+    for (i, (what, tool, hash, refused)) in cases.into_iter().enumerate() {
+        let (bin, log) = (t.path().join(format!("bin{i}")), t.path().join(format!("calls{i}.log")));
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["sed", "head", "cut"] {
+            std::os::unix::fs::symlink(format!("/usr/bin/{name}"), bin.join(name)).unwrap();
+        }
+        executable(&bin.join("cargo"), FAKE_CARGO_TEST);
+        if let Some((name, body)) = tool {
+            executable(&bin.join(name), body);
+        }
+        let mut cmd = Command::new("/usr/bin/make");
+        isolate(&mut cmd, t.path()).env("PATH", &bin).env("FAKE_LOG", &log).env("FAKE_SHA256", hash);
+        cmd.args(["-s", "--no-print-directory", "-f", &format!("{REPO}/Makefile"), "-C"]).arg(&w).args(["TOOLCHAIN=9.9.9", "wycheproof"]);
+        let o = bounded(&mut cmd, &format!("make wycheproof, {what}"));
+        assert_eq!((o.status.success(), stdout(&o).as_str()), (refused.is_none(), refused.unwrap_or_default()), "{what}: {}", all(&o));
+        let calls = text(&log).lines().collect::<Vec<_>>().join(" ");
+        assert_eq!(calls, if refused.is_none() { tests.as_str() } else { "" }, "{what}: the tests get the file, or do not start");
+    }
+}
+
 // ---- microvm61b: the workers on servers of your own (infra/workers-spec.ts, workers.ts, policies.ts) ----
 
 /// The trust anchor id of the check-plan plans below (the uuid placeholder pattern).

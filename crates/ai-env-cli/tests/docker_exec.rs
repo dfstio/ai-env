@@ -68,6 +68,8 @@
 //! (`claude_under_test`): `ai-env claude admit`'s Docker step.
 #[path = "common/curl.rs"]
 mod curl;
+#[path = "common/program.rs"]
+mod program;
 #[path = "common/docker_tunnel.rs"]
 mod docker_tunnel;
 #[path = "common/fake_endpoint.rs"]
@@ -835,7 +837,7 @@ impl World {
         let (se_rec, x_rec) = green_world::age_material::keystore_recipients();
         std::fs::write(key.join("identity.txt"), green_world::age_material::keystore_identity(se_rec)).unwrap();
         std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-        std::fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+        std::fs::write(key.join("meta.toml"), green_world::age_material::keystore_meta(Some(x_rec))).unwrap();
         let toml = format!("[aws]\nimage_arn = \"{FAKE_IMAGE_ARN}\"\negress_connector_arn = \"{CONNECTOR}\"\n\n[workspaces]\nroots = [{:?}]\n", self.root.join("ws").display().to_string());
         std::fs::write(self.root.join("bridge").join("bridge.toml"), toml).unwrap();
         let version = self.row().image_version;

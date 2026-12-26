@@ -85,7 +85,8 @@ fn worker(id: &str, seed: u8, globs: &[&str], day: &str) -> WorkerEntry {
     WorkerEntry {
         worker_id: id.into(),
         alg: "ed25519".into(),
-        public_key: key_of(seed).b64(),
+        public_key: Some(key_of(seed).b64()),
+        key_fp: None,
         sources: globs.iter().map(|g| (*g).to_string()).collect(),
         not_after: format!("{day}T23:59:59Z"),
         tls_fp: None,

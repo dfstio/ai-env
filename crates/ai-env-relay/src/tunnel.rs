@@ -245,10 +245,10 @@ impl Tunnel {
     async fn run(self, mut inbound: tonic::Streaming<WorkerFrame>) {
         let st = Arc::clone(&self.st);
         let mut line = TunnelFields { peer: self.peer.ip.to_string(), kx: self.peer.kx_word(), phase: "auth", ..TunnelFields::default() };
-        // `verify_proof` checked the key's length; a frame's bytes never reach a panic (R-73).
-        let checked = self.handshake(&mut inbound, &mut line).await.and_then(|a| match <[u8; 32]>::try_from(a.hello.public_key.as_slice()) {
-            Ok(key) => Ok((a, key)),
-            Err(_) => Err(AuthFault::Malformed),
+        // The entry's key is the one the proof was verified with; every entry of a parsed list has one.
+        let checked = self.handshake(&mut inbound, &mut line).await.and_then(|a| match a.entry.key_ref() {
+            Some(key) => Ok((a, key)),
+            None => Err(AuthFault::Malformed),
         });
         let (authed, public_key) = match checked {
             Ok(a) => a,
@@ -507,7 +507,7 @@ impl Tunnel {
             .workers
             .loaded()
             .and_then(|l| l.value.entry(id).cloned())
-            .filter(|e| e.public_key == authed.entry.public_key)
+            .filter(|e| e.key_ref() == authed.entry.key_ref())
             .unwrap_or_else(|| authed.entry.clone())
     }
 

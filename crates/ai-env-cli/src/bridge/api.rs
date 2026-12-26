@@ -11,7 +11,7 @@
 use crate::bridge::config::REGION;
 use crate::bridge::errors::BridgeError;
 use crate::wire::frame::{Health, HealthDetail, HealthStatus, RunHookPayload};
-use crate::wire::redact::Secret;
+use crate::wire::redact::{Secret, JWT_START};
 use crate::wire::time::unix_now;
 use aws_sdk_lambdamicrovms::error::BuildError;
 use aws_sdk_lambdamicrovms::types::{HookState, Hooks, IdlePolicy, MicrovmHooks, MicrovmImageHooks, MicrovmState};
@@ -857,7 +857,7 @@ impl FakeState {
 
     /// `(id, port, expiry)` of a fake token.
     fn parse_token(token: &str) -> Option<(String, u16, u64)> {
-        let body = token.strip_prefix("eyJ")?.trim_end_matches('x');
+        let body = token.strip_prefix(JWT_START)?.trim_end_matches('x');
         let text = String::from_utf8(hex::decode(body).ok()?).ok()?;
         let mut it = text.split('|');
         let (id, port, exp) = (it.next()?, it.next()?, it.next()?);

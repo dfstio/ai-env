@@ -419,6 +419,117 @@ async fn not_after_passing_closes_the_tunnel() {
     assert_eq!((close.code, close.reason.as_str()), (1, "expired"));
 }
 
+/// `worker-a`'s tunnel on key 1's certificate, its Hello and proof those of a seed's ML-DSA-65 key; or the status that
+/// refused them.
+async fn mldsa_tunnel(rig: &Rig, seed: u8) -> Result<TestWorker, tonic::Status> {
+    let mut w = TestWorker::open(rig).await;
+    let h = mldsa_hello("worker-a", seed);
+    let p = mldsa_proof(&w.challenge, &h, seed);
+    w.prove(h, p).await?;
+    Ok(w)
+}
+
+/// A worker with an ML-DSA-65 key, which its entry names by the key's digest, beside an Ed25519 one. It connects,
+/// answers a call, and its next catalog is judged by the list as it is by then. Once the entry holds another digest,
+/// and nothing else changed, its tunnel is closed as `revoked`, its sources go, its key is an unknown worker's and the
+/// new one connects; then the same the other way round. The Ed25519 worker hears nothing of it. No line of the request
+/// log or relay.log holds a key, a digest or an algorithm's name.
+#[tokio::test]
+async fn an_ml_dsa_worker_serves_until_its_entry_names_another_key() {
+    let (rig, written, _guard) = access_rig().await;
+    let mut workers = default_workers();
+    workers[0] = mldsa_entry("worker-a", 1, &["example.alpha*"], NOT_AFTER);
+    rig.write_workers(&workers);
+    rig.poll();
+    let b = TestWorker::connect(&rig, "worker-b", 2, catalog_b()).await.serve(Script::silent());
+    let mut client = rig.client().await;
+    let token = rig.token("g-all");
+    for (key, next) in [(1, 3), (3, 1)] {
+        // The first round hits the log's callsites, so every line of the second is heard.
+        hear_the_relay();
+        let w = mldsa_tunnel(&rig, key).await.expect("the key its entry names");
+        w.register(catalog_a()).await;
+        rig.until(PATIENCE, "its catalog", |r| r.app.snapshot().sources_live == 3).await;
+        let a = w.serve(Script::echo("worker-a"));
+        answered(call(&mut client, &token, "example.alpha", "get", b"{}").await).await;
+        assert_eq!(a.invokes().len(), 1, "it answered");
+
+        // One more glob for the same key.
+        workers[0].sources.push(format!("more-{key}.*"));
+        rig.write_workers(&workers);
+        rig.poll();
+        let wider = [catalog_a(), vec![source(&format!("more-{key}.x"), &["get"])]].concat();
+        a.send(worker_frame::Msg::Catalog(Catalog { sources: wider })).await;
+        rig.until(PATIENCE, "its wider catalog", |r| r.app.snapshot().sources_live == 4).await;
+        assert!(a.closes().is_empty(), "the same key: nothing is closed");
+
+        workers[0].key_fp = Some(common::keys::test_mldsa_key(next).public_key().key_fp());
+        rig.write_workers(&workers);
+        rig.poll();
+        let close = a.closed().await;
+        assert_eq!((close.code, close.reason.as_str()), (1, "revoked"));
+        rig.until(PATIENCE, "its close line", |r| r.lines("tunnel").last().is_some_and(|l| l["phase"] == "close")).await;
+        assert_eq!(rig.lines("tunnel").pop().unwrap()["reason"], "revoked");
+        assert_eq!(names(&list(&mut client, &token).await.unwrap()), [("example.beta".to_string(), true)], "removed, not offline");
+        let refused = mldsa_tunnel(&rig, key).await.err().expect("the key its entry named before");
+        assert_eq!((refused.code(), refused.message()), (Code::Unauthenticated, "authentication failed"));
+        assert_eq!(rig.lines("tunnel").pop().unwrap()["reason"], "unknown_worker");
+    }
+    assert!(b.closes().is_empty());
+
+    let (requests, log) = (rig.sink.lines(), written.lines());
+    assert!(log.iter().any(|l| l.contains("removed the sources the whitelist no longer allows")), "relay.log was heard: {log:?}");
+    let mut marks = ["ed25519", "ml-dsa", "mldsa"].map(String::from).to_vec();
+    for seed in [1, 3] {
+        let key = ai_env_worker::keys::WorkerKey::from(common::keys::test_mldsa_key(seed)).public_key();
+        let head = &key.bytes()[..20];
+        let listed = format!("{head:?}");
+        marks.extend([key.b64()[..24].to_lowercase(), hex::encode(head), listed[1..listed.len() - 1].to_string(), key.fingerprint()]);
+    }
+    for line in requests.iter().chain(&log) {
+        let lower = line.to_lowercase();
+        assert!(marks.iter().all(|m| !lower.contains(m.as_str())), "a key or an algorithm in {line}");
+    }
+}
+
+/// A worker's entry comes to name another key, of either algorithm, after its proof and before its first catalog. The
+/// entry it proved judges that catalog, since what the list allows by then is the other key's; once the tunnel is
+/// installed, the next poll closes it as `revoked`.
+#[tokio::test(start_paused = true)]
+async fn a_first_catalog_is_judged_by_the_entry_of_the_proved_key() {
+    let entry = |mldsa: bool, key: u8, glob: &str| {
+        let named = if mldsa { mldsa_entry } else { worker_entry };
+        ai_env_worker::policy::WorkerEntry { tls_fp: worker_entry("worker-a", 1, &[], NOT_AFTER).tls_fp, ..named("worker-a", key, &[glob], NOT_AFTER) }
+    };
+    for (was, is) in [(false, false), (false, true), (true, true), (true, false)] {
+        let what = format!("ML-DSA-65: {was}, then {is}");
+        let rig = Rig::start().await;
+        rig.write_workers(&[entry(was, 1, "example.alpha*")]);
+        rig.poll();
+        let mut proved = Vec::new();
+        for _ in 0..2 {
+            proved.push(if was {
+                mldsa_tunnel(&rig, 1).await.expect("the key its entry names")
+            } else {
+                let mut w = TestWorker::open(&rig).await;
+                w.authenticate("worker-a", 1).await.expect("the key its entry names");
+                w
+            });
+        }
+        let [theirs, own] = &mut proved[..] else { panic!("two tunnels") };
+        rig.write_workers(&[entry(is, 3, "example.beta*")]);
+        rig.poll();
+        theirs.register(catalog_b()).await;
+        own.register(catalog_a()).await;
+        let close = theirs.close().await;
+        assert_eq!((close.code, close.reason.as_str()), (4, "source example.beta is not allowed for this worker"), "{what}");
+        rig.until(PATIENCE, "its own catalog", |r| r.app.snapshot().sources_live == 2).await;
+        rig.poll();
+        let close = own.close().await;
+        assert_eq!((close.code, close.reason.as_str()), (1, "revoked"), "{what}");
+    }
+}
+
 async fn refused_catalog(rig: &Rig, worker_id: &str, seed: u8, sources: Vec<ai_env_relay_proto::v1::SourceDescriptor>) -> (u32, String) {
     let mut w = TestWorker::open_as(rig, seed).await;
     w.authenticate(worker_id, seed).await.expect("authenticated");

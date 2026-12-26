@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::keys::SigningKey;
+use crate::mldsa::MlDsa65Key;
 
 /// The seed of [`test_key`] number `n`: random up to its last byte, `n`, so two numbers are never one key.
 pub(crate) fn key_seed(n: u8) -> [u8; 32] {
@@ -21,4 +22,9 @@ pub(crate) fn key_seed(n: u8) -> [u8; 32] {
 /// This process's test key number `n`: made at run time, the same for the same `n`.
 pub(crate) fn test_key(n: u8) -> SigningKey {
     SigningKey::from_seed(&key_seed(n)).expect("a key")
+}
+
+/// The ML-DSA-65 key of the same seed.
+pub(crate) fn test_mldsa_key(n: u8) -> MlDsa65Key {
+    MlDsa65Key::from_seed(&key_seed(n)).expect("a key")
 }

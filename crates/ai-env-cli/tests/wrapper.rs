@@ -1,7 +1,7 @@
 //! Wrapper tests (T1.2) — compiled only with `bridge` (`CARGO_BIN_EXE_ai-env-claude`
 //! is unset otherwise). std::process only (assert_cmd is not vendored). Every
-//! wrapper run execs `tests/fakes/claude.sh` hard-linked into a tempdir (from
-//! the fake cache of `tests/common`), with the child's `HOME` and
+//! wrapper run execs `tests/fakes/claude.sh` hard-linked into a tempdir
+//! (`tests/common/program.rs`), with the child's `HOME` and
 //! `AI_ENV_BRIDGE_DIR` pointed at that tempdir, so the census, `bridge.toml`
 //! and the argv log never touch the developer's `~/.config/ai-env`. Nothing
 //! here mutates the test process's environment: every variable is set on the
@@ -121,13 +121,12 @@ fn semver_token_parses_pre_release_banners() {
     assert_eq!(semver_token("1.2.3-"), None);
 }
 
-/// `tests/fakes/claude.sh` hard-linked into a tempdir as `claude` (0755; one
-/// cached master per content, so macOS assesses only the master's first
-/// exec): it logs every argument to `$ARGV_LOG`, prints `$FAKE_STDOUT` when
-/// set, copies stdin to stdout when `FAKE_ECHO_STDIN=1` and exits
-/// `${FAKE_EXIT:-0}`. The same tempdir is the child's `HOME`, and
-/// `<tmp>/bridge` its `AI_ENV_BRIDGE_DIR`, so `bridge.toml`, the census and
-/// the argv log all live under it.
+/// `tests/fakes/claude.sh` hard-linked into a tempdir as `claude` (0755;
+/// `tests/common/program.rs`): it logs every argument to `$ARGV_LOG`,
+/// prints `$FAKE_STDOUT` when set, copies stdin to stdout when
+/// `FAKE_ECHO_STDIN=1` and exits `${FAKE_EXIT:-0}`. The same tempdir is the
+/// child's `HOME`, and `<tmp>/bridge` its `AI_ENV_BRIDGE_DIR`, so
+/// `bridge.toml`, the census and the argv log all live under it.
 struct FakeClaude {
     dir: tempfile::TempDir,
 }
@@ -184,7 +183,10 @@ impl FakeClaude {
     }
 
     fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
-        self.command(&self.bin(), args, envs).output().expect("spawn wrapper")
+        let out = self.command(&self.bin(), args, envs).output().expect("spawn wrapper");
+        // Its Display names the signal, which `code()` hides.
+        assert!(out.status.code().is_some(), "the wrapper did not exit by itself: {}; {}", out.status, text(&out.stderr));
+        out
     }
 
     /// `run` with the child's cwd set (the route reads it against the roots).
@@ -1227,10 +1229,9 @@ mod s7 {
     use serde_json::Value;
     use sha2::Digest as _;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     /// Upper bound for a frame the fake answers at once (generous, as in hoststate).
@@ -1251,28 +1252,6 @@ mod s7 {
         hex::encode(sha2::Sha256::digest(t.as_bytes()))[..8].to_string()
     }
 
-    /// The fake age, one cached 0755 master per content (macOS assesses a new
-    /// file's first exec; every run hard-links the master, as tests/common
-    /// does with the fake claude).
-    fn fake_age_master() -> &'static Path {
-        static MASTER: OnceLock<PathBuf> = OnceLock::new();
-        MASTER.get_or_init(|| {
-            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fakes").join("age.sh");
-            let bytes = std::fs::read(&src).expect("read the fake age");
-            let digest = hex::encode(sha2::Sha256::digest(&bytes));
-            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-age");
-            std::fs::create_dir_all(&dir).expect("mkdir the fake age's cache");
-            let path = dir.join(format!("age-{}", &digest[..16]));
-            if !path.exists() {
-                let tmp = dir.join(format!(".age-{}.{}.tmp", &digest[..16], std::process::id()));
-                std::fs::write(&tmp, &bytes).expect("write the fake age");
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).expect("chmod the fake age");
-                std::fs::rename(&tmp, &path).expect("install the fake age");
-            }
-            path
-        })
-    }
-
     /// The fake age as `bin/{age,age-keygen,age-plugin-se}`, the keystore key
     /// `keys/keys/ai-env-bridge` (an SE identity stub and two stand-in
     /// recipients made per run), and, once [`World::seal`] ran, the sealed token, all under
@@ -1286,18 +1265,17 @@ mod s7 {
             let root = p.root.clone();
             let bin = root.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            for name in ["age", "age-keygen", "age-plugin-se"] {
-                let dest = bin.join(name);
-                if std::fs::hard_link(fake_age_master(), &dest).is_err() {
-                    std::fs::copy(fake_age_master(), &dest).unwrap();
-                }
+            // One inode under three names: macOS assesses it once, and no other test has it.
+            crate::common::program::install_fake(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/age.sh"), &bin.join("age"));
+            for name in ["age-keygen", "age-plugin-se"] {
+                std::fs::hard_link(bin.join("age"), bin.join(name)).unwrap();
             }
             let key = root.join("keys").join("keys").join(KEY);
             std::fs::create_dir_all(&key).unwrap();
             let (se_rec, x_rec) = crate::age_material::keystore_recipients();
             std::fs::write(key.join("identity.txt"), crate::age_material::keystore_identity(se_rec)).unwrap();
             std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-            std::fs::write(key.join("meta.toml"), "created = \"2026-10-08\"\naccess_control = \"none\"\n").unwrap();
+            std::fs::write(key.join("meta.toml"), crate::age_material::keystore_meta(Some(x_rec))).unwrap();
             World { root }
         }
 

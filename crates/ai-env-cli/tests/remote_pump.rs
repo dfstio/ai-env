@@ -6241,7 +6241,7 @@ fn a_vm_chat_gets_its_session_token_through_the_shim() {
     assert!(ai_env_worker::globs::valid_uuid(&access) && access != sid && access != spawn, "{access}");
     assert_eq!(row.relay.as_deref(), Some("minted"), "the row's mint word");
     let now = ai_env_cli::wire::time::unix_now();
-    let lookup = |kid: &str| (kid == RELAY_MAC).then_some(SignerKey { public_key: session_key, not_after: now + 86_400, grants: None });
+    let lookup = |kid: &str| (kid == RELAY_MAC).then_some(SignerKey { public_key: session_key.clone(), not_after: now + 86_400, grants: None });
     let claims = ai_env_worker::session::verify(&token, now, &lookup).expect("the token verifies with the sealed session key").claims;
     assert_eq!(ai_env_worker::session::peek(&token).expect("peek"), claims);
     assert_eq!(

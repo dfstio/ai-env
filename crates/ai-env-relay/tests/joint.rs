@@ -34,13 +34,14 @@ use ai_env_relay_client::local::Code;
 use ai_env_source::testkit::EchoSource;
 use ai_env_source::wire::close;
 use ai_env_source::{BoxFuture, CallContext, CallRequest, DataSource, Health, Output, Redactor, SourceDescriptor, SourceError};
+use ai_env_worker::keys::WorkerKey;
 use ai_env_worker::session::{self, SessionClaims};
 use ai_env_worker::signer::FileSigner;
 use ai_env_worker::{policy, Dial, Io, RelayEndpoint, Tuning, Worker, WorkerError};
 use common::certs;
 use common::clock::ManualClock;
-use common::keys::{key_seed, test_key};
-use common::rig::{mac_signer, worker_entry, NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP};
+use common::keys::{key_seed, test_key, test_mldsa_key};
+use common::rig::{mac_signer, mldsa_entry, worker_entry, NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP};
 use serde_json::json;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot};
@@ -301,6 +302,11 @@ impl Running {
 /// the default `Tuning`; a wall clock in step with tokio's paused one. The sleep check (WM-R17) compares the two: with
 /// the real clock, a machine that needs half a minute for (a) seems to have slept, and the worker dials again.
 fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -> Built {
+    build_worker_of(relay, id, test_key(seed).into(), ip, sources)
+}
+
+/// `build_worker` with this key, of either algorithm.
+fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ip: &str, sources: &[&str]) -> Built {
     let dials = Arc::new(Mutex::new(Vec::new()));
     let dial = DuplexDial { app: relay.app.clone(), ip: ip.parse().unwrap(), public: relay.public.clone(), dials: dials.clone() };
     let mut endpoint = RelayEndpoint::new("ai-env-relay:443")
@@ -313,7 +319,7 @@ fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -
     if let Some(client) = relay.clients.get(id) {
         endpoint = endpoint.client_identity(client.cert_pem.as_bytes(), client.key_pem.as_bytes()).expect("its certificate and key");
     }
-    let signer = FileSigner::from_key(test_key(seed));
+    let signer = FileSigner::from_key(key);
     let start = Instant::now();
     let wall = Arc::new(move || SystemTime::UNIX_EPOCH + Duration::from_secs(T0) + start.elapsed());
     let mut builder = Worker::builder().worker_id(id).relay(endpoint).signer(Arc::new(signer)).max_in_flight(64).max_queued(1024).wall_clock(wall);
@@ -329,7 +335,11 @@ fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -
 
 /// A worker of `build_worker`, then `run_until` its stop.
 fn spawn_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -> Running {
-    let Built { worker, dials, seen } = build_worker(relay, id, seed, ip, sources);
+    spawn(build_worker(relay, id, seed, ip, sources))
+}
+
+fn spawn(built: Built) -> Running {
+    let Built { worker, dials, seen } = built;
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(worker.run_until(async move {
         let _ = stopped.await;
@@ -588,4 +598,32 @@ async fn a_worker_behind_the_real_relay() {
     for server in relay.servers {
         tokio::time::timeout(Duration::from_secs(10), server).await.expect("the face stops").expect("its task").expect("it served");
     }
+}
+
+/// W's own handshake with an ML-DSA-65 key, which the whitelist names by its digest alone. The relay refuses it under
+/// another key's digest; under its own the worker is served, and its source answers V.
+#[tokio::test(start_paused = true)]
+async fn a_worker_with_an_ml_dsa_key_behind_the_real_relay() {
+    let relay = start().await;
+    let name_key = |n: u8| {
+        let tls_fp = Some(relay.clients["worker-a"].tls_fp.clone());
+        let entry = policy::WorkerEntry { tls_fp, ..mldsa_entry("worker-a", n, &["example.alpha*"], NOT_AFTER) };
+        write_live(relay.dir.path(), WORKERS_FILE, policy::render_workers(&[entry]).unwrap().as_bytes());
+        relay.app.poll_files();
+    };
+    let built = || build_worker_of(&relay, "worker-a", test_mldsa_key(1).into(), IP_A, &["example.alpha"]);
+
+    name_key(2);
+    let refused = built().worker.check().await;
+    assert!(matches!(refused, Err(WorkerError::Unauthenticated)), "under another key's digest: {refused:?}");
+    until(Duration::from_secs(5), "its line", || lines(&relay.sink, "tunnel").iter().any(|l| l["reason"] == "unknown_worker")).await;
+
+    name_key(1);
+    let a = spawn(built());
+    until(Duration::from_secs(10), "its tunnel and its source", || relay.app.snapshot().sources_live == 1).await;
+    let link = RelayLink::over(vm_channel(&relay).await, &token(7, &claims("mac", 1))).expect("a link over the duplex");
+    assert_own(&echo(&link, "example.alpha", "nonce").await.expect("answered"), "nonce", "its call");
+    assert_eq!(a.seen[0].1.lock().unwrap().len(), 1, "the worker ran it");
+    let _ = a.stop.send(());
+    a.task.await.expect("its task").expect("run_until is Ok");
 }

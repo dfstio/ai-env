@@ -1,10 +1,9 @@
 //! The keygen ceremony — the one moment that decides whether recovery works.
 //!
-//! 1. generate the recovery identity with `age-keygen` into a Zeroizing
-//!    buffer — never written to disk, displayed once (step 4). It comes
-//!    first, so a refusal leaves nothing behind: from age 1.4.0 on, whose
-//!    age-keygen makes post-quantum identities, no new key is made at all,
-//!    `--no-recovery` or not (`age_cmd::pq_new_key_refusal`);
+//! 1. check what a new key needs (a free name, an age-plugin-se and a macOS
+//!    that make post-quantum keys), then generate the recovery identity with
+//!    `age-keygen` into a Zeroizing buffer — never written to disk, displayed
+//!    once (step 4). It comes first, so a failure leaves nothing behind;
 //! 2. create the key dir 0700 BEFORE the plugin runs (age-plugin-se keygen
 //!    into a missing dir prints "Public key: …", exits 0, and writes NOTHING
 //!    — the SE key would be permanently unrecoverable);
@@ -12,14 +11,26 @@
 //! 4. show the recovery identity; paste-back via /dev/tty (echo off, 3
 //!    attempts) proves it was saved;
 //! 5. self-test USES THE PASTED STRING (via `age-keygen -y` and a probe
-//!    decrypt through a FIFO) — proving the saved bytes actually decrypt;
-//! 6. atomically commit identity.txt / recipients.txt / meta.toml.
-use crate::age_cmd::{effective_path, pq_new_key_refusal, pq_new_recovery_refusal, AgeTool};
+//!    decrypt, each through a pipe) — proving the saved bytes actually
+//!    decrypt;
+//! 6. atomically commit identity.txt / recipients.txt / meta.toml, and prove
+//!    the pair: age seals a probe to all of recipients.txt, and the pasted
+//!    identity opens it.
+//!
+//! Both halves of a new key are post-quantum. `keys restore` from a classic
+//! recovery identity makes a classic pair again: age seals no file to a
+//! classic and a post-quantum recipient together.
+use crate::age_cmd::{effective_path, macos_fault, tool_cmd, AgeTool};
 use crate::bail;
 use crate::errors::{CliError, Result};
-use crate::store::{validate_identity_file, validate_key_name, write_atomic, KeyMeta, Keystore};
+use crate::store::{
+    shown, validate_identity_file, validate_key_name, write_atomic, KeyKind, KeyMeta, Keystore,
+    PQ_PUBLIC_KEY, PUBLIC_KEY,
+};
+use ai_env_age::{decode_recipient, Recipient};
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 
 use zeroize::Zeroizing;
 
@@ -61,30 +72,118 @@ fn validate_new_key(name: &str, access_control: &str, strongbox_entry: Option<&s
     Ok(())
 }
 
-/// Shared preflight for keygen and restore, after [`validate_new_key`] and
-/// the post-quantum refusal: existing-key refusal, plugin discovery.
-fn preflight_new_key(store: &Keystore, name: &str) -> Result<std::path::PathBuf> {
+/// The Strongbox name of key `name`'s recovery identity when none is asked for.
+/// A post-quantum one ends in the last characters of its recipient (`ai-env
+/// keys show` prints it): each identity a key ever had keeps an entry of its
+/// own, also two made on one day. A classic one, made before those, was saved
+/// under the plain name.
+#[must_use]
+pub fn entry_name(name: &str, recipient: &str) -> String {
+    let plain = format!("ai-env: {name} recovery");
+    if recovery_kind(recipient) != Some(KeyKind::PostQuantum) {
+        return plain;
+    }
+    let from = recipient.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+    format!("{plain} (…{})", &recipient[from..])
+}
+
+/// Shared preflight for keygen and restore, after [`validate_new_key`]:
+/// existing-key refusal, plugin discovery, and whether that plugin's keys open
+/// what age seals.
+fn preflight_new_key(store: &Keystore, age: &AgeTool, name: &str) -> Result<std::path::PathBuf> {
+    crate::rotate::name_is_free(store, name)?;
     if store.key_exists(name) {
+        if !store.recipients_path(name).is_file() {
+            store.check_own_recipients(name)?; // says why, and how to go on
+        }
         bail!(
             "key {name:?} already exists — keys are never replaced in place; pick a new name \
              (or `ai-env keys forget {name}` first, which orphans the old enclave key forever)"
         );
     }
-    find_plugin().ok_or_else(|| {
+    new_key_plugin(age)
+}
+
+/// The installed age-plugin-se, when its keys open what age seals.
+pub(crate) fn new_key_plugin(age: &AgeTool) -> Result<std::path::PathBuf> {
+    let plugin = find_plugin().ok_or_else(|| {
         CliError::AuthUnavailable(
             "age-plugin-se is not installed — run: brew install age-plugin-se".into(),
         )
-    })
+    })?;
+    if let Some(why) = age.plugin_se_fault() {
+        bail!("{why} (nothing was created)");
+    }
+    Ok(plugin)
+}
+
+/// The preflight of a post-quantum key alone: this Mac's enclave makes one.
+/// `until`: what works until it does.
+fn preflight_post_quantum(until: &str) -> Result<()> {
+    if let Some(why) = macos_fault() {
+        bail!("{why} — update macOS (nothing was created; until then {until})");
+    }
+    Ok(())
+}
+
+/// The recipient of the key age-plugin-se just made: what it printed, held to
+/// what its identity file records: a post-quantum key's has a second line, and
+/// both are of one P-256 key. `Err`: what is wrong.
+fn enclave_recipient(
+    identity: &str,
+    printed: &str,
+    kind: KeyKind,
+) -> std::result::Result<String, String> {
+    let one = |prefix: &str| {
+        let lines: Vec<&str> = identity.lines().filter_map(|l| l.strip_prefix(prefix)).collect();
+        match lines[..] {
+            [line] => Ok(line),
+            _ => Err(format!("its identity file has {} `{prefix}…` lines, not one", lines.len())),
+        }
+    };
+    let classic = one(PUBLIC_KEY)?;
+    let point = match decode_recipient(classic) {
+        Ok(Recipient::Tag(point)) => point,
+        _ => return Err(format!("its public key is no age1tag1… recipient: {}", shown(classic))),
+    };
+    let ours = if kind == KeyKind::PostQuantum {
+        let hybrid = one(PQ_PUBLIC_KEY)?;
+        match decode_recipient(hybrid) {
+            Ok(key @ Recipient::TagPq(_)) if key.p256_point() == Some(point) => hybrid,
+            Ok(Recipient::TagPq(_)) => {
+                return Err("its two public keys are not of one P-256 key".into());
+            }
+            _ => {
+                return Err(format!(
+                    "its post-quantum public key is no age1tagpq1… recipient: {}",
+                    shown(hybrid)
+                ));
+            }
+        }
+    } else if identity.lines().any(|l| l.starts_with(PQ_PUBLIC_KEY)) {
+        return Err("it made a post-quantum key where a classic one was asked for".into());
+    } else {
+        classic
+    };
+    if printed != ours {
+        return Err(format!(
+            "it printed the public key {:?} and wrote {:?}",
+            shown(printed),
+            shown(ours)
+        ));
+    }
+    Ok(ours.to_string())
 }
 
 /// Create the key dir (0700, FIRST — the plugin writes nothing yet exits 0
 /// into a missing dir) and the SE identity, with full post-verification.
 /// Returns the SE public recipient. Removes the dir on failure.
-fn create_se_identity(
+pub(crate) fn create_se_identity(
     store: &Keystore,
     plugin: &std::path::Path,
     name: &str,
     access_control: &str,
+    kind: KeyKind,
 ) -> Result<String> {
     store.ensure_dirs()?;
     let key_dir = store.key_dir(name);
@@ -99,54 +198,45 @@ fn create_se_identity(
         let identity_path = store.identity_path(name);
         // As every age-family tool is started (`age_cmd::tool_cmd`): PATH
         // with Homebrew's bin, and no credential of ai-env's environment.
-        let out = crate::age_cmd::tool_cmd(plugin)
+        let mut keygen = tool_cmd(plugin);
+        keygen
             .arg("keygen")
             .arg(format!("--access-control={access_control}"))
-            .arg("--recipient-type=tag")
+            .arg("--recipient-type=tag");
+        if kind == KeyKind::PostQuantum {
+            keygen.arg("--pq");
+        }
+        let out = keygen
             .arg("-o")
             .arg(&identity_path)
             .output()
             .map_err(|e| CliError::Msg(format!("cannot run age-plugin-se: {e}")))?;
+        let said = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() {
+            // The plugin prints its errors on stdout.
             bail!(
                 "age-plugin-se keygen failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                format!("{}\n{}", said.trim(), String::from_utf8_lossy(&out.stderr).trim()).trim()
             );
         }
-        let plugin_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let plugin_stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        let printed_pub = plugin_stdout
-            .lines()
-            .chain(plugin_stderr.lines())
-            .find_map(|l| l.split("ublic key:").nth(1).map(str::trim).map(str::to_owned))
-            .filter(|s| s.starts_with("age1tag1"));
 
         // Post-verify: file exists, exactly one SE identity, zero software
-        // keys, and the file's comment matches what the plugin printed.
-        validate_identity_file(&identity_path)?;
+        // keys, and its public keys are the one the plugin printed.
+        let unusable = |why: String| {
+            CliError::Msg(format!(
+                "age-plugin-se made no key ai-env can use: {why} — nothing was created. ai-env \
+                 needs what age-plugin-se 0.3.0 writes: brew upgrade age-plugin-se (or, with \
+                 0.3.0 installed, brew reinstall age-plugin-se), then run this again"
+            ))
+        };
+        validate_identity_file(&identity_path).map_err(|e| unusable(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600))?;
         }
-        let identity_text = fs::read_to_string(&identity_path)?;
-        let file_pub = identity_text
-            .lines()
-            .find_map(|l| l.split("ublic key:").nth(1).map(str::trim).map(str::to_owned))
-            .filter(|s| s.starts_with("age1tag1"))
-            .ok_or_else(|| {
-                CliError::Msg("identity file has no `# public key: age1tag1…` comment".into())
-            })?;
-        if let Some(printed) = &printed_pub {
-            if printed != &file_pub {
-                bail!(
-                    "plugin printed public key {printed} but the file says {file_pub} — aborting"
-                );
-            }
-        }
-        ai_env_age::decode_recipient(&file_pub)
-            .map_err(|e| CliError::Msg(format!("plugin produced an undecodable recipient: {e}")))?;
-        Ok(file_pub)
+        let printed = said.lines().find_map(|l| l.strip_prefix("Public key: ")).unwrap_or("");
+        enclave_recipient(&fs::read_to_string(&identity_path)?, printed, kind).map_err(unusable)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&key_dir);
@@ -154,64 +244,103 @@ fn create_se_identity(
     result
 }
 
+/// Step 6's proof: age seals a probe to all of the key's recipients.txt, and
+/// the pasted recovery identity opens it. Without one (`--no-recovery`) only
+/// the sealing is proven: the enclave key would ask for Touch ID.
+pub(crate) fn prove_key(
+    store: &Keystore,
+    age: &AgeTool,
+    name: &str,
+    pasted: Option<&Zeroizing<String>>,
+) -> Result<()> {
+    let probe = b"ai-env new key self-test";
+    let sealed = age.encrypt(&store.recipients_path(name), probe)?;
+    if let Some(identity) = pasted {
+        if age.decrypt_with_identity_string(identity, &sealed)?.as_slice() != probe {
+            bail!("self-test failed: the pasted identity does not decrypt the probe");
+        }
+    }
+    Ok(())
+}
+
 pub fn keygen(store: &Keystore, age: &AgeTool, opts: &KeygenOpts) -> Result<()> {
     validate_new_key(&opts.name, &opts.access_control, opts.strongbox_entry.as_deref())?;
-    // 1. From age 1.4.0 on no new key, with or without a recovery identity:
-    // refused before the existing-name and plugin checks, whose advice could
-    // not lead to one. Otherwise the recovery identity comes before the
-    // enclave key, so a failure here leaves nothing behind.
-    if age.keygen_makes_pq() {
-        return Err(pq_new_key_refusal());
-    }
-    let plugin = preflight_new_key(store, &opts.name)?;
-    let recovery =
-        if opts.no_recovery { None } else { Some(age.keygen_x25519(pq_new_key_refusal)?) };
+    let plugin = preflight_new_key(store, age, &opts.name)?;
+    preflight_post_quantum("the keys you have keep working")?;
+    // 1. The recovery identity comes before the enclave key, so a failure
+    // here leaves nothing behind.
+    let recovery = if opts.no_recovery { None } else { Some(age.keygen_recovery()?) };
     let key_dir = store.key_dir(&opts.name);
-    let file_pub = create_se_identity(store, &plugin, &opts.name, &opts.access_control)?;
-
-    let mut recipients = format!(
-        "# ai-env key {name}  (created {date})\n# Secure Enclave (daily, Touch ID):\n{file_pub}\n",
-        name = opts.name,
-        date = today_string(),
-    );
-    let mut meta = KeyMeta {
-        created: today_string(),
-        access_control: opts.access_control.clone(),
-        recovery_recipient: None,
-        strongbox_entry: None,
-        recovery_verified: None,
-    };
-
-    // 4–5. Recovery identity ceremony. Any failure from here on must remove
-    // the half-created key dir — otherwise an identity.txt without
-    // recipients/meta lingers, referencing an orphaned enclave key.
-    let ceremony_result = run_recovery_ceremony(
+    let file_pub = create_se_identity(
         store,
-        age,
-        opts,
-        recovery,
-        &file_pub,
-        &mut recipients,
-        &mut meta,
-    );
-    if let Err(e) = ceremony_result {
+        &plugin,
+        &opts.name,
+        &opts.access_control,
+        KeyKind::PostQuantum,
+    )?;
+
+    // 4–6. Any failure from here on must remove the half-created key dir —
+    // otherwise an identity.txt without recipients/meta lingers, referencing
+    // an orphaned enclave key.
+    let committed = (|| -> Result<()> {
+        let mut recipients = format!(
+            "# ai-env key {name}  (created {date})\n# Secure Enclave (daily, Touch ID):\n{file_pub}\n",
+            name = opts.name,
+            date = today_string(),
+        );
+        let mut meta = KeyMeta {
+            created: today_string(),
+            access_control: opts.access_control.clone(),
+            recovery_recipient: None,
+            strongbox_entry: None,
+            recovery_verified: None,
+            replaced_recovery: None,
+        };
+        let pasted = match recovery {
+            Some(recovery) => {
+                let entry = opts
+                    .strongbox_entry
+                    .clone()
+                    .unwrap_or_else(|| entry_name(&opts.name, &recovery.1));
+                Some(run_recovery_ceremony(
+                    age,
+                    &opts.name,
+                    entry,
+                    recovery,
+                    &mut recipients,
+                    &mut meta,
+                )?)
+            }
+            None => {
+                outprint(&format!(
+                    "WARNING: key {:?} has NO recovery identity. If this Mac's Secure Enclave dies \
+                     (theft, logic-board repair, erase-and-install), every file encrypted to this key \
+                     is permanently unrecoverable. Encrypting with it requires --force.\n",
+                    opts.name
+                ))?;
+                None
+            }
+        };
+        write_atomic(&store.recipients_path(&opts.name), recipients.as_bytes())?;
+        store.save_meta(&opts.name, &meta)?;
+        prove_key(store, age, &opts.name, pasted.as_ref())
+    })();
+    if let Err(e) = committed {
         let _ = fs::remove_dir_all(&key_dir);
         return Err(e);
     }
-
-    // 6. Atomic commit.
-    write_atomic(&store.recipients_path(&opts.name), recipients.as_bytes())?;
-    store.save_meta(&opts.name, &meta)?;
     if store.default_key().is_none() {
         store.set_default(&opts.name)?;
     }
 
     outprint(&format!(
-        "created key {:?} (access control: {})\n  keystore : {}\n  recipient: {}\n",
+        "created post-quantum key {:?} (access control: {})\n  keystore : {}\n  \
+         recipient: {}  (whole: ai-env keys show {})\n",
         opts.name,
         opts.access_control,
         store.key_dir(&opts.name).display(),
-        file_pub,
+        shown(&file_pub),
+        opts.name,
     ))?;
     if opts.access_control == "current-biometry"
         || opts.access_control == "current-biometry-and-passcode"
@@ -235,9 +364,13 @@ pub struct RestoreOpts {
 /// paste -> a NEW Secure Enclave key -> (optionally) existing files
 /// re-encrypted to it. The old SE key is unrecoverable by design (CryptoKit
 /// SE keys cannot be enumerated); this restores the WORKFLOW, not that key.
-/// When the key ALREADY exists and `--rekey` is given, no key is created:
-/// the paste is verified against the stored recovery recipient and only the
-/// sweep runs — this is what the exit-4 advice tells users to do.
+/// The new enclave key is of the recovery identity's kind, since age seals no
+/// file to both: a classic identity gives a classic pair, as the key was.
+/// `--new-recovery` replaces both halves, so its pair is post-quantum whatever
+/// the old identity is.
+/// When the key ALREADY exists and `--rekey` is given, no key is created and
+/// only the sweep runs ([`sweep_only`]) — this is what the exit-4 advice tells
+/// users to do.
 pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()> {
     // Catch a typo'd --rekey directory BEFORE any paste or key creation.
     if let Some(dir) = &opts.rekey {
@@ -245,20 +378,23 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
             bail!("--rekey {}: not a readable directory", dir.display());
         }
     }
+    crate::rotate::check_records(store, &opts.name)?;
     if store.key_exists(&opts.name) && opts.rekey.is_some() && !opts.new_recovery {
         return sweep_only(store, age, opts);
     }
 
     validate_new_key(&opts.name, &opts.access_control, opts.strongbox_entry.as_deref())?;
-    // --new-recovery makes a recovery identity, as keygen does: refused from
-    // age 1.4.0 on before the existing-name and plugin checks, and otherwise
-    // made before the old identity is asked for and before any enclave key.
-    if opts.new_recovery && age.keygen_makes_pq() {
-        return Err(pq_new_recovery_refusal());
-    }
-    let plugin = preflight_new_key(store, &opts.name)?;
-    let fresh =
-        if opts.new_recovery { Some(age.keygen_x25519(pq_new_recovery_refusal)?) } else { None };
+    let plugin = preflight_new_key(store, age, &opts.name)?;
+    // --new-recovery's identity is made before the old one is asked for and
+    // before any enclave key, as keygen's is.
+    let fresh = if opts.new_recovery {
+        preflight_post_quantum(
+            "a classic recovery identity still restores its key, without --new-recovery",
+        )?;
+        Some(age.keygen_recovery()?)
+    } else {
+        None
+    };
 
     // Obtain + verify the recovery identity BEFORE creating anything — a bad
     // paste must leave the keystore untouched. The paste proves possession,
@@ -267,6 +403,9 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
     // sweep (it is never stored).
     let mut pasted = Zeroizing::new(String::new());
     let mut recovery_recipient = String::new();
+    let mut kind = KeyKind::PostQuantum;
+    let mut earlier = false;
+    let mut only = None;
     if !opts.new_recovery || opts.rekey.is_some() {
         let what = if opts.new_recovery {
             "OLD recovery identity (used only to re-encrypt existing files)"
@@ -284,33 +423,65 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
                 continue;
             }
             match age.identity_to_recipient(&line) {
-                // A recovery identity of this ai-env is X25519. A post-quantum
-                // one (age 1.4.0's age-keygen) could share no file with the
-                // classic enclave key: refused before that key exists.
-                Ok(recipient) if !is_x25519_recipient(&recipient) => {
-                    bail!(
-                        "the pasted identity is not a classic X25519 one (AGE-SECRET-KEY-1…): \
-                         post-quantum identities (AGE-SECRET-KEY-PQ-1…) cannot be recovery \
-                         identities of this ai-env yet — nothing was created"
-                    );
-                }
                 Ok(recipient) => {
                     recovery_recipient = recipient;
                     pasted = line;
                     verified = true;
                     break;
                 }
-                Err(_) => tty_print("that is not a valid AGE-SECRET-KEY line\n"),
+                Err(e) => tty_print(&format!("{e}\n")),
             }
         }
         if !verified {
             bail!("no valid recovery identity provided — nothing was created");
         }
+        earlier = is_earlier(store, &opts.name, &recovery_recipient);
+        let also = also_of(store, &opts.name, &recovery_recipient);
+        let old_of = opts.name.strip_suffix("-classic");
+        if let Some(key) = old_of.filter(|key| is_earlier(store, key, &recovery_recipient)) {
+            bail!(
+                "that is the OLD recovery identity of key {key:?}, and a rotation of {key:?} needs \
+                 the name {:?} for itself. {key:?} takes over the files it opens: ai-env keys \
+                 restore {key} --rekey DIR, and paste this identity there — nothing was created",
+                opts.name
+            );
+        }
+        if let Some(dir) = opts.rekey.as_deref().filter(|_| opts.new_recovery) {
+            only = confirmed(store, age, dir, &pasted, &opts.name, earlier, also.as_ref())?;
+        } else {
+            if earlier {
+                bail!(
+                    "that is the OLD recovery identity of {0:?}: a rotation replaced it, and key \
+                     \"{0}-classic\" has it. Paste the NEW one, whose Strongbox entry ends in 8 \
+                     characters of its recipient. If that is lost, ai-env keys restore {0} \
+                     --new-recovery --rekey DIR makes another pair for the files the OLD one opens — \
+                     nothing was created",
+                    opts.name
+                );
+            }
+            kind = recovery_kind(&recovery_recipient).ok_or_else(|| {
+                CliError::Msg(format!(
+                    "the pasted identity is no recovery identity ai-env knows (its recipient: {}) — \
+                     nothing was created",
+                    shown(&recovery_recipient)
+                ))
+            })?;
+            if let Some(also) = &also {
+                ask_to_share(&opts.name, also)?;
+            }
+        }
+    }
+    if kind == KeyKind::PostQuantum {
+        preflight_post_quantum(
+            "this recovery identity opens its files without a key: ai-env decrypt -i \
+             IDENTITY_FILE",
+        )?;
     }
 
     // New SE key (the paste is settled; from here failures clean up).
     let key_dir = store.key_dir(&opts.name);
-    let file_pub = create_se_identity(store, &plugin, &opts.name, &opts.access_control)?;
+    let file_pub =
+        create_se_identity(store, &plugin, &opts.name, &opts.access_control, kind)?;
 
     let commit_result = (|| -> Result<()> {
         let mut recipients = format!(
@@ -318,58 +489,48 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
             name = opts.name,
             date = today_string(),
         );
+        let rotated = crate::rotate::predecessor(store, &opts.name);
         let mut meta = KeyMeta {
             created: today_string(),
             access_control: opts.access_control.clone(),
             recovery_recipient: None,
             strongbox_entry: None,
             recovery_verified: None,
+            // A pair made anew after a rotation: files that one did not reach
+            // open with the old key's identity still.
+            replaced_recovery: rotated
+                .and_then(|old| store.recovery_recipient_of(&old).ok().flatten()),
         };
 
-        if opts.new_recovery {
-            // Full fresh ceremony (compromise-suspected restores).
-            let kopts = KeygenOpts {
-                name: opts.name.clone(),
-                access_control: opts.access_control.clone(),
-                strongbox_entry: opts.strongbox_entry.clone(),
-                no_recovery: false,
-            };
-            run_recovery_ceremony(
-                store,
-                age,
-                &kopts,
-                fresh,
-                &file_pub,
-                &mut recipients,
-                &mut meta,
+        let saved = if let Some(fresh) = fresh {
+            // Full fresh ceremony (compromise-suspected restores). Its entry
+            // gets a name of its own: the OLD identity stays the only one that
+            // opens the files not re-encrypted.
+            outprint(
+                "The recovery identity below is NEW. Keep the old Strongbox entry too: files \
+                 that are not re-encrypted open only with the OLD identity.\n",
             )?;
-        } else {
-            let entry_name = opts
+            // Only one known or confirmed to be this key's: what it opens is taken
+            // without a question from now on.
+            if earlier || only.as_ref().is_some_and(|files| !files.is_empty()) {
+                meta.replaced_recovery = Some(recovery_recipient);
+            }
+            let entry = opts
                 .strongbox_entry
                 .clone()
-                .unwrap_or_else(|| format!("ai-env: {} recovery", opts.name));
-            recipients
-                .push_str(&format!("# recovery (Strongbox: {entry_name}):\n{recovery_recipient}\n"));
-            meta.recovery_recipient = Some(recovery_recipient.clone());
-            meta.strongbox_entry = Some(entry_name);
-            meta.recovery_verified = Some(today_string());
-        }
-
+                .unwrap_or_else(|| entry_name(&opts.name, &fresh.1));
+            Some(run_recovery_ceremony(age, &opts.name, entry, fresh, &mut recipients, &mut meta)?)
+        } else {
+            let entry = opts
+                .strongbox_entry
+                .clone()
+                .unwrap_or_else(|| entry_name(&opts.name, &recovery_recipient));
+            keep_recovery(&entry, &recovery_recipient, &mut recipients, &mut meta);
+            None
+        };
         write_atomic(&store.recipients_path(&opts.name), recipients.as_bytes())?;
         store.save_meta(&opts.name, &meta)?;
-
-        // Self-test: a probe encrypted to the NEW recipients must open with
-        // the pasted identity (skipped for --new-recovery: its own ceremony
-        // already self-tested the fresh identity).
-        if !opts.new_recovery {
-            let probe = b"ai-env restore self-test";
-            let ct = age.encrypt(&store.recipients_path(&opts.name), probe)?;
-            let pt = age.decrypt_with_identity_string(&pasted, &ct)?;
-            if &**pt != probe {
-                bail!("self-test failed: the pasted identity does not decrypt the probe");
-            }
-        }
-        Ok(())
+        prove_key(store, age, &opts.name, Some(saved.as_ref().unwrap_or(&pasted)))
     })();
     if let Err(e) = commit_result {
         let _ = fs::remove_dir_all(&key_dir);
@@ -389,26 +550,175 @@ pub fn restore(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()
         opts.name,
         opts.access_control,
         store.key_dir(&opts.name).display(),
-        file_pub,
+        shown(&file_pub),
     ))?;
+    outprint(&match kind {
+        KeyKind::PostQuantum => {
+            "  The pair is post-quantum: the enclave key and the recovery identity.\n".to_string()
+        }
+        KeyKind::Classic => format!(
+            "  The pair is classic, as its recovery identity is: age seals no file to a classic\n  \
+             and a post-quantum recipient together. For a post-quantum pair, run:\n  \
+             ai-env keys rotate {} --rekey DIR\n",
+            opts.name
+        ),
+    })?;
 
-    if let Some(dir) = &opts.rekey {
+    match &opts.rekey {
         // In --new-recovery mode this sweeps with the OLD pasted identity
         // (the only one that opens the existing files); it was never stored.
-        run_sweep(store, age, dir, &pasted, &opts.name)?;
-    } else {
-        outprint(
+        Some(dir) if opts.new_recovery => {
+            let whose = if earlier { Pasted::Old } else { Pasted::Unknown };
+            run_sweep(store, age, dir, &pasted, &opts.name, whose, only.as_deref())?;
+            outprint(&format!(
+                "files elsewhere that were encrypted before now open only with the OLD recovery\n\
+                 identity: for each such directory, run ai-env keys restore {} --rekey DIR\n\
+                 and paste the OLD identity\n",
+                opts.name
+            ))?;
+        }
+        Some(dir) => run_sweep(store, age, dir, &pasted, &opts.name, Pasted::First, None)?,
+        None if opts.new_recovery => outprint(&format!(
+            "files encrypted before now open only with the OLD recovery identity. To re-encrypt\n\
+             them, run ai-env keys restore {} --rekey DIR and paste the OLD identity\n",
+            opts.name
+        ))?,
+        None => outprint(
             "run with --rekey DIR (or re-run: ai-env keys restore … --rekey . — the key \
              stays, only the files are re-encrypted) so Touch ID opens them again\n",
-        )?;
+        )?,
     }
     Ok(())
 }
 
-/// `keys restore NAME --rekey DIR` on an EXISTING key: verify the paste
-/// against the stored recovery recipient, then only re-encrypt — the working
-/// remedy for exit 4 after a restore that skipped the sweep.
+/// Whose recovery identity a sweep opens the files with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pasted {
+    /// The key's own, held to the recipient the key stores.
+    Own,
+    /// The one the key was made from a moment ago: nothing here tells whether
+    /// it was the right one.
+    First,
+    /// An earlier one of this key, which `--new-recovery` or a rotation
+    /// replaced. What it alone opens is lost with it, so no message may make it
+    /// look useless.
+    Old,
+    /// One ai-env knows nothing of: an earlier one from before that was
+    /// recorded, or that of a key which is not here.
+    Unknown,
+}
+
+/// Whether `derived` is the recipient of a recovery identity that a
+/// `--new-recovery` or a rotation replaced at key `name`.
+fn is_earlier(store: &Keystore, name: &str, derived: &str) -> bool {
+    let replaced = store.load_meta(name).and_then(|m| m.replaced_recovery);
+    let old = crate::rotate::predecessor(store, name);
+    let old = old.and_then(|old| store.recovery_recipient_of(&old).ok().flatten());
+    [replaced, old].iter().flatten().any(|r| r == derived)
+}
+
+/// Another key here that has the recovery identity with the recipient `derived`,
+/// or had it before its present one. An ai-env before this one let two keys
+/// share an identity, so this alone does not make a paste a wrong one.
+struct Also {
+    key: String,
+    before: bool,
+}
+
+fn also_of(store: &Keystore, name: &str, derived: &str) -> Option<Also> {
+    let old = crate::rotate::predecessor(store, name);
+    let others: Vec<_> = store
+        .keys()
+        .into_iter()
+        .filter(|(key, _)| key != name && Some(key) != old.as_ref())
+        .collect();
+    let has = |key: &str| {
+        store.recovery_recipient_of(key).ok().flatten().as_deref() == Some(derived)
+    };
+    if let Some((key, _)) = others.iter().find(|(key, _)| has(key)) {
+        return Some(Also { key: key.clone(), before: false });
+    }
+    others
+        .into_iter()
+        .find(|(_, meta)| meta.replaced_recovery.as_deref() == Some(derived))
+        .map(|(key, _)| Also { key, before: true })
+}
+
+impl Also {
+    fn told(&self) -> String {
+        if self.before {
+            format!("Key {:?} here had this recovery identity before the one it has now.", self.key)
+        } else {
+            format!("Key {:?} here has this recovery identity.", self.key)
+        }
+    }
+}
+
+fn typed_yes(question: &str) -> Result<bool> {
+    let mut answer = read_from_tty(&format!("{question} Type yes: "), true)?;
+    trim_in_place(&mut answer);
+    Ok(answer.eq_ignore_ascii_case("yes"))
+}
+
+/// Asks before key `name` is made from an identity another key here has.
+fn ask_to_share(name: &str, also: &Also) -> Result<()> {
+    let other = &also.key;
+    // A key that has another identity by now was not made from this one.
+    let mistake = if also.before {
+        String::new()
+    } else {
+        format!(
+            "If {other:?} was made from it by mistake, answer no, then ai-env keys forget {other} \
+             --yes, and run\nthis again.\n"
+        )
+    };
+    tty_print(&format!(
+        "{}\nTwo keys can share one: if it is {name:?}'s too, type yes. Answer no if you took the \
+         wrong entry, or\nif you want the files of {other:?} to open again: ai-env keys restore {other} \
+         --rekey DIR.\n{mistake}",
+        also.told()
+    ));
+    if typed_yes(&format!("Make key {name:?} from it?"))? {
+        return Ok(());
+    }
+    bail!("nothing was created")
+}
+
+/// The files under `dir` a sweep with an identity `name` does not have may take:
+/// `None` for all it opens, as it is known to be an earlier one of `name` alone.
+/// Otherwise they are listed, and none is without a `yes`.
+fn confirmed(
+    store: &Keystore,
+    age: &AgeTool,
+    dir: &std::path::Path,
+    pasted: &Zeroizing<String>,
+    name: &str,
+    earlier: bool,
+    also: Option<&Also>,
+) -> Result<Option<Vec<PathBuf>>> {
+    if earlier && also.is_none() {
+        return Ok(None);
+    }
+    let files = crate::commands::opened_by(store, age, dir, pasted, name)?;
+    if !files.is_empty() {
+        ask_about(name, &files, also, store.key_exists(name))?;
+    }
+    Ok(Some(files))
+}
+
+/// `keys restore NAME --rekey DIR` on an EXISTING key: only re-encrypt — the
+/// working remedy for exit 4 after a restore that skipped the sweep. The paste
+/// is the key's own recovery identity, held to the recipient the key stores
+/// (which counts as the quarterly drill), or an OLDER one, after a
+/// `--new-recovery` or a rotation: nothing else opens the files that one left.
+/// With one that ai-env does not know as the key's, or that another key here has
+/// too, the files it opens are listed and nothing is changed before a `yes`.
 fn sweep_only(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()> {
+    // A key nothing may be sealed with is refused before the paste.
+    store.check_own_recipients(&opts.name)?;
+    if let Some(why) = age.plugin_se_too_old() {
+        bail!("{why} (nothing was changed)");
+    }
     let mut meta = store.load_meta(&opts.name).ok_or_else(|| {
         CliError::Msg(format!("key {:?} exists but its meta.toml is unreadable", opts.name))
     })?;
@@ -420,12 +730,16 @@ fn sweep_only(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()>
         ))
     })?;
     outprint(&format!(
-        "key {:?} already exists — sweep-only mode (no new key will be created)\n",
+        "key {0:?} already exists — sweep-only mode (no new key will be created). If Touch ID opens \
+         no\nfile with it (its keystore came from another Mac), stop here. With its recovery identity at \
+         hand:\nai-env keys forget {0} --yes, then this command again makes one that does.\n",
         opts.name
     ))?;
 
+    let dir = opts.rekey.as_deref().expect("sweep_only requires --rekey");
     let mut pasted = Zeroizing::new(String::new());
-    let mut verified = false;
+    let mut whose = None;
+    let mut only = None;
     for attempt in 1..=3 {
         let mut line = read_secret_from_tty(&format!(
             "Paste the recovery identity for {:?} from Strongbox (attempt {attempt}/3): ",
@@ -438,153 +752,279 @@ fn sweep_only(store: &Keystore, age: &AgeTool, opts: &RestoreOpts) -> Result<()>
         match age.identity_to_recipient(&line) {
             Ok(derived) if derived == expected => {
                 pasted = line;
-                verified = true;
+                whose = Some(Pasted::Own);
                 break;
             }
-            Ok(derived) => bail!(
-                "that identity derives recipient {derived}, but key {:?} expects {expected} \
-                 — WRONG RECOVERY KEY (nothing was changed)",
-                opts.name
-            ),
-            Err(_) => tty_print("that is not a valid AGE-SECRET-KEY line\n"),
+            Ok(derived) => {
+                let earlier = is_earlier(store, &opts.name, &derived);
+                let also = also_of(store, &opts.name, &derived);
+                if recovery_kind(&derived) == Some(KeyKind::PostQuantum)
+                    && store.kind_of(&opts.name) == Some(KeyKind::Classic)
+                {
+                    let name = &opts.name;
+                    let instead = match &also {
+                        Some(also) => format!(
+                            "{} For its files: ai-env keys restore {} --rekey DIR",
+                            also.told(),
+                            also.key
+                        ),
+                        None => format!(
+                            "If it is {name:?}'s, the key was made here from an OLDER one: ai-env \
+                             keys forget {name} --yes, then ai-env keys restore {name} --rekey DIR \
+                             with this identity. If it is another key's: ai-env keys restore OTHER \
+                             --rekey DIR"
+                        ),
+                    };
+                    bail!(
+                        "that identity is post-quantum, and key {name:?} is classic: re-encrypted to \
+                         the key, the files it opens would lose that protection, and it would open \
+                         them no more (nothing was changed). {instead}"
+                    );
+                }
+                outprint(&if earlier {
+                    format!(
+                        "this is the OLD recovery identity of key {0:?}: the files it opens are \
+                         re-encrypted to the\nkey, and any other stays as it is.\n",
+                        opts.name
+                    )
+                } else {
+                    format!(
+                        "this is not the recovery identity key {:?} has now (its recipient: {}; \
+                         the key's: {}),\nand ai-env does not know it as an earlier one.\n",
+                        opts.name,
+                        shown(&derived),
+                        shown(&expected),
+                    )
+                })?;
+                only = confirmed(store, age, dir, &line, &opts.name, earlier, also.as_ref())?;
+                if let Some(also) = also.filter(|_| !earlier && only == Some(Vec::new())) {
+                    bail!(
+                        "{} It opens no file under {} that needs it — nothing was changed. Paste the \
+                         identity of {:?}, or for the files of {3:?}: ai-env keys restore {3} --rekey \
+                         DIR",
+                        also.told(),
+                        dir.display(),
+                        opts.name,
+                        also.key
+                    );
+                }
+                pasted = line;
+                whose = Some(if earlier { Pasted::Old } else { Pasted::Unknown });
+                break;
+            }
+            Err(e) => tty_print(&format!("{e}\n")),
         }
     }
-    if !verified {
+    let Some(whose) = whose else {
         bail!("no valid recovery identity provided — nothing was changed");
+    };
+    if whose == Pasted::Own {
+        // Possession, the stored recipient, and a probe sealed as the files
+        // are about to be: that IS the quarterly drill.
+        prove_key(store, age, &opts.name, Some(&pasted))?;
+        meta.recovery_verified = Some(today_string());
+        store.save_meta(&opts.name, &meta)?;
     }
-    // Possession + match against the stored recipient IS the quarterly drill.
-    meta.recovery_verified = Some(today_string());
-    store.save_meta(&opts.name, &meta)?;
 
-    let dir = opts.rekey.as_deref().expect("sweep_only requires --rekey");
-    run_sweep(store, age, dir, &pasted, &opts.name)
+    run_sweep(store, age, dir, &pasted, &opts.name, whose, only.as_deref())
+}
+
+/// Asks before the `files` the pasted identity opens become key `name`'s, which
+/// is there already (`exists`) or about to be made.
+fn ask_about(name: &str, files: &[PathBuf], also: Option<&Also>, exists: bool) -> Result<()> {
+    let mut text = String::from("It opens:\n");
+    for file in files {
+        text.push_str(&format!("  {}\n", file.display()));
+    }
+    text.push_str(&format!(
+        "Re-encrypted, they open with key {name:?} (Touch ID, or the recovery identity it {} now), \
+         and\nNO LONGER with the identity you pasted. That is right if it is an EARLIER recovery \
+         identity of\n{name:?}.\n",
+        if exists { "has" } else { "gets" }
+    ));
+    text.push_str(&match also {
+        Some(also) => format!(
+            "{} For its files answer no, then:\nai-env keys restore {} --rekey DIR.\n",
+            also.told(),
+            also.key
+        ),
+        None => "If it is another key's, answer no and make that key: ai-env keys restore OTHER \
+                 --rekey DIR.\n"
+            .to_string(),
+    });
+    if exists {
+        text.push_str(&format!(
+            "If it is the one {name:?} should have, the key was made from a wrong one: answer no, \
+             then ai-env keys\nforget {name} --yes, and ai-env keys restore {name} --rekey DIR.\n"
+        ));
+    }
+    tty_print(&text);
+    if typed_yes(&format!("Re-encrypt these {} file(s)?", files.len()))? {
+        return Ok(());
+    }
+    bail!("nothing was {}", if exists { "changed" } else { "created" })
 }
 
 /// Run the software-identity sweep and report: loud when the identity opened
 /// nothing (a wrong-but-valid paste must not look like success) and failing
-/// when files could not be re-encrypted.
+/// when files could not be re-encrypted. `only`: the files it may take, where
+/// that was asked for ([`confirmed`]).
 fn run_sweep(
     store: &Keystore,
     age: &AgeTool,
     dir: &std::path::Path,
     pasted: &Zeroizing<String>,
     name: &str,
+    whose: Pasted,
+    only: Option<&[PathBuf]>,
 ) -> Result<()> {
-    let (done, skipped, failed) = crate::commands::restore_rekey_sweep(store, age, dir, pasted, name)?;
-    if done == 0 && skipped == 0 && failed == 0 {
+    let crate::commands::Sweep { done, skipped, too_large, links, failed } =
+        crate::commands::restore_rekey_sweep(store, age, dir, pasted, name, only)?;
+    if done + skipped + too_large + links + failed == 0 {
         outprint(&format!("no ai-env containers found under {}\n", dir.display()))?;
         return Ok(());
     }
     outprint(&format!(
         "re-encrypted {done} file(s) to key {name:?} ({skipped} skipped, {failed} failed)\n"
     ))?;
-    if done == 0 && skipped > 0 {
+    if too_large > 0 {
         outprint(&format!(
-            "WARNING: the pasted identity opened NONE of the {skipped} container(s) under \
-             {} — it is likely a DIFFERENT key's recovery identity. Check the Strongbox \
-             entry; the files remain encrypted to the old key.\n",
-            dir.display()
+            "{too_large} file(s) named above are too large for key {name:?} and stay sealed as \
+             they were: open one with its recovery identity (ai-env decrypt -i IDENTITY_FILE), \
+             split it, and encrypt the parts\n"
         ))?;
+    }
+    if links > 0 {
+        outprint(&format!(
+            "{links} link(s) named above lead to files in other folders: give those folders to this \
+             command for them\n"
+        ))?;
+    }
+    if done == 0 && skipped > 0 {
+        let dir = dir.display();
+        outprint(&match whose {
+            // Known to be the key's: what it does not open is not for it.
+            Pasted::Own => format!(
+                "no file under {dir} was for this identity: each is another key's, or was sealed to \
+                 an EARLIER\nrecovery identity of {name:?}, which this command takes too.\n"
+            ),
+            Pasted::Old => format!(
+                "no file under {dir} needs this OLD recovery identity. KEEP it all the same: a file \
+                 in another\nfolder, in git history or in a backup may open with it alone. One here \
+                 that no key opens may need\nthe recovery identity {name:?} has now: run this again \
+                 with that one.\n"
+            ),
+            Pasted::First | Pasted::Unknown => format!(
+                "WARNING: the pasted identity opened NONE of the {skipped} container(s) under {dir}, \
+                 which are sealed\nas they were. They may be another key's, or sealed to an earlier or \
+                 later recovery identity of\n{name:?}. Keep this one.{}\n",
+                if whose == Pasted::First {
+                    format!(
+                        " If it is not {name:?}'s, make the key again from the right one:\nai-env \
+                         keys forget {name} --yes, then ai-env keys restore {name} --rekey DIR."
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        })?;
     }
     if failed > 0 {
         bail!(
             "{failed} file(s) could not be re-encrypted — fix the cause above and re-run: \
-             ai-env keys restore {name} --rekey {}",
-            dir.display()
+             ai-env keys restore {name} --rekey {}{}",
+            dir.display(),
+            match whose {
+                Pasted::Own | Pasted::First => "",
+                Pasted::Old | Pasted::Unknown => {
+                    ", and paste the same OLD identity again: it may be all that opens them, so \
+                     keep its Strongbox entry"
+                }
+            }
         );
     }
     Ok(())
 }
 
-/// Steps 4–5 with `recovery`, the identity step 1 generated (`None`: the key
-/// has no recovery identity, `--no-recovery`).
-fn run_recovery_ceremony(
-    _store: &Keystore,
-    age: &AgeTool,
-    opts: &KeygenOpts,
-    recovery: Option<(Zeroizing<String>, String)>,
-    _file_pub: &str,
-    recipients: &mut String,
-    meta: &mut KeyMeta,
-) -> Result<()> {
-    if let Some((secret, recipient)) = recovery {
-        let entry_name = opts
-            .strongbox_entry
-            .clone()
-            .unwrap_or_else(|| format!("ai-env: {} recovery", opts.name));
-
-        // The shown text holds the secret too: wiped like it.
-        outprint(&Zeroizing::new(format!(
-            "\n════════════════ RECOVERY IDENTITY for key {:?} ════════════════\n\
-             \n\
-                 {}\n\
-             \n\
-               1. Create a Strongbox entry named:  {}\n\
-               2. Paste the AGE-SECRET-KEY line above into it and SAVE.\n\
-               3. Optionally print it and store the sheet outside this room.\n\
-             \n\
-               ai-env does NOT store this key anywhere. This is the ONLY time it\n\
-               is shown. Without it, this key's files die with this Mac.\n\
-             ══════════════════════════════════════════════════════════════════\n\n",
-            opts.name,
-            &**secret,
-            entry_name,
-        )))?;
-
-        // Paste-back: proves the secret survived the trip to Strongbox.
-        let mut verified = false;
-        for attempt in 1..=3 {
-            let mut pasted = read_secret_from_tty(&format!(
-                "Paste the recovery identity back to confirm you saved it (attempt {attempt}/3): "
-            ))?;
-            trim_in_place(&mut pasted);
-            if pasted.is_empty() {
-                continue;
-            }
-            // Self-test with THE PASTED STRING: derive its recipient and
-            // round-trip a probe through age — never touching disk.
-            match age.identity_to_recipient(&pasted) {
-                Ok(derived) if derived == recipient => {
-                    let probe = b"ai-env recovery self-test";
-                    let tmp_rec = tempfile::NamedTempFile::new()
-                        .map_err(|e| CliError::Msg(format!("tempfile: {e}")))?;
-                    fs::write(tmp_rec.path(), format!("{recipient}\n"))?;
-                    let ct = age.encrypt(tmp_rec.path(), probe)?;
-                    let pt = age.decrypt_with_identity_string(&pasted, &ct)?;
-                    if &**pt == probe {
-                        verified = true;
-                        break;
-                    }
-                    tty_print("self-test decrypt failed — paste the exact AGE-SECRET-KEY line\n");
-                }
-                Ok(_) => tty_print("that identity does not match the one shown above\n"),
-                Err(_) => tty_print("that is not a valid AGE-SECRET-KEY line\n"),
-            }
-        }
-        if !verified {
-            bail!("recovery identity was not verified — key NOT created (nothing to lose yet)");
-        }
-
-        recipients.push_str(&format!("# recovery (Strongbox: {entry_name}):\n{recipient}\n"));
-        meta.recovery_recipient = Some(recipient);
-        meta.strongbox_entry = Some(entry_name);
-        meta.recovery_verified = Some(today_string());
-    } else {
-        outprint(&format!(
-            "WARNING: key {:?} has NO recovery identity. If this Mac's Secure Enclave dies \
-             (theft, logic-board repair, erase-and-install), every file encrypted to this key \
-             is permanently unrecoverable. Encrypting with it requires --force.\n",
-            opts.name
-        ))?;
-    }
-    Ok(())
+/// Writes the recovery half of a key, whose identity was just pasted, into its
+/// recipients.txt text and its meta.
+fn keep_recovery(entry: &str, recipient: &str, recipients: &mut String, meta: &mut KeyMeta) {
+    recipients.push_str(&format!("# recovery (Strongbox: {entry}):\n{recipient}\n"));
+    meta.recovery_recipient = Some(recipient.to_string());
+    meta.strongbox_entry = Some(entry.to_string());
+    meta.recovery_verified = Some(today_string());
 }
 
-/// Is `recipient` (what `age-keygen -y` derived from a pasted identity) a
-/// native X25519 `age1…` one, as every recovery identity of this ai-env is?
-/// age 1.4.0 derives `age1pq1…` from a post-quantum identity.
-fn is_x25519_recipient(recipient: &str) -> bool {
-    matches!(ai_env_age::decode_recipient(recipient), Ok(ai_env_age::Recipient::X25519(_)))
+/// Steps 4–5 with `recovery`, the identity step 1 generated: shown once under
+/// the Strongbox name `entry`, then pasted back. Returns what was pasted.
+pub(crate) fn run_recovery_ceremony(
+    age: &AgeTool,
+    name: &str,
+    entry: String,
+    recovery: (Zeroizing<String>, String),
+    recipients: &mut String,
+    meta: &mut KeyMeta,
+) -> Result<Zeroizing<String>> {
+    let (secret, recipient) = recovery;
+    // The shown text holds the secret too: wiped like it.
+    outprint(&Zeroizing::new(format!(
+        "\n════════════════ RECOVERY IDENTITY for key {name:?} ════════════════\n\
+         \n\
+             {}\n\
+         \n\
+           1. Create a Strongbox entry named:  {entry}\n\
+           2. Paste the AGE-SECRET-KEY line above ({} characters) into it and SAVE.\n\
+           3. Optionally print it and store the sheet outside this room.\n\
+         \n\
+           ai-env does NOT store this key anywhere. This is the ONLY time it\n\
+           is shown. Without it, this key's files die with this Mac.\n\
+         ══════════════════════════════════════════════════════════════════\n\n",
+        &**secret,
+        secret.len(),
+    )))?;
+
+    // Paste-back: proves the secret survived the trip to Strongbox.
+    for attempt in 1..=3 {
+        let mut pasted = read_secret_from_tty(&format!(
+            "Paste the recovery identity back to confirm you saved it (attempt {attempt}/3): "
+        ))?;
+        trim_in_place(&mut pasted);
+        if pasted.is_empty() {
+            continue;
+        }
+        // Self-test with THE PASTED STRING: derive its recipient and
+        // round-trip a probe through age — never touching disk.
+        match age.identity_to_recipient(&pasted) {
+            Ok(derived) if derived == recipient => {
+                let probe = b"ai-env recovery self-test";
+                let tmp_rec = tempfile::NamedTempFile::new()
+                    .map_err(|e| CliError::Msg(format!("tempfile: {e}")))?;
+                fs::write(tmp_rec.path(), format!("{recipient}\n"))?;
+                let ct = age.encrypt(tmp_rec.path(), probe)?;
+                let pt = age.decrypt_with_identity_string(&pasted, &ct)?;
+                if &**pt == probe {
+                    keep_recovery(&entry, &recipient, recipients, meta);
+                    return Ok(pasted);
+                }
+                tty_print("self-test decrypt failed — paste the exact AGE-SECRET-KEY line\n");
+            }
+            Ok(_) => tty_print("that identity does not match the one shown above\n"),
+            Err(e) => tty_print(&format!("{e}\n")),
+        }
+    }
+    bail!("recovery identity was not verified — key NOT created (nothing to lose yet)");
+}
+
+/// The kind of pair a recovery identity makes, from the recipient `age-keygen
+/// -y` derived of it: post-quantum for `age1pq1…`, classic for the X25519
+/// `age1…` of a key made before those. `None`: no recovery identity ai-env
+/// makes.
+fn recovery_kind(recipient: &str) -> Option<KeyKind> {
+    match decode_recipient(recipient) {
+        Ok(Recipient::Pq(_)) => Some(KeyKind::PostQuantum),
+        Ok(Recipient::X25519(_)) => Some(KeyKind::Classic),
+        _ => None,
+    }
 }
 
 fn find_plugin() -> Option<std::path::PathBuf> {
@@ -621,11 +1061,20 @@ fn outprint(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a terminal's own line editing does with a byte, for the prompt that
+/// reads without it ([`read_line`]): the characters are the terminal's.
+struct LineKeys {
+    erase: u8,
+    kill: u8,
+    eof: u8,
+}
+
 /// Read one '\n'-terminated line byte-wise into Zeroizing storage. No
 /// BufReader: nothing buffers the secret outside the returned wrapper, and
 /// nothing past the newline is consumed. The one-byte read buffer is
-/// Zeroizing too, so its wipe cannot be optimised away.
-fn read_secret_line(f: &mut fs::File) -> Result<Zeroizing<String>> {
+/// Zeroizing too, so its wipe cannot be optimised away. With `keys` a person
+/// types it: a character can be taken back, and so can the line.
+fn read_secret_line(f: &mut fs::File, keys: Option<&LineKeys>) -> Result<Zeroizing<String>> {
     use std::io::Read;
     // Allocated once at the cap below: a growing buffer would leave partial
     // copies of the secret in freed heap at each reallocation.
@@ -637,6 +1086,18 @@ fn read_secret_line(f: &mut fs::File) -> Result<Zeroizing<String>> {
             Ok(_) => {
                 if b[0] == b'\n' {
                     break;
+                }
+                if let Some(keys) = keys {
+                    if b[0] == b'\r' || b[0] == keys.eof {
+                        break;
+                    } else if b[0] == keys.kill {
+                        buf.clear();
+                        continue;
+                    } else if b[0] == keys.erase || b[0] == 0x08 {
+                        // A whole character: its last byte and what led to it.
+                        while buf.pop().is_some_and(|byte| byte & 0xC0 == 0x80) {}
+                        continue;
+                    }
                 }
                 if buf.len() >= 4096 {
                     bail!("pasted line is too long");
@@ -679,7 +1140,7 @@ pub fn trim_in_place(s: &mut String) {
 /// Diagnostics for the paste loops go to the channel the user is typing on:
 /// /dev/tty when that is where the prompt went, stderr in the piped-stdin
 /// paths — never stdout, which may be redirected to a file.
-fn tty_print(s: &str) {
+pub(crate) fn tty_print(s: &str) {
     let stdin_paste = std::env::var("AI_ENV_PASTE_STDIN").as_deref() == Ok("1");
     if !stdin_paste {
         if let Ok(mut t) = fs::OpenOptions::new().write(true).open("/dev/tty") {
@@ -696,12 +1157,18 @@ fn tty_print(s: &str) {
 /// `AGE-SECRET-KEY` line delivered to the shell after exit would be echoed,
 /// executed, and persisted to shell history.
 pub fn read_secret_from_tty(prompt: &str) -> Result<Zeroizing<String>> {
+    read_from_tty(prompt, false)
+}
+
+/// [`read_secret_from_tty`]; with `shown` for an answer that is no secret,
+/// which the terminal shows as it is typed.
+fn read_from_tty(prompt: &str, shown: bool) -> Result<Zeroizing<String>> {
     // Automation/tests: force the piped-stdin path (never used interactively).
     if std::env::var("AI_ENV_PASTE_STDIN").as_deref() == Ok("1") {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
             eprint!("{prompt}");
-            return read_secret_line(&mut stdin_file()?);
+            return read_secret_line(&mut stdin_file()?, None);
         }
     }
     let tty = fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
@@ -713,7 +1180,7 @@ pub fn read_secret_from_tty(prompt: &str) -> Result<Zeroizing<String>> {
             use std::io::IsTerminal;
             if !std::io::stdin().is_terminal() {
                 eprint!("{prompt}");
-                return read_secret_line(&mut stdin_file()?);
+                return read_secret_line(&mut stdin_file()?, None);
             }
             return Err(CliError::Msg(
                 "no terminal available for the paste step — run interactively \
@@ -722,7 +1189,7 @@ pub fn read_secret_from_tty(prompt: &str) -> Result<Zeroizing<String>> {
             ));
         }
     };
-    read_echo_off(tty, prompt)
+    read_line(tty, prompt, shown)
 }
 
 /// [`read_secret_tty_only`]'s refusal when this process has no controlling
@@ -743,7 +1210,7 @@ pub fn read_secret_tty_only(prompt: &str) -> Result<Zeroizing<String>> {
     let knob = std::env::var("AI_ENV_PASTE_STDIN").ok();
     if tty_only_reads_stdin(cfg!(debug_assertions), knob.as_deref(), std::io::stdin().is_terminal()) {
         eprint!("{prompt}");
-        return read_secret_line(&mut stdin_file()?);
+        return read_secret_line(&mut stdin_file()?, None);
     }
     read_secret_dev_tty(prompt)
 }
@@ -755,7 +1222,7 @@ pub fn read_secret_tty_only(prompt: &str) -> Result<Zeroizing<String>> {
 /// that pipe.
 pub fn read_secret_dev_tty(prompt: &str) -> Result<Zeroizing<String>> {
     let tty = fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(|_| CliError::AuthUnavailable(NO_TTY.into()))?;
-    read_echo_off(tty, prompt)
+    read_line(tty, prompt, false)
 }
 
 /// Does [`read_secret_tty_only`] read stdin instead of `/dev/tty`? Only in a
@@ -768,7 +1235,11 @@ fn tty_only_reads_stdin(debug: bool, knob: Option<&str>, stdin_is_terminal: bool
 /// The prompt on `tty`, then one line read from it with echo off; on the way
 /// out the terminal is restored and every unread byte of input is flushed
 /// (`TCSAFLUSH`), so the rest of a multi-line paste never reaches the shell.
-fn read_echo_off(mut tty: fs::File, prompt: &str) -> Result<Zeroizing<String>> {
+/// The terminal's line editing is off too: it holds 1024 bytes and then takes
+/// no Enter, so a longer paste (a post-quantum recipient has 1959 characters)
+/// would hang the prompt. Ctrl-C and Ctrl-Z work as ever. `shown`: a line that
+/// is no secret, read with the terminal as it is.
+fn read_line(mut tty: fs::File, prompt: &str, shown: bool) -> Result<Zeroizing<String>> {
     tty.write_all(prompt.as_bytes())?;
     tty.flush()?;
 
@@ -799,18 +1270,29 @@ fn read_echo_off(mut tty: fs::File, prompt: &str) -> Result<Zeroizing<String>> {
     let mut term: libc::termios = unsafe { std::mem::zeroed() };
     let have_termios = unsafe { libc::tcgetattr(fd, &mut term) } == 0;
     let guard = EchoGuard { fd, saved: term, active: have_termios };
-    if have_termios {
-        term.c_lflag &= !libc::ECHO;
+    let silent = have_termios && !shown;
+    if silent {
+        term.c_lflag &= !(libc::ECHO | libc::ICANON);
+        term.c_cc[libc::VMIN] = 1;
+        term.c_cc[libc::VTIME] = 0;
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
     }
-    let read_result = read_secret_line(&mut tty);
+    let control = |which: usize| guard.saved.c_cc[which];
+    let keys = LineKeys {
+        erase: control(libc::VERASE),
+        kill: control(libc::VKILL),
+        eof: control(libc::VEOF),
+    };
+    let read_result = read_secret_line(&mut tty, silent.then_some(&keys));
     drop(guard); // restore echo + flush queued paste leftovers
     if !have_termios {
         // No termios on this tty: still drop any queued paste leftovers.
         // SAFETY: plain tcflush on a valid fd we own.
         unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
     }
-    let _ = tty.write_all(b"\n");
+    if !shown {
+        let _ = tty.write_all(b"\n");
+    }
     read_result
 }
 
@@ -835,22 +1317,75 @@ mod tests {
         assert_eq!((refused.exit_code(), refused.to_string().as_str()), (5, "no terminal (/dev/tty) to read it from: it is never read from a pipe, a file or the environment"));
     }
 
-    /// C1: `keys restore` takes a pasted identity only when `age-keygen -y`
-    /// derives an X25519 `age1…` recipient from it: not the `age1pq1…` one
-    /// age 1.4.0 derives from a post-quantum identity, nor an enclave
-    /// recipient or anything undecodable. The recipients are stand-ins made
-    /// when the test runs (`crate::age_material`): this only decodes them.
+    /// Each post-quantum recovery identity gets a Strongbox name of its own, so
+    /// that saving a new one never replaces the one older files need; the same
+    /// identity gets the same name again. A classic one keeps the name it was
+    /// saved under.
     #[test]
-    fn only_an_x25519_recipient_comes_from_a_recovery_identity() {
-        use crate::age_material::{pq_recipient, stand_in_point, tag_recipient, x25519_recipient};
-        let x25519 = x25519_recipient();
-        assert!(is_x25519_recipient(&x25519), "{x25519}");
-        let pq = pq_recipient();
-        assert!(pq.starts_with("age1pq1") && pq.len() > 1900, "{pq}");
-        let tag = tag_recipient(&stand_in_point());
-        let truncated = &x25519[..x25519.len() - 1];
-        for other in [pq.as_str(), tag.as_str(), truncated, "age1pq1", ""] {
-            assert!(!is_x25519_recipient(other), "{other}");
+    fn each_recovery_identity_has_a_strongbox_name_of_its_own() {
+        use crate::age_material::{pq_recipient, x25519_recipient};
+        let (one, two) = (pq_recipient(), pq_recipient());
+        assert_eq!(entry_name("k", &one), format!("ai-env: k recovery (…{})", &one[one.len() - 8..]));
+        assert_ne!(entry_name("k", &one), entry_name("k", &two));
+        assert_eq!(entry_name("k", &x25519_recipient()), "ai-env: k recovery");
+    }
+
+    /// The pair a pasted recovery identity makes follows the recipient
+    /// `age-keygen -y` derives: `age1pq1…` a post-quantum one, X25519 `age1…` a
+    /// classic one, and an enclave recipient or anything undecodable none. The
+    /// recipients are stand-ins made when the test runs
+    /// (`crate::age_material`): this only decodes them.
+    #[test]
+    fn a_recovery_identity_makes_a_pair_of_its_own_kind() {
+        use crate::age_material::{pq_recipient, stand_in_point, tag_recipient, tagpq_recipient, x25519_recipient};
+        let (x25519, pq) = (x25519_recipient(), pq_recipient());
+        assert_eq!(recovery_kind(&x25519), Some(KeyKind::Classic), "{x25519}");
+        assert!(pq.starts_with("age1pq1") && pq.len() == 1959, "{pq}");
+        assert_eq!(recovery_kind(&pq), Some(KeyKind::PostQuantum), "{pq}");
+        let (tag, tagpq) = (tag_recipient(&stand_in_point()), tagpq_recipient());
+        for other in [tag.as_str(), tagpq.as_str(), &x25519[..x25519.len() - 1], &pq[..pq.len() - 1], "age1pq1", ""] {
+            assert_eq!(recovery_kind(other), None, "{other}");
+        }
+    }
+
+    /// What age-plugin-se printed and wrote for a new key must agree: a
+    /// post-quantum key's recipient is its one second line, for the P-256 key
+    /// of the first; a classic key has the first line alone. Anything else is
+    /// no key, and the reason says what is wrong.
+    #[test]
+    fn a_new_enclave_keys_public_keys_agree_or_it_is_refused() {
+        use crate::age_material::{
+            hybrid_identity, hybrid_recipient, keystore_identity, pq_recipient, stand_in_hybrid,
+            stand_in_point, tag_recipient, tagpq_recipient, x25519_recipient,
+        };
+        use KeyKind::{Classic, PostQuantum};
+        let (key, point) = stand_in_hybrid();
+        let (tag, tagpq) = (tag_recipient(&point), hybrid_recipient(&key));
+        let (hybrid, classic) = (hybrid_identity(&key, &point), keystore_identity(&tag));
+        assert_eq!(enclave_recipient(&hybrid, &tagpq, PostQuantum), Ok(tagpq.clone()));
+        assert_eq!(enclave_recipient(&classic, &tag, Classic), Ok(tag.clone()));
+
+        let not_one = |n: usize, line: &str| format!("its identity file has {n} `{line}…` lines, not one");
+        let second = format!("{PQ_PUBLIC_KEY}{tagpq}\n");
+        let cut = &tagpq[..tagpq.len() - 1];
+        for (identity, printed, kind, why) in [
+            (classic.clone(), tagpq.as_str(), PostQuantum, not_one(0, PQ_PUBLIC_KEY)),
+            (format!("{hybrid}{second}"), &tagpq, PostQuantum, not_one(2, PQ_PUBLIC_KEY)),
+            (second, &tagpq, PostQuantum, not_one(0, PUBLIC_KEY)),
+            (format!("{classic}{PUBLIC_KEY}{tag}\n"), &tag, Classic, not_one(2, PUBLIC_KEY)),
+            (hybrid.replace(&tag, &tag_recipient(&stand_in_point())), &tagpq, PostQuantum, "its two public keys are not of one P-256 key".into()),
+            (hybrid.replace(&tagpq, &tagpq_recipient()), &tagpq, PostQuantum, "its two public keys are not of one P-256 key".into()),
+            (hybrid.replace(&tag, &x25519_recipient()), &tagpq, PostQuantum, "its public key is no age1tag1… recipient: age1".into()),
+            (hybrid.replace(&tagpq, &pq_recipient()), &tagpq, PostQuantum, "its post-quantum public key is no age1tagpq1… recipient: age1pq1".into()),
+            (hybrid.replace(&tagpq, cut), cut, PostQuantum, "its post-quantum public key is no age1tagpq1… recipient: age1tagpq1".into()),
+            (hybrid.clone(), &tag, PostQuantum, format!("it printed the public key {tag:?} and wrote \"age1tagpq1")),
+            (hybrid.clone(), "", PostQuantum, "it printed the public key \"\" and wrote \"age1tagpq1".into()),
+            (hybrid, &tag, Classic, "it made a post-quantum key where a classic one was asked for".into()),
+            (classic, &tagpq, Classic, "it printed the public key \"age1tagpq1".into()),
+        ] {
+            let said = enclave_recipient(&identity, printed, kind).unwrap_err();
+            assert!(said.starts_with(&why), "{said:?}, not {why:?}");
+            assert!(said.len() < 300, "no whole post-quantum recipient: {said}");
         }
     }
 }

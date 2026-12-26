@@ -108,6 +108,7 @@ field CallChunk.truncated 7 bool
 enum SigAlg
 value SigAlg.SIG_ALG_UNSPECIFIED 0
 value SigAlg.SIG_ALG_ED25519 1
+value SigAlg.SIG_ALG_ML_DSA_65 2
 enum SourceKind
 value SourceKind.SOURCE_KIND_UNSPECIFIED 0
 value SourceKind.SOURCE_KIND_SQL 1

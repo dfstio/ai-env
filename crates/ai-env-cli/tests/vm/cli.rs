@@ -570,7 +570,7 @@ fn install_age_and_keystore(w: &World) -> PathBuf {
     let (se, x) = age_material::keystore_recipients();
     fs::write(key.join("identity.txt"), age_material::keystore_identity(se)).unwrap();
     fs::write(key.join("recipients.txt"), format!("{se}\n{x}\n")).unwrap();
-    fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+    fs::write(key.join("meta.toml"), age_material::keystore_meta(Some(x))).unwrap();
     bin
 }
 

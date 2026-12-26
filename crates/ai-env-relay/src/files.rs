@@ -308,7 +308,8 @@ mod tests {
         ai_env_worker::policy::render_workers(&[crate::lists::WorkerEntry {
             worker_id: "worker-a".into(),
             alg: "ed25519".into(),
-            public_key: key,
+            public_key: Some(key),
+            key_fp: None,
             sources: vec!["example.alpha*".into()],
             not_after: not_after.into(),
             tls_fp: None,

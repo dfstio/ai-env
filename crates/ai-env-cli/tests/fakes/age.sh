@@ -2,7 +2,7 @@
 # Shared fake age toolchain for the S3 tests. One script, copied into a temp
 # bin dir under each name the code looks up (AgeTool::probe needs `age` and
 # `age-keygen`; `age-plugin-se` is there for doctor-style probes):
-#   age            `--version` prints v1.3.2. `-e -R FILE` reads the plaintext
+#   age            `--version` prints v1.4.0. `-e -R FILE` reads the plaintext
 #                  on stdin and prints an age-shaped file: the real magic line
 #                  (so container::read accepts it), one `-> fake-age <r>` line
 #                  per recipient in FILE, a `--- fake-age` line, then the
@@ -11,7 +11,7 @@
 #                  ai-env always passes) reverses it. No temp files: stdin
 #                  streams through od/awk, so "no plaintext on disk" holds.
 #   age-keygen     `--version` only
-#   age-plugin-se  `--version` only
+#   age-plugin-se  `--version` (v0.3.0) and `keygen --help`, which names --pq
 # Environment:
 #   FAKE_AGE_LOG   when set, each call's name and argv are appended here
 #   FAKE_AGE_FAIL  encrypt|decrypt: that mode fails the way age does (exit 1);
@@ -40,14 +40,18 @@ fi
 case "$me" in
   age-keygen|age-plugin-se)
     if [ "${1:-}" = --version ]; then
-      if [ "$me" = age-plugin-se ]; then echo v0.2.1; else echo v1.3.2; fi
+      if [ "$me" = age-plugin-se ]; then echo v0.3.0; else echo v1.4.0; fi
       exit 0
     fi
-    echo "$me: error: the fake supports --version only" >&2
+    if [ "$me $*" = 'age-plugin-se keygen --help' ]; then
+      echo '  --pq  Generate a post-quantum key'
+      exit 0
+    fi
+    echo "$me: error: the fake makes no key" >&2
     exit 2 ;;
 esac
 if [ "${1:-}" = --version ]; then
-  echo v1.3.2
+  echo v1.4.0
   exit 0
 fi
 

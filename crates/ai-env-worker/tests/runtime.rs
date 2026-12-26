@@ -19,10 +19,10 @@ use ai_env_worker::ai_env_source::{
     wire, BoxFuture, CallContext, CallRequest, DataSource, OpDescriptor, Output, OutputKind, Redactor, SourceDescriptor, SourceError, TextStream,
 };
 use ai_env_worker::keys::{Alg, PublicKey, SigningKey};
-use ai_env_worker::signer::{AuthChallenge, SignError, Signer};
+use ai_env_worker::signer::{AuthChallenge, FileSigner, SignError, Signer};
 use ai_env_worker::{map, BuildError, Tuning, Worker, WorkerError};
 use common::fake_relay::{self, cancel, invoke, ping, FakeRelay, Next, Script, WAIT};
-use common::{builder, certs::pki, key, quick, sources};
+use common::{builder, certs::pki, key, quick, sources, test_mldsa_key};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_stream::Stream;
@@ -177,9 +177,29 @@ impl Signer for BoundSigner {
         Some("other")
     }
 
-    async fn sign_worker_auth(&self, c: &AuthChallenge) -> Result<[u8; 64], SignError> {
+    async fn sign_worker_auth(&self, c: &AuthChallenge) -> Result<Vec<u8>, SignError> {
         let t = wire::transcript(&c.relay_id, &c.nonce, &c.worker_id, 1, self.key.public_key().bytes(), c.protocol);
-        Ok(self.key.sign(&t))
+        Ok(self.key.sign(&t).to_vec())
+    }
+}
+
+/// A signer of an ML-DSA-65 key whose signatures are as long as Ed25519's.
+struct ShortSigner {
+    public: PublicKey,
+}
+
+#[async_trait::async_trait]
+impl Signer for ShortSigner {
+    fn alg(&self) -> Alg {
+        Alg::MlDsa65
+    }
+
+    fn public_key(&self) -> PublicKey {
+        self.public.clone()
+    }
+
+    async fn sign_worker_auth(&self, _c: &AuthChallenge) -> Result<Vec<u8>, SignError> {
+        Ok(vec![0; 64])
     }
 }
 
@@ -206,6 +226,55 @@ async fn the_handshake_signs_the_challenge_and_pushes_the_catalog() {
     assert_eq!(relay.alpn(), vec![Some(b"h2".to_vec())], "the worker offered ALPN h2");
     let _ = stop.send(());
     assert_eq!(task.await.expect("joined"), Ok(()));
+}
+
+/// The same handshake with an ML-DSA-65 key, then a call over its tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_handshake_signs_with_an_ml_dsa_key() {
+    let mut relay = FakeRelay::start(&pki().relay_a);
+    let echo = sources::echo();
+    let signer = Arc::new(FileSigner::from_key(test_mldsa_key(1)));
+    let public = signer.public_key();
+    let worker = builder(&relay).signer(signer).source(echo.clone()).build().expect("builds");
+    assert_eq!((worker.worker_id(), worker.public_key()), ("worker-a", public.clone()));
+    let (stop, task) = spawn(worker);
+    let mut tunnel = relay.tunnel(WAIT).await;
+    assert_eq!(tunnel.hello.worker_id, "worker-a");
+    assert_eq!(tunnel.hello.alg, SigAlg::MlDsa65 as i32);
+    assert_eq!((tunnel.hello.public_key.len(), tunnel.hello.public_key.as_slice()), (1952, public.bytes()));
+    assert_eq!(tunnel.hello.protocol, 1);
+    assert_eq!(tunnel.hello.sdk_version, ai_env_worker::SDK_VERSION);
+    assert!(tunnel.proof_ok, "the proof verifies over §P's transcript");
+    assert_eq!(relay.proofs(), 1);
+    assert_eq!(tunnel.catalog.clone().expect("a catalog").sources, vec![map::descriptor(&echo.descriptor())]);
+    tunnel.send(invoke(&rid(1), "echo", "echo", r#"{"text":"msg"}"#, 30_000, (0, 0, 0))).await;
+    assert_eq!(data(&tunnel.call(&rid(1), WAIT).await), br#"{"text":"msg"}"#);
+    let _ = stop.send(());
+    assert_eq!(task.await.expect("joined"), Ok(()));
+}
+
+/// A signature of another length than its algorithm's is a refusal and never leaves the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_of_another_length_is_not_sent() {
+    let relay = FakeRelay::start(&pki().relay_a);
+    let public = PublicKey::MlDsa65(test_mldsa_key(1).public_key().clone());
+    let build = || builder(&relay).signer(Arc::new(ShortSigner { public: public.clone() })).source(sources::echo()).build().expect("builds");
+    assert_eq!(build().check().await, Err(WorkerError::Signer("the signer's signature is 64 bytes, not 3309".into())));
+    // The fake has read the stream to its end: a proof would have come before it.
+    let until = Instant::now() + WAIT;
+    while relay.refusals().is_empty() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!((relay.refusals().len(), relay.proofs()), (1, 0));
+
+    let (stop, task) = spawn(build());
+    let dials = relay.wait_dials(3, WAIT).await;
+    assert!(dials.len() >= 3, "the worker dials again");
+    let gap = dials[2].saturating_duration_since(dials[1]);
+    assert!(gap >= quick().refused_floor, "it waits the refused floor: {gap:?}");
+    let _ = stop.send(());
+    assert_eq!(task.await.expect("joined"), Ok(()));
+    assert_eq!(relay.proofs(), 0);
 }
 
 /// WM-T13.

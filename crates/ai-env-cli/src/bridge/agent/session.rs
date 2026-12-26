@@ -1584,7 +1584,7 @@ impl<'a, A: MicrovmApi, E: EndpointClient> Session<'_, 'a, A, E> {
         link.send(&Frame::Ping { ts: crate::wire::time::unix_now_ms() }).await;
     }
 
-    /// A `pong` or a `stdin_ack`: an unpark's probe is answered.
+    /// A `pong`, a `stdin_ack` or the spawn's `exit`: an unpark's probe is answered.
     fn probe_answered(&mut self) {
         if let Some(p) = self.park.as_mut().filter(|p| p.probe_until.is_some()) {
             p.probe_until = None;
@@ -1776,6 +1776,9 @@ impl<'a, A: MicrovmApi, E: EndpointClient> Session<'_, 'a, A, E> {
                 if self.st.out_known && seq > self.st.out + 1 {
                     return Err(BridgeError::Protocol(format!("spawn {} exited at stdout seq {seq} but its stdout stopped at {}", self.st.id, self.st.out)));
                 }
+                // S10: on the host's EOF the exit may overtake the probe's `pong` (the shim's writer woke for the
+                // unpark, before the `pong` was queued): it proves the socket too.
+                self.probe_answered();
                 let exit = RemoteExit { code, signal, stderr_dropped: stderr_dropped + self.st.err_dropped, stdout_truncated };
                 let _ = self.io.events.send(SpawnEvent::Exit(exit));
                 return Ok(Some(End::Exited(seq, exit)));
@@ -5777,6 +5780,41 @@ mod tests {
                 assert_eq!(unparks.len(), 1, "{unparks:?}");
                 assert_eq!((unparks[0]["detail"]["by"].as_str(), unparks[0]["detail"]["vm_state"].as_str()), (Some("eof"), Some("running")));
                 assert!(unparks[0]["detail"]["ms"].as_str().is_some_and(|m| m.parse::<u64>().is_ok()));
+            })
+            .await;
+        }
+
+        /// The host's EOF on a parked socket, answered by the exit with no
+        /// `pong` before it (the shim's writer can send them in that order):
+        /// the unpark still has its report, before the exit's, and its row.
+        #[tokio::test]
+        async fn an_exit_before_the_pong_ends_the_unpark() {
+            bounded(async {
+                let rig = rig(true).await;
+                let env = rig.env(policy());
+                let (ctl, _pump) = park_ctl(&rig, terms(100));
+                let (sio, cio) = spawn_channels(8);
+                let ConsumerIo { input, control: _control, mut events, consumed } = cio;
+                let told = Mutex::new(Told::default());
+                let shim = async {
+                    let mut ws = rig.endpoint.next().await;
+                    let id = start_parking(&mut ws).await;
+                    assert_eq!(next_but_acks(&mut ws).await, park(&id));
+                    put(&mut ws, &parked(&id)).await;
+                    until(&told, "parked", |t| t.parked() == 1).await;
+                    input.send(SpawnInput::StdinEof).await.unwrap();
+                    assert_eq!(next_but_acks(&mut ws).await, Frame::Unpark { spawn_id: id.clone() });
+                    assert!(matches!(next_frame(&mut ws).await, Frame::Ping { .. }), "the probe, which nothing answers");
+                    exit_on_eof(&mut ws, &id, 0, 1).await;
+                };
+                let (result, (), ()) = tokio::join!(run_spawn_parked(&env, Start::New(cat_spec()), sio, None, ctl), consume_into(&mut events, &consumed, &told), shim);
+                assert_eq!(result.unwrap().exit.status(), 0);
+                let t = told.lock().unwrap();
+                assert!(matches!(&t.parks[..], [ParkReport::Parked { .. }, ParkReport::Unparked { by: "eof", vm_state: "running", .. }]), "{:?}", t.parks);
+                assert!(t.links.is_empty(), "no lost link: {:?}", t.links);
+                let unparks = rig.audit("session_unpark");
+                assert_eq!(unparks.len(), 1, "{unparks:?}");
+                assert_eq!(unparks[0]["detail"]["by"].as_str(), Some("eof"));
             })
             .await;
         }

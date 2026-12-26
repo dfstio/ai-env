@@ -45,10 +45,10 @@ pub enum ParseError {
 /// The recipient stanza types ai-env understands.
 ///
 /// `enc` is the encapsulated key ([`Stanza::enc`]); `tag` the 4-byte recipient
-/// tag ([`Stanza::tag4`]). The post-quantum kinds are classified but never
-/// matched: this ai-env has no post-quantum keys yet. The args listed are
-/// exact: a stanza with another number of them (C2SP: an identity MUST
-/// reject it) yields no tag and no `enc`, so it never matches.
+/// tag ([`Stanza::tag4`]), which [`Stanza::matches`] compares with a
+/// recipient's; a kind without one never matches. The args listed are exact: a
+/// stanza with another number of them (C2SP: an identity MUST reject it)
+/// yields no tag and no `enc`, so it never matches either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StanzaKind {
     /// `p256tag` — tagged P-256 (`age1tag1…` recipients, as age 1.3 writes
@@ -61,14 +61,14 @@ pub enum StanzaKind {
     /// `piv-p256` — tagged P-256 (YubiKey PIV / age-plugin-se `age1se1…`).
     /// args: `[tag(4B b64), enc(33B b64)]`; tag [`crate::piv_p256_tag`].
     PivP256,
-    /// `mlkem768p256tag` — legacy tagged hybrid ML-KEM-768 + P-256
-    /// (`age1tagpq1…` recipients). args: `[tag(4B b64), enc(1153B b64)]`.
-    /// Post-quantum: never matched.
+    /// `mlkem768p256tag` — tagged hybrid ML-KEM-768 + P-256 (`age1tagpq1…`
+    /// recipients, as age 1.3 writes them). args: `[tag(4B b64), enc(1153B
+    /// b64)]`; tag [`crate::mlkem768p256tag_tag`].
     MlKem768P256Tag,
     /// `mlkem768p256tagv2` — tagged hybrid ML-KEM-768 + P-256 (`age1tagpq1…`
     /// recipients, as age 1.4.0 and later write them). args: `[tag(4B b64),
     /// enc(1153B b64)]`; tag [`crate::tag_v2`] with
-    /// [`crate::MLKEM768P256TAGV2_SALT`]. Post-quantum: never matched.
+    /// [`crate::MLKEM768P256TAGV2_SALT`].
     MlKem768P256TagV2,
     /// `X25519` — native age recipients; deliberately unlabeled.
     /// args: `[share(32B b64)]`.

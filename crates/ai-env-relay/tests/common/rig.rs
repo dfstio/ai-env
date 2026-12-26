@@ -26,7 +26,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 
 use super::certs;
 use super::clock::ManualClock;
-use super::keys::{key_seed, test_key};
+use super::keys::{key_seed, test_key, test_mldsa_key};
 
 /// The rig's wall clock at start: 2027-01-15T08:00:00Z.
 pub const T0: u64 = 1_800_000_000;
@@ -55,11 +55,18 @@ pub fn worker_entry(id: &str, seed: u8, globs: &[&str], not_after: &str) -> Work
     WorkerEntry {
         worker_id: id.into(),
         alg: "ed25519".into(),
-        public_key: test_key(seed).public_key().b64(),
+        public_key: Some(test_key(seed).public_key().b64()),
+        key_fp: None,
         sources: globs.iter().map(|g| g.to_string()).collect(),
         not_after: not_after.into(),
         tls_fp: Some(hex::encode(client_fp(seed))),
     }
+}
+
+/// The same of a seed's ML-DSA-65 key, which an entry names by its digest.
+pub fn mldsa_entry(id: &str, seed: u8, globs: &[&str], not_after: &str) -> WorkerEntry {
+    let key_fp = Some(test_mldsa_key(seed).public_key().key_fp());
+    WorkerEntry { alg: "ml-dsa-65".into(), public_key: None, key_fp, ..worker_entry(id, seed, globs, not_after) }
 }
 
 /// A, B and C as §R-relay.7 seeds them.

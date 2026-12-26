@@ -1,10 +1,10 @@
 #!/bin/sh
 # Fake `git` for the S8 workspace tests: a logging passthrough to the real
 # git, never a git of its own. POSIX sh; runs under macOS /bin/sh (bash 3.2
-# in sh mode). Hard-linked from a cached master (tests/common/mod.rs,
-# `install_fake_git`) as the Mac's `git` first on PATH, the git a test hands
+# in sh mode). Hard-linked from a cached copy (tests/common/program.rs) by
+# `install_fake_git` as the Mac's `git` first on PATH, the git a test hands
 # `GitRun::with_program`, and the shim's `--git` (tests/common/remote.rs);
-# never written over in place (the link shares the master's inode). It
+# never written over in place (the link shares the copy's inode). It
 # reaches no network itself: the code under test gives the real git local
 # paths only.
 #

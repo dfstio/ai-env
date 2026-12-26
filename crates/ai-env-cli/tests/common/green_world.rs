@@ -115,7 +115,7 @@ impl Green<'_> {
         let (se_rec, x_rec) = age_material::keystore_recipients();
         std::fs::write(key.join("identity.txt"), age_material::keystore_identity(se_rec)).unwrap();
         std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-        std::fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+        std::fs::write(key.join("meta.toml"), age_material::keystore_meta(Some(x_rec))).unwrap();
         let roots: Vec<String> = self.roots.iter().map(|r| format!("{:?}", r.display().to_string())).collect();
         let toml = format!("[aws]\nimage_arn = \"{FAKE_IMAGE_ARN}\"\negress_connector_arn = \"{CONNECTOR}\"\n\n[workspaces]\nroots = [{}]\n", roots.join(", "));
         std::fs::create_dir_all(self.bridge()).unwrap();

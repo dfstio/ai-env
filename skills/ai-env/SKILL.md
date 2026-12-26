@@ -53,18 +53,35 @@ On exit `4`: if the user has the recovery identity in their password manager, su
 `ai-env keys restore NAME --rekey .` — it is interactive (the USER pastes the identity into
 their terminal; do not handle the secret yourself) and restores normal Touch ID access.
 It works whether or not the key still exists: a missing key is recreated; an existing key
-enters sweep-only mode (paste verified against the stored recovery recipient, files
-re-encrypted, no new key). If the exit-4 message names stanza types instead, a restore does
-not help: for types this ai-env does not know (a newer age or age-plugin-se may write them;
-`ai-env doctor` warns), the user passes `-k NAME`; for a file sealed to post-quantum
-recipients, or to an SSH key, the user opens it with an identity that can open it (for an SSH
-key, its private key) through `ai-env show -i IDENTITY_FILE` or
-`ai-env run -i IDENTITY_FILE -- …`, with no plaintext on disk. `ai-env decrypt` writes
-plaintext, and re-encrypting with this ai-env seals the file to a classic key.
+enters sweep-only mode (no new key; the files the pasted identity opens are re-encrypted).
+After a `keys rotate` or a `keys restore --new-recovery` the files left behind open only with the
+OLD identity: that is the one to paste, and its Strongbox entry must be kept. If it asks for a
+`yes`, ai-env does not know the pasted identity as that key's, or another key has it too: the user
+decides. If the exit-4 message names stanza types instead, a restore does not help: for types
+this ai-env does not know (a newer age or age-plugin-se may write them;
+`ai-env doctor` warns), the user passes `-k NAME`; a file sealed to an SSH key opens with that
+key's private half, which the user names: `ai-env show -i IDENTITY_FILE` or
+`ai-env run -i IDENTITY_FILE -- …`, with no plaintext on disk (`ai-env decrypt` writes it).
+
+`warning: key "NAME" is classic: a future quantum computer could open the files sealed to it`
+is no error: the file was sealed, and the key keeps working. The command it names,
+`ai-env keys rotate`, replaces the key by a post-quantum one, which is the user's decision: tell
+the user, and never start it yourself. The same goes for `ai-env rekey --to`, `ai-env keygen`,
+`ai-env keys restore` and `ai-env keys forget`, also when a message names them.
+
+A rotation asks the user for recovery identities and a Touch ID. If it was stopped,
+`ai-env doctor` says `the rotation of key NAME is not finished` and prints the command that goes on:
+every file still opens meanwhile, so change nothing under `~/.config/ai-env` and give the user that
+command. Afterwards `NAME-classic` is the old key; files it still opens are not damaged. Never tell
+the user that the old recovery identity can go: the new one does not open a file that was not
+re-encrypted, nor a copy in git history or in a backup.
 
 To grant a server or teammate decrypt access, use
 `ai-env keys add-recipient NAME age1… [--label TEXT] [--rekey DIR]` with their PUBLIC
-recipient only — never an `AGE-SECRET-KEY` private identity (the CLI refuses it).
+recipient only — never an `AGE-SECRET-KEY` private identity (the CLI refuses it). It must be of
+the key's kind, which `ai-env keys list` shows: `age1pq1…` or `age1tagpq1…` for a post-quantum
+key, `age1…`, `age1tag1…` or `age1se1…` for a classic one (the CLI refuses the other kind, as
+age seals no file to both).
 
 ## MicroVM sessions (ai-env bridge)
 

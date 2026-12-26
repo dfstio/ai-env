@@ -771,9 +771,7 @@ fn the_hook_fails_closed_without_its_binary() {
     let bin = w.root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let copy = bin.join("ai-env");
-    if std::fs::hard_link(AI_ENV, &copy).is_err() {
-        std::fs::copy(AI_ENV, &copy).unwrap();
-    }
+    common::program::install_built(Path::new(AI_ENV), &copy);
     let o = w.ai_env_at(&copy, &repo, &["box", "hook-install"], None);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let hook = repo.join(".git/hooks/pre-push");

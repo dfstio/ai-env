@@ -40,7 +40,7 @@ use crate::container;
 use crate::errors::{CliError, Result};
 use crate::outln;
 use crate::store::{validate_key_name, write_atomic, Keystore};
-use crate::wire::redact::{register_secret, scrub, Secret};
+use crate::wire::redact::{register_secret, scrub, Secret, KEY_ID_START};
 use crate::wire::time::unix_now;
 use serde::Deserialize;
 use std::io::{ErrorKind, IsTerminal as _, Read, Write as _};
@@ -53,8 +53,6 @@ use zeroize::Zeroizing;
 pub const MAX_INPUT: usize = 64 * 1024;
 /// IAM allows two access keys per user: a rotation must delete one first.
 pub const IAM_MAX_KEYS: usize = 2;
-/// Long-term IAM user keys; `ASIA…` ids are temporary STS credentials.
-const KEY_ID_PREFIX: &str = "AKIA";
 const KEY_ID_LEN: usize = 20;
 const SECRET_LEN: usize = 40;
 /// Budget of the one `aws iam list-access-keys` call of `--check`.
@@ -148,11 +146,11 @@ fn valid_key_id(id: &str) -> bool {
 /// The charset is checked before the length, so a length is only reported for
 /// ASCII input, where bytes and characters agree.
 pub(crate) fn key_id_fault(id: &str) -> Option<String> {
-    if !id.starts_with(KEY_ID_PREFIX) {
+    if !id.starts_with(KEY_ID_START) {
         return Some(if id.starts_with("ASIA") {
             "is a temporary STS key id (ASIA…), not a long-term IAM user key (AKIA…)".into()
         } else {
-            format!("does not start with {KEY_ID_PREFIX}")
+            format!("does not start with {KEY_ID_START}")
         });
     }
     if !id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
@@ -368,6 +366,8 @@ fn check_recovery(store: &Keystore, name: &str, force: bool) -> Check {
     if validate_key_name(name).is_err() || !store.key_exists(name) {
         return Err(CliError::AuthUnavailable(format!("recovery recipient of key {name:?}: not checked (no such key)")));
     }
+    // Said before anything is asked for: a key that lost a recipient of its own seals nothing.
+    store.check_own_recipients(name).map_err(|e| CliError::Policy(e.to_string()))?;
     match store.recovery_recipient_of(name)? {
         Some(_) => Ok(format!("key {name} has a recovery recipient")),
         None if force => Ok(format!("key {name} has NO recovery recipient (accepted by --force)")),

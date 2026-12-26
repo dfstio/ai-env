@@ -8,7 +8,7 @@ use crate::config;
 use crate::container::Container;
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
-use ai_env_age::{match_recipients, parse, Header, MatchResult, StanzaKind};
+use ai_env_age::{match_recipients, parse, Header, MatchResult, Recipient, StanzaKind};
 use std::path::Path;
 
 /// Which key opens this container? Exit 4 (`NoKey`) when none — decided here,
@@ -28,17 +28,25 @@ pub fn resolve_for_decrypt(
     }
     let header = parse(&container.data)?;
     let keys = store.keys();
-    let mut points: Vec<[u8; 33]> = Vec::new();
+    let mut recipients: Vec<Recipient> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
+    // A damaged key stops no other key's file from opening.
+    let mut unread: Vec<String> = Vec::new();
     for (name, _) in &keys {
-        if let Some(point) = store.tag_point_of(name)? {
-            points.push(point);
-            names.push(name);
+        match store.tag_recipient_of(name) {
+            Ok(Some(recipient)) => {
+                recipients.push(recipient);
+                names.push(name);
+            }
+            Ok(None) => {}
+            Err(e) => unread.push(format!(" ({e}: whether it opens this file is not known)")),
         }
     }
-    match match_recipients(&header, &points) {
+    match match_recipients(&header, &recipients) {
         MatchResult::One(i) => Ok(names[i].to_string()),
-        MatchResult::None => Err(CliError::NoKey(no_key_advice(&header))),
+        MatchResult::None => {
+            Err(CliError::NoKey(no_key_advice(&header) + &unread.concat()))
+        }
         MatchResult::Ambiguous(indices) => {
             let list: Vec<&str> = indices.iter().map(|&i| names[i]).collect();
             Err(CliError::Msg(format!(
@@ -49,14 +57,31 @@ pub fn resolve_for_decrypt(
     }
 }
 
-/// Exit 4's advice for a header no key matched. A file with a classic
-/// enclave stanza (`p256tag`, `p256tagv2`, `piv-p256`) gets the recovery
-/// advice, and so does one whose stanzas are all `X25519` or `scrypt`.
-/// Otherwise the stanza types no key can match are named, as a restore would
-/// not help: post-quantum ones (no key of this ai-env is post-quantum yet),
+/// Every key of the keystore whose enclave key opens this container, by its
+/// tags alone: no prompt and no age process.
+pub fn keys_of_file(store: &Keystore, container: &Container) -> Result<Vec<String>> {
+    let header = parse(&container.data)?;
+    let (names, recipients): (Vec<String>, Vec<Recipient>) = store
+        .keys()
+        .into_iter()
+        .filter_map(|(name, _)| Some((store.tag_recipient_of(&name).ok()??, name)))
+        .map(|(recipient, name)| (name, recipient))
+        .unzip();
+    let matched = match match_recipients(&header, &recipients) {
+        MatchResult::One(i) => vec![i],
+        MatchResult::None => vec![],
+        MatchResult::Ambiguous(indices) => indices,
+    };
+    Ok(matched.into_iter().map(|i| names[i].clone()).collect())
+}
+
+/// Exit 4's advice for a header no key matched. A file with an enclave stanza,
+/// classic or post-quantum, gets the recovery advice, and so does one whose
+/// stanzas are all untagged (`X25519`, `mlkem768x25519`, `scrypt`). Otherwise
+/// the stanza types no key can match are named, as a restore would not help:
 /// age's SSH ones (the file opens with `-i` and that SSH private key) and
-/// unknown ones (a newer age or age-plugin-se may write them for a key that
-/// is here, and a re-encrypt with that same age would write them again).
+/// unknown ones (a newer age or age-plugin-se may write them for a key that is
+/// here, and a re-encrypt with that same age would write them again).
 fn no_key_advice(header: &Header) -> String {
     // The distinct type names of the stanzas `pick` takes, in header order.
     let named = |pick: fn(StanzaKind) -> bool| {
@@ -68,32 +93,29 @@ fn no_key_advice(header: &Header) -> String {
         }
         types.join(", ")
     };
-    let classic = header.stanzas.iter().any(|s| {
-        matches!(s.kind, StanzaKind::P256Tag | StanzaKind::P256TagV2 | StanzaKind::PivP256)
-    });
-    let post_quantum = named(|k| {
+    let enclave = header.stanzas.iter().any(|s| {
         matches!(
-            k,
-            StanzaKind::MlKem768P256Tag | StanzaKind::MlKem768P256TagV2 | StanzaKind::MlKem768X25519
+            s.kind,
+            StanzaKind::P256Tag
+                | StanzaKind::P256TagV2
+                | StanzaKind::PivP256
+                | StanzaKind::MlKem768P256Tag
+                | StanzaKind::MlKem768P256TagV2
         )
     });
     let ssh = named(|k| matches!(k, StanzaKind::SshEd25519 | StanzaKind::SshRsa));
     let unknown = named(|k| k == StanzaKind::Other);
-    if classic || (post_quantum.is_empty() && ssh.is_empty() && unknown.is_empty()) {
+    if enclave || (ssh.is_empty() && unknown.is_empty()) {
         return "no key in your keystore can open this file — if you have the recovery \
-                identity (Strongbox), run: ai-env keys restore NAME --rekey . (re-encrypts \
-                the files to the key, creating it only if missing), or decrypt directly: \
+                identity it was sealed with (Strongbox; for a file from before a \
+                --new-recovery or a rotation of the key that is the OLD one), run: ai-env keys \
+                restore NAME --rekey . (re-encrypts the files to the key, creating it only if \
+                missing), or decrypt directly: \
                 ai-env decrypt -i IDENTITY_FILE (or the stock recovery one-liner in the \
                 file header)"
             .into();
     }
     let mut why = Vec::new();
-    if !post_quantum.is_empty() {
-        why.push(format!(
-            "it is sealed to post-quantum recipients ({post_quantum}), and no key of this \
-             ai-env is post-quantum yet"
-        ));
-    }
     if !ssh.is_empty() {
         why.push(format!(
             "it is sealed to an SSH key ({ssh}), so it opens with -i and that SSH private key"
@@ -165,10 +187,10 @@ mod tests {
         ai_env_age::parse(text.as_bytes()).unwrap()
     }
 
-    /// C1: exit 4 keeps the recovery advice for a file with a classic enclave
-    /// stanza or only untagged known ones, and otherwise names the stanza
-    /// types no key can match: post-quantum ones, and unknown ones with the
-    /// `-k NAME` way round.
+    /// Exit 4 gives the recovery advice for a file with an enclave stanza,
+    /// classic or post-quantum, or with only untagged known ones, and otherwise
+    /// names the stanza types no key can match, unknown ones with the `-k NAME`
+    /// way round.
     #[test]
     fn exit_4_advice_names_the_stanza_types_no_key_can_match() {
         let restore = "ai-env keys restore NAME --rekey .";
@@ -178,24 +200,19 @@ mod tests {
             "-> scrypt AAAA 18\n\n",
             "-> p256tag AAAAAA AAAA\n\n-> future AAAA\n\n",
             "-> piv-p256 AAAAAA AAAA\n\n-> mlkem768x25519 AAAA\n\n",
+            "-> mlkem768x25519 AAAA\n\n-> mlkem768p256tagv2 AAAAAA AAAA\n\n",
+            "-> mlkem768p256tag AAAAAA AAAA\n\n-> future AAAA\n\n",
+            "-> mlkem768x25519 AAAA\n\n",
         ] {
             let advice = no_key_advice(&header(stanzas));
-            assert!(advice.contains(restore), "{stanzas:?}: {advice}");
+            assert!(advice.starts_with("no key in your keystore can open this file"), "{advice}");
+            assert!(advice.contains(restore) && !advice.contains("post-quantum"), "{stanzas:?}: {advice}");
         }
-        let pq = no_key_advice(&header(
-            "-> mlkem768x25519 AAAA\n\n-> mlkem768p256tagv2 AAAAAA AAAA\n\n-> mlkem768x25519 BBBB\n\n",
-        ));
-        assert_eq!(
-            pq,
-            "no key in your keystore can open this file: it is sealed to post-quantum recipients \
-             (mlkem768x25519, mlkem768p256tagv2), and no key of this ai-env is post-quantum yet — \
-             or decrypt directly with the identity that opens it: ai-env decrypt -i IDENTITY_FILE"
-        );
         let newer = no_key_advice(&header("-> X25519 AAAA\n\n-> p256tagv3 AAAAAA AAAA\n\n"));
         assert!(newer.contains("stanza types (p256tagv3)") && newer.contains("pass -k NAME"), "{newer}");
-        let both = no_key_advice(&header("-> mlkem768p256tag AAAAAA AAAA\n\n-> future AAAA\n\n"));
-        assert!(both.contains("recipients (mlkem768p256tag)") && both.contains("types (future)"), "{both}");
-        for advice in [&newer, &both] {
+        let pq = no_key_advice(&header("-> mlkem768x25519 AAAA\n\n-> future AAAA\n\n"));
+        assert!(pq.contains("stanza types (future)") && !pq.contains("mlkem768x25519"), "{pq}");
+        for advice in [&newer, &pq] {
             assert!(!advice.contains(restore) && advice.ends_with("ai-env decrypt -i IDENTITY_FILE"), "{advice}");
         }
     }

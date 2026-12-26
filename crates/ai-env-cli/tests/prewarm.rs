@@ -66,29 +66,6 @@ fn git_init(dir: &Path) {
     assert!(o.status.success(), "git init: {}", text(&o.stderr));
 }
 
-/// `script` as a cached 0755 file under the target's tempdir (one per
-/// content: macOS assesses each new executable's first exec), hard-linked
-/// at `dest` (copied on another filesystem).
-fn install_script(script: &str, stem: &str, dest: &Path) {
-    use sha2::Digest;
-    use std::os::unix::fs::PermissionsExt;
-    let digest = hex::encode(sha2::Sha256::digest(script.as_bytes()));
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("prewarm-fakes");
-    std::fs::create_dir_all(&dir).unwrap();
-    let master = dir.join(format!("{stem}-{}", &digest[..16]));
-    if !master.exists() {
-        // A file of its own per writer (tests run in parallel), renamed into place: the same bytes either way.
-        let tmp = tempfile::Builder::new().prefix(&format!(".{stem}.")).tempfile_in(&dir).unwrap();
-        std::fs::write(tmp.path(), script).unwrap();
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        tmp.persist(&master).unwrap();
-    }
-    if std::fs::hard_link(&master, dest).is_err() {
-        std::fs::copy(&master, dest).unwrap();
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
 /// One tempdir: the wrapper hard-linked as `bin/ai-env-claude` (with the
 /// fake `ai-env` beside it unless asked otherwise), a decoy `ai-env` in
 /// `decoy/` first on `PATH`, the fake claude answering `auth status`, a
@@ -109,13 +86,11 @@ impl World {
         }
         git_init(&root.join("work"));
         let wrapper = root.join("bin").join("ai-env-claude");
-        if std::fs::hard_link(env!("CARGO_BIN_EXE_ai-env-claude"), &wrapper).is_err() {
-            std::fs::copy(env!("CARGO_BIN_EXE_ai-env-claude"), &wrapper).unwrap();
-        }
+        common::program::install_built(Path::new(env!("CARGO_BIN_EXE_ai-env-claude")), &wrapper);
         if sibling {
-            install_script(FAKE_AI_ENV, "ai-env", &root.join("bin").join("ai-env"));
+            common::program::install_script(FAKE_AI_ENV.as_bytes(), "prewarm-ai-env", &root.join("bin").join("ai-env"));
         }
-        install_script(DECOY, "decoy", &root.join("decoy").join("ai-env"));
+        common::program::install_script(DECOY.as_bytes(), "prewarm-decoy", &root.join("decoy").join("ai-env"));
         common::install_fake_v1(&root.join("claude"));
         let image = ai_env_cli::bridge::api::FAKE_IMAGE_ARN;
         let toml = format!("[aws]\nimage_arn = {image:?}\negress_connector_arn = {CONNECTOR:?}\n\n[workspaces]\nroots = [{:?}]\n{bridge_toml}", root.join("work"));
@@ -127,10 +102,7 @@ impl World {
 
     /// The real `ai-env` as the sibling (hard-linked beside the wrapper).
     fn real_sibling(&self) {
-        let dest = self.root.join("bin").join("ai-env");
-        if std::fs::hard_link(env!("CARGO_BIN_EXE_ai-env"), &dest).is_err() {
-            std::fs::copy(env!("CARGO_BIN_EXE_ai-env"), &dest).unwrap();
-        }
+        common::program::install_built(Path::new(env!("CARGO_BIN_EXE_ai-env")), &self.root.join("bin").join("ai-env"));
     }
 
     /// `text` appended to bridge.toml.
@@ -198,7 +170,10 @@ impl World {
         let t = Instant::now();
         let child = cmd.spawn().unwrap();
         let out = common::bounded::finish_within(child, LIMIT, "the wrapper");
-        (out, t.elapsed())
+        let took = t.elapsed();
+        // Its Display names the signal, which `code()` hides.
+        assert!(out.status.code().is_some(), "the wrapper did not exit by itself: {}; {}", out.status, text(&out.stderr));
+        (out, took)
     }
 
     /// The census rows (the start row of each run).
@@ -358,11 +333,11 @@ fn prewarm_spawns_the_sibling_detached_with_null_stdio_and_no_inherited_fds() {
 /// records anything): a wrapper that waited for it would take the hold's two
 /// minutes, twice the bound. The bound times the prewarm, not
 /// macOS: it assesses each new executable at its first exec, one at a time
-/// for the whole system (seconds under load), and `cargo test` gives the
-/// wrapper a new inode at every run, the target's tempdir the fakes on a
-/// fresh clone. So every first exec of the timed run is paid before it,
-/// untimed: the kill switch's run execs the wrapper and the fake claude,
-/// and the sibling is run once on its own.
+/// for the whole system (seconds under load), and a new build, or one more
+/// test at the same time, gives the wrapper or a fake a new file
+/// (`tests/common/program.rs`). So every first exec of the timed run is
+/// paid before it, untimed: the kill switch's run execs the wrapper and the
+/// fake claude, and the sibling is run once on its own.
 #[test]
 fn prewarm_never_delays_auth_status() {
     let w = World::new(true, "");
@@ -712,7 +687,7 @@ fn t8_6_prewarm_auth_status_overhead_median_100_runs() {
     let on = World::new(false, "");
     let off = World::new(false, "[vm]\nprewarm_on_auth_status = \"never\"\n");
     for w in [&on, &off] {
-        install_script(STAND_IN, "stand-in", &w.root.join("bin").join("ai-env"));
+        common::program::install_script(STAND_IN.as_bytes(), "prewarm-stand-in", &w.root.join("bin").join("ai-env"));
     }
     let work = on.root.join("work");
     let lock = on.root.join("bridge").join("state").join("workspaces").join(format!("{}.warm.lock", ai_env_cli::wire::slug::project_dir_name(&work).unwrap()));
@@ -744,7 +719,7 @@ fn t8_6_prewarm_auth_status_overhead_median_100_runs() {
         took
     };
     let (spawned, never) = ("prewarm:spawned(", "prewarm:skipped(never)");
-    // Each world's first exec of its wrapper (a new inode) and of the fakes, untimed.
+    // Each world's first exec of its wrapper and of the fakes (new files, perhaps), untimed.
     timed(&on, spawned);
     timed(&off, never);
     bare(&off);

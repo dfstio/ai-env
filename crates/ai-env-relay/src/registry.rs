@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ai_env_relay_proto::v1::{Close, RelayFrame, SourceDescriptor, SourceStatus};
+use ai_env_worker::keys::KeyRef;
 use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 
@@ -94,7 +95,7 @@ pub struct TunnelHandle {
     /// The worker's id.
     pub worker_id: String,
     /// The worker's key.
-    pub public_key: [u8; 32],
+    pub public_key: KeyRef,
     /// `Hello.sdk_version`.
     pub sdk_version: String,
     /// The tunnel's outbound queue.
@@ -154,7 +155,7 @@ struct SourceEntry {
     worker_id: String,
     conn_id: u64,
     /// The key its tunnel authenticated with: the sweep keeps the entry only while the whitelist holds it (R-26).
-    public_key: [u8; 32],
+    public_key: KeyRef,
     descriptor: Arc<SourceDescriptor>,
     /// When its tunnel went (unix ms); None while its tunnel is up.
     offline_since_ms: Option<i64>,
@@ -335,9 +336,9 @@ fn name_of(s: &SourceStatus) -> &str {
     s.descriptor.as_ref().map_or("", |d| d.name.as_str())
 }
 
-/// Whether `entry` whitelists `key`: R-10's pair, `ed25519` and the key byte for byte (R-18 and R-26 alike).
-pub(crate) fn holds_key(entry: &WorkerEntry, key: &[u8; 32]) -> bool {
-    entry.alg == "ed25519" && ai_env_worker::keys::PublicKey::parse_b64(&entry.public_key).is_ok_and(|k| k.bytes() == key)
+/// Whether `entry` whitelists `key`, R-10's pair: the same algorithm and the same key (R-18 and R-26 alike).
+pub(crate) fn holds_key(entry: &WorkerEntry, key: &KeyRef) -> bool {
+    entry.key_ref() == Some(*key)
 }
 
 impl Default for Registry {
@@ -543,7 +544,8 @@ pub(crate) mod tests {
         WorkerEntry {
             worker_id: "worker-a".into(),
             alg: "ed25519".into(),
-            public_key: String::new(),
+            public_key: None,
+            key_fp: None,
             sources: globs.iter().map(|g| g.to_string()).collect(),
             not_after: "2027-01-01T23:59:59Z".into(),
             tls_fp: None,
@@ -616,7 +618,7 @@ pub(crate) mod tests {
 
     /// `worker_id`'s whitelist entry: a seed's key, these globs, in force through 2027-01-01.
     pub(crate) fn whitelisted(worker_id: &str, seed: u8, globs: &[&str]) -> WorkerEntry {
-        WorkerEntry { worker_id: worker_id.into(), public_key: key_of(seed).b64(), ..entry(globs) }
+        WorkerEntry { worker_id: worker_id.into(), public_key: Some(key_of(seed).b64()), ..entry(globs) }
     }
 
     /// A tunnel of `worker_id` with a seed's key, on a fresh conn_id.
@@ -626,7 +628,7 @@ pub(crate) mod tests {
             conn_id: reg.next_conn_id(),
             tunnel_id: uuid::Uuid::nil(),
             worker_id: worker_id.into(),
-            public_key: *key_of(seed).bytes(),
+            public_key: key_of(seed).key_ref(),
             sdk_version: "0.1.0".into(),
             tx,
             calls: Arc::new(CallTable::new(4)),
@@ -664,6 +666,25 @@ pub(crate) mod tests {
     /// The sweep's clock: 2026-10-29, before every `not_after` of these tests but the lapsed one.
     pub(crate) fn now() -> u64 {
         ai_env_worker::policy::unix_of("2026-10-29T12:00:00Z").unwrap()
+    }
+
+    /// An entry holds the one key it names: no other of its algorithm, and not the other algorithm's with the same 32
+    /// bytes. One that names no key holds none.
+    #[test]
+    fn an_entry_holds_the_one_key_it_names() {
+        let [one, two] = [1, 2].map(|seed| key_of(seed).key_ref());
+        let as_digest = |key: KeyRef| match key {
+            KeyRef::Ed25519(bytes) | KeyRef::MlDsa65(bytes) => KeyRef::MlDsa65(bytes),
+        };
+        let keys = [one, two, as_digest(one), as_digest(two)];
+        for (i, named) in keys.iter().enumerate() {
+            let (alg, public_key, key_fp) = ai_env_worker::policy::key_fields(named);
+            let e = WorkerEntry { alg, public_key, key_fp, ..entry(&["*"]) };
+            for (j, key) in keys.iter().enumerate() {
+                assert_eq!(holds_key(&e, key), i == j, "entry {i}, key {j}");
+            }
+            assert!(!holds_key(&entry(&["*"]), named), "no key named, key {i}");
+        }
     }
 
     /// R-23 (amended): catalog A on conn 1, its teardown, then catalog B on conn 2 with nothing to supersede: the

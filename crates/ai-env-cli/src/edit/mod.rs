@@ -62,6 +62,14 @@ pub fn run_edit(store: &Keystore, age: &AgeTool, opts: &EditOpts) -> Result<()> 
         Some(p) => p.clone(),
         None => store.identity_path(save_key.as_deref().expect("resolved above")),
     };
+    // A key nothing may be sealed with could save nothing, and what an old
+    // plugin's Mac saves it opens no more: said before the Touch ID.
+    if let Some(key) = &save_key {
+        store.check_own_recipients(key)?;
+        if let Some(why) = age.plugin_se_too_old() {
+            return Err(CliError::Msg(format!("{why} (nothing was changed)")));
+        }
+    }
 
     // ONE Touch ID prompt. The full plaintext exists only inside this
     // Zeroizing buffer, and only until per-value sealing below completes.
@@ -108,7 +116,8 @@ pub fn run_edit(store: &Keystore, age: &AgeTool, opts: &EditOpts) -> Result<()> 
         std::io::stdout(),
     ))?;
 
-    let result = event_loop(&mut term, &mut state, &mut scratch, &prekey, store, age, opts, save_key.as_deref());
+    let mut notes = Vec::new();
+    let result = event_loop(&mut term, &mut state, &mut scratch, &prekey, store, age, opts, save_key.as_deref(), &mut notes);
 
     // Teardown: wipe secrets first, then clear + restore the terminal.
     // (An uncommittable value is force-wiped — quitting was the user's call.)
@@ -121,6 +130,7 @@ pub fn run_edit(store: &Keystore, age: &AgeTool, opts: &EditOpts) -> Result<()> 
     let _ = term.clear();
     let _ = restore_terminal(false);
     std::panic::set_hook(saved_hook);
+    crate::age_cmd::tell(&notes); // what age said of the saves, now that its line is not drawn over
     result
 }
 
@@ -145,6 +155,7 @@ fn event_loop(
     age: &AgeTool,
     opts: &EditOpts,
     save_key: Option<&str>,
+    notes: &mut Vec<String>,
 ) -> Result<()> {
     loop {
         term.draw(|frame| form::draw(frame, state, scratch))?;
@@ -156,7 +167,8 @@ fn event_loop(
                     Action::Save => {
                         let key_name = save_key.expect("save blocked in read-only mode");
                         match save(state, scratch, prekey, store, age, opts, key_name) {
-                            Ok(()) => {
+                            Ok(said) => {
+                                notes.extend(said);
                                 state.dirty = false;
                                 state.status = format!("saved (re-encrypted with key {key_name:?})");
                             }
@@ -175,6 +187,7 @@ fn event_loop(
 
 /// Streaming save: unseal one cell at a time straight into age's stdin —
 /// never a whole-file plaintext buffer — then wrap and atomically replace.
+/// Returns what age said of the file, to print once the form is closed.
 fn save(
     state: &mut FormState,
     scratch: &mut Scratch,
@@ -183,22 +196,23 @@ fn save(
     age: &AgeTool,
     opts: &EditOpts,
     key_name: &str,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // microvm61b: `ai-env worker edit`'s check of the entries comes first (`hook`; none outside the bridge).
     hook::before_save(&state.doc.rows, scratch, prekey)?;
     let recipients = store.recipients_path(key_name);
     let rows = &state.doc.rows;
     let trailing = state.doc.trailing_newline;
-    // The container cap `encrypt` enforces applies here too (audit fix 7):
+    // The key's cap `encrypt` enforces applies here too (audit fix 7):
     // count every byte before it enters the pipe.
+    let limit = container::max_plaintext(&store.recipients_of(key_name)?);
     let mut written = 0usize;
     let result = age.encrypt_streaming(&recipients, |sink| {
         let mut put = |sink: &mut dyn Write, bytes: &[u8]| -> Result<()> {
             written += bytes.len();
-            if written > container::MAX_PLAINTEXT {
+            if written > limit {
                 return Err(CliError::Msg(format!(
-                    "file exceeds the {} KiB container cap — split it (nothing was written)",
-                    container::MAX_PLAINTEXT / 1024
+                    "a file sealed to key {key_name:?} holds at most {limit} bytes — split it \
+                     (nothing was written)"
                 )));
             }
             sink.write_all(bytes)?;
@@ -231,8 +245,9 @@ fn save(
     // The scratch must never survive a failed save with plaintext in it
     // (audit fix 4) — wipe before propagating any error.
     scratch.wipe();
-    let ciphertext = result?;
-    write_atomic(&opts.file, container::write(&ciphertext).as_bytes())
+    let (ciphertext, said) = result?;
+    write_atomic(&opts.file, container::write_checked(&ciphertext)?.as_bytes())?;
+    Ok(said)
 }
 
 // microvm61b: the check `ai-env worker edit` runs before each save (`hook::with_check`), the bridge's alone. Gated by
@@ -253,5 +268,63 @@ mod hook {
         _prekey: &Prekey,
     ) -> crate::errors::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::age_material::{
+        hybrid_identity, hybrid_recipient, keystore_identity, pq_recipient, stand_in_hybrid,
+        tag_recipient, x25519_recipient,
+    };
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A save holds the file to what its key's recipients leave of docker's
+    /// line, 45,870 bytes for a post-quantum pair and 46 KiB for a classic one:
+    /// that much is streamed to age whole, a byte more is refused with the
+    /// file as it was. What age said of it comes back, for after the form.
+    #[test]
+    fn a_save_holds_the_file_to_its_keys_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Keystore::resolve(Some(d.path().join("keystore"))).unwrap();
+        // An age that seals by copying.
+        let path = d.path().join("age");
+        std::fs::write(&path, "#!/bin/sh\necho 'age: warning: a note' >&2\nexec cat\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let age = AgeTool::for_tests(path.clone(), path, (1, 4, 0));
+        let prekey = Prekey::new().unwrap();
+        let mut scratch = Scratch::new().unwrap();
+
+        let (key, point) = stand_in_hybrid();
+        let tag = tag_recipient(&point);
+        for (name, identity, recipients, limit) in [
+            ("hybrid", hybrid_identity(&key, &point), [hybrid_recipient(&key), pq_recipient()], 45_870),
+            ("classic", keystore_identity(&tag), [tag, x25519_recipient()], container::MAX_PLAINTEXT),
+        ] {
+            std::fs::create_dir_all(store.key_dir(name)).unwrap();
+            std::fs::write(store.identity_path(name), identity).unwrap();
+            std::fs::write(store.recipients_path(name), recipients.join("\n")).unwrap();
+            let file = d.path().join(format!("{name}.env"));
+            let opts = EditOpts { file, key: None, identity: None, insecure_terminal: false };
+            let mut save_text = |text: &str| {
+                let doc = Document::seal_from(crate::dotenv::parse_lines(text).unwrap(), &prekey).unwrap();
+                let mut state = FormState::new(doc, name.into(), false);
+                save(&mut state, &mut scratch, &prekey, &store, &age, &opts, name)
+            };
+            let text = format!("A=1\n#{}\n", "x".repeat(limit - 6));
+            assert_eq!(text.len(), limit);
+            assert_eq!(save_text(&text).unwrap(), ["age: warning: a note"], "{name}");
+            let saved = std::fs::read_to_string(&opts.file).unwrap();
+            let data = saved.lines().find_map(|l| l.strip_prefix("AI_ENV_DATA=")).unwrap();
+            let sealed = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+            assert!(sealed == text.as_bytes(), "{name}: age got the whole file");
+
+            let refused = save_text(&format!("{text}\n")).unwrap_err().to_string();
+            let want = format!("a file sealed to key {name:?} holds at most {limit} bytes — split it (nothing was written)");
+            assert_eq!(refused, want);
+            assert!(std::fs::read_to_string(&opts.file).unwrap() == saved, "{name}: the file as it was");
+        }
     }
 }

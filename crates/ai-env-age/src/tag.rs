@@ -7,11 +7,12 @@
 //! fails without one) and the archived real files (layer 3:
 //! AI_ENV_AGE_FIXTURES; `make test` sets both where the archive exists). It
 //! also baits each post-quantum kind with the classic rules' tags: the kind,
-//! not the tag, keeps them unmatched. The critical trap
+//! not the tag, keeps them from a classic recipient. The critical trap
 //! this guards: Go's `hkdf.Extract(h, secret, salt)` argument order is the
 //! REVERSE of RFC 5869 naming; the verified-correct mapping to Rust is
 //! `Hkdf::<Sha256>::extract(Some(salt), ikm)`.
 use crate::header::{Header, Stanza, StanzaKind};
+use crate::recipient::{Recipient, MLKEM768_KEY_BYTES};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
@@ -21,6 +22,10 @@ pub const P256TAG_SALT: &[u8] = b"age-encryption.org/p256tag";
 /// HKDF-Extract salt of the `p256tagv2` tag ([`tag_v2`] over the 33-byte
 /// point of an `age1tag1…` recipient; age v1.4.0 `tag/tag.go`).
 pub const P256TAGV2_SALT: &[u8] = b"age-encryption.org/p256tagv2";
+
+/// HKDF-Extract salt of the legacy `mlkem768p256tag` tag
+/// ([`mlkem768p256tag_tag`]; age v1.4.0 `tag/tag.go`).
+pub const MLKEM768P256TAG_SALT: &[u8] = b"age-encryption.org/mlkem768p256tag";
 
 /// HKDF-Extract salt of the `mlkem768p256tagv2` tag ([`tag_v2`] over the
 /// 1249-byte key of an `age1tagpq1…` recipient; age v1.4.0 `tag/tag.go`).
@@ -34,11 +39,27 @@ pub const MLKEM768P256TAGV2_SALT: &[u8] = b"age-encryption.org/mlkem768p256tagv2
 /// `tag = HKDF-Extract-SHA256(salt, enc(65B) ‖ SHA256(recip33)[..4])[..4]`
 #[must_use]
 pub fn p256tag_tag(enc65: &[u8], recip33: &[u8; 33]) -> [u8; 4] {
-    let recip_hash = Sha256::digest(recip33);
-    let mut ikm = Vec::with_capacity(enc65.len() + 4);
-    ikm.extend_from_slice(enc65);
+    legacy_tag(P256TAG_SALT, enc65, recip33)
+}
+
+/// `mlkem768p256tag` stanza tag, the hybrid's of age 1.3: the rule of
+/// [`p256tag_tag`] over the P-256 half of an `age1tagpq1…` recipient alone
+/// (`point65`, its uncompressed point; `enc` has 1153 bytes). Two recipients
+/// with that half in common share the tag, whatever their ML-KEM-768 keys.
+///
+/// `tag = HKDF-Extract-SHA256(salt, enc(1153B) ‖ SHA256(point65)[..4])[..4]`
+#[must_use]
+pub fn mlkem768p256tag_tag(enc: &[u8], point65: &[u8]) -> [u8; 4] {
+    legacy_tag(MLKEM768P256TAG_SALT, enc, point65)
+}
+
+/// What age 1.3's two tags share: the recipient's hash cut to 4 bytes.
+fn legacy_tag(salt: &[u8], enc: &[u8], recipient: &[u8]) -> [u8; 4] {
+    let recip_hash = Sha256::digest(recipient);
+    let mut ikm = Vec::with_capacity(enc.len() + 4);
+    ikm.extend_from_slice(enc);
     ikm.extend_from_slice(&recip_hash[..4]);
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(P256TAG_SALT), &ikm);
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), &ikm);
     let mut out = [0u8; 4];
     out.copy_from_slice(&prk[..4]);
     out
@@ -79,36 +100,60 @@ pub fn piv_p256_tag(recip33: &[u8; 33]) -> [u8; 4] {
 }
 
 impl Stanza {
-    /// Is this stanza addressed to the `age1tag1…`/`age1se1…` recipient whose
-    /// compressed P-256 point is `point`? The one place the per-kind tag rules
-    /// live: `p256tag` ([`p256tag_tag`]), `p256tagv2` ([`tag_v2`] with
-    /// [`P256TAGV2_SALT`]) and `piv-p256` ([`piv_p256_tag`]). Every other kind
-    /// is `false`: the untagged ones carry no tag, the SSH ones an SSH key's,
-    /// and the post-quantum hybrids are keyed by a 1249-byte recipient, never
-    /// by a classic point. So is a stanza without its kind's exact args
-    /// ([`Stanza::tag4`], [`Stanza::enc`]).
+    /// Is this stanza addressed to `recipient`? The one place the per-kind tag
+    /// rules live:
+    ///
+    /// * `p256tag` ([`p256tag_tag`]), `p256tagv2` ([`tag_v2`] with
+    ///   [`P256TAGV2_SALT`]) and `piv-p256` ([`piv_p256_tag`]) are matched by
+    ///   the compressed point of an `age1tag1…` or `age1se1…` recipient, and
+    ///   by that of an `age1tagpq1…` one's P-256 half: an age-plugin-se
+    ///   `--pq` identity holds that P-256 key too, names its classic
+    ///   recipient and opens its stanzas (read in the source of 0.3.0,
+    ///   `Sources/Plugin.swift`).
+    /// * `mlkem768p256tagv2` ([`tag_v2`] with [`MLKEM768P256TAGV2_SALT`]) and
+    ///   `mlkem768p256tag` ([`mlkem768p256tag_tag`]) are matched by an
+    ///   `age1tagpq1…` recipient alone. Never by a classic one, whatever the
+    ///   tag: opening them takes the ML-KEM-768 key as well.
+    /// * Every other kind is `false`: the untagged ones carry no tag, the SSH
+    ///   ones an SSH key's. So is a stanza without its kind's exact args
+    ///   ([`Stanza::tag4`], [`Stanza::enc`]).
+    ///
+    /// An `age1…` or `age1pq1…` recipient matches nothing: its stanzas carry
+    /// no tag.
     ///
     /// Pure computation over PUBLIC data: no decryption, no prompt, no enclave.
     #[must_use]
-    pub fn matches_point(&self, point: &[u8; 33]) -> bool {
-        let Some(tag) = self.tag4() else { return false };
-        match self.kind {
-            StanzaKind::P256Tag => self.enc().is_some_and(|enc| p256tag_tag(&enc, point) == tag),
-            StanzaKind::P256TagV2 => {
-                self.enc().is_some_and(|enc| tag_v2(P256TAGV2_SALT, &enc, point) == tag)
+    pub fn matches(&self, recipient: &Recipient) -> bool {
+        let (Some(tag), Some(point)) = (self.tag4(), recipient.p256_point()) else {
+            return false;
+        };
+        let expected = match (self.kind, recipient) {
+            (StanzaKind::P256Tag, _) => self.enc().map(|enc| p256tag_tag(&enc, &point)),
+            (StanzaKind::P256TagV2, _) => {
+                self.enc().map(|enc| tag_v2(P256TAGV2_SALT, &enc, &point))
             }
-            StanzaKind::PivP256 => piv_p256_tag(point) == tag,
-            // The hybrids: tagged, but not for a classic point. The rest have
-            // no tag, so they never get here.
-            StanzaKind::MlKem768P256Tag
-            | StanzaKind::MlKem768P256TagV2
-            | StanzaKind::X25519
-            | StanzaKind::MlKem768X25519
-            | StanzaKind::Scrypt
-            | StanzaKind::SshEd25519
-            | StanzaKind::SshRsa
-            | StanzaKind::Other => false,
-        }
+            (StanzaKind::PivP256, _) => Some(piv_p256_tag(&point)),
+            (StanzaKind::MlKem768P256TagV2, Recipient::TagPq(key)) => {
+                self.enc().map(|enc| tag_v2(MLKEM768P256TAGV2_SALT, &enc, key.as_slice()))
+            }
+            (StanzaKind::MlKem768P256Tag, Recipient::TagPq(key)) => {
+                self.enc().map(|enc| mlkem768p256tag_tag(&enc, &key[MLKEM768_KEY_BYTES..]))
+            }
+            // A hybrid's stanza and a classic recipient. The rest have no tag,
+            // so they never get here.
+            (
+                StanzaKind::MlKem768P256TagV2
+                | StanzaKind::MlKem768P256Tag
+                | StanzaKind::X25519
+                | StanzaKind::MlKem768X25519
+                | StanzaKind::Scrypt
+                | StanzaKind::SshEd25519
+                | StanzaKind::SshRsa
+                | StanzaKind::Other,
+                _,
+            ) => None,
+        };
+        expected == Some(tag)
     }
 }
 
@@ -123,21 +168,21 @@ pub enum MatchResult {
     Ambiguous(Vec<usize>),
 }
 
-/// Match a header's tagged stanzas against candidate compressed P-256 points
-/// ([`Stanza::matches_point`] for each stanza and candidate).
+/// Match a header's tagged stanzas against candidate recipients
+/// ([`Stanza::matches`] for each stanza and candidate).
 ///
 /// Pure computation over PUBLIC data: no decryption, no prompt, no enclave.
 /// `X25519`/`mlkem768x25519`/`scrypt`/unknown stanzas are ignored (they carry
-/// no tag), and so are the SSH ones (an SSH key's tag) and the post-quantum
-/// hybrids (no candidate is one).
+/// no tag), and so are the SSH ones (an SSH key's tag).
 #[must_use]
-pub fn match_recipients(header: &Header, candidates: &[[u8; 33]]) -> MatchResult {
+pub fn match_recipients(header: &Header, candidates: &[Recipient]) -> MatchResult {
     let mut matched: Vec<usize> = Vec::new();
     for stanza in &header.stanzas {
         for (i, cand) in candidates.iter().enumerate() {
-            // Distinct by RECIPIENT VALUE, not index: the same public key listed
-            // twice in `candidates` is one recipient, not an ambiguity.
-            if stanza.matches_point(cand) && !matched.iter().any(|&j| candidates[j] == *cand) {
+            // Distinct by PUBLIC KEY, not index: the same one listed twice in
+            // `candidates` is one recipient, not an ambiguity, also when once
+            // as `age1tag1…` and once as `age1se1…`.
+            if stanza.matches(cand) && !matched.iter().any(|&j| candidates[j].key() == cand.key()) {
                 matched.push(i);
             }
         }

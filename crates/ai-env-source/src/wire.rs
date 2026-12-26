@@ -17,6 +17,10 @@ pub const NONCE_LEN: usize = 32;
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 /// An Ed25519 signature's length (P-R8).
 pub const ED25519_SIGNATURE_LEN: usize = 64;
+/// An ML-DSA-65 public key's length (FIPS 204).
+pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1_952;
+/// An ML-DSA-65 signature's length (FIPS 204).
+pub const ML_DSA_65_SIGNATURE_LEN: usize = 3_309;
 /// The private face's metadata key for the session token (P-R20).
 pub const SESSION_HEADER: &str = "x-ai-env-session";
 /// The private face's response metadata key for the relay's id of a call (review A-L11).
@@ -74,7 +78,8 @@ pub const DOMAIN: &[u8] = b"ai-env/relay/worker-auth/v1";
 /// The bytes a worker signs and the relay verifies (P-R25): `field(DOMAIN) ‖ field(relay_id) ‖ field(nonce) ‖
 /// field(worker_id) ‖ field(alg as 4 big-endian bytes) ‖ field(public_key) ‖ field(protocol as 4 big-endian
 /// bytes)`, where `field(b)` is `b`'s length as a 4-byte big-endian u32, then `b`. `alg` is the proto's `SigAlg`
-/// number (`SIG_ALG_ED25519` is 1). It validates nothing: the callers check lengths and names first.
+/// number (`SIG_ALG_ED25519` is 1, `SIG_ALG_ML_DSA_65` is 2). It validates nothing: the callers check lengths and
+/// names first.
 #[must_use]
 pub fn transcript(relay_id: &str, nonce: &[u8], worker_id: &str, alg: u32, public_key: &[u8], protocol: u32) -> Vec<u8> {
     let alg = alg.to_be_bytes();
@@ -138,6 +143,7 @@ mod tests {
     fn the_wire_constants_are_the_protocols() {
         assert_eq!((CHUNK_MAX, PARAMS_MAX, FRAME_MAX), (65_536, 65_536, 262_144));
         assert_eq!((NONCE_LEN, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN), (32, 32, 64));
+        assert_eq!((ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN), (1_952, 3_309));
         assert_eq!((SESSION_HEADER, REQUEST_ID_HEADER), ("x-ai-env-session", "x-ai-env-request-id"));
         assert_eq!(
             [CONTENT_JSON, CONTENT_NDJSON, CONTENT_TEXT],

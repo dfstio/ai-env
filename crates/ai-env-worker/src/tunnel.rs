@@ -302,7 +302,11 @@ async fn authenticate(inner: &Inner, stop: &Cancel, channel: Channel) -> Result<
         }
     };
     let signature = until_stop(stop, sign).await?;
-    send(&tx, worker_frame::Msg::AuthProof(AuthProof { signature: signature.to_vec() })).await?;
+    let want = inner.signer.alg().signature_len();
+    if signature.len() != want {
+        return Err(End::refused(WorkerError::Signer(format!("the signer's signature is {} bytes, not {want}", signature.len()))));
+    }
+    send(&tx, worker_frame::Msg::AuthProof(AuthProof { signature })).await?;
 
     let ok = match until_stop(stop, handshake_frame(&mut inbound, t.handshake_timeout, "auth_ok")).await? {
         relay_frame::Msg::AuthOk(ok) => ok,

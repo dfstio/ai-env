@@ -261,6 +261,8 @@ pub struct CallChunk {
 pub enum SigAlg {
     Unspecified = 0,
     Ed25519 = 1,
+    /// Pure ML-DSA-65 (FIPS 204), empty context.
+    MlDsa65 = 2,
 }
 impl SigAlg {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -271,6 +273,7 @@ impl SigAlg {
         match self {
             Self::Unspecified => "SIG_ALG_UNSPECIFIED",
             Self::Ed25519 => "SIG_ALG_ED25519",
+            Self::MlDsa65 => "SIG_ALG_ML_DSA_65",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -278,6 +281,7 @@ impl SigAlg {
         match value {
             "SIG_ALG_UNSPECIFIED" => Some(Self::Unspecified),
             "SIG_ALG_ED25519" => Some(Self::Ed25519),
+            "SIG_ALG_ML_DSA_65" => Some(Self::MlDsa65),
             _ => None,
         }
     }

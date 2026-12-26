@@ -6,7 +6,7 @@
 //!   the installed age takes the recipients made from them (tests/vectors.rs, layer 2). Their private halves
 //!   never leave this process.
 //! * Recipients: bech32 (BIP 173) without the 90-character limit, as age encodes plugin and post-quantum
-//!   recipients, and its inverse for the long ones `ai_env_age::decode_recipient` does not take yet.
+//!   recipients, and its inverse, written apart from the crate's `decode_recipient`.
 //! * Stanzas and files (layer 1): each kind's stanza as age writes it (its args, their sizes, a body), from
 //!   fresh keys and random bytes, the tagged kinds addressed to a given recipient; and an age v1 file around
 //!   them, its MAC and payload random (the parser reads neither).
@@ -84,7 +84,7 @@ pub fn hybrid_recipient() -> (Vec<u8>, [u8; 33]) {
 // ---- bech32 ----------------------------------------------------------------------------------------------------
 
 /// The BIP 173 alphabet, a public constant (src/recipient.rs has it too), not a key.
-const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+pub const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 fn polymod(values: impl IntoIterator<Item = u8>) -> u32 {
     const GEN: [u32; 5] = [0x3B6A_57B2, 0x2650_8E6D, 0x1EA1_19FA, 0x3D42_33DD, 0x2A14_62B3];

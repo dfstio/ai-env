@@ -4,10 +4,11 @@
 
 use ai_env_relay_proto::prost::Message;
 use ai_env_relay_proto::{v1, FILE_DESCRIPTOR_SET};
+use ai_env_source::wire;
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet};
 
-/// The frozen table, 134 lines (§P-proto-sdk.2).
+/// The frozen table, 135 lines (§P-proto-sdk.2).
 const GOLDEN: &str = include_str!("golden/relay-v1.txt");
 
 /// A type name's last segment: `.ai_env.relay.v1.Challenge` is `Challenge`.
@@ -114,7 +115,7 @@ fn the_descriptor_matches_the_frozen_field_table() {
         assert_eq!(got, want, "line {}: the descriptor renders {got:?}, tests/golden/relay-v1.txt holds {want:?}", i + 1);
     }
     assert_eq!(rendered.len(), golden.len(), "the descriptor renders {} lines, the table holds {}", rendered.len(), golden.len());
-    assert_eq!(golden.len(), 134);
+    assert_eq!(golden.len(), 135);
 }
 
 /// P-T6.
@@ -172,5 +173,17 @@ fn known_frames_encode_to_their_golden_bytes() {
     ] {
         let frame = v1::WorkerFrame { msg: Some(v1::worker_frame::Msg::Chunk(chunk)) };
         assert_eq!(hex(&frame.encode_to_vec()), golden);
+    }
+}
+
+/// An ML-DSA-65 key and its signature in the handshake: each field is its bytes and 3 of tag and length.
+#[test]
+fn the_handshake_has_room_for_an_ml_dsa_key() {
+    let hello = v1::Hello { public_key: vec![0; wire::ML_DSA_65_PUBLIC_KEY_LEN], ..Default::default() };
+    let proof = v1::AuthProof { signature: vec![0; wire::ML_DSA_65_SIGNATURE_LEN] };
+    assert_eq!((hello.encoded_len(), proof.encoded_len()), (1955, 3312));
+    let longest = v1::Hello { worker_id: "a".repeat(64), alg: v1::SigAlg::MlDsa65 as i32, protocol: u32::MAX, sdk_version: "a".repeat(64), ..hello };
+    for msg in [v1::worker_frame::Msg::Hello(longest), v1::worker_frame::Msg::AuthProof(proof)] {
+        assert!(v1::WorkerFrame { msg: Some(msg) }.encoded_len() < wire::FRAME_MAX);
     }
 }

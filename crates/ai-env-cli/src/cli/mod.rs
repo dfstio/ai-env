@@ -4,7 +4,7 @@
 
 use crate::errors::Result;
 use crate::store::Keystore;
-use crate::{age_cmd, ceremony, commands, edit};
+use crate::{age_cmd, ceremony, commands, edit, rotate};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -34,7 +34,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Cmd {
-    /// Create a named key: Secure Enclave identity + recovery identity ceremony
+    /// Create a named post-quantum key: Secure Enclave identity + recovery
+    /// identity ceremony (needs macOS 26)
     Keygen {
         /// Key name, e.g. myproject-devnet (lowercase, digits, dashes)
         name: String,
@@ -148,6 +149,10 @@ pub enum Cmd {
         /// Proceed even for more than 10 files (one Touch ID prompt each)
         #[arg(long)]
         yes: bool,
+        /// Take over the files still sealed to the key that `ai-env keys
+        /// rotate NAME` replaced, and no others
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
     },
     /// Quarterly drill: prove the Strongbox recovery identity still works
     VerifyRecovery {
@@ -828,6 +833,9 @@ pub enum RelayCmd {
         /// Also make the sole key, which signs as <worker_id>-sole, the only token signer bound to [relay].restricted, for a chat on a VM of its own; added to keys sealed there, it keeps them (one Touch ID)
         #[arg(long)]
         sole: bool,
+        /// Make the worker key an ML-DSA-65 key; on a container of sealed keys it replaces the worker key alone and keeps the others (one Touch ID). The relay must be relay-v0.3.0 or later
+        #[arg(long, conflicts_with = "sole")]
+        pq_worker: bool,
     },
     /// Print this Mac's relay public keys from the sealed container's notes (no Touch ID; --verify checks them: one Touch ID)
     Pubkey {
@@ -848,7 +856,7 @@ pub enum RelayCmd {
     Allow {
         /// The worker's id (with --token-signer: the token signer's)
         id: String,
-        /// Its public key, ed25519:<base64>, as keygen printed it
+        /// Its public key, ed25519:<base64> or mldsa65:<64 hex>, as keygen printed it
         #[arg(long, value_name = "KEY")]
         key: String,
         /// The source names it may register: globs (`*` any run), comma-separated or repeated
@@ -1741,7 +1749,7 @@ mod d_tests {
 
 #[derive(Subcommand)]
 pub enum KeysCmd {
-    /// List keys with policy and recovery status
+    /// List keys with kind, policy and recovery status
     List,
     /// Show one key's details and public recipients
     Show { name: String },
@@ -1752,7 +1760,8 @@ pub enum KeysCmd {
         /// Key name
         name: String,
         /// The PUBLIC recipient (age1…, from `age-keygen -y`) — never the
-        /// AGE-SECRET-KEY private half
+        /// AGE-SECRET-KEY private half. A post-quantum key takes age1pq1… and
+        /// age1tagpq1… recipients, a classic one the others
         recipient: String,
         /// Note stored beside the recipient in recipients.txt
         #[arg(long, value_name = "TEXT")]
@@ -1765,8 +1774,8 @@ pub enum KeysCmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Recreate a key from its Strongbox recovery identity (new SE key;
-    /// optionally re-encrypt existing files to it)
+    /// Recreate a key from its Strongbox recovery identity (new SE key of that
+    /// identity's kind; optionally re-encrypt existing files to it)
     Restore {
         /// Key name (may reuse a forgotten key's name)
         name: String,
@@ -1778,14 +1787,34 @@ pub enum KeysCmd {
         strongbox_entry: Option<String>,
         /// After restoring, re-encrypt every container under DIR that the
         /// pasted identity opens (no Touch ID prompts). If the key already
-        /// exists, only this sweep runs — no new key is created
+        /// exists, only this sweep runs — no new key is created — and the
+        /// identity may be one the key had before --new-recovery
         #[arg(long, value_name = "DIR")]
         rekey: Option<PathBuf>,
         /// Generate a FRESH recovery identity (full ceremony) instead of
-        /// keeping the pasted one — for suspected-compromise restores
-        /// (refused with age 1.4.0 or newer for now)
+        /// keeping the pasted one — for suspected-compromise restores. The
+        /// new key is post-quantum, whatever the old one was
         #[arg(long)]
         new_recovery: bool,
+    },
+    /// Replace a classic key by a post-quantum pair of the same name, and
+    /// re-encrypt its files under each DIR to it. Asks for the key's recovery
+    /// identity, for the new one to be saved and pasted back, and for one Touch
+    /// ID; the old key stays as NAME-classic. A rotation that was stopped goes
+    /// on when the same command is run again
+    Rotate {
+        /// Key name
+        name: String,
+        /// Folder whose files of this key are re-encrypted (repeat it for more)
+        #[arg(long, value_name = "DIR", required = true)]
+        rekey: Vec<PathBuf>,
+        /// File with further post-quantum recipients, one a line (age1pq1… or
+        /// age1tagpq1…), for everything sealed to the new key
+        #[arg(long, value_name = "PATH")]
+        recipient_file: Vec<PathBuf>,
+        /// Note stored beside those recipients in recipients.txt
+        #[arg(long, value_name = "TEXT", requires = "recipient_file")]
+        label: Option<String>,
     },
     /// Remove a key's LOCAL files (the enclave key is orphaned forever)
     Forget {
@@ -1875,11 +1904,22 @@ pub fn run(cli: Cli) -> Result<()> {
                     &ceremony::RestoreOpts { name, access_control, strongbox_entry, rekey, new_recovery },
                 )
             }
+            KeysCmd::Rotate { name, rekey, recipient_file, label } => {
+                let age = age_cmd::AgeTool::probe()?;
+                rotate::rotate(
+                    &store,
+                    &age,
+                    &rotate::RotateOpts { name, dirs: rekey, recipient_files: recipient_file, label },
+                )
+            }
             KeysCmd::Forget { name, yes } => commands::keys_forget(&store, &name, yes),
         },
-        Cmd::Rekey { dir, dry_run, yes } => {
+        Cmd::Rekey { dir, dry_run, yes, to } => {
             let age = age_cmd::AgeTool::probe()?;
-            commands::rekey(&store, &age, &dir, dry_run, yes)
+            match to {
+                Some(to) => rotate::rekey_to(&store, &age, &dir, &to, dry_run, yes),
+                None => commands::rekey(&store, &age, &dir, dry_run, yes),
+            }
         }
         Cmd::VerifyRecovery { name } => {
             let age = age_cmd::AgeTool::probe()?;
@@ -2260,10 +2300,10 @@ mod tests {
                 _ => panic!("{args:?}: not relay"),
             }
         };
-        let RelayCmd::Keygen { force: false, sole: false } = relay(&["keygen"]) else { panic!("keygen") };
-        let RelayCmd::Keygen { force: true, sole: false } = relay(&["keygen", "--force"]) else { panic!("keygen --force") };
-        let RelayCmd::Keygen { force: false, sole: true } = relay(&["keygen", "--sole"]) else { panic!("keygen --sole") };
-        let RelayCmd::Keygen { force: true, sole: true } = relay(&["keygen", "--force", "--sole"]) else { panic!("keygen --force --sole") };
+        let RelayCmd::Keygen { force: false, sole: false, pq_worker: false } = relay(&["keygen"]) else { panic!("keygen") };
+        let RelayCmd::Keygen { force: true, sole: false, pq_worker: false } = relay(&["keygen", "--force"]) else { panic!("keygen --force") };
+        let RelayCmd::Keygen { force: false, sole: true, pq_worker: false } = relay(&["keygen", "--sole"]) else { panic!("keygen --sole") };
+        let RelayCmd::Keygen { force: true, sole: true, pq_worker: false } = relay(&["keygen", "--force", "--sole"]) else { panic!("keygen --force --sole") };
         let RelayCmd::Pubkey { worker: false, session: false, sole: false, verify: false } = relay(&["pubkey"]) else { panic!("pubkey") };
         let RelayCmd::Pubkey { worker: true, session: false, sole: false, verify: true } = relay(&["pubkey", "--worker", "--verify"]) else { panic!("pubkey --worker --verify") };
         let RelayCmd::Pubkey { worker: false, session: true, sole: false, verify: false } = relay(&["pubkey", "--session"]) else { panic!("pubkey --session") };
@@ -2373,6 +2413,22 @@ mod tests {
         let names: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).collect();
         let proxy = names.iter().position(|n| n == "proxy").expect("proxy");
         assert_eq!(names.get(proxy + 1).map(String::as_str), Some("relay"), "{names:?}");
+    }
+
+    /// `relay keygen --pq-worker` parses, with `--force` too; with `--sole` it is a usage error (exit 2). Its help names the
+    /// relay its key needs, the same as the command's messages do.
+    #[test]
+    fn relay_keygen_pq_worker_parses_without_sole() {
+        for (args, forced) in [(&["relay", "keygen", "--pq-worker"][..], false), (&["relay", "keygen", "--force", "--pq-worker"], true)] {
+            let Cmd::Relay { cmd: RelayCmd::Keygen { force, sole: false, pq_worker: true } } = cmd(args) else { panic!("{args:?}") };
+            assert_eq!(force, forced, "{args:?}");
+        }
+        for bad in [&["relay", "keygen", "--pq-worker", "--sole"][..], &["relay", "keygen", "--force", "--sole", "--pq-worker"]] {
+            let e = parse(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+            assert_eq!(e.exit_code(), 2, "{bad:?}: a usage error");
+        }
+        let help = long_help("relay", "keygen").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(&format!("The relay must be {} or later", crate::bridge::relay::keys::PQ_RELAY)), "{help}");
     }
 
     /// go-live W1: `egress check --if-due HOURS` takes its hours (their range is the command's: `0` parses) and comes

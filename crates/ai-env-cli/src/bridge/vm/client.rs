@@ -26,7 +26,7 @@ use crate::container;
 use crate::errors::{CliError, Result};
 use crate::select::resolve_for_decrypt;
 use crate::store::{validate_key_name, Keystore};
-use crate::wire::redact::{register_secret, scrub, Secret};
+use crate::wire::redact::{register_secret, scrub, Secret, KEY_ID_START};
 use crate::wire::time::unix_now;
 use aws_sdk_lambdamicrovms::config::interceptors::{BeforeSerializationInterceptorContextRef, InterceptorContext};
 use aws_sdk_lambdamicrovms::config::http::HttpResponse;
@@ -65,8 +65,7 @@ const CONTAINER_PROVIDER: &str = "ai-env-container";
 /// The two variables `creds aws-set` seals (`creds::render_env`), nothing else.
 const ID_KEY: &str = "AWS_ACCESS_KEY_ID";
 const SECRET_KEY: &str = "AWS_SECRET_ACCESS_KEY";
-/// A long-term IAM user key id: `AKIA` + 16 of `[A-Z0-9]`.
-const KEY_ID_PREFIX: &str = "AKIA";
+/// A long-term IAM user key id: [`KEY_ID_START`] + 16 of `[A-Z0-9]`.
 const KEY_ID_LEN: usize = 20;
 const SECRET_LEN: usize = 40;
 
@@ -251,11 +250,11 @@ fn unexpected_key(key: &str) -> String {
 /// Why `id` is not a long-term access key id; never echoes the value. The
 /// texts are `creds::key_id_fault`'s (one wording wherever a key is checked).
 fn key_id_fault(id: &str) -> Option<String> {
-    if !id.starts_with(KEY_ID_PREFIX) {
+    if !id.starts_with(KEY_ID_START) {
         return Some(if id.starts_with("ASIA") {
             "is a temporary STS key id (ASIA\u{2026}), not a long-term IAM user key (AKIA\u{2026})".into()
         } else {
-            format!("does not start with {KEY_ID_PREFIX}")
+            format!("does not start with {KEY_ID_START}")
         });
     }
     if !id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {

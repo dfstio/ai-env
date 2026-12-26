@@ -17,17 +17,74 @@
 //! wrapping; docker's line reader caps at 64 KiB — observed live: an 87 KB
 //! line fails with `bufio.Scanner: token too long`).
 use crate::errors::{CliError, Result};
+use ai_env_age::{decode_recipient, Recipient};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 
 pub const MARKER_LINE: &str = "AI_ENV=1";
 pub const VERSION: u32 = 1;
 
-/// Size policy, derived from docker's 64 KiB (65,536 B) per-line cap:
-/// `len("AI_ENV_DATA=") + ceil((plaintext + age overhead)*4/3)` must stay
-/// under it. 46 KiB plaintext → ~63.4 K encoded line: safe. 48 KiB is NOT.
+/// docker reads an env file's line, its newline included, into 64 KiB.
+pub const LINE_LIMIT: usize = 65_536;
+
+/// Size policy: a container's `AI_ENV_DATA=` line stays within
+/// [`LINE_LIMIT`]. [`MAX_PLAINTEXT`] is the cap for a classic key;
+/// [`max_plaintext`] has a key's own, lower when its recipients take more.
 pub const WARN_PLAINTEXT: usize = 32 * 1024;
 pub const MAX_PLAINTEXT: usize = 46 * 1024;
+
+const DATA_PREFIX: &str = "AI_ENV_DATA=";
+
+/// age seals a payload in chunks of this many bytes, each with a tag.
+const AGE_CHUNK: usize = 64 * 1024;
+const AGE_TAG: usize = 16;
+const AGE_NONCE: usize = 16;
+
+/// The most plaintext a container sealed to `recipients` (recipients.txt
+/// lines) holds: [`MAX_PLAINTEXT`], or what the line has left once every
+/// recipient's stanza is in it: 45,870 bytes for a post-quantum pair.
+#[must_use]
+pub fn max_plaintext<S: AsRef<str>>(recipients: &[S]) -> usize {
+    // Four base64 characters hold three bytes; the line's newline counts too.
+    let age_file = (LINE_LIMIT - DATA_PREFIX.len() - 1) / 4 * 3;
+    // The first line, the MAC line (`--- ` and 43 characters), one chunk.
+    let frame = ai_env_age::MAGIC_LINE.len() + 1 + 48 + AGE_NONCE + AGE_TAG;
+    let stanzas: usize =
+        recipients.iter().map(|r| stanza_len(decode_recipient(r.as_ref()).ok().as_ref())).sum();
+    age_file.saturating_sub(frame + stanzas).min(MAX_PLAINTEXT)
+}
+
+/// The bytes of the stanza age 1.4.0 writes for `recipient`: `-> TYPE ARG...`,
+/// then the wrapped file key (32 bytes) on a line of its own. A recipient
+/// ai-env does not decode (an SSH key, another plugin's) counts with room for
+/// an 8192-bit RSA one; [`write_checked`] has the last word.
+fn stanza_len(recipient: Option<&Recipient>) -> usize {
+    let base64 = |bytes: usize| (bytes * 4).div_ceil(3);
+    let stanza = |kind: &str, args: &[usize]| {
+        let args: usize = args.iter().map(|bytes| 1 + base64(*bytes)).sum();
+        "-> ".len() + kind.len() + args + 1 + base64(32) + 1
+    };
+    match recipient {
+        Some(Recipient::Tag(_)) => stanza("p256tagv2", &[4, 65]),
+        Some(Recipient::Se(_)) => stanza("piv-p256", &[4, 33]),
+        Some(Recipient::X25519(_)) => stanza("X25519", &[32]),
+        Some(Recipient::TagPq(_)) => stanza("mlkem768p256tagv2", &[4, 1088 + 65]),
+        Some(Recipient::Pq(_)) => stanza("mlkem768x25519", &[1088 + 32]),
+        None => 2048,
+    }
+}
+
+/// The length of the plaintext in an age file, read off the file's own length
+/// (its header is not checked here): no key, no Touch ID. `None` when it is
+/// too short to be one.
+#[must_use]
+pub fn plaintext_len(age_file: &[u8]) -> Option<usize> {
+    const MAC: &[u8] = b"\n--- ";
+    let mac = age_file.windows(MAC.len()).position(|w| w == MAC)? + 1;
+    let header = mac + age_file[mac..].iter().position(|b| *b == b'\n')? + 1;
+    let chunks = (age_file.len() - header).checked_sub(AGE_NONCE)?;
+    chunks.checked_sub(AGE_TAG * chunks.div_ceil(AGE_CHUNK + AGE_TAG))
+}
 
 #[derive(Debug)]
 pub struct Container {
@@ -108,6 +165,53 @@ pub fn detect(text: &str) -> bool {
     read(text).is_ok()
 }
 
+/// A container whose payload does not read, unlike a text about them: a whole one
+/// has a header, longer than any example.
+#[must_use]
+pub fn damaged(text: &str) -> bool {
+    has_marker(text)
+        && find_var(text, "AI_ENV_DATA").is_some_and(|value| value.len() > 256)
+        && read(text).is_err()
+}
+
+/// [`write`], refused when docker could not read the `AI_ENV_DATA=` line: what
+/// every command that saves a file writes with. [`max_plaintext`] keeps a file
+/// from getting here for all the recipients ai-env knows.
+pub fn write_checked(ciphertext: &[u8]) -> Result<String> {
+    let line = DATA_PREFIX.len() + ciphertext.len().div_ceil(3) * 4 + 1;
+    if line > LINE_LIMIT {
+        return Err(CliError::Msg(format!(
+            "the encrypted line would be {line} bytes, and docker reads at most {LINE_LIMIT} \
+             (--env-file): split the file (nothing was written)"
+        )));
+    }
+    Ok(write(ciphertext))
+}
+
+/// The container `text` with `ciphertext` as its payload and every other line,
+/// comments and notes included, byte for byte as it was. Refused like
+/// [`write_checked`] when docker could not read the line.
+pub fn with_ciphertext(text: &str, ciphertext: &[u8]) -> Result<String> {
+    write_checked(ciphertext)?; // its limit is the line's, whatever is around it
+    let mut out = String::with_capacity(text.len() + ciphertext.len() * 2);
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        // The first such line is the payload, as `read` takes it.
+        if replaced || !line.starts_with(DATA_PREFIX) {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(DATA_PREFIX);
+        out.push_str(&B64.encode(ciphertext));
+        out.push_str(&line[line.trim_end_matches(['\r', '\n']).len()..]);
+        replaced = true;
+    }
+    if read(&out)?.data != ciphertext {
+        return Err(CliError::Corrupt("AI_ENV_DATA could not be replaced (nothing was written)".into()));
+    }
+    Ok(out)
+}
+
 /// Render a container around a binary age ciphertext.
 #[must_use]
 pub fn write(ciphertext: &[u8]) -> String {
@@ -147,12 +251,12 @@ fn meta_value_ok(v: &str) -> bool {
     !v.is_empty() && v.len() <= 128 && v.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:+/=,-".contains(&c))
 }
 
-/// [`write`] with one `# ai-env-meta: k=v …` line just before the marker.
-/// Keys are `[a-z0-9_]`, values printable without space, quote, `#`, `$` or
-/// backslash, so the line stays one inert comment for every dotenv reader.
-/// No notes gives exactly [`write`]'s text.
+/// [`write_checked`] with one `# ai-env-meta: k=v …` line just before the
+/// marker. Keys are `[a-z0-9_]`, values printable without space, quote, `#`,
+/// `$` or backslash, so the line stays one inert comment for every dotenv
+/// reader. No notes gives exactly [`write`]'s text.
 pub fn write_annotated(ciphertext: &[u8], notes: &[(&str, &str)]) -> Result<String> {
-    let classic = write(ciphertext);
+    let classic = write_checked(ciphertext)?;
     if notes.is_empty() {
         return Ok(classic);
     }

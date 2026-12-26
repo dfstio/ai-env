@@ -172,7 +172,7 @@ mod tests {
                     let (read, mut write) = stream.into_split();
                     let mut line = Vec::new();
                     let _ = tokio::io::BufReader::new(read).read_until(b'\n', &mut line).await;
-                    let req = ai_env_worker::agent::decode_request(&line).unwrap();
+                    let (v, req) = ai_env_worker::agent::decode_request(&line).unwrap();
                     log.lock().unwrap().push(req);
                     let answer = match script {
                         Script::Mint => Response::Minted { token: relay_token(), exp: 0 },
@@ -182,7 +182,7 @@ mod tests {
                             return;
                         }
                     };
-                    let _ = write.write_all(&ai_env_worker::agent::encode_response(&answer)).await;
+                    let _ = write.write_all(&ai_env_worker::agent::encode_response(v, &answer)).await;
                 });
             }
         });

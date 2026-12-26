@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::globs::{glob_match, rule_match, valid_glob, valid_id, valid_rule, valid_uuid};
-use crate::keys::{Alg, PublicKey};
+use crate::keys::{Alg, KeyRef, PublicKey};
 
 /// The lists' SSM prefix.
 pub const PARAMETER_PREFIX: &str = "/ai-env/relay";
@@ -34,10 +34,15 @@ pub const SIGNER_GRANTS_MAX: usize = 16;
 pub struct WorkerEntry {
     /// The worker's id.
     pub worker_id: String,
-    /// `ed25519`.
+    /// `ed25519` or `ml-dsa-65`: `public_key` holds the key of the first, `key_fp` names the key of the second, and
+    /// the other field of the two is absent.
     pub alg: String,
-    /// The `b64` of its 32-byte key.
-    pub public_key: String,
+    /// The `b64` of its 32-byte Ed25519 key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// The SHA-256 of its ML-DSA-65 key's raw bytes, 64 lowercase hex: the key itself would fill over half of the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fp: Option<String>,
     /// The source globs it may register: 1 to 16.
     pub sources: Vec<String>,
     /// `YYYY-MM-DDTHH:MM:SSZ`.
@@ -569,9 +574,9 @@ mod access_tests {
 }
 
 impl WorkerEntry {
-    /// Its key (the entry parsed, so this cannot fail).
-    pub fn key(&self) -> crate::keys::PublicKey {
-        PublicKey::parse_b64(&self.public_key).expect("a worker entry from parse_workers holds a valid key")
+    /// The key it names; none only for an entry that `parse_workers` did not check.
+    pub fn key_ref(&self) -> Option<KeyRef> {
+        worker_key(self).ok()
     }
 
     /// `not_after` in unix seconds (0, never in force, if it does not parse).
@@ -583,6 +588,11 @@ impl WorkerEntry {
     pub fn allows_source(&self, source: &str) -> bool {
         self.sources.iter().any(|glob| glob_match(glob, source))
     }
+}
+
+/// A worker entry's `alg`, `public_key` and `key_fp` for this key.
+pub fn key_fields(key: &KeyRef) -> (String, Option<String>, Option<String>) {
+    (key.alg().as_str().to_string(), key.b64(), key.key_fp())
 }
 
 impl SignerEntry {
@@ -720,31 +730,50 @@ fn render<T: Serialize>(name: &str, list: &[T]) -> Result<String, PolicyError> {
     Ok(text)
 }
 
-/// The checks a key entry shares (its id, `alg`, key and `not_after`) for entry `i` of the list `name`; its
-/// key's bytes back.
-fn check_key_entry(name: &str, i: usize, id_field: &str, id: &str, alg: &str, key: &str, not_after: &str) -> Result<[u8; 32], PolicyError> {
+/// The checks a key entry shares (its id, then its `alg` and key, which are `key`'s to check, then its `not_after`)
+/// for entry `i` of the list `name`; its key back.
+fn check_key_entry(name: &str, i: usize, id_field: &str, id: &str, key: impl FnOnce() -> Result<KeyRef, String>, not_after: &str) -> Result<KeyRef, PolicyError> {
     let bad = |why: String| PolicyError(format!("{name}: entry {i}: {why}"));
     if !valid_id(id) {
         return Err(bad(format!("{id_field} is not an id ({})", ai_env_source::names::NAME_RULE)));
     }
-    if Alg::parse(alg).is_none() {
-        return Err(bad("alg is not ed25519".to_string()));
-    }
-    let public = PublicKey::parse_b64(key).map_err(|e| bad(format!("public_key: {e}")))?;
+    let key = key().map_err(bad)?;
     unix_of(not_after).map_err(|e| bad(format!("not_after: {e}")))?;
-    Ok(*public.bytes())
+    Ok(key)
+}
+
+/// An Ed25519 key's field, `public_key`.
+fn ed25519_key(b64: &str) -> Result<KeyRef, String> {
+    PublicKey::parse_b64(b64).map(|key| key.key_ref()).map_err(|e| format!("public_key: {e}"))
+}
+
+/// The key a worker entry names: its `alg`'s own field, and never the other's beside it.
+fn worker_key(w: &WorkerEntry) -> Result<KeyRef, String> {
+    match (Alg::parse(&w.alg), &w.public_key, &w.key_fp) {
+        (None, ..) => Err("alg is not ed25519 or ml-dsa-65".to_string()),
+        (Some(Alg::Ed25519), None, _) => Err("no public_key".to_string()),
+        (Some(Alg::MlDsa65), _, None) => Err("no key_fp".to_string()),
+        (Some(Alg::Ed25519), _, Some(_)) => Err("key_fp with alg ed25519".to_string()),
+        (Some(Alg::MlDsa65), Some(_), _) => Err("public_key with alg ml-dsa-65".to_string()),
+        (Some(Alg::Ed25519), Some(b64), None) => ed25519_key(b64),
+        (Some(Alg::MlDsa65), None, Some(fp)) => KeyRef::of_key_fp(fp).map_err(|_| "key_fp is not 64 lowercase hex characters".to_string()),
+    }
 }
 
 /// No list holds more than 64 entries, an id twice or a key twice; a repeat names both entries.
-fn unique<'a>(name: &str, id_field: &str, entries: impl Iterator<Item = (&'a str, Option<[u8; 32]>)>) -> Result<(), PolicyError> {
+fn unique<'a>(name: &str, id_field: &str, entries: impl Iterator<Item = (&'a str, Option<KeyRef>)>) -> Result<(), PolicyError> {
     let (mut ids, mut keys, mut n) = (HashMap::new(), HashMap::new(), 0usize);
     for (i, (id, key)) in entries.enumerate() {
         n += 1;
         if let Some(first) = ids.insert(id, i) {
             return Err(PolicyError(format!("{name}: entry {i}: {id_field} repeats entry {first}'s")));
         }
-        if let Some(first) = key.and_then(|key| keys.insert(key, i)) {
-            return Err(PolicyError(format!("{name}: entry {i}: public_key repeats entry {first}'s (one key, one id)")));
+        if let Some((key, first)) = key.and_then(|key| keys.insert(key, i).map(|first| (key, first))) {
+            let field = match key.alg() {
+                Alg::Ed25519 => "public_key",
+                Alg::MlDsa65 => "key_fp",
+            };
+            return Err(PolicyError(format!("{name}: entry {i}: {field} repeats entry {first}'s (one key, one id)")));
         }
     }
     if n > ENTRIES_MAX {
@@ -757,7 +786,7 @@ fn check_workers(list: &[WorkerEntry]) -> Result<(), PolicyError> {
     let mut checked = Vec::with_capacity(list.len());
     let mut certificates = HashMap::new();
     for (i, w) in list.iter().enumerate() {
-        let key = check_key_entry("workers", i, "worker_id", &w.worker_id, &w.alg, &w.public_key, &w.not_after)?;
+        let key = check_key_entry("workers", i, "worker_id", &w.worker_id, || worker_key(w), &w.not_after)?;
         if w.sources.is_empty() || w.sources.len() > SOURCES_MAX {
             return Err(PolicyError(format!("workers: entry {i}: {} source globs, not 1 to {SOURCES_MAX}", w.sources.len())));
         }
@@ -780,7 +809,8 @@ fn check_workers(list: &[WorkerEntry]) -> Result<(), PolicyError> {
 fn check_signers(list: &[SignerEntry]) -> Result<(), PolicyError> {
     let mut checked = Vec::with_capacity(list.len());
     for (i, s) in list.iter().enumerate() {
-        let key = check_key_entry("token-signers", i, "signer_id", &s.signer_id, &s.alg, &s.public_key, &s.not_after)?;
+        let own = || if s.alg == Alg::Ed25519.as_str() { ed25519_key(&s.public_key) } else { Err("alg is not ed25519".to_string()) };
+        let key = check_key_entry("token-signers", i, "signer_id", &s.signer_id, own, &s.not_after)?;
         if let Some(grants) = &s.grants {
             check_signer_grants(i, grants)?;
         }
@@ -837,7 +867,7 @@ pub struct PolicyError(String);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_keys::test_key;
+    use crate::test_keys::{test_key, test_mldsa_key};
 
     fn key_b64(seed: u8) -> String {
         test_key(seed).public_key().b64()
@@ -847,7 +877,8 @@ mod tests {
         WorkerEntry {
             worker_id: id.into(),
             alg: "ed25519".into(),
-            public_key: key_b64(seed),
+            public_key: Some(key_b64(seed)),
+            key_fp: None,
             sources: vec!["example-*".into()],
             not_after: "2027-10-29T23:59:59Z".into(),
             tls_fp: None,
@@ -880,7 +911,7 @@ mod tests {
             vec![w]
         };
         assert!(refused(with(&|w| w.alg = "rsa".into())), "alg rsa");
-        assert!(refused(with(&|w| w.public_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 31]))), "a 31-byte key");
+        assert!(refused(with(&|w| w.public_key = Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [1u8; 31])))), "a 31-byte key");
         assert!(refused(with(&|w| w.not_after = "2027-13-01T00:00:00Z".into())), "month 13");
         assert!(refused(with(&|w| w.sources = (0..17).map(|i| format!("s{i}-*")).collect())), "17 source globs");
         assert!(refused(with(&|w| w.sources = vec![])), "no source glob");
@@ -904,7 +935,7 @@ mod tests {
         let not_an_id = format!("workers: entry 0: worker_id is not an id ({})", ai_env_source::names::NAME_RULE);
         let workers = [
             (with("worker_id", serde_json::json!(planted.to_uppercase())), not_an_id.as_str()),
-            (with("alg", serde_json::json!(planted)), "workers: entry 0: alg is not ed25519"),
+            (with("alg", serde_json::json!(planted)), "workers: entry 0: alg is not ed25519 or ml-dsa-65"),
             (with("public_key", serde_json::json!(planted)), "workers: entry 0: public_key: a public key is the standard base64 (with padding) of 32 bytes"),
             (with("sources", serde_json::json!([format!("{planted}/x")])), "workers: entry 0: sources[0] is not a source glob"),
             (with("sources", serde_json::json!(planted)), "workers: entry 0: a field of another type"),
@@ -964,7 +995,7 @@ mod tests {
             assert!(not_after_of_day(bad).is_err(), "{bad}");
         }
         assert_eq!(worker("worker-a", 1).not_after_unix(), 1_824_854_399);
-        assert_eq!(worker("worker-a", 1).key(), test_key(1).public_key());
+        assert_eq!(worker("worker-a", 1).key_ref(), Some(test_key(1).public_key().key_ref()));
 
         let rules = ["example-*/get", "*/list"];
         let g = Grant { grant_id: "default".into(), allow: rules.iter().map(|r| r.to_string()).collect() };
@@ -979,6 +1010,121 @@ mod tests {
             assert_eq!(civil_from_days(days), date);
             assert_eq!(days_from_civil(date.0, date.1, date.2), days);
         }
+    }
+
+    /// An ML-DSA-65 key goes by its SHA-256 in a worker entry, an Ed25519 key is there itself, and an entry that says
+    /// both, neither or the other algorithm's is refused.
+    #[test]
+    fn a_worker_entry_names_its_key_by_its_algorithm() {
+        let mldsa_ref = |seed: u8| KeyRef::MlDsa65(*test_mldsa_key(seed).public_key().digest());
+        let mldsa = |id: &str, seed: u8| {
+            let (alg, public_key, key_fp) = key_fields(&mldsa_ref(seed));
+            WorkerEntry { alg, public_key, key_fp, ..worker(id, seed) }
+        };
+        let fp = |seed: u8| test_mldsa_key(seed).public_key().key_fp();
+        let ed25519 = test_key(1).public_key().key_ref();
+        assert_eq!(key_fields(&ed25519), ("ed25519".to_string(), Some(key_b64(1)), None));
+        assert_eq!(key_fields(&mldsa_ref(1)), ("ml-dsa-65".to_string(), None, Some(fp(1))));
+
+        // The bytes of an Ed25519 entry are those of a list that knows no other algorithm.
+        let plain = format!(
+            r#"{{"worker_id":"worker-a","alg":"ed25519","public_key":"{}","sources":["example-*"],"not_after":"2027-10-29T23:59:59Z"}}"#,
+            key_b64(1)
+        );
+        assert_eq!(render_workers(&[worker("worker-a", 1)]).expect("renders"), format!("[{plain}]"));
+        let named = format!(
+            r#"{{"worker_id":"worker-b","alg":"ml-dsa-65","key_fp":"{}","sources":["example-*"],"not_after":"2027-10-29T23:59:59Z"}}"#,
+            fp(1)
+        );
+        assert_eq!(named.len(), plain.len() + 18);
+        let text = render_workers(&[mldsa("worker-b", 1), worker("worker-a", 1)]).expect("renders");
+        assert_eq!(text, format!("[{plain},{named}]"));
+        let back = parse_workers(&text).expect("parses");
+        assert_eq!(back, [worker("worker-a", 1), mldsa("worker-b", 1)]);
+        assert_eq!(back.iter().map(WorkerEntry::key_ref).collect::<Vec<_>>(), [Some(ed25519), Some(mldsa_ref(1))]);
+
+        // `null` is the absent field, for the algorithm that has none there and for the one that needs it.
+        let with = |entry: &WorkerEntry, field: &str, value: serde_json::Value| {
+            let mut entry = serde_json::to_value(entry).expect("json");
+            entry[field] = value;
+            serde_json::to_string(&[entry]).expect("json")
+        };
+        let null = serde_json::Value::Null;
+        assert_eq!(parse_workers(&with(&worker("worker-a", 1), "key_fp", null.clone())).expect("parses"), [worker("worker-a", 1)]);
+        assert_eq!(parse_workers(&with(&mldsa("worker-b", 1), "public_key", null.clone())).expect("parses"), [mldsa("worker-b", 1)]);
+        let text_of = |list: &str| parse_workers(list).expect_err("refused").to_string();
+        assert_eq!(text_of(&with(&worker("worker-a", 1), "public_key", null.clone())), "workers: entry 0: no public_key");
+        assert_eq!(text_of(&with(&mldsa("worker-b", 1), "key_fp", null)), "workers: entry 0: no key_fp");
+
+        let refused = |list: &[WorkerEntry]| {
+            let rendered = render_workers(list).expect_err("render refuses").to_string();
+            let parsed = parse_workers(&serde_json::to_string(list).expect("json")).expect_err("parse refuses").to_string();
+            assert_eq!(rendered, parsed, "one check on both sides");
+            rendered
+        };
+        let other = WorkerEntry { alg: "ml-dsa-87".into(), ..mldsa("worker-b", 1) };
+        assert_eq!((other.key_ref(), refused(std::slice::from_ref(&other))), (None, "workers: entry 0: alg is not ed25519 or ml-dsa-65".to_string()));
+        // Each algorithm's own field first: an entry that has the other's alone lacks its own.
+        for (entry, want) in [
+            (WorkerEntry { public_key: None, ..worker("worker-a", 1) }, "no public_key"),
+            (WorkerEntry { key_fp: None, ..mldsa("worker-b", 1) }, "no key_fp"),
+            (WorkerEntry { alg: "ed25519".into(), ..mldsa("worker-b", 1) }, "no public_key"),
+            (WorkerEntry { alg: "ml-dsa-65".into(), ..worker("worker-a", 1) }, "no key_fp"),
+            (WorkerEntry { key_fp: Some(fp(1)), ..worker("worker-a", 1) }, "key_fp with alg ed25519"),
+            (WorkerEntry { public_key: Some(key_b64(1)), ..mldsa("worker-b", 1) }, "public_key with alg ml-dsa-65"),
+        ] {
+            assert_eq!((entry.key_ref(), refused(std::slice::from_ref(&entry))), (None, format!("workers: entry 0: {want}")));
+        }
+        let upper = fp(1).to_uppercase();
+        assert_ne!(upper, fp(1), "a digest with letters");
+        for bad in [fp(1)[..63].to_string(), format!("{}0", fp(1)), upper, format!("{}g", &fp(1)[..63]), key_b64(1), String::new()] {
+            let text = refused(&[WorkerEntry { key_fp: Some(bad.clone()), ..mldsa("worker-b", 1) }]);
+            assert_eq!(text, "workers: entry 0: key_fp is not 64 lowercase hex characters", "{bad:?}");
+        }
+
+        // One key, one id, whichever algorithm; one seed's two keys are two keys.
+        assert_eq!(refused(&[mldsa("worker-a", 1), worker("worker-b", 1), mldsa("worker-c", 1)]), "workers: entry 2: key_fp repeats entry 0's (one key, one id)");
+        assert_eq!(refused(&[worker("worker-a", 1), mldsa("worker-b", 1), worker("worker-c", 1)]), "workers: entry 2: public_key repeats entry 0's (one key, one id)");
+
+        // An entry with every fault names them in the fields' order, one after the other as each is put right.
+        let good = mldsa("worker-b", 1);
+        let mut entry = WorkerEntry {
+            worker_id: "A".into(),
+            alg: "rsa".into(),
+            public_key: None,
+            key_fp: Some("x".into()),
+            sources: vec![],
+            not_after: "never".into(),
+            tls_fp: Some("x".into()),
+        };
+        let mut seen = Vec::new();
+        let steps: [&dyn Fn(&mut WorkerEntry); 6] = [
+            &|w| w.worker_id = good.worker_id.clone(),
+            &|w| w.alg = good.alg.clone(),
+            &|w| w.key_fp = good.key_fp.clone(),
+            &|w| w.not_after = good.not_after.clone(),
+            &|w| w.sources = good.sources.clone(),
+            &|w| w.tls_fp = None,
+        ];
+        for step in steps {
+            let text = refused(std::slice::from_ref(&entry));
+            seen.push(text["workers: entry 0: ".len()..].split([' ', ':', '[']).next().expect("a word").to_string());
+            step(&mut entry);
+        }
+        assert_eq!(seen, ["worker_id", "alg", "key_fp", "not_after", "0", "tls_fp"]);
+        assert_eq!(entry, good);
+        assert!(render_workers(&[entry]).is_ok());
+
+        // A token signer's key stays Ed25519.
+        let signer = SignerEntry {
+            signer_id: "mac".into(),
+            alg: "ml-dsa-65".into(),
+            public_key: key_b64(7),
+            not_after: "2027-10-29T23:59:59Z".into(),
+            grants: None,
+        };
+        assert_eq!(render_signers(std::slice::from_ref(&signer)).expect_err("refused").to_string(), "token-signers: entry 0: alg is not ed25519");
+        assert!(render_signers(&[SignerEntry { alg: "ed25519".into(), ..signer }]).is_ok());
     }
 
     /// WM-T52. The relay parses the workers list with this module's `parse_workers` (LD-R5).
