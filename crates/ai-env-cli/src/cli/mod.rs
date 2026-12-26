@@ -273,7 +273,7 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ProxyCmd,
     },
-    /// The S13 relay: this Mac's keys and signing agent (keygen, pubkey, agent), the whitelist, the public face's allowlist, grants and TLS (allow, revoke, allow-ip, revoke-ip, grant, tls: as ai-env-deployer), the relay CA's certificate (ca), the relay instance and each chat's access (status, start, stop, access: as ai-env-ops: the key of ai-env as …, else credentials/ops.env)
+    /// The S13 relay: this Mac's keys and signing agent (keygen, pubkey, agent), agent tokens, which open the info sources to an agent, and the keys that sign them (token, token-key), the whitelist, the public face's allowlist, grants and TLS (allow, revoke, allow-ip, revoke-ip, grant, tls: as ai-env-deployer), the relay CA's certificate (ca), the relay instance and each chat's access (status, start, stop, access: as ai-env-ops: the key of ai-env as …, else credentials/ops.env)
     #[cfg(feature = "bridge")]
     Relay {
         #[command(subcommand)]
@@ -883,11 +883,11 @@ pub enum RelayCmd {
         #[arg(long)]
         token_signer: bool,
     },
-    /// Set a grant's rules, <source-glob>/<op-glob> (as ai-env-deployer); --remove deletes the grant
+    /// Set a grant's rules, <source-glob>/<op-glob> (as ai-env-deployer); --remove deletes the grant. A grant opens no source: an agent token does (ai-env relay token mint)
     Grant {
         /// The grant's id, as [relay].grant or a workspace's relay_grant names it
         grant_id: String,
-        /// Its rules, <source-glob>/<op-glob>, 1 to 32 (they replace the grant's whole set; grants are default-deny)
+        /// Its rules, <source-glob>/<op-glob>, 1 to 32 (they replace the grant's whole set). Of a [relay].restricted grant they are the sources that need an approval too: publish the key again (ai-env relay token-key publish)
         #[arg(required_unless_present = "remove", conflicts_with = "remove")]
         rules: Vec<String>,
         /// Delete the grant
@@ -925,7 +925,7 @@ pub enum RelayCmd {
         #[arg(long, value_name = "ID")]
         label: Option<String>,
     },
-    /// Approve a remote chat for a grant, or take it back, in /ai-env/relay/access (as ai-env-ops): the relay applies it within about 70 s, with no restart
+    /// Approve a remote chat for a grant, or take it back, in /ai-env/relay/access (as ai-env-ops): what a [relay].restricted source needs beside an agent token. The relay applies it within about 70 s, with no restart
     Access {
         /// The chat's session id, as ai-env session list shows it
         #[arg(value_name = "SESSION", required_unless_present = "list", conflicts_with = "list")]
@@ -983,6 +983,16 @@ pub enum RelayCmd {
         #[command(subcommand)]
         cmd: RelayTlsCmd,
     },
+    /// Agent tokens, which open the info sources (logs, databases, HTTP APIs) to an agent: mint them (one Touch ID), list the ones this Mac minted, revoke them (as ai-env-ops)
+    Token {
+        #[command(subcommand)]
+        cmd: RelayTokenCmd,
+    },
+    /// The keys that sign agent tokens, in this Mac's Secure Enclave: make them, show them, and give the relay the public half (publish and promote as ai-env-deployer)
+    TokenKey {
+        #[command(subcommand)]
+        cmd: RelayTokenKeyCmd,
+    },
     /// Print the relay CA's certificate (public), for a worker's relay_ca file (no AWS call, no Touch ID)
     Ca {
         /// Its DER in standard base64 rather than PEM
@@ -1003,6 +1013,89 @@ pub enum RelayTlsCmd {
     },
     /// Issue a new certificate for the relay under the sealed CA (one Touch ID) and write /ai-env/relay/tls
     Rotate,
+}
+
+/// `ai-env relay token …` (feature `bridge`).
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum RelayTokenCmd {
+    /// Mint one token for each [agent_scope.NAME] of bridge.toml named, all with one Touch ID, and print a .env line for each on stdout (AI_ENV_JWT_NAME=TOKEN)
+    Mint {
+        /// The scopes, 1 to 32, each an [agent_scope.NAME] table of bridge.toml
+        #[arg(value_name = "SCOPE", required = true)]
+        scopes: Vec<String>,
+        /// The agent the tokens are for: a label of your choice (an id), which the logs show and token revoke --agent takes
+        #[arg(long, value_name = "LABEL")]
+        agent: String,
+        /// How long they last
+        #[arg(long, value_enum)]
+        ttl: TokenTtl,
+        /// Write the lines into the .env of this chat's checkout in its VM instead: stdout then holds no token
+        #[arg(long, value_name = "UUID")]
+        chat: Option<String>,
+    },
+    /// The tokens this Mac minted, never their text: id, agent, scope, end and state (no AWS call, no Touch ID)
+    List {
+        /// One JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop tokens at the relay before their end (as ai-env-ops), in /ai-env/relay/agent-revoked: by id, by agent, or every token of a key; the relay applies it within about 70 s
+    Revoke {
+        /// The tokens' ids (jti), as token list shows them
+        #[arg(value_name = "JTI", required_unless_present_any = ["agent", "kid"], conflicts_with_all = ["agent", "kid"])]
+        jtis: Vec<String>,
+        /// Every token of this agent that this Mac minted and that has not ended
+        #[arg(long, value_name = "LABEL", conflicts_with = "kid")]
+        agent: Option<String>,
+        /// Every token signed with this key, as token-key show names it
+        #[arg(long, value_name = "KID", allow_hyphen_values = true)]
+        kid: Option<String>,
+    },
+}
+
+/// An agent token's three lifetimes.
+#[cfg(feature = "bridge")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TokenTtl {
+    #[value(name = "1h")]
+    H1,
+    #[value(name = "8h")]
+    H8,
+    #[value(name = "24h")]
+    H24,
+}
+
+/// `ai-env relay token-key …` (feature `bridge`).
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum RelayTokenKeyCmd {
+    /// Make the keys that are missing, an active and a standby one, in this Mac's Secure Enclave (no Touch ID, no AWS call)
+    Init,
+    /// Write the active key's public half to /ai-env/relay/agent-key, with the rules of every [agent_scope] table and those of the [relay].restricted grants (as ai-env-deployer): again after each change of them
+    Publish {
+        /// The last day a token of it may end, UTC (default: a year from today; at most 731 days after the key was made)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        not_after: Option<String>,
+        /// Let a source open with a token alone that needs the chat's approval today, because [relay].restricted no longer names its grant
+        #[arg(long)]
+        unrestrict: bool,
+    },
+    /// Make the standby key the active one and publish it (as ai-env-deployer): the relay then refuses every token of the old key
+    Promote {
+        /// Let a source open with a token alone that needs the chat's approval today, because [relay].restricted no longer names its grant
+        #[arg(long)]
+        unrestrict: bool,
+    },
+    /// This Mac's keys and what is published (no AWS call, no Touch ID)
+    Show {
+        /// The file every worker's host needs: both public keys as JSON
+        #[arg(long, conflicts_with = "json")]
+        ring: bool,
+        /// One JSON object
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `ai-env worker …` (feature `bridge`, microvm61b): a worker's config, sealed on this Mac and pushed to its SecureString.
@@ -2042,7 +2135,7 @@ fn doctor(store: &Keystore, file: &std::path::Path, json: bool) -> Result<()> {
 
 #[cfg(all(test, feature = "bridge"))]
 mod tests {
-    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, SessionCmd, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
+    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
     use clap::{CommandFactory as _, Parser as _};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2280,6 +2373,64 @@ mod tests {
         assert!(relay.contains("as ai-env-deployer") && relay.contains("as ai-env-ops: the key of ai-env as …, else credentials/ops.env") && !relay.contains("aws CLI"), "{relay}");
         let doctor = about("doctor");
         assert!(doctor.ends_with("(exit 1 when any row is [NO ], 5 when AWS refuses the key of the identity ai-env as declared)") && !doctor.contains("credentials are unavailable"), "{doctor}");
+    }
+
+    /// `relay token` and `relay token-key`: `mint` takes 1 or more scopes, a label and one of three lifetimes, none of them by
+    /// default; `revoke` one of ids, `--agent` and `--kid`; `show` one of `--ring` and `--json`. No command names a token.
+    #[test]
+    fn relay_token_commands_parse() {
+        let relay = |args: &[&str]| -> RelayCmd {
+            let all: Vec<&str> = std::iter::once("relay").chain(args.iter().copied()).collect();
+            match cmd(&all) {
+                Cmd::Relay { cmd } => cmd,
+                _ => panic!("{args:?}: not relay"),
+            }
+        };
+        let token = |args: &[&str]| match relay(&[&["token"], args].concat()) {
+            RelayCmd::Token { cmd } => cmd,
+            _ => panic!("{args:?}: not token"),
+        };
+        let key = |args: &[&str]| match relay(&[&["token-key"], args].concat()) {
+            RelayCmd::TokenKey { cmd } => cmd,
+            _ => panic!("{args:?}: not token-key"),
+        };
+        for (text, ttl) in [("1h", TokenTtl::H1), ("8h", TokenTtl::H8), ("24h", TokenTtl::H24)] {
+            let RelayTokenCmd::Mint { scopes, agent, ttl: parsed, chat: None } = token(&["mint", "shop", "logs", "--agent", "review", "--ttl", text]) else { panic!("mint --ttl {text}") };
+            assert_eq!((scopes, agent.as_str(), parsed), (vec!["shop".to_string(), "logs".to_string()], "review", ttl));
+        }
+        let RelayTokenCmd::Mint { chat: Some(chat), .. } = token(&["mint", "shop", "--agent", "review", "--ttl", "8h", "--chat", "0199a1b2-0000-7000-8000-0000000012a1"]) else { panic!("mint --chat") };
+        assert_eq!(chat, "0199a1b2-0000-7000-8000-0000000012a1");
+        let RelayTokenCmd::List { json: false } = token(&["list"]) else { panic!("list") };
+        let RelayTokenCmd::List { json: true } = token(&["list", "--json"]) else { panic!("list --json") };
+        let RelayTokenCmd::Revoke { jtis, agent: None, kid: None } = token(&["revoke", "a", "b"]) else { panic!("revoke") };
+        assert_eq!(jtis, ["a", "b"], "the ids' check is the command's");
+        let RelayTokenCmd::Revoke { agent: Some(agent), kid: None, .. } = token(&["revoke", "--agent", "review"]) else { panic!("revoke --agent") };
+        assert_eq!(agent, "review");
+        let RelayTokenCmd::Revoke { agent: None, kid: Some(kid), .. } = token(&["revoke", "--kid", "-a_kid"]) else { panic!("revoke --kid") };
+        assert_eq!(kid, "-a_kid", "a key id may begin with a hyphen");
+        let RelayTokenKeyCmd::Init = key(&["init"]) else { panic!("init") };
+        let RelayTokenKeyCmd::Publish { not_after: None, unrestrict: false } = key(&["publish"]) else { panic!("publish") };
+        let RelayTokenKeyCmd::Publish { not_after: Some(day), unrestrict: false } = key(&["publish", "--not-after", "2027-10-29"]) else { panic!("publish --not-after") };
+        assert_eq!(day, "2027-10-29");
+        let RelayTokenKeyCmd::Promote { unrestrict: false } = key(&["promote"]) else { panic!("promote") };
+        let RelayTokenKeyCmd::Promote { unrestrict: true } = key(&["promote", "--unrestrict"]) else { panic!("promote --unrestrict") };
+        let RelayTokenKeyCmd::Show { ring: false, json: false } = key(&["show"]) else { panic!("show") };
+        let RelayTokenKeyCmd::Show { ring: true, json: false } = key(&["show", "--ring"]) else { panic!("show --ring") };
+        let RelayTokenKeyCmd::Show { ring: false, json: true } = key(&["show", "--json"]) else { panic!("show --json") };
+        for bad in [
+            &["relay", "token", "mint", "--agent", "review", "--ttl", "8h"][..],
+            &["relay", "token", "mint", "shop", "--ttl", "8h"],
+            &["relay", "token", "mint", "shop", "--agent", "review"],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "2h"],
+            &["relay", "token", "revoke"],
+            &["relay", "token", "revoke", "a", "--agent", "review"],
+            &["relay", "token", "revoke", "a", "--kid", "k"],
+            &["relay", "token", "revoke", "--agent", "review", "--kid", "k"],
+            &["relay", "token-key", "show", "--ring", "--json"],
+            &["relay", "token-key", "publish", "shop"],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once("ai-env").chain(bad.iter().copied())).is_err(), "{bad:?} parses");
+        }
     }
 
     /// S13 (WM-T42): each `relay` command parses with its flags: `--sources a,b --sources c` is three globs;

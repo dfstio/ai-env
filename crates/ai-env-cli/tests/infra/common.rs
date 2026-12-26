@@ -23,7 +23,12 @@ pub fn bin() -> &'static str {
 /// `FAKE_*` knob (an exported `FAKE_AGE_HANG` would hang every decrypt); a
 /// test sets what it needs after this.
 pub fn ai_env(tmp: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(bin());
+    ai_env_at(Path::new(&bin()), tmp, args)
+}
+
+/// [`ai_env`] run as `exe`, the same program under another path.
+pub fn ai_env_at(exe: &Path, tmp: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(exe);
     // Removed first: a removal after the settings below would undo them.
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().to_string();

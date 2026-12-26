@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ai_env_source::redact::Rule;
+use ai_env_source::scope::Narrow;
 use ai_env_source::testkit::context;
 use ai_env_source::{BoxFuture, CallContext, CallRequest, DataSource, Health, Limits, OpDescriptor, Output, SourceDescriptor, SourceError};
 
@@ -76,6 +77,17 @@ async fn the_trait_takes_hand_written_and_async_trait_impls() {
         let joined = tokio::spawn(async move { spawned.call(CallRequest::new("get", serde_json::json!({})), ctx).await.is_ok() });
         assert!(joined.await.expect("joins"), "{name} answers across tokio::spawn");
         assert_eq!(source.health().await, health, "{name}");
+        assert!(!source.honors_scope(), "{name} applies no scope unless it says so");
     }
     assert_eq!(DefaultsSource.redactor().rules(), Rule::ALL.as_slice());
+}
+
+/// A context narrows nothing until its worker says so.
+#[tokio::test]
+async fn a_context_carries_what_its_token_narrows() {
+    let ctx = context("test-hand", Limits::DEFAULT, Duration::from_secs(5));
+    assert_eq!(ctx.narrow, Narrow::default());
+    assert!(ctx.narrow.is_empty());
+    let narrow = Narrow { units: Some(vec!["example.service".to_string()]), lines: Some(20), ..Narrow::default() };
+    assert_eq!(ctx.narrowed(narrow.clone()).narrow, narrow);
 }

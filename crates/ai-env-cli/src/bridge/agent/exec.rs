@@ -1361,20 +1361,38 @@ impl SmokeExec {
 }
 
 /// What one in-memory consumer saw.
-#[derive(Debug, Default)]
-struct Captured {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    status: i32,
+#[derive(Default)]
+pub(crate) struct Captured {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) status: i32,
+}
+
+/// Sizes only: a short command's output may hold secrets (`relay::vm_env`).
+impl std::fmt::Debug for Captured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Captured(status {}, stdout {} bytes, stderr {} bytes)", self.status, self.stdout.len(), self.stderr.len())
+    }
 }
 
 /// Run `spec` with an empty stdin and keep what it prints (each stream capped at [`CAPTURE_MAX`]).
 async fn capture<A: MicrovmApi, E: EndpointClient>(env: &AgentEnv<'_, A, E>, spec: SpawnSpec, delivery: Option<Delivery>) -> std::result::Result<Captured, BridgeError> {
-    let (io, c) = spawn_channels(1);
+    capture_fed(env, spec, delivery, &[], CAPTURE_MAX, SMOKE_STEP_LIMIT).await
+}
+
+/// Run `spec` with `stdin` as its whole input, `limit` for all of it, and keep what it prints (each stream capped at
+/// `keep_max`): how the Mac runs a short command of its own in a VM.
+pub(crate) async fn capture_fed<A: MicrovmApi, E: EndpointClient>(env: &AgentEnv<'_, A, E>, spec: SpawnSpec, delivery: Option<Delivery>, stdin: &[u8], keep_max: usize, limit: Duration) -> std::result::Result<Captured, BridgeError> {
+    let pieces = stdin.chunks(CHUNK_MAX);
+    // A slot for each piece and the EOF: nothing here waits for the session to take them.
+    let (io, c) = spawn_channels(pieces.len() + 1);
     let ConsumerIo { input, control, mut events, consumed } = c;
+    for piece in pieces {
+        let _ = input.try_send(SpawnInput::Stdin(piece.to_vec()));
+    }
     let _ = input.try_send(SpawnInput::StdinEof);
     drop(input);
-    let keep = |into: &mut Vec<u8>, bytes: &[u8]| into.extend_from_slice(&bytes[..bytes.len().min(CAPTURE_MAX.saturating_sub(into.len()))]);
+    let keep = |into: &mut Vec<u8>, bytes: &[u8]| into.extend_from_slice(&bytes[..bytes.len().min(keep_max.saturating_sub(into.len()))]);
     let read = async move {
         let mut cap = Captured::default();
         while let Some(ev) = events.recv().await {
@@ -1393,13 +1411,13 @@ async fn capture<A: MicrovmApi, E: EndpointClient>(env: &AgentEnv<'_, A, E>, spe
         }
         cap
     };
-    let run = tokio::time::timeout(SMOKE_STEP_LIMIT, run_spawn_with(env, Start::New(spec), io, delivery));
+    let run = tokio::time::timeout(limit, run_spawn_with(env, Start::New(spec), io, delivery));
     let (outcome, cap) = tokio::join!(run, read);
     drop(control);
     match outcome {
         Ok(Ok(o)) => Ok(Captured { status: o.exit.status(), ..cap }),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(BridgeError::Transport(format!("no exit within {} s", SMOKE_STEP_LIMIT.as_secs()))),
+        Err(_) => Err(BridgeError::Transport(format!("no exit within {} s", limit.as_secs()))),
     }
 }
 

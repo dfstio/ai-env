@@ -5,9 +5,9 @@
 use ai_env_relay_proto::v1;
 use ai_env_source::{Caller, Code, DescriptorError, Limits, OpDescriptor, OutputKind, Sensitivity, SourceDescriptor, SourceKind};
 
-/// A descriptor as the `Catalog` carries it (P-R26).
+/// A descriptor as the `Catalog` carries it (P-R26); `honors_scope` is the source's own answer.
 #[must_use]
-pub fn descriptor(d: &SourceDescriptor) -> v1::SourceDescriptor {
+pub fn descriptor(d: &SourceDescriptor, honors_scope: bool) -> v1::SourceDescriptor {
     v1::SourceDescriptor {
         name: d.name.clone(),
         version: d.version.clone(),
@@ -16,6 +16,7 @@ pub fn descriptor(d: &SourceDescriptor) -> v1::SourceDescriptor {
         env: d.env.clone(),
         sensitivity: d.sensitivity.wire(),
         ops: d.ops.iter().map(op).collect(),
+        honors_scope,
     }
 }
 
@@ -47,10 +48,12 @@ pub fn limits_of(l: Option<&v1::Limits>) -> Limits {
     l.map_or(Limits::UNSET, |l| Limits::new(l.max_bytes, l.max_rows, l.max_chunks))
 }
 
-/// The relay's caller assertion; a missing message is `Caller::default()` (P-R27).
+/// The relay's caller assertion; a missing message is `Caller::default()` (P-R27). The worker and its sources log these, so
+/// a text that is no id (a blank, a control character, more than 256 bytes) comes out empty.
 #[must_use]
 pub fn caller_of(c: Option<&v1::Caller>) -> Caller {
-    c.map_or_else(Caller::default, |c| Caller::new(c.caller_id.clone(), c.session_id.clone(), c.grant_id.clone(), c.vm_id.clone()))
+    let id = |s: &String| if s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()) { s.clone() } else { String::new() };
+    c.map_or_else(Caller::default, |c| Caller::new(id(&c.caller_id), id(&c.session_id), id(&c.grant_id), id(&c.vm_id)))
 }
 
 /// An `Error` of `code` with `message` (the caller redacts and cuts it first: `SourceError::wire_message`).
@@ -101,7 +104,7 @@ mod tests {
     fn the_echo_descriptor_maps_field_by_field_and_back() {
         use ai_env_source::DataSource as _;
         let d = ai_env_source::testkit::EchoSource::new().descriptor();
-        let wire = descriptor(&d);
+        let wire = descriptor(&d, false);
         assert_eq!((wire.name.as_str(), wire.version.as_str(), wire.kind, wire.env.as_str(), wire.sensitivity), ("echo", ai_env_source::VERSION, 7, "test", 1));
         let names: Vec<&str> = wire.ops.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["echo", "lines", "sleep", "fail", "sample"], "P-R81's order");
@@ -130,7 +133,7 @@ mod tests {
     #[test]
     fn a_descriptor_maps_field_by_field_and_back() {
         let d = sample();
-        let wire = descriptor(&d);
+        let wire = descriptor(&d, false);
         assert_eq!((wire.kind, wire.sensitivity, wire.env.as_str(), wire.ops.len()), (6, 1, "test", 2));
         let get = &wire.ops[0];
         assert_eq!(get.params_json_schema, r#"{"additionalProperties":false,"properties":{"text":{"maxLength":4096,"type":"string"}},"required":["text"],"type":"object"}"#);
@@ -167,6 +170,9 @@ mod tests {
         assert_eq!(caller_of(None), Caller::default());
         let c = v1::Caller { caller_id: "a".into(), session_id: "b".into(), grant_id: "c".into(), vm_id: "d".into() };
         assert_eq!(caller_of(Some(&c)), Caller::new("a", "b", "c", "d"));
+        // What would write a field or a line of its own into the worker's log comes out empty.
+        let c = v1::Caller { caller_id: "a\nrelay call outcome=ok".into(), session_id: "b outcome=ok".into(), grant_id: "c".repeat(257), vm_id: "d\u{1b}[2J".into() };
+        assert_eq!(caller_of(Some(&c)), Caller::default());
         assert_eq!(error(Code::NotFound, "m"), v1::Error { code: 5, message: "m".into() });
     }
 

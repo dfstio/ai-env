@@ -2,6 +2,7 @@
 //! (§2.4 of the plan). The AWS region is pinned in code: a differing value in
 //! the file is an error and the environment is never consulted.
 use crate::bridge::errors::BridgeError;
+use ai_env_worker::ai_env_source::scope::{DbEntry, LogsEntry, Scope, UrlEntry};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -334,6 +335,13 @@ impl Paths {
     #[must_use]
     pub fn relay_access_cache(&self) -> PathBuf {
         self.root.join("state").join("relay-access.json")
+    }
+
+    /// `state/relay-tokens.json` (0600): the agent tokens this Mac minted, without their text, and the relay's list of
+    /// revoked ones as a command last read it (`relay::token`).
+    #[must_use]
+    pub fn relay_tokens(&self) -> PathBuf {
+        self.root.join("state").join("relay-tokens.json")
     }
 
     /// `state/creds.toml`: what is known against sealed credential containers
@@ -1264,6 +1272,23 @@ pub struct BridgeConfig {
     pub claude: ClaudeCfg,
     /// S13: `[relay]`, this Mac's side of the relay.
     pub relay: RelayCfg,
+    /// `[agent_scope.NAME]`: what an agent token of that name may read ([`BridgeConfig::agent_scope`] checks one).
+    pub agent_scope: std::collections::BTreeMap<String, AgentScopeCfg>,
+}
+
+/// `[agent_scope.NAME]`: the sources, ops and limits of a token that `ai-env relay token mint NAME` signs, in the three
+/// classes of `ai_env_source::scope`. The rules of all of them together are what `ai-env relay token-key publish` lets this
+/// Mac's signing key open. Its grammar is checked where a scope is used, never by [`BridgeConfig::parse`]: a slip in one
+/// must not stop the chats.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentScopeCfg {
+    /// SQL sources: `{ source = "shop-db", ops = ["query"], tables = ["shop.orders"] }`.
+    pub db: Vec<DbEntry>,
+    /// Log sources: `{ source = "app-logs", ops = ["read"], units = ["app.service"], lookback_s = 3600, lines = 200 }`.
+    pub logs: Vec<LogsEntry>,
+    /// Every other kind: `{ source = "shop-api", ops = ["get"], paths = ["/v1/orders"] }`.
+    pub url: Vec<UrlEntry>,
 }
 
 /// `[relay]` (S13): this Mac's side of the relay. Checked by [`BridgeConfig::validate_relay`] where it is used (`ai-env
@@ -1275,7 +1300,8 @@ pub struct BridgeConfig {
 pub struct RelayCfg {
     /// This Mac's id: its worker's id in /ai-env/relay/workers, its token signer's id, its tokens' caller_id.
     pub worker_id: String,
-    /// The grant a remote chat's session token names unless its [[workspace]] names relay_grant; empty: no token.
+    /// The grant a remote chat's session token names unless its [[workspace]] names relay_grant; empty: no token, and no
+    /// call of the chat reaches a source. With one, what opens a source is an agent token (`[agent_scope]`), not the grant.
     pub grant: String,
     /// relay agent's life in hours, 1 to 24.
     pub agent_hours: u32,
@@ -1286,7 +1312,9 @@ pub struct RelayCfg {
     pub relay_id: String,
     /// R-153: the offered grants a chat reaches only from a VM placed for it alone (`[[workspace]].sole_vm`), through
     /// this Mac's second token signer, [`RelayCfg::sole_id`]: each in `offer`, none twice, never `grant` nor a
-    /// `[[workspace]].relay_grant` (a token's own grant is every chat's of its workspace).
+    /// `[[workspace]].relay_grant` (a token's own grant is every chat's of its workspace). The sources that their rules name
+    /// open to an agent token only in a chat that is approved one: the relay learns those rules from `ai-env relay token-key
+    /// publish`, which a change here needs again.
     pub restricted: Vec<String>,
 }
 
@@ -1495,6 +1523,32 @@ impl BridgeConfig {
         Ok(())
     }
 
+    /// The scope `[agent_scope.<name>]`, checked: its name an id without a `.` (it becomes a variable's name), then
+    /// `Scope::check`; else `Config` naming the table and the field, never a value of it.
+    pub fn agent_scope(&self, name: &str) -> Result<Scope, BridgeError> {
+        let shown = crate::wire::redact::scrub(name);
+        let Some(cfg) = self.agent_scope.get(name) else {
+            let known: Vec<&str> = self.agent_scope.keys().map(String::as_str).collect();
+            let known = if known.is_empty() { "no [agent_scope] table".to_string() } else { format!("[agent_scope] of {}", known.join(", ")) };
+            return Err(BridgeError::Config(format!("no [agent_scope.{shown}] in bridge.toml, which has {known}")));
+        };
+        if !ai_env_worker::globs::valid_id(name) || name.contains('.') {
+            return Err(BridgeError::Config(format!("[agent_scope.{shown}]: its name is not an id without a `.` ({})", ai_env_worker::ai_env_source::names::NAME_RULE)));
+        }
+        let scope = Scope { db: cfg.db.clone(), logs: cfg.logs.clone(), url: cfg.url.clone() };
+        scope.check().map_err(|why| BridgeError::Config(format!("[agent_scope.{shown}]: {why}")))?;
+        Ok(scope)
+    }
+
+    /// The `source/op` rules of every `[agent_scope]` table, sorted, each once: what this Mac's signing key must be allowed.
+    pub fn agent_ceiling(&self) -> Result<Vec<String>, BridgeError> {
+        let mut rules = std::collections::BTreeSet::new();
+        for name in self.agent_scope.keys() {
+            rules.extend(self.agent_scope(name)?.rules());
+        }
+        Ok(rules.into_iter().collect())
+    }
+
     /// R-155: the grants this Mac's sole signer ([`RelayCfg::sole_id`]) is bound to, sorted, each once, as `ai-env relay
     /// allow --grants` writes them: `[relay].grant` and every `sole_vm` workspace's own `relay_grant` (a sole-signed token
     /// names one of these, and the relay refuses a token whose own grant its signer does not hold, R-135), and every
@@ -1589,6 +1643,31 @@ mod tests {
         assert!(BridgeConfig::parse("[claude]\n").unwrap().claude.auto_admit, "an empty table keeps the default");
         assert!(BridgeConfig::parse("[claude]\nkeep = 3\n").is_err(), "the keep counts are constants, not keys");
         assert!(BridgeConfig::parse("[claude]\nauto_admit = \"yes\"\n").is_err());
+    }
+
+    /// `[agent_scope.NAME]` is parsed as it stands and checked where it is used: a slip in one stops neither the file nor the
+    /// other scopes, and its text names the table and the field, never a value.
+    #[test]
+    fn an_agent_scope_is_checked_where_it_is_used() {
+        let text = "[agent_scope.app-logs]\nlogs = [{ source = \"app-logs\", ops = [\"tail\"], units = [\"example.service\"], lookback_s = 3600, lines = 200 }]\n\
+            [agent_scope.shop]\ndb = [{ source = \"shop-*\", ops = [\"query\"], tables = [\"shop.orders\"] }]\nurl = [{ source = \"shop-api\", ops = [\"get\"], paths = [\"/v1/orders\"] }]\n";
+        let cfg = BridgeConfig::parse(text).unwrap();
+        assert_eq!(cfg.agent_scope("shop").unwrap().rules(), ["shop-*/query", "shop-api/get"]);
+        assert_eq!(cfg.agent_ceiling().unwrap(), ["app-logs/tail", "shop-*/query", "shop-api/get"]);
+        assert_eq!(BridgeConfig::default().agent_ceiling().unwrap(), Vec::<String>::new());
+        assert_eq!(cfg.agent_scope("other").unwrap_err().to_string(), "config: no [agent_scope.other] in bridge.toml, which has [agent_scope] of app-logs, shop");
+        for (table, why) in [
+            ("[agent_scope.x]\n", "[agent_scope.x]: no entry in db, logs and url"),
+            ("[agent_scope.x]\ndb = [{ source = \"Shop DB\", ops = [\"query\"] }]\n", "[agent_scope.x]: db[0]"),
+            ("[agent_scope.\"x.y\"]\ndb = [{ source = \"shop\", ops = [\"query\"] }]\n", "[agent_scope.x.y]: its name is not an id without a `.`"),
+        ] {
+            let cfg = BridgeConfig::parse(&format!("{text}{table}")).unwrap();
+            let name = if table.contains("x.y") { "x.y" } else { "x" };
+            let e = cfg.agent_scope(name).unwrap_err().to_string();
+            assert!(e.contains(why) && !e.contains("Shop DB"), "{e}");
+            assert!(cfg.agent_scope("shop").is_ok() && cfg.agent_ceiling().is_err());
+        }
+        assert!(BridgeConfig::parse("[agent_scope.x]\ntables = []\n").is_err(), "an unknown key is a slip in the file");
     }
 
     /// S13 (WM-T34, WM-R46): `[relay]` defaults to the worker id `mac`, no grant and a 12 h agent, with no table;

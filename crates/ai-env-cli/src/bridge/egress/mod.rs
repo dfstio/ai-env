@@ -126,8 +126,8 @@ pub const RELAY_PARAMETER_PREFIX: &str = "/ai-env/relay";
 pub const RELAY_LOG_GROUP: &str = "/ai-env/relay";
 /// S13: what the relay's reload unit fetches, in its order (infra/relay/reload.py, policies.ts RELAY_PARAMETERS):
 /// `artifact` is the stack's, the rest `ai-env relay`'s; `tls` alone is a SecureString. `peers` (the public face's
-/// allowlist) and `access` (a chat's grants beyond its token's) are the relay security plan's (R-93, R-147), before `tls`.
-pub const RELAY_PARAMETERS: [&str; 7] = ["artifact", "workers", "grants", "token-signers", "peers", "access", "tls"];
+/// allowlist) and `access` (the restricted grants a chat is approved for) are the relay security plan's (R-93, R-147), before `tls`.
+pub const RELAY_PARAMETERS: [&str; 9] = ["artifact", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access", "tls"];
 /// S13: `no_proxy` on vpc spawns: loopback, then the relay, which a VM reaches directly and never through squid.
 pub const NO_PROXY: &str = "localhost,127.0.0.1,::1,10.42.0.20";
 
@@ -1377,6 +1377,7 @@ mod tests {
         assert_eq!(relay_param_name("tls"), format!("{RELAY_PARAMETER_PREFIX}/tls"));
         assert_eq!(relay_param_name("peers"), "/ai-env/relay/peers");
         assert_eq!(relay_param_name("access"), "/ai-env/relay/access");
+        assert_eq!(RELAY_PARAMETERS[4..6].iter().map(|p| relay_param_name(p)).collect::<Vec<_>>(), [ai_env_worker::agent_lists::AGENT_KEY, ai_env_worker::agent_lists::AGENT_REVOKED]);
     }
 
     #[test]

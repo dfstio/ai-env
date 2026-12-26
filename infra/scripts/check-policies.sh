@@ -34,11 +34,11 @@
 # objects, v1/_claude/mac/<v>/<sha256>, to section 9 with no policy change: a VM's fetch through the endpoint, the
 # stager's single PUT from outside it, the Mac's list and delete allowed; a PUT through the endpoint and a GET outside
 # it denied (the bucket's DenyMacWritesThroughTheEndpoint covers their /mac/ segment). S13 (plans/s13-contracts.md
-# §I-infra.4.6): section 6 adds the relay instance's start and stop and its six non-secret parameters for ai-env-ops
-# (R-147: and the write of `access` alone; never the TLS pair, a command or a session), section 7 the deployer's relay rights (its parameters, Elastic IP, the VM
+# §I-infra.4.6): section 6 adds the relay instance's start and stop and its eight non-secret parameters for ai-env-ops
+# (R-147: and the writes of `access` and `agent-revoked` alone; never the TLS pair, a command or a session), section 7 the deployer's relay rights (its parameters, Elastic IP, the VM
 # subnet's NACL entries, its profile, PassRole to EC2 alone, the SSM agent policy alone on its role), section 9 the
 # relay role's binary and (LD-R56) boot script through the endpoint, and a section 10 the relay's role itself with the
-# AWS managed SSM agent policy (its seven parameters, the decryption of its TLS pair alone, its binary and boot script, its
+# AWS managed SSM agent policy (its nine parameters, the decryption of its TLS pair alone, its binary and boot script, its
 # log group; no MicroVM, connector, role, command or write right). microvm61b (plans/go-live-plan.md W2): section 1
 # validates a worker's role's trust and policy too (print-policies' placeholder worker-a); section 6 adds ai-env-ops'
 # push of a worker's config (never its read, deletion or label), section 7 the deployer's IAM Roles Anywhere rights
@@ -412,15 +412,15 @@ proxy_profile="arn:aws:iam::$acct:instance-profile/$proxy_profile_name"
 docs=("$(pp --proxy-instance-id "$proxy_id" --relay-instance-id "$relay_id" --name ops)")
 # Allowed: what the operator commands call (plans/s8-operators-design.md B5).
 sim allowed "ops: start and stop the proxy" "$proxy_i" - ec2:StartInstances ec2:StopInstances
-# S13: `ai-env relay start|stop|status` and `make relay-logs`: the relay instance, its six non-secret parameters, its log group.
+# S13: `ai-env relay start|stop|status` and `make relay-logs`: the relay instance, its eight non-secret parameters, its log group.
 relay_param=$(pp --arn relay-parameter)
 relay_prefix=${relay_param%/workers}
 relay_tls=$(pp --arn relay-tls)
 relay_group=$(pp --arn relay-log-group)
 sim allowed "ops: start and stop the relay" "$relay_i" - ec2:StartInstances ec2:StopInstances
-for p in artifact workers grants token-signers peers access; do sim allowed "ops: the relay's $p" "$relay_prefix/$p" - ssm:GetParameters; done
-# R-147: `ai-env relay access`, as the panel's approval runs it: the one relay parameter ops writes.
-sim allowed "ops: write the relay's access" "$relay_prefix/access" - ssm:PutParameter
+for p in artifact workers grants token-signers agent-key agent-revoked peers access; do sim allowed "ops: the relay's $p" "$relay_prefix/$p" - ssm:GetParameters; done
+# R-147: the two relay parameters ops writes: `ai-env relay access`, as the panel's approval runs it, and `token revoke`.
+for p in access agent-revoked; do sim allowed "ops: write the relay's $p" "$relay_prefix/$p" - ssm:PutParameter; done
 # microvm61b: `ai-env worker push`, a worker's config (WriteWorkerEnv). Its ARN is built here, never printed, so a wrong
 # shape in policies.ts fails the row.
 worker_a_env="arn:aws:ssm:$region:$acct:parameter/ai-env/workers/worker-a/env"
@@ -566,10 +566,10 @@ for g in "$image_group" "$squid_group" "$dns_group" "$cloudtrail_group" "$relay_
 done
 sim implicitDeny "ops: read a CloudTrail log group" "$cloudtrail_group" - logs:FilterLogEvents logs:Unmask logs:StartLiveTail
 sim implicitDeny "ops: read a CloudTrail group's streams" "$cloudtrail_group:*" - logs:FilterLogEvents logs:Unmask logs:StartLiveTail
-# S13: never the relay's TLS pair, never a write of its parameters but `access` (R-147), never a command, a session or its role, disks, network.
+# S13: never the relay's TLS pair, never a write of its parameters but `access` and `agent-revoked` (R-147), never a command, a session or its role, disks, network.
 sim implicitDeny "ops: the relay's TLS" "$relay_tls" - ssm:GetParameters ssm:GetParameter ssm:GetParameterHistory
-for p in artifact workers grants token-signers peers tls; do sim implicitDeny "ops: write the relay's $p" "$relay_prefix/$p" - ssm:PutParameter ssm:DeleteParameter; done
-sim implicitDeny "ops: delete or label the relay's access" "$relay_prefix/access" - ssm:DeleteParameter ssm:LabelParameterVersion
+for p in artifact workers grants token-signers agent-key peers tls; do sim implicitDeny "ops: write the relay's $p" "$relay_prefix/$p" - ssm:PutParameter ssm:DeleteParameter; done
+for p in access agent-revoked; do sim implicitDeny "ops: delete or label the relay's $p" "$relay_prefix/$p" - ssm:DeleteParameter ssm:LabelParameterVersion; done
 sim implicitDeny "ops: a command or a session on the relay" "$relay_i" - ssm:SendCommand ssm:StartSession
 sim implicitDeny "ops: the relay's role, disks, network" "$relay_i" - \
     ec2:RebootInstances ec2:AssociateIamInstanceProfile ec2:ReplaceIamInstanceProfileAssociation ec2:DisassociateIamInstanceProfile \
@@ -646,7 +646,7 @@ sim implicitDeny "deployer: a group" "arn:aws:iam::$acct:group/not-ai-env" - iam
 # S13: what building the relay and `ai-env relay` need as the deployer, and its limits.
 relay_role=$(pp --arn relay-role)
 to_ec2="ContextKeyName=iam:PassedToService,ContextKeyValues=ec2.amazonaws.com,ContextKeyType=string"
-for p in workers grants token-signers peers access tls; do sim allowed "deployer: ai-env relay writes $p" "$relay_prefix/$p" - ssm:PutParameter ssm:GetParameters ssm:DeleteParameter; done
+for p in workers grants token-signers agent-key agent-revoked peers access tls; do sim allowed "deployer: ai-env relay writes $p" "$relay_prefix/$p" - ssm:PutParameter ssm:GetParameters ssm:DeleteParameter; done
 sim allowed "deployer: the relay's address" "$ec2_arn:elastic-ip/eipalloc-0123456789abcdef0" - ec2:AllocateAddress ec2:AssociateAddress ec2:DisassociateAddress ec2:ReleaseAddress
 sim allowed "deployer: the VM subnet's NACL entries" "$ec2_arn:network-acl/acl-0123456789abcdef0" - ec2:CreateNetworkAclEntry ec2:DeleteNetworkAclEntry ec2:ReplaceNetworkAclEntry
 sim allowed "deployer: the relay's instance profile" "$(pp --arn relay-instance-profile)" - \
@@ -793,7 +793,7 @@ test "$failed" -eq 0 || { echo "check-policies: the transcript store's policies 
 docs=("$(pp --name relay)" "$ssm_managed")
 kms_key="arn:aws:kms:$region:$acct:key/0199a1b2-0000-7000-8000-000000000001"
 kms_ctx() { printf '[{"ContextKeyName":"kms:EncryptionContext:PARAMETER_ARN","ContextKeyValues":["%s"],"ContextKeyType":"string"},{"ContextKeyName":"kms:ViaService","ContextKeyValues":["ssm.%s.amazonaws.com"],"ContextKeyType":"string"}]' "$1" "$region"; }
-for p in artifact workers grants token-signers peers access tls; do sim allowed "relay: its $p" "$relay_prefix/$p" - ssm:GetParameters; done
+for p in artifact workers grants token-signers agent-key agent-revoked peers access tls; do sim allowed "relay: its $p" "$relay_prefix/$p" - ssm:GetParameters; done
 sim allowed "relay: decrypt its TLS pair through SSM" "$kms_key" "$(kms_ctx "$relay_tls")" kms:Decrypt
 sim explicitDeny "relay: decrypt another parameter" "$kms_key" "$(kms_ctx "$relay_param")" kms:Decrypt
 sim explicitDeny "relay: decrypt without a parameter" "$kms_key" - kms:Decrypt
@@ -860,4 +860,4 @@ while IFS= read -r d; do
 done <<<"$chunks"
 test "$bad" -eq 0 || { echo "check-policies: a deny row names an action that does not exist (above): it passes without proving anything" >&2; exit 1; }
 printf 'validate-policy %-16s %-16s %d actions, no ERROR\n' "deny rows" IDENTITY_POLICY "$(wc -l <<<"$deny_names" | tr -d ' ')"
-echo "check-policies: ok (Access Analyzer clean of ERROR and SECURITY_WARNING; runtime policy matches §9 and S5; the proxy role holds its own parameters and log group only; the operator role creates ENIs only in the VM subnet with the VM security group, under the pinned managed policy; ai-env-ops runs the proxy's three documents and reads, nothing that deploys or widens egress; ai-env-deployer's five policies manage themselves, the ops user and the keys within their documented limits; the transcript store admits the runtime user's v1/ through the endpoint only and refuses the VM's role and anonymous callers; the relay's role reads its seven parameters, decrypts its TLS pair alone, reads its binary through the endpoint and writes its log group, and ops never reads that pair; a worker's role reads its own config from its server alone, decrypted through SSM alone, ops pushes the workers' configs and never reads them, and the deployer manages their IAM Roles Anywhere resources; every action a deny row names exists)"
+echo "check-policies: ok (Access Analyzer clean of ERROR and SECURITY_WARNING; runtime policy matches §9 and S5; the proxy role holds its own parameters and log group only; the operator role creates ENIs only in the VM subnet with the VM security group, under the pinned managed policy; ai-env-ops runs the proxy's three documents and reads, nothing that deploys or widens egress; ai-env-deployer's five policies manage themselves, the ops user and the keys within their documented limits; the transcript store admits the runtime user's v1/ through the endpoint only and refuses the VM's role and anonymous callers; the relay's role reads its nine parameters, decrypts its TLS pair alone, reads its binary through the endpoint and writes its log group, and ops never reads that pair; a worker's role reads its own config from its server alone, decrypted through SSM alone, ops pushes the workers' configs and never reads them, and the deployer manages their IAM Roles Anywhere resources; every action a deny row names exists)"

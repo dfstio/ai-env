@@ -7,3 +7,4 @@
 - IDE tools (diagnostics, open editors, diffs) are not available here.
 - Do not install system packages or change the machine's configuration. The network reaches only the Anthropic API, crates.io and the hosts the developer allowed.
 - Never write credentials, tokens or keys to disk, into commits, or into command lines.
+- The `AI_ENV_JWT_…` lines in the project's `.env` are the developer's tokens for information sources; the ai-env tool reads them itself. Leave them as they are, and never print, copy or commit one.

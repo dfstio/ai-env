@@ -9,6 +9,7 @@ use ai_env_relay_proto::prost::Message;
 use ai_env_relay_proto::v1::{worker_frame, Catalog, WorkerFrame};
 use ai_env_source::{Cancel, DataSource, Redactor, SourceDescriptor};
 
+use crate::agent_ring::AgentRing;
 use crate::backoff::{self, Backoff, Class};
 use crate::endpoint::RelayEndpoint;
 use crate::signer::Signer;
@@ -65,12 +66,13 @@ impl Default for Tuning {
     }
 }
 
-/// One source as `build()` cached it: its descriptor and redactor are read once, for the worker's life
-/// (WM-R31, P-R39).
+/// One source as `build()` cached it: its descriptor and redactor, and whether it honors a scope, are read once, for the
+/// worker's life (WM-R31, P-R39).
 pub(crate) struct SourceEntry {
     pub(crate) source: Arc<dyn DataSource>,
     pub(crate) descriptor: SourceDescriptor,
     pub(crate) redactor: Redactor,
+    pub(crate) honors_scope: bool,
 }
 
 /// What every tunnel of a worker shares.
@@ -78,6 +80,8 @@ pub(crate) struct Inner {
     pub(crate) worker_id: String,
     pub(crate) endpoint: RelayEndpoint,
     pub(crate) signer: Arc<dyn Signer>,
+    /// The keys every call's agent token is verified with.
+    pub(crate) agent_ring: AgentRing,
     pub(crate) sources: Vec<Arc<SourceEntry>>,
     pub(crate) by_name: HashMap<String, usize>,
     /// The one `Catalog` frame every tunnel sends after `AuthOk` (WM-R13).
@@ -93,11 +97,12 @@ pub struct Worker {
     inner: Arc<Inner>,
 }
 
-/// The builder: `Worker::builder().worker_id(…).relay(…).signer(…).source(…).build()`.
+/// The builder: `Worker::builder().worker_id(…).relay(…).signer(…).agent_ring(…).source(…).build()`.
 pub struct WorkerBuilder {
     worker_id: Option<String>,
     relay: Option<RelayEndpoint>,
     signer: Option<Arc<dyn Signer>>,
+    agent_ring: Option<AgentRing>,
     sources: Vec<Arc<dyn DataSource>>,
     max_in_flight: usize,
     max_queued: usize,
@@ -112,6 +117,7 @@ impl Worker {
             worker_id: None,
             relay: None,
             signer: None,
+            agent_ring: None,
             sources: Vec::new(),
             max_in_flight: 8,
             max_queued: 16,
@@ -196,6 +202,15 @@ impl WorkerBuilder {
         self
     }
 
+    /// The owner's public keys, of the host's own ring file ([`AgentRing::read`]). There is no worker without one: every
+    /// call must bring an agent token that one of these keys signed, for this relay, and whose scope names its source and
+    /// op. Any other call is refused before a source sees it. The endpoint must name the relay
+    /// ([`RelayEndpoint::expect_relay_id`]): else the relay itself would say for whom a token must be.
+    pub fn agent_ring(mut self, ring: AgentRing) -> Self {
+        self.agent_ring = Some(ring);
+        self
+    }
+
     /// One more source.
     pub fn source(mut self, source: Arc<dyn ai_env_source::DataSource>) -> Self {
         self.sources.push(source);
@@ -220,7 +235,8 @@ impl WorkerBuilder {
         self
     }
 
-    /// The wall clock the sleep check reads (default `SystemTime::now`); hidden, for tests.
+    /// The wall clock (default `SystemTime::now`), which the sleep check reads and which says whether an agent token is in
+    /// its time; hidden, for tests.
     #[doc(hidden)]
     pub fn wall_clock(mut self, f: Arc<dyn Fn() -> SystemTime + Send + Sync>) -> Self {
         self.wall = f;
@@ -241,6 +257,10 @@ impl WorkerBuilder {
                 return Err(BuildError::SignerBoundTo { signer: bound.to_string(), worker: worker_id });
             }
         }
+        let agent_ring = self.agent_ring.ok_or(BuildError::MissingAgentRing)?;
+        if endpoint.expected_relay_id().is_none() {
+            return Err(BuildError::UnnamedRelay);
+        }
         if self.sources.is_empty() {
             return Err(BuildError::NoSource);
         }
@@ -256,9 +276,10 @@ impl WorkerBuilder {
                 return Err(BuildError::DuplicateSource(descriptor.name));
             }
             let redactor = source.redactor();
-            sources.push(Arc::new(SourceEntry { source, descriptor, redactor }));
+            let honors_scope = source.honors_scope();
+            sources.push(Arc::new(SourceEntry { source, descriptor, redactor, honors_scope }));
         }
-        let catalog = Catalog { sources: sources.iter().map(|s| crate::map::descriptor(&s.descriptor)).collect() };
+        let catalog = Catalog { sources: sources.iter().map(|s| crate::map::descriptor(&s.descriptor, s.honors_scope)).collect() };
         let catalog = WorkerFrame { msg: Some(worker_frame::Msg::Catalog(catalog)) };
         let size = catalog.encoded_len();
         if size > ai_env_source::wire::FRAME_MAX {
@@ -275,6 +296,7 @@ impl WorkerBuilder {
             worker_id,
             endpoint,
             signer,
+            agent_ring,
             sources,
             by_name,
             catalog,
@@ -344,6 +366,12 @@ pub enum BuildError {
     /// No signer.
     #[error("no signer")]
     MissingSigner,
+    /// No agent ring: without it the worker could verify nobody's token, and it answers no call without one.
+    #[error("no agent ring: a worker serves only calls that bring an agent token, and needs the public keys to verify them with: `ai-env relay token-key show --ring` prints the file")]
+    MissingAgentRing,
+    /// The relay's id is not named, so any relay could say that a token made for another one is for it.
+    #[error("the relay's id is not named: RelayEndpoint::expect_relay_id takes the relay_id of its settings, for which the agent tokens are made")]
+    UnnamedRelay,
     /// No source.
     #[error("no source")]
     NoSource,

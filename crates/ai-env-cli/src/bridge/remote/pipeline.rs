@@ -135,6 +135,7 @@ use crate::bridge::dataplane::{DataPlane, HttpsEndpoint, MintingTokens, TokenSou
 use crate::bridge::errors::BridgeError;
 use crate::bridge::lab::VmKnobs;
 use crate::bridge::pump::Session;
+use crate::bridge::relay::vm_env::{self, EnvChannel, TokenKeeper, VmEnv};
 use crate::bridge::remote::link::{Carried, MoveWhy, SpawnFailure, StartStep, StartWhy};
 use crate::bridge::remote::{audit_event as event, session_grace, Failure, INIT_DEADLINE, MOVE_WINDOW, PIN_KNOB, TRANSCRIPT_KNOB};
 use crate::bridge::vm::cmd::{audit_event, provisional_gate, retry_gate_terminate, sealed_token_plan, Backend, Ctx};
@@ -325,6 +326,8 @@ pub struct SessionPlan {
     /// S12 (R3): the latest spawned generation's `LiveSession` (set by `spawn`), which a migration's phase A reads
     /// once its fetch ended (`claude::fetch::prefetch_phase_a`); `None` before the first spawn.
     live_session: RefCell<Option<LiveSession>>,
+    /// The chat's agent tokens, over its generations and VMs.
+    pub(crate) env_tokens: Rc<TokenKeeper>,
 }
 
 /// S10 §B: a migration's prepared VM ([`prepare_move`]): its row (its caps
@@ -671,6 +674,7 @@ impl SessionPlan {
             close_by: Cell::new(None),
             close_by_changed: tokio::sync::Notify::new(),
             live_session: RefCell::new(None),
+            env_tokens: Rc::default(),
             cfg,
         }
     }
@@ -1127,6 +1131,7 @@ pub(crate) fn precheck_with(sess: &Session, env: &dyn Fn(&str) -> Option<OsStrin
         close_by: Cell::new(None),
         close_by_changed: tokio::sync::Notify::new(),
         live_session: RefCell::new(None),
+        env_tokens: Rc::default(),
     })
 }
 
@@ -1925,7 +1930,7 @@ async fn onwards<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: Endpoin
             }
         }
     };
-    let (selected, ()) = tokio::join!(select, carry_leave(plan, ctx, &api));
+    let (selected, ()) = tokio::join!(select, carry_leave(plan, ctx, &api, &ep));
     let selected = selected?;
     let how = match (&plan.run.choice, &selected) {
         (Choice::Pin(_), _) => "pinned",
@@ -2114,7 +2119,7 @@ async fn same_vm<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: Endpoin
 /// `id` RUNNING: as GetMicrovm finds it, waited for while PENDING, resumed
 /// while SUSPENDING or SUSPENDED (a closing session's suspend may have
 /// raced the retry); gone or going is exit 8.
-async fn running<A: MicrovmApi>(api: &A, id: &str, poll: Poll) -> Result<VmInfo, BridgeError> {
+pub(crate) async fn running<A: MicrovmApi>(api: &A, id: &str, poll: Poll) -> Result<VmInfo, BridgeError> {
     running_resumed(api, id, poll).await.map(|(vm, _)| vm)
 }
 
@@ -2261,10 +2266,18 @@ async fn spawn<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: EndpointC
     // access id its `chat_id` (R-148: P0's, never the id the VM's init said); it rides the delivery to this VM only, and
     // the word goes in `session_remote_start` (`for_spawn` says WM-R53's note itself: the agent's refusal code is known
     // there). A `--no-session-persistence` spawn has no row to approve, so it mints nothing and says `off`.
-    let relay = match plan.access_id.as_deref() {
-        Some(chat) => crate::bridge::relay::mint::for_spawn(&plan.cfg, &plan.paths, &plan.ws, &row, &spawn_id, Some(chat), crate::wire::time::unix_now()).await,
-        None => crate::bridge::relay::mint::MintOutcome::Skipped("off"),
+    let relay = async {
+        match plan.access_id.as_deref() {
+            Some(chat) => crate::bridge::relay::mint::for_spawn(&plan.cfg, &plan.paths, &plan.ws, &row, &spawn_id, Some(chat), crate::wire::time::unix_now()).await,
+            None => crate::bridge::relay::mint::MintOutcome::Skipped("off"),
+        }
     };
+    // Beside it: the chat's agent tokens go into the `.env` of a VM it moved to, before its claude reads a message there.
+    let env: Rc<dyn EnvChannel> = Rc::new(VmEnv::new(plan.ctx(), Arc::clone(&api), Arc::clone(&ep), row.clone(), vm.clone(), plan.ws.vm_cwd.clone()));
+    let (relay, untold) = tokio::join!(relay, plan.env_tokens.arrive(env, has_relay(plan), crate::wire::time::unix_now()));
+    if let Some(line) = untold {
+        plan.env_tokens.keep_line(line);
+    }
     let relay_word = relay.word();
     let delivery = delivery.with_relay(relay.into_spawn());
     // S11 (A.4): the staged claudes this spawn may name ([`claude_ask`]), and V's fetch into the VM after the CLI's
@@ -2299,6 +2312,13 @@ async fn spawn<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: EndpointC
     audit_event(&plan.paths, event::SESSION_REMOTE_START, &pairs);
     tracing::info!(gen, vm = %id, spawn = %spawn_id, "the remote spawn went to its session");
     Ok(Spawned { vm: id, spawn_id, trigger, session, delivery: report, claude, after_output, relay: relay_word })
+}
+
+/// The chat has relay tools, as far as the configuration says: a grant is named for its workspace (`relay::mint::for_spawn`),
+/// and it is a chat some row keeps.
+fn has_relay(plan: &SessionPlan) -> bool {
+    let grant = workspace::workspace_cfg(&plan.cfg, &plan.ws).and_then(|w| w.relay_grant.as_ref()).unwrap_or(&plan.cfg.relay.grant);
+    plan.access_id.is_some() && !grant.is_empty()
 }
 
 /// What the code-out trigger syncs the session's transcript with (S9):
@@ -4505,7 +4525,8 @@ where
         if let Some((step, failure)) = stale_seal(&ctx.paths, &p.seal, &base.seal) {
             return Err(Failed { step, failure, vm: Some(p.vm.id.clone()) });
         }
-        leave().await?;
+        // Beside the old VM's work: the agent tokens its `.env` got since the last turn's end.
+        tokio::join!(leave(), plan.env_tokens.leaving()).0?;
         let delivery = async {
             let prepared = credential::move_delivery(ctx, api, ep, &p.row, &p.vm, plan.token.deliver, &p.seal, None, until_std).await.map_err(|e| failed_cli(StartStep::Gate, e, at))?;
             progress.gate_done.set(true);
@@ -4667,7 +4688,7 @@ async fn arrive_vm<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static>(plan: &S
 /// of it. Skipped with less than `CARRY_P2_MIN_LEFT` of T0 + 50 s left, and
 /// given up with half of that left: the VM's last fetch record serves then.
 /// Best effort: logged.
-async fn carry_leave<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static>(plan: &SessionPlan, ctx: &Ctx, api: &Arc<A>) {
+async fn carry_leave<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: EndpointClient>(plan: &SessionPlan, ctx: &Ctx, api: &Arc<A>, ep: &Arc<E>) {
     let Some(c) = plan.carry.as_ref().filter(|c| c.left_s.is_some()) else { return };
     let deadline = plan.init_deadline();
     if deadline.saturating_duration_since(Instant::now()) < CARRY_P2_MIN_LEFT {
@@ -4677,7 +4698,18 @@ async fn carry_leave<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static>(plan: 
     let work = async {
         let (vm, _) = running_resumed(&**api, &c.from_vm, ctx.poll(Poll::RESUMED)).await?;
         let row = vm_registry::read_row(&plan.paths, &c.from_vm)?.ok_or_else(|| BridgeError::Config(format!("{} has no row", c.from_vm)))?;
-        leave_vm(ctx, &plan.ws, plan.transcript_sync.as_ref(), api, &row, &vm, plan.resume.as_deref()).await
+        let tokens = async {
+            // This process ended no turn there, so it holds none of the chat's agent tokens yet.
+            if !has_relay(plan) {
+                return;
+            }
+            let Ok(env) = agent_env(ctx, &**api, &**ep, &row, Some(&vm)) else { return };
+            match vm_env::read(&env, spawn_env(ctx, &row, &[]), &plan.ws.vm_cwd).await {
+                Ok(lines) => plan.env_tokens.bring(lines),
+                Err(e) => tracing::info!(vm = %c.from_vm, "the carry: the chat's agent tokens were not read: {e}"),
+            }
+        };
+        tokio::join!(leave_vm(ctx, &plan.ws, plan.transcript_sync.as_ref(), api, &row, &vm, plan.resume.as_deref()), tokens).0
     };
     match tokio::time::timeout_at(deadline.checked_sub(CARRY_P2_MIN_LEFT / 2).unwrap_or(deadline), work).await {
         Ok(Ok(())) => tracing::info!(vm = %c.from_vm, "the carry: the old VM's work fetched and the chat synced"),
@@ -5538,8 +5570,10 @@ mod c3_tests {
             left.set(true);
             Ok(())
         };
+        let env = crate::bridge::relay::vm_env::tests::vm(&current.vm.id);
+        plan.env_tokens.arrive(Rc::new(Rc::clone(&env)), true, crate::wire::time::unix_now()).await;
         let arrive = |row: VmRow, vm: VmInfo| {
-            assert_eq!(row.id, vm.id);
+            assert_eq!((row.id.as_str(), env.reads.get()), (vm.id.as_str(), 1), "the old VM's agent tokens were read before the chat arrives");
             async { Ok(arrived()) }
         };
         let began = crate::wire::time::unix_now();

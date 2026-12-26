@@ -242,7 +242,7 @@ pub(crate) fn read_fetched(path: &Path) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
-/// The six watched files of the live directory and its `fetched` stamp.
+/// The eight watched files of the live directory and its `fetched` stamp.
 pub struct Live {
     /// `workers.json`.
     pub workers: Watched<Workers>,
@@ -254,9 +254,14 @@ pub struct Live {
     pub tls: Watched<crate::tls::TlsConfigs>,
     /// `peers.json`, the public face's allowlist: a JSON list under R-15 to R-17, like the other three (R-88).
     pub peers: Watched<crate::lists::Peers>,
-    /// `access.json`, the grants a chat holds beyond its token's own: a JSON list under R-15 to R-17 (R-144), and
-    /// nothing is ever closed by it.
+    /// `access.json`, the restricted grants each chat is approved for: a JSON list under R-15 to R-17 (R-144),
+    /// and nothing is ever closed by it.
     pub access: Watched<crate::lists::Access>,
+    /// `agent-key.json`, the key that agent tokens are signed with: a JSON list under R-15 to R-17. Without it, or without
+    /// `agent_revoked`, no agent token verifies.
+    pub agent_key: Watched<crate::lists::AgentKey>,
+    /// `agent-revoked.json`, the agent tokens and keys the owner took back: a JSON list under R-15 to R-17.
+    pub agent_revoked: Watched<crate::lists::AgentRevoked>,
     fetched: PathBuf,
 }
 
@@ -270,13 +275,15 @@ impl Live {
             tls: Watched::new(dir.join(TLS_FILE)).keeping_on_refusal(),
             peers: Watched::new(dir.join(crate::lists::PEERS_FILE)),
             access: Watched::new(dir.join(crate::lists::ACCESS_FILE)),
+            agent_key: Watched::new(dir.join(crate::lists::AGENT_KEY_FILE)),
+            agent_revoked: Watched::new(dir.join(crate::lists::AGENT_REVOKED_FILE)),
             fetched: dir.join(FETCHED_FILE),
         }
     }
 
-    /// Polls all six in the order workers, token-signers, grants, tls, peers, access (each new one last, so tls keeps
-    /// index 3 and peers index 4: R-88, R-144); returns each one's outcome.
-    pub fn poll(&self, now: SystemTime, max_stale: Duration) -> [(&'static str, Poll); 6] {
+    /// Polls all eight in the order workers, token-signers, grants, tls, peers, access, agent-key, agent-revoked (each new
+    /// one last, so tls keeps index 3 and peers index 4: R-88, R-144); returns each one's outcome.
+    pub fn poll(&self, now: SystemTime, max_stale: Duration) -> [(&'static str, Poll); 8] {
         let fetched_at = read_fetched(&self.fetched);
         let workers = self.workers.poll(fetched_at, crate::lists::parse_workers);
         let workers = self.workers.staleness(workers, now, max_stale);
@@ -289,7 +296,20 @@ impl Live {
         let peers = self.peers.staleness(peers, now, max_stale);
         let access = self.access.poll(fetched_at, crate::lists::parse_access);
         let access = self.access.staleness(access, now, max_stale);
-        [("workers", workers), ("token-signers", signers), ("grants", grants), ("tls", tls), ("peers", peers), ("access", access)]
+        let agent_key = self.agent_key.poll(fetched_at, crate::lists::parse_agent_key);
+        let agent_key = self.agent_key.staleness(agent_key, now, max_stale);
+        let agent_revoked = self.agent_revoked.poll(fetched_at, crate::lists::parse_agent_revoked);
+        let agent_revoked = self.agent_revoked.staleness(agent_revoked, now, max_stale);
+        [
+            ("workers", workers),
+            ("token-signers", signers),
+            ("grants", grants),
+            ("tls", tls),
+            ("peers", peers),
+            ("access", access),
+            ("agent-key", agent_key),
+            ("agent-revoked", agent_revoked),
+        ]
     }
 }
 
@@ -385,10 +405,10 @@ mod tests {
         assert_eq!(live.poll(at(t2), max)[3].1, Poll::Missing);
         assert!(live.tls.loaded().is_none(), "a missing tls.pem is unloaded");
 
-        // R-88, R-144: six outcomes, peers then access last; peers.json is a JSON list like workers.json: loaded fresh as of `fetched`,
+        // R-88, R-144: eight outcomes, peers then access after tls; peers.json is a JSON list like workers.json: loaded fresh as of `fetched`,
         // stale after max_stale (reported once), unloaded at once when refused or missing.
         let names: Vec<&str> = live.poll(at(t2), max).iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["workers", "token-signers", "grants", "tls", "peers", "access"]);
+        assert_eq!(names, ["workers", "token-signers", "grants", "tls", "peers", "access", "agent-key", "agent-revoked"]);
         std::fs::write(dir.path().join(FETCHED_FILE), format!("{t2}\n")).unwrap();
         let peers = ai_env_worker::policy::render_peers(&[ai_env_worker::policy::PeerEntry {
             cidr: "198.51.100.0/24".into(),
@@ -413,7 +433,7 @@ mod tests {
         assert!(live.peers.loaded().is_none(), "a missing peers.json is unloaded");
         assert_eq!(live.poll(at(t2), max)[4].1, Poll::Unchanged, "an absent file is reported once");
 
-        // R-144: access.json, last of six, is a JSON list as peers.json is; it never touches the file beside it.
+        // R-144: access.json, the sixth, is a JSON list as peers.json is; it never touches the file beside it.
         const CHAT: &str = "0199a1b2-0000-7000-8000-0000000012a3";
         std::fs::write(dir.path().join(crate::lists::PEERS_FILE), &peers).unwrap();
         assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Loaded { .. }));
@@ -437,6 +457,57 @@ mod tests {
         assert!(live.access.loaded().is_none(), "a missing access.json is unloaded");
         assert!(live.peers.loaded().is_some());
         assert_eq!(live.poll(at(t2), max)[5].1, Poll::Unchanged, "an absent file is reported once");
+    }
+
+    /// J-T361, the files' part: `agent-key.json` and `agent-revoked.json`, polled last, are lists as the others are. Each
+    /// is unloaded at once when refused or missing and served only while fresh, and neither touches the other. `[]` loads:
+    /// no key, or nothing revoked.
+    #[test]
+    fn the_two_agent_lists_are_polled_last_and_each_by_itself() {
+        use crate::lists::{AGENT_KEY_FILE, AGENT_REVOKED_FILE};
+        use ai_env_worker::agent_lists::{self, AgentKeyEntry, RevokedEntry};
+        const T: u64 = 1_800_000_000;
+        const JTI: &str = "0199a1b2-0000-7000-8000-000000000001";
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(dir.path());
+        let max = Duration::from_secs(900);
+        let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+        write(FETCHED_FILE, &format!("{T}\n"));
+        let polled = |now: u64| {
+            let [.., key, revoked] = live.poll(at(now), max);
+            assert_eq!((key.0, revoked.0), ("agent-key", "agent-revoked"));
+            (key.1, revoked.1)
+        };
+        let loaded = |text: &str| Poll::Loaded { version: content_version(text.as_bytes()) };
+        assert_eq!(polled(T), (Poll::Missing, Poll::Missing));
+        assert_eq!(polled(T), (Poll::Unchanged, Poll::Unchanged), "an absent file is reported once");
+
+        let public = crate::test_keys::test_mldsa_key(1).public_key().clone();
+        let entry = AgentKeyEntry { allow: Some(vec!["*/*".into()]), restricted: Some(vec![]), ..agent_lists::key_entry("mac", &public, "2027-12-31T23:59:59Z", agent_lists::ACTIVE) };
+        let key = agent_lists::render_agent_key(&[entry]).unwrap();
+        let revoked = agent_lists::render_revoked(&[RevokedEntry { jti: Some(JTI.into()), exp: Some(T + 60), kid: None }]).unwrap();
+        write(AGENT_KEY_FILE, &key);
+        assert_eq!(polled(T), (loaded(&key), Poll::Unchanged));
+        write(AGENT_REVOKED_FILE, &revoked);
+        assert_eq!(polled(T), (Poll::Unchanged, loaded(&revoked)));
+        assert!(live.agent_key.fresh(at(T + 900), max).is_some_and(|k| k.ring.len() == 1 && k.ring[0].kid == public.kid()));
+        assert!(live.agent_revoked.fresh(at(T + 900), max).is_some_and(|r| r.revoked.holds(JTI, "")));
+        assert!(live.agent_key.fresh(at(T + 901), max).is_none() && live.agent_revoked.fresh(at(T + 901), max).is_none());
+        assert_eq!(polled(T + 901), (Poll::Stale, Poll::Stale));
+
+        write(AGENT_KEY_FILE, &key.replace("\"restricted\"", "\"restrict\""));
+        assert!(matches!(polled(T), (Poll::Refused(_), _)));
+        assert!(live.agent_key.loaded().is_none() && live.agent_revoked.loaded().is_some(), "refused: unloaded at once, the other stays");
+        write(AGENT_KEY_FILE, "[]");
+        assert_eq!(polled(T).0, loaded("[]"));
+        assert!(live.agent_key.loaded().is_some_and(|k| k.value.ring.is_empty()), "no key");
+        write(AGENT_REVOKED_FILE, "[");
+        assert!(matches!(polled(T), (Poll::Unchanged, Poll::Refused(_))));
+        assert!(live.agent_key.loaded().is_some() && live.agent_revoked.loaded().is_none());
+        std::fs::remove_file(dir.path().join(AGENT_KEY_FILE)).unwrap();
+        write(AGENT_REVOKED_FILE, "[]");
+        assert_eq!(polled(T), (Poll::Missing, loaded("[]")));
+        assert!(live.agent_key.loaded().is_none(), "missing: unloaded at once");
     }
 
     #[test]

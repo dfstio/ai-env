@@ -27,8 +27,12 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 UMask=0077
+# Agent tokens pass through this process: no core dump.
+LimitCORE=0
 ReadOnlyPaths=/etc/ai-env-worker
 # A source that reads files elsewhere (logs, for example) adds each of them here with ReadOnlyPaths=.
+# A journald source needs the line below. The group reads the whole host's journal: only where one is served.
+# SupplementaryGroups=systemd-journal
 
 [Install]
 WantedBy=multi-user.target

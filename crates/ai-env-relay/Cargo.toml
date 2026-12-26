@@ -36,6 +36,10 @@ path = "tests/deploy.rs"
 name = "joint"
 path = "tests/joint.rs"
 
+[[test]]
+name = "agent_tokens"
+path = "tests/agent_tokens.rs"
+
 [[example]]
 name = "dashmap_lint_negative"
 path = "examples/dashmap_lint_negative.rs"

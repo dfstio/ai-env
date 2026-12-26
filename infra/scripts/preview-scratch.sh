@@ -360,7 +360,7 @@ const s3EndpointId = ids.get(byName("aws:ec2/vpcEndpoint:VpcEndpoint", spec.NET.
 // The connector ARN (the runtime policy, S7 D5) and the proxy instance id (the ops policy, S8 operators).
 const connectorArn = ids.get(byName("aws-native:lambda:NetworkConnector", cfg.connectorName).urn);
 const proxyInstanceId = ids.get(byName("aws:ec2/instance:Instance", "ai-env-egress-proxy").urn);
-// S13: the id of the relay instance (RelayInstance of the ops policy).
+// S13: the id of the relay instance (Instances of the ops policy).
 const relayInstanceId = ids.get(byName("aws:ec2/instance:Instance", spec.NET.relayInstance).urn);
 const names = (subnet) => ({ accountId: acct, region: pol.REGION, bucket, imageName: img.imageName, logGroup: img.logGroup,
     egress: { ...spec.egressNames(cfg), vmSubnetId: subnet, vmSecurityGroupId: vmSg, connectorArn, proxyInstanceId, relayInstanceId },
@@ -393,7 +393,7 @@ const statement = (d, sid) => d.Statement.find((x) => x.Sid === sid);
 const edits = {
     "ops-runshell": ["ops", (d) => statement(d, "ProxyCommands").Resource.push(`arn:aws:ssm:${pol.REGION}::document/AWS-RunShellScript`)],
     "ops-extras": ["ops", (d) => { statement(d, "WriteSuspendedParameter").Resource = [pol.proxyParameterArn(names(vmSubnet))]; }],
-    "ops-any-instance": ["ops", (d) => { statement(d, "ProxyInstance").Resource = [`arn:aws:ec2:${pol.REGION}:${acct}:instance/*`]; }],
+    "ops-any-instance": ["ops", (d) => { statement(d, "Instances").Resource = [`arn:aws:ec2:${pol.REGION}:${acct}:instance/*`]; }],
     "runtime-widen": ["runtime", (d) => d.Statement.push({ Sid: "Widen", Effect: "Allow", Action: ["*"], Resource: ["*"] })],
     "ops-relay-commands": ["ops", (d) => statement(d, "ProxyCommands").Resource.push(pol.relayInstanceArn(names(vmSubnet)))],
     "ops-reads-tls": ["ops", (d) => statement(d, "ReadRelayParameters").Resource.push(pol.relayParameterArn(names(vmSubnet), pol.RELAY_TLS))],

@@ -8,17 +8,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Cursor, Limits, SourceError};
 
-/// Who calls, as the relay asserts it from the verified session token: never a credential.
+/// Who calls. A worker fills `caller_id` with the `iss` and `session_id` with the `sub` of the agent token it verified
+/// itself, and leaves the other two empty: `sub` is a label the owner chose for the agent, which several chats may share.
+/// Never a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Caller {
-    /// The token signer's caller id.
+    /// The token's issuer.
     pub caller_id: String,
-    /// The VM session's id.
+    /// The agent the token was minted for.
     pub session_id: String,
-    /// The grant the call went through.
+    /// Empty from a worker: a token's scope stands in its place.
     pub grant_id: String,
-    /// The VM's id (informational: every VM reaches the relay from one address).
+    /// Empty from a worker.
     pub vm_id: String,
 }
 
@@ -105,7 +107,7 @@ pub struct CallContext {
     pub request_id: String,
     /// The source's name as invoked.
     pub source: String,
-    /// Who calls, as the relay asserts it.
+    /// Who calls, as the worker verified it.
     pub caller: Caller,
     /// The effective limits (P-R45): no field is 0.
     pub limits: Limits,
@@ -113,10 +115,12 @@ pub struct CallContext {
     pub deadline: tokio::time::Instant,
     /// The call's cancellation.
     pub cancel: Cancel,
+    /// What the call's agent token narrows it to; a source that [`crate::DataSource::honors_scope`] applies it.
+    pub narrow: crate::scope::Narrow,
 }
 
 impl CallContext {
-    /// A context of these values.
+    /// A context of these values, narrowed to nothing.
     #[must_use]
     pub fn new(
         request_id: impl Into<String>,
@@ -126,7 +130,14 @@ impl CallContext {
         deadline: tokio::time::Instant,
         cancel: Cancel,
     ) -> Self {
-        CallContext { request_id: request_id.into(), source: source.into(), caller, limits, deadline, cancel }
+        CallContext { request_id: request_id.into(), source: source.into(), caller, limits, deadline, cancel, narrow: crate::scope::Narrow::default() }
+    }
+
+    /// The same, held to `narrow`.
+    #[must_use]
+    pub fn narrowed(mut self, narrow: crate::scope::Narrow) -> Self {
+        self.narrow = narrow;
+        self
     }
 
     /// The deadline less now; 0 once it passed.

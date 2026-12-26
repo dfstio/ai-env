@@ -1819,6 +1819,61 @@
       ],
       "session": "none",
       "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "agent_keygen",
+      "optional": [
+        "version",
+        "not_after",
+        "rules",
+        "restricted"
+      ],
+      "required": [
+        "op",
+        "kid",
+        "outcome"
+      ],
+      "session": "none",
+      "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "agent_token",
+      "optional": [
+        "session"
+      ],
+      "required": [
+        "outcome",
+        "jti",
+        "agent",
+        "kid",
+        "ttl",
+        "scope",
+        "scope_fp",
+        "batch",
+        "exp"
+      ],
+      "session": {
+        "detail": "session"
+      },
+      "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "agent_revoke",
+      "optional": [
+        "agent",
+        "version",
+        "pruned"
+      ],
+      "required": [
+        "kind",
+        "id",
+        "outcome"
+      ],
+      "session": "none",
+      "vm_keys": []
     }
   ],
   "v": 2

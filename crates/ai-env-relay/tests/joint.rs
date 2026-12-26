@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ai_env_relay::files::{Poll, FETCHED_FILE, TLS_FILE};
-use ai_env_relay::lists::{Grant, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
+use ai_env_relay::lists::{Grant, AGENT_KEY_FILE, AGENT_REVOKED_FILE, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
 use ai_env_relay::notify::Notifier;
 use ai_env_relay::reqlog::MemorySink;
 use ai_env_relay::{Config, Deps, Face, Limits, Peered, RelayApp, RelayError};
@@ -37,11 +37,11 @@ use ai_env_source::{BoxFuture, CallContext, CallRequest, DataSource, Health, Out
 use ai_env_worker::keys::WorkerKey;
 use ai_env_worker::session::{self, SessionClaims};
 use ai_env_worker::signer::FileSigner;
-use ai_env_worker::{policy, Dial, Io, RelayEndpoint, Tuning, Worker, WorkerError};
+use ai_env_worker::{agent_lists, policy, AgentRing, Dial, Io, RelayEndpoint, Tuning, Worker, WorkerError};
 use common::certs;
 use common::clock::ManualClock;
 use common::keys::{key_seed, test_key, test_mldsa_key};
-use common::rig::{mac_signer, mldsa_entry, worker_entry, NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP};
+use common::rig::{agent, agent_claims, agent_entry, agent_for, mac_signer, mldsa_entry, sign_agent, worker_entry, AGENT_KEY_N, NOT_AFTER, PEERS_NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP};
 use serde_json::json;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot};
@@ -159,6 +159,8 @@ async fn start() -> Relay {
     write_live(dir.path(), SIGNERS_FILE, policy::render_signers(&[mac_signer(NOT_AFTER)]).unwrap().as_bytes());
     let grants = [Grant { grant_id: "g-all".into(), allow: vec!["*/*".into()] }];
     write_live(dir.path(), GRANTS_FILE, policy::render_grants(&grants).unwrap().as_bytes());
+    write_live(dir.path(), AGENT_KEY_FILE, agent_lists::render_agent_key(&[agent_entry(&["*/*"], &[])]).unwrap().as_bytes());
+    write_live(dir.path(), AGENT_REVOKED_FILE, agent_lists::render_revoked(&[]).unwrap().as_bytes());
     write_live(dir.path(), TLS_FILE, certs::tls_pem(&leaf, &ca).as_bytes());
     // The public face admits the peers file's networks alone (R-89): the workers' addresses' documentation range.
     let peers = [policy::PeerEntry { cidr: "198.51.100.0/24".into(), label: "workers".into(), not_after: NOT_AFTER.into() }];
@@ -178,7 +180,7 @@ async fn start() -> Relay {
     let app = RelayApp::new(cfg, deps).expect("the config is valid");
     // R's I-L2 note: the in-process relay needs one poll before any handshake (the poll tick is `run`'s alone).
     let polled = app.poll_files();
-    assert_eq!(polled.iter().map(|(file, _)| *file).collect::<Vec<_>>(), ["workers", "token-signers", "grants", "tls", "peers", "access"]);
+    assert_eq!(polled.iter().map(|(file, _)| *file).collect::<Vec<_>>(), ["workers", "token-signers", "grants", "tls", "peers", "access", "agent-key", "agent-revoked"]);
     for (file, outcome) in polled {
         // R-144: the access list is absent until the first approval, and nothing here waits for it.
         if file == "access" {
@@ -297,16 +299,22 @@ impl Running {
     }
 }
 
+/// The ring file's keys on a worker's own host: the public half of agent key `n`.
+fn ring(n: u8) -> AgentRing {
+    AgentRing::of(&[agent_lists::key_entry("mac", test_mldsa_key(n).public_key(), PEERS_NOT_AFTER, agent_lists::ACTIVE)]).expect("a ring")
+}
+
 /// W's builder: the worker id, the relay under the run-time CA (`expect_relay_id` too), the worker's client
-/// certificate when it has one, a `FileSigner` of the seed's key, a `RecordingSource` over an `EchoSource` per name;
+/// certificate when it has one, a `FileSigner` of the seed's key, the ring of the rig's agent key, a `RecordingSource` over
+/// an `EchoSource` per name;
 /// the default `Tuning`; a wall clock in step with tokio's paused one. The sleep check (WM-R17) compares the two: with
 /// the real clock, a machine that needs half a minute for (a) seems to have slept, and the worker dials again.
 fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -> Built {
-    build_worker_of(relay, id, test_key(seed).into(), ip, sources)
+    build_worker_of(relay, id, test_key(seed).into(), AGENT_KEY_N, ip, sources)
 }
 
-/// `build_worker` with this key, of either algorithm.
-fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ip: &str, sources: &[&str]) -> Built {
+/// `build_worker` with this key, of either algorithm, and the ring of agent key `ring_of`.
+fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ring_of: u8, ip: &str, sources: &[&str]) -> Built {
     let dials = Arc::new(Mutex::new(Vec::new()));
     let dial = DuplexDial { app: relay.app.clone(), ip: ip.parse().unwrap(), public: relay.public.clone(), dials: dials.clone() };
     let mut endpoint = RelayEndpoint::new("ai-env-relay:443")
@@ -322,7 +330,7 @@ fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ip: &str, sources: &
     let signer = FileSigner::from_key(key);
     let start = Instant::now();
     let wall = Arc::new(move || SystemTime::UNIX_EPOCH + Duration::from_secs(T0) + start.elapsed());
-    let mut builder = Worker::builder().worker_id(id).relay(endpoint).signer(Arc::new(signer)).max_in_flight(64).max_queued(1024).wall_clock(wall);
+    let mut builder = Worker::builder().worker_id(id).relay(endpoint).signer(Arc::new(signer)).agent_ring(ring(ring_of)).max_in_flight(64).max_queued(1024).wall_clock(wall);
     let mut seen = Seen::new();
     for name in sources {
         let recorder = Arc::new(Mutex::new(Vec::new()));
@@ -382,9 +390,14 @@ fn token(seed: u8, claims: &SessionClaims) -> String {
     session::mint_for(&test_key(seed), claims, &claims.aud, claims.iat).expect("W/M's mint")
 }
 
-/// One call of `EchoSource` through V's link.
+/// One call of `EchoSource` through V's link, with the rig's agent token for every source.
 async fn call(link: &RelayLink, source: &str, op: &str, params: &serde_json::Value) -> Result<CallOut, Failure> {
-    link.call(source, op, params, 4096, 0, std::future::pending()).await
+    call_as(link, agent(), source, op, params).await
+}
+
+/// `call` with this agent token.
+async fn call_as(link: &RelayLink, agent_token: String, source: &str, op: &str, params: &serde_json::Value) -> Result<CallOut, Failure> {
+    link.call(source, op, params, 4096, 0, agent_token, std::future::pending()).await
 }
 
 /// One `echo` through V's link, its text a nonce.
@@ -419,7 +432,7 @@ fn assert_own(out: &CallOut, nonce: &str, what: &str) {
 
 /// The source names V's catalog lists.
 async fn listed(link: &RelayLink) -> Vec<String> {
-    let (entries, truncated) = link.catalog(None).await.expect("the catalog");
+    let (entries, truncated) = link.catalog(None, vec![agent()]).await.expect("the catalog");
     assert!(!truncated);
     entries.into_iter().map(|e| e.name).collect()
 }
@@ -442,7 +455,7 @@ async fn a_worker_behind_the_real_relay() {
     assert!(auth.iter().all(|l| l["sdk"] == ai_env_worker::SDK_VERSION), "W's Hello: {auth:?}");
     let status = relay.app.snapshot();
     assert_eq!((status.kx_hybrid, status.kx_classic), (2, 0), "W's endpoint has a hybrid key exchange");
-    assert!(auth.iter().all(|l| l["kx"] == "x25519mlkem768"), "rustls' default: {auth:?}");
+    assert!(auth.iter().all(|l| l["kx"] == "secp384r1mlkem1024"), "the relay's own first group: {auth:?}");
     // R-124: a worker with no client certificate fails TLS on this relay, and W says so (R-121).
     let bare = build_worker(&relay, "worker-d", 6, IP_BARE, &["example.delta"]).worker.check().await;
     assert!(matches!(&bare, Err(WorkerError::Tls(text)) if text == "the relay requires a client certificate"), "a worker without a certificate: {bare:?}");
@@ -536,7 +549,7 @@ async fn a_worker_behind_the_real_relay() {
     assert!(matches!(&checked, Err(WorkerError::Refused { code: close::REVOKED, reason }) if reason == "revoked"), "worker-c's check: {checked:?}");
     assert_eq!(listed(&links[1]).await, ["example.beta"], "worker-a's and worker-c's sources are gone, not offline");
     let gone = echo(&links[2], "example.alpha", "nonce-gone").await.expect_err("worker-a's source is gone");
-    assert_eq!((gone.code, gone.message.as_str()), (Code::NotFound, "no such source"));
+    assert_eq!((gone.code, gone.message.as_str()), (Code::PermissionDenied, "not granted"));
     let mut beta = Vec::new();
     for i in 0..100 {
         let link = links[i % LINKS].clone();
@@ -576,7 +589,7 @@ async fn a_worker_behind_the_real_relay() {
     until(Duration::from_secs(5), "the accepted call's line", || ok() == ok_before + 1).await;
     for (what, refused) in [("an unknown signer", token(4, &claims("stranger", 101))), ("mac's id under another key", token(4, &claims("mac", 102)))] {
         let link = RelayLink::over(vm_channel(&relay).await, &refused).unwrap();
-        let listing = link.catalog(None).await.expect_err(what);
+        let listing = link.catalog(None, vec![agent()]).await.expect_err(what);
         assert_eq!((listing.code, listing.message.as_str()), (Code::Unauthenticated, "authentication failed"), "{what}");
         let called = echo(&link, "example.beta", "nonce-refused").await.expect_err(what);
         assert_eq!((called.code, called.message.as_str()), (Code::Unauthenticated, "authentication failed"), "{what}");
@@ -611,7 +624,7 @@ async fn a_worker_with_an_ml_dsa_key_behind_the_real_relay() {
         write_live(relay.dir.path(), WORKERS_FILE, policy::render_workers(&[entry]).unwrap().as_bytes());
         relay.app.poll_files();
     };
-    let built = || build_worker_of(&relay, "worker-a", test_mldsa_key(1).into(), IP_A, &["example.alpha"]);
+    let built = || build_worker_of(&relay, "worker-a", test_mldsa_key(1).into(), AGENT_KEY_N, IP_A, &["example.alpha"]);
 
     name_key(2);
     let refused = built().worker.check().await;
@@ -626,4 +639,50 @@ async fn a_worker_with_an_ml_dsa_key_behind_the_real_relay() {
     assert_eq!(a.seen[0].1.lock().unwrap().len(), 1, "the worker ran it");
     let _ = a.stop.send(());
     a.task.await.expect("its task").expect("run_until is Ok");
+}
+
+/// What an info source asks of a call, relay and worker together: an agent token whose scope names it. Without one, or with
+/// one that is refused or names another source, no call reaches the source, whatever the session's grant opens (`*/*` here);
+/// and the relay's word is not enough for a worker, which verifies the same token with the keys of its own host: a relay
+/// that knows another key than the worker's ring opens nothing.
+#[tokio::test(start_paused = true)]
+async fn a_source_is_reached_only_with_a_token_both_ends_verify() {
+    let relay = start().await;
+    // Its ring holds the relay's agent key; worker-b's another one.
+    let a = spawn_worker(&relay, "worker-a", 1, IP_A, &["example.alpha", "example.alpha.logs"]);
+    let b = spawn(build_worker_of(&relay, "worker-b", test_key(2).into(), AGENT_KEY_N + 1, IP_B, &["example.beta"]));
+    until(Duration::from_secs(10), "three sources", || relay.app.snapshot().sources_live == 3).await;
+    let link = RelayLink::over(vm_channel(&relay).await, &token(7, &claims("mac", 1))).expect("a link over the duplex");
+    let text = json!({ "text": "nonce" });
+    let ran = |w: &Running| w.seen.iter().map(|(_, ids)| ids.lock().unwrap().len()).sum::<usize>();
+
+    let other_key = sign_agent(&test_mldsa_key(AGENT_KEY_N + 1), &agent_claims(&["*/*"]));
+    let ended = sign_agent(&test_mldsa_key(AGENT_KEY_N), &ai_env_worker::agent_jwt::AgentClaims { iat: T0 - 90_000, exp: T0 - 3_600, ..agent_claims(&["*/*"]) });
+    let cases = [
+        ("no token", String::new(), Code::Unauthenticated, "no agent token: this source needs one"),
+        ("the session's token as the agent's", token(7, &claims("mac", 1)), Code::Unauthenticated, "agent token refused"),
+        ("a key the relay does not know", other_key, Code::Unauthenticated, "agent token refused"),
+        ("a token past its end", ended, Code::Unauthenticated, "agent token refused"),
+        ("a scope of another source", agent_for(&["example.beta/*"]), Code::PermissionDenied, "not granted"),
+        ("a scope of another op", agent_for(&["example.alpha/sleep"]), Code::PermissionDenied, "not granted"),
+    ];
+    for (what, agent_token, code, message) in cases {
+        let no = call_as(&link, agent_token, "example.alpha", "echo", &text).await.expect_err(what);
+        assert_eq!((no.code, no.message.as_str()), (code, message), "{what}");
+    }
+    assert_eq!((ran(&a), ran(&b)), (0, 0), "no source ran a call");
+
+    let named = agent_for(&["example.alpha/echo"]);
+    assert_own(&call_as(&link, named, "example.alpha", "echo", &text).await.expect("its own token"), "nonce", "named");
+    assert_eq!(ran(&a), 1);
+
+    // The relay lets this one pass; worker-b's ring does not know its key.
+    let no = call_as(&link, agent(), "example.beta", "echo", &text).await.expect_err("the worker's own check");
+    assert_eq!((no.code, no.message.as_str()), (Code::Unauthenticated, "agent token refused"));
+    assert_eq!(ran(&b), 0, "worker-b's source ran nothing");
+
+    for w in [a, b] {
+        let _ = w.stop.send(());
+        w.task.await.expect("its task").expect("run_until is Ok");
+    }
 }

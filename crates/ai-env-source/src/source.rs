@@ -29,6 +29,12 @@ pub trait DataSource: Send + Sync + 'static {
     {
         Box::pin(async { Health::Ok })
     }
+    /// Whether this source holds a call to its token's narrowing, [`CallContext::narrow`]: tables, log units and amounts,
+    /// paths. The relay and the worker each refuse a narrowed call to a source that does not, so say yes only once every op
+    /// asks it: what it refuses is `PermissionDenied` with [`crate::scope::NOT_GRANTED`]. The worker asks once, when it is built.
+    fn honors_scope(&self) -> bool {
+        false
+    }
     /// The masking the worker applies to everything this source returns (P-R39). The built-in rules leave some
     /// forms unmasked: hex runs of other lengths than 64, `password=` parameters, `Password=…;` pairs, DSNs
     /// without `://` and `Bearer:`. A source whose output can hold them adds a custom rule.

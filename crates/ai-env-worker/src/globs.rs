@@ -1,71 +1,14 @@
-//! Ids, globs and rules (WM-R1, WM-R2).
+//! Ids, globs and rules (WM-R1, WM-R2). The globs are ai-env-source's (`scope`).
 
 use ai_env_source::names;
-
-/// The longest glob: `ai_env_source::names::NAME_MAX`.
-pub const GLOB_MAX: usize = 64;
-/// The most `*` in one glob.
-pub const GLOB_STARS_MAX: usize = 4;
+pub use ai_env_source::scope::{glob_match, globs_meet, rule_match, valid_glob, valid_rule, GLOB_MAX, GLOB_STARS_MAX};
 
 /// The VM registry's pending prefix, refused in any case (`vm::registry::is_vm_id`).
 const PENDING_PREFIX: &str = "pending-";
 
-/// A character of §P's names: `[a-z0-9._-]`.
-fn name_char(c: u8) -> bool {
-    matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-')
-}
-
 /// §P's name grammar: `names::check_worker_id(s).is_ok()`.
 pub fn valid_id(s: &str) -> bool {
     names::check_worker_id(s).is_ok()
-}
-
-/// 1 to 64 characters of the name alphabet plus `*`, at most 4 `*`, starting with `[a-z0-9*]`.
-pub fn valid_glob(s: &str) -> bool {
-    let b = s.as_bytes();
-    matches!(b.first(), Some(b'a'..=b'z' | b'0'..=b'9' | b'*'))
-        && b.len() <= GLOB_MAX
-        && b.iter().all(|&c| name_char(c) || c == b'*')
-        && b.iter().filter(|&&c| c == b'*').count() <= GLOB_STARS_MAX
-}
-
-/// `*` matches any run of name characters (the empty run too); the glob matches the whole name. A glob
-/// WM-R1 refuses, or a name §P refuses, matches nothing.
-pub fn glob_match(glob: &str, name: &str) -> bool {
-    valid_glob(glob) && names::check_source_name(name).is_ok() && wild(glob.as_bytes(), name.as_bytes())
-}
-
-/// The match itself: every glob character but `*` matches itself; on a mismatch the last `*` takes one
-/// more character and the rest is tried again.
-fn wild(glob: &[u8], name: &[u8]) -> bool {
-    let (mut g, mut n) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while n < name.len() {
-        if glob.get(g) == Some(&b'*') {
-            star = Some((g, n));
-            g += 1;
-        } else if glob.get(g) == Some(&name[n]) {
-            g += 1;
-            n += 1;
-        } else if let Some((sg, sn)) = star {
-            star = Some((sg, sn + 1));
-            g = sg + 1;
-            n = sn + 1;
-        } else {
-            return false;
-        }
-    }
-    glob[g..].iter().all(|&c| c == b'*')
-}
-
-/// `<source-glob>/<op-glob>`.
-pub fn valid_rule(rule: &str) -> bool {
-    rule.split_once('/').is_some_and(|(source, op)| valid_glob(source) && valid_glob(op))
-}
-
-/// Both halves of the rule match.
-pub fn rule_match(rule: &str, source: &str, op: &str) -> bool {
-    valid_rule(rule) && rule.split_once('/').is_some_and(|(s, o)| glob_match(s, source) && glob_match(o, op))
 }
 
 /// 1 to 128 of `[A-Za-z0-9-]`, not starting with `-` nor `pending-` in any case.
@@ -81,6 +24,16 @@ pub fn valid_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => c == b'-',
             _ => matches!(c, b'0'..=b'9' | b'a'..=b'f'),
         })
+}
+
+/// [`valid_uuid`] of version 7 (its times sort), RFC 9562's variant.
+pub fn valid_uuid7(s: &str) -> bool {
+    valid_uuid(s) && s.as_bytes()[14] == b'7' && matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+}
+
+/// An agent key's id: 43 of `[A-Za-z0-9_-]`, the base64url of a SHA-256.
+pub fn valid_kid(s: &str) -> bool {
+    s.len() == 43 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
 /// The relay id: §P's name (P-R40), `names::check_source_name`'s rule (WM-R2, review A-L10).
@@ -154,6 +107,15 @@ mod tests {
         assert!(!valid_uuid("0199A1B2-0000-7000-8000-00000000000A"), "uppercase");
         assert!(!valid_uuid(&uuid[..35]), "35 characters");
         assert!(!valid_uuid("0199a1b2x0000-7000-8000-000000000002"), "a hyphen missing");
+
+        assert!(valid_uuid7(uuid));
+        for not in ["0199a1b2-0000-4000-8000-000000000002", "0199a1b2-0000-7000-c000-000000000002", "0199A1B2-0000-7000-8000-000000000002", ""] {
+            assert!(!valid_uuid7(not), "{not:?} is no version 7 uuid");
+        }
+        assert!(valid_kid(&format!("{}bZ0_-", "a".repeat(38))));
+        for not in ["", &"a".repeat(42), &"a".repeat(44), &format!("{}+", "a".repeat(42)), &format!("{}=", "a".repeat(42))] {
+            assert!(!valid_kid(not), "{not:?} is no key id");
+        }
 
         assert!(valid_relay_id("relay-test"));
         for not in ["relay test", "Relay", &"r".repeat(65)] {

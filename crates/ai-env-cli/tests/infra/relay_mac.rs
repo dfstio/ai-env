@@ -47,7 +47,7 @@ pub(crate) struct World {
     tmp: tempfile::TempDir,
 }
 
-fn fake(name: &str) -> PathBuf {
+pub(crate) fn fake(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fakes").join(name)
 }
 
@@ -78,7 +78,7 @@ impl World {
         w
     }
 
-    fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         self.tmp.path()
     }
 
@@ -115,8 +115,16 @@ impl World {
     /// `ai-env relay <args>` with the fakes first on PATH, run as `who`.
     fn cmd(&self, args: &[&str], who: Who) -> Command {
         let all: Vec<&str> = std::iter::once("relay").chain(args.iter().copied()).collect();
-        let mut cmd = ai_env(self.root(), &all);
+        self.cmd_of(&all, who)
+    }
+
+    /// `ai-env <all>`, otherwise as [`World::cmd`].
+    pub(crate) fn cmd_of(&self, all: &[&str], who: Who) -> Command {
+        // `relay_agent` puts the agent-token signer's fake beside an `ai-env` of the world's own.
+        let own = self.root().join("bin").join("ai-env");
+        let mut cmd = if own.exists() { ai_env_at(&own, self.root(), all) } else { ai_env(self.root(), all) };
         cmd.env("PATH", format!("{}:/usr/bin:/bin", self.root().join("bin").display()))
+            .env("FAKE_AGENT_SIGNER_DIR", self.root().join("signer"))
             .env("TMPDIR", self.root().join("tmp"))
             .env("FAKE_AGE_LOG", self.age_log())
             .env("FAKE_AWS_LOG", self.aws_log())
@@ -159,7 +167,7 @@ impl World {
     }
 
     /// The aws calls of the last run, one argv per line.
-    fn aws_calls(&self) -> Vec<String> {
+    pub(crate) fn aws_calls(&self) -> Vec<String> {
         fs::read_to_string(self.aws_log()).unwrap_or_default().lines().map(str::to_string).collect()
     }
 
@@ -177,7 +185,7 @@ impl World {
     }
 
     /// Parameter `name` holds `value` at `version`.
-    fn set_param(&self, name: &str, value: &str, version: u64) {
+    pub(crate) fn set_param(&self, name: &str, value: &str, version: u64) {
         let f = self.root().join("ssm").join(name.trim_start_matches('/'));
         fs::create_dir_all(f.parent().unwrap()).unwrap();
         fs::write(&f, value).unwrap();
@@ -191,15 +199,15 @@ impl World {
     }
 
     /// A scripted answer of the fake aws (`answers/<name>`), JSON or raw.
-    fn answer(&self, name: &str, text: &str) {
+    pub(crate) fn answer(&self, name: &str, text: &str) {
         fs::write(self.root().join("answers").join(name), text).unwrap();
     }
 
-    fn unanswer(&self, name: &str) {
+    pub(crate) fn unanswer(&self, name: &str) {
         let _ = fs::remove_file(self.root().join("answers").join(name));
     }
 
-    fn audit(&self, event: &str) -> Vec<serde_json::Value> {
+    pub(crate) fn audit(&self, event: &str) -> Vec<serde_json::Value> {
         fs::read_to_string(self.bridge().join("audit.jsonl"))
             .unwrap_or_default()
             .lines()
@@ -238,7 +246,7 @@ impl World {
     }
 
     /// Every file under the tree holding `needle` (the fakes' logs included).
-    fn holding(&self, needle: &str) -> Vec<PathBuf> {
+    pub(crate) fn holding(&self, needle: &str) -> Vec<PathBuf> {
         let (mut todo, mut out) = (vec![self.root().to_path_buf()], Vec::new());
         while let Some(dir) = todo.pop() {
             for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -253,7 +261,7 @@ impl World {
     }
 }
 
-fn code(o: &Output) -> i32 {
+pub(crate) fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
 }
 
@@ -261,7 +269,7 @@ fn key_text(seed: u8) -> String {
     SigningKey::from_seed(&crate::temp_values::key_seed(seed)).unwrap().public_key().text()
 }
 
-fn key_of(seed: u8) -> PublicKey {
+pub(crate) fn key_of(seed: u8) -> PublicKey {
     SigningKey::from_seed(&crate::temp_values::key_seed(seed)).unwrap().public_key()
 }
 
@@ -475,7 +483,7 @@ fn relay_lists_are_written_by_the_deployer_only() {
     let o = w.run(&["grant", "default", "--remove"], Who::Deployer);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!(w.param(GRANTS), Some(("[]".to_string(), 3)));
-    assert!(stdout(&o).contains(&format!("removed grant default ({GRANTS} v3): tokens naming it are refused within 60 s")), "{}", stdout(&o));
+    assert!(stdout(&o).contains(&format!("removed grant default ({GRANTS} v3): session tokens naming it are refused within 60 s")), "{}", stdout(&o));
     let o = w.run(&["allow", "worker-d", "--key", &key_text(4), "--sources", "*"], Who::Deployer);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(stdout(&o).contains(" for sources * until ") && stdout(&o).ends_with("\nthis worker may register any source name\n"), "{}", stdout(&o));
@@ -586,6 +594,7 @@ fn relay_start_stop_and_status_are_ops_commands() {
         w.set_param(name, "[]", 1);
     }
     w.set_param(PEERS, &peers_value(&[("198.51.100.0/24", "office", IN_FORCE)]), 1);
+    w.agent_lists();
     let o = w.run(&["status"], Who::Ops);
     assert_eq!(code(&o), 1, "not a token signer yet: {}{}", stdout(&o), stderr(&o));
     let out = stdout(&o);
@@ -1039,7 +1048,7 @@ fn relay_tls_value_reaches_ssm_on_stdin_never_through_a_file() {
 #[test]
 fn relay_help_says_what_each_command_does() {
     let w = World::new();
-    let rules = format!("Its rules, <source-glob>/<op-glob>, 1 to {} (they replace the grant's whole set; grants are default-deny)", policy::RULES_MAX);
+    let rules = format!("Its rules, <source-glob>/<op-glob>, 1 to {} (they replace the grant's whole set). Of a [relay].restricted grant they are the sources that need an approval too: publish the key again (ai-env relay token-key publish)", policy::RULES_MAX);
     let wanted: [(&str, Vec<&str>); 7] = [
         ("stop", vec!["Stop the relay instance (as ai-env-ops): VM relay calls answer unavailable and workers keep dialing until ai-env relay start"]),
         ("revoke", vec!["The worker's id (with --token-signer: the token signer's)", "Remove a token signer, not a worker"]),
@@ -1047,7 +1056,7 @@ fn relay_help_says_what_each_command_does() {
         ("status", vec!["One JSON object: the instance, the lists and this Mac's keys (each key as its fingerprint) and agent, and the verdict with its rows as printed"]),
         ("pubkey", vec!["Print this Mac's relay public keys from the sealed container's notes (no Touch ID; --verify checks them: one Touch ID)"]),
         ("allow", vec!["Allow a worker, or with --token-signer a Mac's session key, in the relay's lists (as ai-env-deployer)", "The last valid day, UTC (default: a year from today; at most two years ahead)", "The grant ids this token signer may mint tokens for: globs (default: the entry's own set, or every grant for a new one; <worker_id>-sole needs a set with no glob of * alone, and while [relay].restricted names a grant no other signer may reach one: exit 9)"]),
-        ("access", vec!["Approve a remote chat for a grant, or take it back, in /ai-env/relay/access (as ai-env-ops): the relay applies it within about 70 s, with no restart", "The grant to allow this chat, one of [relay].offer", "1 to 90 (default 30)"]),
+        ("access", vec!["Approve a remote chat for a grant, or take it back, in /ai-env/relay/access (as ai-env-ops): what a [relay].restricted source needs beside an agent token. The relay applies it within about 70 s, with no restart", "The grant to allow this chat, one of [relay].offer", "1 to 90 (default 30)"]),
     ];
     let mut missing = Vec::new();
     for (sub, texts) in wanted {
@@ -1698,7 +1707,7 @@ fn log_answer(lines: &[serde_json::Value]) -> String {
 
 /// A status line of a relay: its `client_certs` when given (an older relay's line has no such key, R-132), its peers
 /// list's keys when `peers`.
-fn status_of(client_certs: Option<bool>, peers: bool) -> serde_json::Value {
+pub(crate) fn status_of(client_certs: Option<bool>, peers: bool) -> serde_json::Value {
     let mut line = serde_json::json!({"ts": "2026-10-29T10:00:00.000Z", "ev": "status", "relay_version": "0.12.0", "protocol": 1, "uptime_s": 600, "tunnels": 2, "sources_live": 3, "sources_offline": 0, "calls_in_flight": 0, "sessions": 1, "workers_version": "0123456789abcdef", "workers_age_s": 30, "signers_version": "1123456789abcdef", "signers_age_s": 31, "grants_version": "2123456789abcdef", "grants_age_s": 32, "tls_loaded": true, "unknown_frames": 0, "log_dropped": 0, "log_suppressed": 0});
     if peers {
         line["peers_version"] = serde_json::json!("3123456789abcdef");
@@ -1712,12 +1721,12 @@ fn status_of(client_certs: Option<bool>, peers: bool) -> serde_json::Value {
 
 /// One `relay status` world: the instance running, SSM online, this Mac a token signer, every list valid, the three log
 /// reads (the status line, the refused hour, the reload's why=disk) answered in order.
-struct StatusWorld {
-    w: World,
+pub(crate) struct StatusWorld {
+    pub(crate) w: World,
 }
 
 impl StatusWorld {
-    fn new() -> StatusWorld {
+    pub(crate) fn new() -> StatusWorld {
         let w = World::new();
         w.answer("ec2.describe-instances.json", &instance_doc("running"));
         w.answer("ssm.describe-instance-information.json", &ping_doc(Some("Online")));
@@ -1729,13 +1738,14 @@ impl StatusWorld {
             w.set_param(name, "[]", 1);
         }
         w.set_param(PEERS, &peers_value(&[("198.51.100.0/24", "office", IN_FORCE)]), 1);
+        w.agent_lists();
         let s = StatusWorld { w };
         s.logs(status_of(Some(false), true), &[], &[]);
         s
     }
 
     /// The three log reads' answers: the status line, the lines of the refused hour, the reload's.
-    fn logs(&self, status: serde_json::Value, refused: &[serde_json::Value], reload: &[&str]) {
+    pub(crate) fn logs(&self, status: serde_json::Value, refused: &[serde_json::Value], reload: &[&str]) {
         self.w.answer("logs.filter-log-events.1.json", &log_answer(&[status]));
         self.w.answer("logs.filter-log-events.2.json", &log_answer(refused));
         let events: Vec<serde_json::Value> = reload.iter().enumerate().map(|(i, l)| serde_json::json!({"logStreamName": format!("{INSTANCE}/reload"), "timestamp": 1_793_268_000_000u64 + 60_000 * i as u64, "message": l, "ingestionTime": 1_793_268_000_100u64, "eventId": i.to_string()})).collect();
@@ -1743,7 +1753,7 @@ impl StatusWorld {
     }
 
     /// `relay status` as ops: its exit, its rows.
-    fn status(&self) -> (i32, String) {
+    pub(crate) fn status(&self) -> (i32, String) {
         let o = self.w.run(&["status"], Who::Ops);
         (code(&o), stdout(&o))
     }
@@ -1877,10 +1887,11 @@ fn relay_status_shows_the_peers_the_certificates_and_the_refused_hour() {
     assert_eq!(out.matches("[?? ]").count(), 1, "for it alone: {out}");
     assert!(out.contains(&format!("[ok ] {WORKERS} v1")) && out.contains(&format!("[ok ] {GRANTS} v1")) && out.contains(&format!("[ok ] {SIGNERS} v")), "{out}");
     let names: Vec<String> = w.aws_calls().into_iter().filter(|c| c.starts_with("ssm get-parameters")).collect();
-    assert_eq!(names.len(), 3, "three reads: {names:?}");
+    assert_eq!(names.len(), 4, "four reads: {names:?}");
     assert!(names[0].contains(WORKERS) && names[0].contains(SIGNERS) && names[0].contains(GRANTS) && !names[0].contains(PEERS), "{names:?}");
     assert!(names[1].contains(&format!("--names {PEERS} ")) && !names[1].contains(WORKERS), "{names:?}");
     assert!(names[2].contains(&format!("--names {ACCESS} ")) && !names[2].contains(WORKERS) && !names[2].contains(PEERS), "{names:?}");
+    assert!(names[3].contains("--names /ai-env/relay/agent-key /ai-env/relay/agent-revoked "), "{names:?}");
     let (rc, doc) = s.json();
     assert_eq!(rc, 7, "{doc}");
     assert!(doc["peers"].is_null() && doc["workers"].is_array(), "{doc}");
@@ -2206,7 +2217,7 @@ fn relay_access_edits_the_access_list() {
     for who in [Who::Ops, Who::Deployer] {
         let o = w.run(&allow("g-a"), who);
         assert_eq!(code(&o), 9, "{who:?}: {}", stderr(&o));
-        assert!(stderr(&o).contains(&format!("relay access: grant g-a is not in {GRANTS} v0, so this chat would reach nothing through it: ai-env as deployer -- ai-env relay grant g-a '<source-glob>/<op-glob>'")), "{who:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(&format!("relay access: grant g-a is not in {GRANTS} v0, so there is nothing to approve: ai-env as deployer -- ai-env relay grant g-a '<source-glob>/<op-glob>'")), "{who:?}: {}", stderr(&o));
         assert!(puts(&w).is_empty(), "{:?}", puts(&w));
     }
     let grants: Vec<policy::Grant> = ["g-a", "g-b", "g-c"].iter().map(|g| policy::Grant { grant_id: (*g).into(), allow: vec!["example-*/*".into()] }).collect();
@@ -2217,7 +2228,7 @@ fn relay_access_edits_the_access_list() {
     let end_30 = access_end(30);
     assert_eq!(w.param(ACCESS), Some((access_value(&[access_entry(CHAT_A, &["g-a"], &end_30)]), 1)));
     assert_eq!(stdout(&o), format!("allowed chat {CHAT_A} (session {SID_A}) grant g-a until {end_30} ({ACCESS} v1, 1 chat(s)); the relay applies it within about 70 s, with no restart\n"));
-    assert!(!stderr(&o).contains("note:"), "a chat holding a token, and no other grant, hears nothing more: {}", stderr(&o));
+    assert_eq!(all_notes(&o), [NO_APPROVAL_NEEDED], "a chat holding a session token, and no other grant, hears nothing more");
     let reads: Vec<String> = w.aws_calls().into_iter().filter(|c| c.starts_with("ssm get-parameters")).collect();
     assert!(reads.len() == 1 && reads[0].contains(&format!("--names {ACCESS} {GRANTS} {SIGNERS} ")), "one read of the three: {reads:?}");
     let put = puts(&w);
@@ -2241,16 +2252,16 @@ fn relay_access_edits_the_access_list() {
     assert_eq!(w.param(ACCESS), Some((access_value(&[access_entry(CHAT_A, &["g-a", "g-b"], &end_30)]), 2)), "a shorter --days keeps the later end");
     assert!(puts(&w)[0].contains("--overwrite"), "{:?}", puts(&w));
     assert!(stdout(&o).contains(&format!("grant g-b until {end_30} ({ACCESS} v2, 1 chat(s))")), "{}", stdout(&o));
-    assert_eq!(stderr(&o).lines().filter(|l| l.starts_with("note:")).collect::<Vec<_>>(), [format!("note: chat {CHAT_A}'s entry holds g-a too: one end, {end_30}, covers them all")], "the end it asked for gave way, and g-a keeps it");
+    assert_eq!(notes_of(&o), [format!("note: chat {CHAT_A}'s entry holds g-a too: one end, {end_30}, covers them all")], "the end it asked for gave way, and g-a keeps it");
     let o = w.run(&["access", SID_A, "--allow", "g-b", "--days", "90"], Who::Deployer);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let end_90 = access_end(90);
     assert_eq!(w.param(ACCESS), Some((access_value(&[access_entry(CHAT_A, &["g-a", "g-b"], &end_90)]), 3)), "a longer one moves it");
     assert_eq!(w.audit("relay_access").pop().unwrap()["detail"]["outcome"].as_str(), Some("extended"));
-    assert_eq!(stderr(&o).lines().filter(|l| l.starts_with("note:")).collect::<Vec<_>>(), [format!("note: chat {CHAT_A}'s entry holds g-a too: one end, {end_90}, covers them all")], "g-a is stretched with it");
+    assert_eq!(notes_of(&o), [format!("note: chat {CHAT_A}'s entry holds g-a too: one end, {end_90}, covers them all")], "g-a is stretched with it");
     // The same grant to the same end writes nothing, so it stretches nothing and says nothing.
     let o = w.run(&["access", SID_A, "--allow", "g-b", "--days", "90"], Who::Ops);
-    assert!(code(&o) == 0 && !stderr(&o).contains("note:"), "{}", stderr(&o));
+    assert!(code(&o) == 0 && notes_of(&o).is_empty(), "{}", stderr(&o));
     // A write that jumps a version (M-WM87): exit 7 naming both. It may have landed, so nothing here says what the list
     // holds: its row says `unknown`, with no version, and the cache goes.
     assert!(w.has_access_cache());
@@ -2374,11 +2385,11 @@ fn relay_access_edits_the_access_list() {
     w.session(SID_A, "remote", Some(CHAT_A), Some("no_agent"));
     let o = w.run(&allow("g-a"), Who::Ops);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert!(stderr(&o).contains(&format!("note: session {SID_A}'s latest spawn holds no session token (relay=no_agent): the chat reaches this grant from its next spawn (ai-env session migrate {SID_A})\n")), "{}", stderr(&o));
+    assert!(stderr(&o).contains(&format!("note: session {SID_A}'s latest spawn holds no session token (relay=no_agent), so no call of the chat reaches a source until its next spawn (ai-env session migrate {SID_A})\n")), "{}", stderr(&o));
     w.session(SID_A, "remote", Some(CHAT_A), Some("off"));
     let o = w.run(&allow("g-b"), Who::Ops);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert!(stderr(&o).contains(&format!("note: session {SID_A}'s latest spawn holds no session token (relay=off): [relay].grant or its workspace's relay_grant names none, so the chat reaches this grant from the first spawn after one does\n")), "{}", stderr(&o));
+    assert!(stderr(&o).contains(&format!("note: session {SID_A}'s latest spawn holds no session token (relay=off): [relay].grant or its workspace's relay_grant names none, so no call of the chat reaches a source until the first spawn after one does\n")), "{}", stderr(&o));
     // This Mac's token signer leaves the grant out (R-135, R-145): the approval is written, and a note says it reaches
     // nothing; one already held says so too. No `grants`, a glob that matches, another signer's set and a list that does not
     // parse say nothing, and none refuses the approval. `--remove` reads no signers.
@@ -2426,7 +2437,7 @@ fn relay_access_edits_the_access_list() {
     fs::remove_file(&file).unwrap();
     fs::remove_file(format!("{}.version", file.display())).unwrap();
     let o = w.run(&["access", "--list"], Who::Ops);
-    assert_eq!((code(&o), stdout(&o)), (0, format!("{ACCESS}: absent: no chat has more than its token's grant\n")));
+    assert_eq!((code(&o), stdout(&o)), (0, format!("{ACCESS}: absent: no chat is approved a restricted source\n")));
     let o = w.run(&["access", "--list", "--json"], Who::Ops);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout(&o)).unwrap(), serde_json::json!({"version": 0, "entries": []}));
     // `session forget`: the row is how `relay access` finds a chat, so one that leaves an entry in force with no row to name it
@@ -2458,8 +2469,8 @@ fn relay_status_shows_the_access_list() {
     // Absent: its note right after the peers rows, `[]`, the cache at version 0.
     let (rc, out) = s.status();
     assert_eq!(rc, 0, "{out}");
-    let absent = format!("[-  ] {ACCESS}: absent: no chat has more than its token's grant\n");
-    assert!(out.ends_with(&format!("[-  ]   peer office 198.51.100.0/24 until {IN_FORCE}\n{absent}")), "{out}");
+    let absent = format!("[-  ] {ACCESS}: absent: no chat is approved a restricted source\n");
+    assert!(out.contains(&format!("[-  ]   peer office 198.51.100.0/24 until {IN_FORCE}\n{absent}")), "{out}");
     let (rc, doc) = s.json();
     assert_eq!((rc, &doc["access"]), (0, &serde_json::json!([])), "{doc}");
     assert_eq!((&w.access_cache()["version"], &w.access_cache()["entries"]), (&serde_json::json!(0), &serde_json::json!([])));
@@ -2467,7 +2478,7 @@ fn relay_status_shows_the_access_list() {
     w.set_param(ACCESS, &access_value(&[access_entry(CHAT_B, &["g-b"], LAPSED), access_entry(CHAT_A, &["g-b", "g-a"], IN_FORCE)]), 3);
     let (rc, out) = s.status();
     assert_eq!(rc, 0, "{out}");
-    assert!(out.ends_with(&format!("[ok ] {ACCESS} v3: 2 chat(s), 1 in force\n[-  ]   chat {CHAT_A} grants g-a,g-b until {IN_FORCE}\n[-  ]   chat {CHAT_B} grants g-b until {LAPSED} EXPIRED\n")), "{out}");
+    assert!(out.contains(&format!("[ok ] {ACCESS} v3: 2 chat(s), 1 in force\n[-  ]   chat {CHAT_A} grants g-a,g-b until {IN_FORCE}\n[-  ]   chat {CHAT_B} grants g-b until {LAPSED} EXPIRED\n")), "{out}");
     let (rc, doc) = s.json();
     assert_eq!(rc, 0, "{doc}");
     assert_eq!(doc["access"], serde_json::json!([{"chat": CHAT_A, "grants": ["g-a", "g-b"], "not_after": IN_FORCE, "expired": false}, {"chat": CHAT_B, "grants": ["g-b"], "not_after": LAPSED, "expired": true}]), "{doc}");
@@ -2496,7 +2507,7 @@ fn relay_status_shows_the_access_list() {
     assert_eq!(out.matches("[?? ]").count(), 1, "for it alone: {out}");
     assert!(out.contains(&format!("[ok ] {PEERS} v1")) && out.contains(&format!("[ok ] {GRANTS} v1")), "{out}");
     let reads: Vec<String> = w.aws_calls().into_iter().filter(|c| c.starts_with("ssm get-parameters")).collect();
-    assert!(reads.len() == 3 && reads[2].contains(&format!("--names {ACCESS} ")), "{reads:?}");
+    assert!(reads.len() == 4 && reads[2].contains(&format!("--names {ACCESS} ")), "{reads:?}");
     let (rc, doc) = s.json();
     assert!(rc == 7 && doc["access"].is_null() && doc["peers"].is_array(), "{doc}");
     assert_eq!(w.access_cache()["version"], 4, "as last read");
@@ -3462,8 +3473,21 @@ impl World {
 }
 
 /// The `note:` lines of a run's stderr.
-fn notes_of(o: &Output) -> Vec<String> {
+fn all_notes(o: &Output) -> Vec<String> {
     stderr(o).lines().filter(|l| l.starts_with("note: ")).map(str::to_string).collect()
+}
+
+/// Every `--allow`'s last note: what the approval is good for, of a restricted grant and of any other.
+const ALSO_A_TOKEN: &str = "note: an approval opens nothing by itself: the chat also needs an agent token that names the source (ai-env relay token mint)";
+const NO_APPROVAL_NEEDED: &str = "note: this grant is not in [relay].restricted, so its sources need no approval: an agent token alone opens them (ai-env relay token mint)";
+
+/// [`all_notes`] without that last one.
+fn notes_of(o: &Output) -> Vec<String> {
+    let mut notes = all_notes(o);
+    if notes.last().is_some_and(|n| n == ALSO_A_TOKEN || n == NO_APPROVAL_NEEDED) {
+        notes.pop();
+    }
+    notes
 }
 
 /// The command a refusal or a row names after `ai-env as deployer -- ai-env relay `, as words, its `)` cut.
@@ -3485,7 +3509,7 @@ fn named_command(text: &str) -> Vec<String> {
 fn relay_access_restricted_rules() {
     let w = World::new();
     let (sole, shared) = w.sole_workspaces("[relay]\ngrant = \"no-grant\"\noffer = [\"g-o\", \"g-r\"]\nrestricted = [\"g-r\"]\n");
-    let grants: Vec<policy::Grant> = ["g-o", "g-r"].iter().map(|g| policy::Grant { grant_id: (*g).into(), allow: vec!["example-*/*".into()] }).collect();
+    let grants: Vec<policy::Grant> = [("g-o", "example-*/*"), ("g-r", "vault-*/*")].iter().map(|(g, rule)| policy::Grant { grant_id: (*g).into(), allow: vec![(*rule).into()] }).collect();
     w.set_param(GRANTS, &policy::render_grants(&grants).unwrap(), 4);
     w.vm_placed(VM_ALONE, Some(CHAT_A));
     w.vm_placed(VM_SHARED, None);
@@ -3502,6 +3526,7 @@ fn relay_access_restricted_rules() {
     assert_eq!(w.sole_since(SID_B), None, "a refusal marks nothing");
     let o = w.run(&["access", SID_B, "--allow", "g-o"], Who::Ops);
     assert_eq!(code(&o), 0, "an ordinary grant: {}", stderr(&o));
+    assert_eq!(all_notes(&o).last().map(String::as_str), Some(NO_APPROVAL_NEEDED));
     let end_30 = access_end(30);
     // --days: at most 30 for it, exit 2 before any AWS call; the general range first.
     w.chat_in(SID_A, CHAT_A, Some(&sole), Some(VM_ALONE), "minted");
@@ -3517,6 +3542,7 @@ fn relay_access_restricted_rules() {
     let o = w.run(&["access", SID_A, "--allow", "g-r"], Who::Ops);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let end_7 = access_end(7);
+    assert_eq!(all_notes(&o).last().map(String::as_str), Some(ALSO_A_TOKEN));
     assert_eq!(w.access_of(), (vec![access_entry(CHAT_A, &["g-r"], &end_7), access_entry(CHAT_B, &["g-o"], &end_30)], 2));
     assert_eq!(stdout(&o), format!("allowed chat {CHAT_A} (session {SID_A}) grant g-r until {end_7} ({ACCESS} v2, 2 chat(s)); the relay applies it within about 70 s, with no restart\n"));
     assert_eq!(
@@ -3578,7 +3604,7 @@ fn relay_access_restricted_rules() {
     // Its chat now on a VM chats share (a start before the mark): reopen, never migrate; the row's rewrite keeps the mark.
     w.chat_in(SID_A, CHAT_A, Some(&sole), Some(VM_SHARED), "no_agent");
     assert_eq!(w.sole_since(SID_A), Some(since.clone()), "no write takes it off");
-    let reopen = format!("note: session {SID_A} runs on {VM_SHARED}, a VM not placed for this chat alone, whose tokens never reach g-r: the chat reaches it from its next start, on a VM of its own: reopen the chat");
+    let reopen = format!("note: session {SID_A} runs on {VM_SHARED}, a VM not placed for this chat alone, whose session tokens never carry g-r: the chat reaches it from its next start, on a VM of its own: reopen the chat");
     let o = w.run(&["access", SID_A, "--allow", "g-r", "--days", "29"], Who::Ops);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let end_29 = access_end(29);
@@ -3608,6 +3634,13 @@ fn relay_access_restricted_rules() {
     assert_eq!(w.sole_since(SID_C), None);
     let o = w.run(&["access", SID_C, "--allow", "g-r"], Who::Ops);
     assert!(code(&o) == 0 && w.sole_since(SID_C).is_some(), "it writes once it can: {}", stderr(&o));
+    // The list lacks a restricted grant: no other grant is approved while nobody can say which sources that one guards.
+    w.set_param(GRANTS, &policy::render_grants(&grants[..1]).unwrap(), 5);
+    let o = w.run(&["access", SID_A, "--allow", "g-o"], Who::Ops);
+    assert_eq!(code(&o), 9, "{}", stderr(&o));
+    assert!(stderr(&o).contains(&format!("relay access: the [relay].restricted grant g-r is not in {GRANTS} v5, so nobody can say whether g-o reaches its sources")) && puts(&w).is_empty(), "{}", stderr(&o));
+    let o = w.run(&["access", SID_A, "--allow", "g-r"], Who::Ops);
+    assert!(code(&o) == 9 && stderr(&o).contains("so there is nothing to approve"), "{}", stderr(&o));
     // --remove takes the grant, keeps the end and the mark.
     let o = w.run(&["access", SID_A, "--remove", "g-r"], Who::Ops);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -3691,6 +3724,9 @@ fn relay_status_restricted_rows() {
     let s = StatusWorld::new();
     let w = &s.w;
     s.logs(status_of(Some(true), true), &[], &[]);
+    let rules = |sets: &[(&str, &[&str])]| policy::render_grants(&sets.iter().map(|(id, allow)| policy::Grant { grant_id: (*id).into(), allow: allow.iter().map(|r| (*r).to_string()).collect() }).collect::<Vec<_>>()).unwrap();
+    w.set_param(GRANTS, &rules(&[("g-o", &["public-*/*"]), ("g-r", &["vault-*/list"])]), 1);
+    w.agent_lists_with(&["vault-*/list"]);
     let restricted = "[relay]\ngrant = \"no-grant\"\noffer = [\"g-o\", \"g-r\"]\nrestricted = [\"g-r\"]\n";
     let (sole_dir, _) = w.sole_workspaces(restricted);
     let (worker, session) = sealed_keys(w);
@@ -3773,19 +3809,20 @@ fn relay_status_restricted_rows() {
     assert_eq!(out.matches("past the 30 days").count(), 1, "{out}");
     let (_, doc) = s.json();
     assert_eq!(doc["access"][0]["restricted"], serde_json::json!(["g-r"]), "{doc}");
-    // The grants' rules: an ordinary grant `mac` reaches whose rule meets a restricted grant's (`*/*` and `vault-*/list`) is
-    // [NO ], naming the grant to narrow; once narrowed it says nothing, nor does a grant only the sole signer reaches.
-    let rules = |sets: &[(&str, &[&str])]| policy::render_grants(&sets.iter().map(|(id, allow)| policy::Grant { grant_id: (*id).into(), allow: allow.iter().map(|r| (*r).to_string()).collect() }).collect::<Vec<_>>()).unwrap();
+    // The grants' rules: any ordinary grant whose rule meets a restricted grant's (`*/*` and `vault-*/list`) is [NO ], naming
+    // the grant to narrow, whichever signer reaches it; once narrowed it says nothing.
+    let row_for = |grant: &str, rule: &str| format!("[NO ] grant {grant} (rule {rule}) reaches the sources of the [relay].restricted grant g-r (rule vault-*/list): an ordinary approval of {grant} opens them to an agent token (ai-env as deployer -- ai-env relay grant {grant} '<rules that leave them out>')");
     w.set_param(GRANTS, &rules(&[("g-o", &["*/*"]), ("g-r", &["vault-*/list"]), ("g-x", &["vault-*/*"])]), 2);
     let (rc, out) = s.status();
     assert_eq!(rc, 1, "{out}");
     let rows: Vec<&str> = out.lines().filter(|l| l.contains("reaches the sources of")).collect();
-    assert_eq!(rows, ["[NO ] grant g-o (rule */*) reaches the sources of the [relay].restricted grant g-r (rule vault-*/list), and token signer mac reaches g-o: a token it mints on a VM chats share reaches those sources through it (ai-env as deployer -- ai-env relay grant g-o '<rules that leave them out>')"], "{out}");
-    w.set_param(GRANTS, &rules(&[("g-o", &["vault-*/get", "public-*/*"]), ("g-r", &["vault-*/list"]), ("g-x", &["vault-*/*"])]), 3);
+    assert_eq!(rows, [row_for("g-o", "*/*"), row_for("g-x", "vault-*/*")], "{out}");
+    w.set_param(GRANTS, &rules(&[("g-o", &["vault-*/get", "public-*/*"]), ("g-r", &["vault-*/list"]), ("g-x", &["vault-*/get"])]), 3);
     let (rc, out) = s.status();
     assert!(rc == 0 && !out.contains("reaches the sources of"), "{out}");
     // Nothing restricted: none of these rows; the sole key in force is [ok ] still.
     w.sole_workspaces("[relay]\ngrant = \"no-grant\"\noffer = [\"g-o\", \"g-r\"]\n");
+    w.agent_lists();
     list.last_mut().unwrap().not_after = IN_FORCE.into();
     w.set_param(SIGNERS, &policy::render_signers(&list).unwrap(), version + 3);
     let (rc, out) = s.status();

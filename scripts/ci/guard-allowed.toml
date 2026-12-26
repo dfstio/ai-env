@@ -90,7 +90,7 @@ reason = "A word in the wire protocol's pinned lines, not a credential; the Mac'
 [[allow]]
 path = "crates/ai-env-relay-proto/src/gen/descriptor.bin"
 rule = "binary"
-file_sha256 = "e093f665f6295954eb43403a4a12468fb086fb42b37e9e8c842d8c9b44ec4294"
+file_sha256 = "d7f48d835081d28952ebe540b7c1f5893cb06a5d4799e6679d23f62bc30546bb"
 reason = "relay.proto's descriptors, written by make relay-proto; make relay-proto-check compares them with new ones."
 
 [[allow]]
@@ -106,27 +106,9 @@ line_sha256 = "37fe350c87067595b9a7b2460feb8eb428151e9f9944f15a87528fc90f477afa"
 reason = "The first line that the PEM writer under test must write; no certificate follows it."
 
 [[allow]]
-path = "infra/relay/reload.py"
-rule = "split-literal"
-line_sha256 = "5f89f6e9838b71d2a00cccbb44388ea646c26c3967ae696b716ad236f44bb148"
-reason = "Part of a pattern for PEM blocks in a script that the relay runs; the relay is replaced when the script changes."
-
-[[allow]]
-path = "infra/relay/reload.py"
-rule = "split-literal"
-line_sha256 = "66f00e873dd254ddfe249b6ef159af6e6e41c0a38a9da9f54edaae46b6d5267f"
-reason = "Part of a pattern for PEM blocks in a script that the relay runs; the relay is replaced when the script changes."
-
-[[allow]]
-path = "infra/relay/reload.py"
-rule = "split-literal"
-line_sha256 = "2db69e2c6fc9491cf61e57c6cd73ff41847e70114ec312b5b569c67413acaf75"
-reason = "Part of a pattern for PEM blocks in a script that the relay runs; the relay is replaced when the script changes."
-
-[[allow]]
 path = "infra/relay/reload.py.gz"
 rule = "binary"
-file_sha256 = "ec015e00b7ca5388783067ba4fc4063c0df303c552820122a7fc03e53474dbee"
+file_sha256 = "7f562c838e50ac5f3a697523480567a48ccb84e50c2749afcec492bd6a4a8f38"
 reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in tests/infra/relay.rs compares the two."
 
 [[allow]]

@@ -1,28 +1,35 @@
 //! The in-process relay (I-L2): `RelayApp` with a `ManualClock`, a `MemorySink` and `params_key` `key_seed(9)`,
 //! both faces served over `tokio::io::duplex` streams wrapped in `Peered::new`, and a live directory written at
-//! run time (the four lists the relay needs, `tls.pem` and `fetched`; `access.json` only when a test writes it, R-144).
+//! run time (the four lists the relay needs, `tls.pem`, `fetched` and the two lists agent tokens are verified with;
+//! `access.json` only when a test writes it, R-144). Every call and list of these helpers carries [`agent`]'s token, which
+//! names every source, unless a test hands it others (`call_as`, `list_as`).
 
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ai_env_relay::files::{FETCHED_FILE, TLS_FILE};
-use ai_env_relay::lists::{Grant, SignerEntry, WorkerEntry, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
+use ai_env_relay::lists::{Grant, SignerEntry, WorkerEntry, AGENT_KEY_FILE, AGENT_REVOKED_FILE, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
 use ai_env_relay::reqlog::MemorySink;
 use ai_env_relay::{Config, Deps, Limits, Peered, RelayApp, RelayError};
 use ai_env_relay_proto::v1::relay_client::RelayClient;
 use ai_env_relay_proto::v1::{CallChunk, CallRequest, ListSourcesRequest, ListSourcesResponse, OpDescriptor, SourceDescriptor};
+use ai_env_source::scope::{Scope, UrlEntry};
+use ai_env_worker::agent_jwt::{self, AgentClaims};
+use ai_env_worker::agent_lists::{self, AgentKeyEntry, RevokedEntry};
+use ai_env_worker::mldsa::MlDsa65Key;
 use ai_env_worker::policy;
 use ai_env_worker::session::{self, SessionClaims};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::Code;
 
 use super::certs;
 use super::clock::ManualClock;
@@ -118,6 +125,49 @@ pub fn access_entry(chat: &str, grants: &[&str]) -> ai_env_worker::policy::Acces
     ai_env_worker::policy::AccessEntry { chat: chat.into(), grants: grants.iter().map(|g| g.to_string()).collect(), not_after: NOT_AFTER.into() }
 }
 
+/// The number of the key that signs the rig's agent tokens.
+pub const AGENT_KEY_N: u8 = 20;
+
+/// That key's entry at the relay: its tokens are held to `allow`, and `restricted` needs the chat's approval too.
+pub fn agent_entry(allow: &[&str], restricted: &[&str]) -> AgentKeyEntry {
+    let rules = |list: &[&str]| Some(list.iter().map(|r| r.to_string()).collect());
+    AgentKeyEntry { allow: rules(allow), restricted: rules(restricted), ..agent_lists::key_entry("mac", test_mldsa_key(AGENT_KEY_N).public_key(), PEERS_NOT_AFTER, agent_lists::ACTIVE) }
+}
+
+/// A fresh token id.
+pub fn jti() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("0199a1b2-0000-7000-9000-{:012x}", NEXT.fetch_add(1, Ordering::SeqCst))
+}
+
+/// The claims of an agent token of the rig's Mac for this relay, for 24 h from `T0`, naming these rules' sources (none of
+/// the rig's is a database or a log).
+pub fn agent_claims(rules: &[&str]) -> AgentClaims {
+    let entry = |rule: &&str| {
+        let (source, op) = rule.split_once('/').expect("a rule");
+        UrlEntry { source: source.into(), ops: vec![op.into()], paths: None }
+    };
+    let scope = Scope { url: rules.iter().map(entry).collect(), ..Scope::default() };
+    AgentClaims { iss: "mac".into(), sub: "research".into(), aud: RELAY_ID.into(), iat: T0, exp: T0 + 86_400, ttl: 86_400, jti: jti(), scope }
+}
+
+/// The token of `claims` that `key` signs.
+pub fn sign_agent(key: &MlDsa65Key, claims: &AgentClaims) -> String {
+    let input = agent_jwt::signing_input(&key.public_key().kid(), claims).expect("claims in their grammar");
+    agent_jwt::assemble(&input, &key.sign(input.as_bytes()).expect("signs"))
+}
+
+/// An agent token of `agent_claims(rules)`.
+pub fn agent_for(rules: &[&str]) -> String {
+    sign_agent(&test_mldsa_key(AGENT_KEY_N), &agent_claims(rules))
+}
+
+/// This process's agent token for every source.
+pub fn agent() -> String {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| agent_for(&["*/*"])).clone()
+}
+
 /// A source with these ops (JSON output, read-only, an object schema).
 pub fn source(name: &str, ops: &[&str]) -> SourceDescriptor {
     SourceDescriptor {
@@ -138,6 +188,7 @@ pub fn source(name: &str, ops: &[&str]) -> SourceDescriptor {
                 ..Default::default()
             })
             .collect(),
+        honors_scope: false,
     }
 }
 
@@ -343,6 +394,12 @@ impl Rig {
         if !skip.contains(&ai_env_relay::lists::PEERS_FILE) {
             rig.write_peers(&default_peers());
         }
+        if !skip.contains(&AGENT_KEY_FILE) {
+            rig.write_agent_key(&[agent_entry(&["*/*"], &[])]);
+        }
+        if !skip.contains(&AGENT_REVOKED_FILE) {
+            rig.write_revoked(&[]);
+        }
         if !skip.contains(&FETCHED_FILE) {
             rig.write_fetched(T0);
         }
@@ -385,6 +442,14 @@ impl Rig {
         self.write(ai_env_relay::lists::ACCESS_FILE, policy::render_access(list).unwrap().as_bytes());
     }
 
+    pub fn write_agent_key(&self, list: &[AgentKeyEntry]) {
+        self.write(AGENT_KEY_FILE, agent_lists::render_agent_key(list).unwrap().as_bytes());
+    }
+
+    pub fn write_revoked(&self, list: &[RevokedEntry]) {
+        self.write(AGENT_REVOKED_FILE, agent_lists::render_revoked(list).unwrap().as_bytes());
+    }
+
     pub fn write_fetched(&self, unix: u64) {
         self.write(FETCHED_FILE, format!("{unix}\n").as_bytes());
     }
@@ -395,7 +460,7 @@ impl Rig {
     }
 
     /// `poll_files()`.
-    pub fn poll(&self) -> [(&'static str, ai_env_relay::files::Poll); 6] {
+    pub fn poll(&self) -> [(&'static str, ai_env_relay::files::Poll); 8] {
         self.app.poll_files()
     }
 
@@ -523,14 +588,24 @@ pub fn with_token<T>(msg: T, token: &str) -> tonic::Request<T> {
     r
 }
 
-/// `ListSources` with `token`.
+/// `ListSources` with `token` and [`agent`]'s.
 pub async fn list(client: &mut RelayClient<Channel>, token: &str) -> Result<ListSourcesResponse, tonic::Status> {
-    client.list_sources(with_token(ListSourcesRequest {}, token)).await.map(|r| r.into_inner())
+    list_as(client, token, &[agent()]).await
 }
 
-/// A `Call` of `source`/`op` with `params` and `token`; its stream.
+/// `ListSources` with `token` and these agent tokens.
+pub async fn list_as(client: &mut RelayClient<Channel>, token: &str, agents: &[String]) -> Result<ListSourcesResponse, tonic::Status> {
+    client.list_sources(with_token(ListSourcesRequest { agent_tokens: agents.join(" ") }, token)).await.map(|r| r.into_inner())
+}
+
+/// A `Call` of `source`/`op` with `params`, `token` and [`agent`]'s; its stream.
 pub async fn call(client: &mut RelayClient<Channel>, token: &str, source: &str, op: &str, params: &[u8]) -> Result<tonic::Streaming<CallChunk>, tonic::Status> {
-    call_with(client, token, CallRequest { source: source.into(), op: op.into(), params_json: params.to_vec(), deadline_ms: 0, limits: None }).await
+    call_with(client, token, request(source, op, params)).await
+}
+
+/// A `Call` of `source`/`op` with `token` and this agent token.
+pub async fn call_as(client: &mut RelayClient<Channel>, token: &str, agent: &str, source: &str, op: &str) -> Result<tonic::Streaming<CallChunk>, tonic::Status> {
+    call_with(client, token, CallRequest { agent_token: agent.into(), ..request(source, op, b"{}") }).await
 }
 
 /// A `Call` of this request with `token`.
@@ -565,12 +640,62 @@ pub async fn call_response(client: &mut RelayClient<Channel>, token: &str, req: 
     client.call(with_token(req, token)).await
 }
 
-/// A call request with no deadline and no limits.
+/// A call request with [`agent`]'s token, no deadline and no limits.
 pub fn request(source: &str, op: &str, params: &[u8]) -> CallRequest {
-    CallRequest { source: source.into(), op: op.into(), params_json: params.to_vec(), deadline_ms: 0, limits: None }
+    CallRequest { source: source.into(), op: op.into(), params_json: params.to_vec(), deadline_ms: 0, limits: None, agent_token: agent() }
 }
 
 /// The request id a response or a refusal carries (R-30).
 pub fn request_id(metadata: &tonic::metadata::MetadataMap) -> String {
     metadata.get(ai_env_relay::private::REQUEST_ID_HEADER).expect("x-ai-env-request-id").to_str().unwrap().to_string()
+}
+
+/// A source's name and its ops, as `ListSources` shows them.
+pub fn listed_ops(r: &ListSourcesResponse) -> Vec<(String, Vec<String>)> {
+    r.sources.iter().map(|s| s.descriptor.as_ref().unwrap()).map(|d| (d.name.clone(), d.ops.iter().map(|o| o.name.clone()).collect())).collect()
+}
+
+/// One row of `listed_ops`.
+pub fn ops_row(name: &str, ops: &[&str]) -> (String, Vec<String>) {
+    (name.to_string(), ops.iter().map(|o| o.to_string()).collect())
+}
+
+/// A refused call's (code, message).
+pub fn refusal(r: Result<tonic::Streaming<CallChunk>, tonic::Status>) -> (Code, String) {
+    let s = r.expect_err("refused");
+    (s.code(), s.message().to_string())
+}
+
+/// The call answered: its chunks' one final and no error. `Script::echo`'s answer, or a held call's.
+pub async fn answered(r: Result<tonic::Streaming<CallChunk>, tonic::Status>) {
+    let (chunks, end) = drain(r.expect("granted")).await;
+    assert!(end.is_ok(), "{end:?}");
+    assert!(chunks.last().is_some_and(|c| c.r#final && c.error.is_none()), "{chunks:?}");
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Unpadded base64url.
+pub fn b64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..=c.len() {
+            out.push(B64URL[(n >> (18 - 6 * i)) as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// Its bytes back.
+pub fn b64url_decode(s: &str) -> Vec<u8> {
+    let vals: Vec<u32> = s.bytes().map(|b| B64URL.iter().position(|x| *x == b).unwrap() as u32).collect();
+    let mut out = Vec::new();
+    for c in vals.chunks(4) {
+        let n = c.iter().enumerate().fold(0u32, |acc, (i, v)| acc | (v << (18 - 6 * i)));
+        for i in 0..c.len() - 1 {
+            out.push((n >> (16 - 8 * i)) as u8);
+        }
+    }
+    out
 }

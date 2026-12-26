@@ -2,8 +2,8 @@
 # make check: the make targets of .github/workflows/ci.yml's jobs on this Mac, in CI's environment, one after the other.
 # Every step runs, also after one that failed, but nothing is built or installed from a lock that did not pass its check
 # (make check-tracked, make npm-check). A step whose tool is missing, or is not CI's version of cargo-deny or
-# cargo-machete, is skipped, with the command that installs it, and is not a passed one. What runs in CI alone is listed
-# too, and does not count. When ci.yml or the setup action has changed since these steps were written, that counts as a
+# cargo-machete, is skipped, with the command that installs it, and is not a passed one. What runs in CI alone, or asks
+# a Touch ID, is listed too, and does not count. When ci.yml or the setup action has changed since these steps were written, that counts as a
 # failed one. THREADS=N lets N tests of a program run at a time; it is 2, fewer than CI's machines run (3 or 4).
 #
 # Exit: 0 every step passed, 1 one failed, 2 none failed but one could not run. make turns 1 and 2 into its own 2; the
@@ -23,7 +23,7 @@ ci=.github/workflows/ci.yml
 setup=.github/actions/setup-rust/action.yml
 
 # The two files that the steps below were written for, as git blob ids (git hash-object FILE).
-CI_BLOB=ed4684c38d3fd242bcccd208d6cac97df413086d
+CI_BLOB=cee7734e70ef8a9eae365c63e641a60b856bcf2a
 SETUP_BLOB=318ffc1fa6107245cfce1d48effb9db7c3f8f15f
 
 changed=
@@ -99,6 +99,9 @@ missing() {
                 { echo "no $target: rustup target add $target --toolchain $toolchain"; return; }
             command -v aarch64-linux-gnu-gcc > /dev/null ||
                 echo "no aarch64-linux-gnu-gcc on PATH: brew install messense/macos-cross-toolchains/$target" ;;
+        swift)
+            sdk=$(xcrun --sdk macosx --show-sdk-version 2> /dev/null)
+            [ "${sdk%%.*}" -ge 26 ] 2> /dev/null || echo "no macOS SDK of 26 or newer: install Xcode 26 and choose it with xcode-select -s" ;;
         *) echo "scripts/ci/check-local.sh does not know $1" ;;
     esac
 }
@@ -133,7 +136,7 @@ step() {
 "
 }
 
-# in_ci JOB COMMAND WHY: a step of CI that has no place here.
+# in_ci JOB COMMAND WHY: a step that has no place here, CI's alone or one that asks a touch.
 in_ci() {
     summary="$summary  $1: $2: skipped: $3
 "
@@ -217,6 +220,8 @@ step mac-lint "$build" make check-features
 step mac-lint "$build cross" make lint
 step mac-lint "$build rust:$msrv" make check-msrv
 step mac-lint "$build rust:$cli_msrv" make check-msrv-cli
+step mac-lint swift make agent-signer-check
+in_ci "this Mac alone" "make agent-signer-smoke" "it asks a Touch ID; run it after a change of tools/agent-signer"
 
 step "every job with cargo" "" locks_unchanged
 

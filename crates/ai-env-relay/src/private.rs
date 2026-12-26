@@ -1,11 +1,13 @@
-//! `PrivateSvc` (`Relay`), the limits and deadline arithmetic, the catalog filter (R-30 to R-57), a token's effective
-//! grants (R-145).
+//! `PrivateSvc` (`Relay`), the limits and deadline arithmetic, the catalog filter (R-30 to R-57), what a chat may reach.
 //!
 //! Every request carries a session token that W/M's verifier checks first (R-51 to R-53); the caller is the token's,
 //! never the request's (R-54). A refusal before the stream is a gRPC status (R-31, LD-R14); once the stream starts,
 //! the call ends with exactly one final chunk (R-42). Each call gets one call line (R-61), each list one list line.
-//! What a token reaches is worked out per request, with no cache: its own grant, and what the access list adds for its
-//! chat as the list is now, within its signer's grants (R-145).
+//!
+//! The session token brings a chat to the relay and opens no source. Each call needs an agent token beside it, which the
+//! owner minted: its scope, within its key's ceiling, says what the call may reach, and no grant takes its place. A source
+//! that the key's entry names as restricted needs the owner's approval of this chat too: a grant that the access list
+//! holds for it, within its signer's grants (R-145). Both are worked out per request, with no cache.
 //!
 //! Each request is one of its connection's (R-103): pending from its handler's start to its answer or its call's
 //! conclusion, so the connection's watch knows when it is idle; its refused tokens count against the connection,
@@ -16,7 +18,10 @@ use std::time::Duration;
 
 use ai_env_relay_proto::prost::Message;
 use ai_env_relay_proto::v1::relay_server;
-use ai_env_relay_proto::v1::{relay_frame, CallRequest, Caller, Invoke, Limits, ListSourcesRequest, ListSourcesResponse, OpDescriptor, RelayFrame, SourceStatus};
+use ai_env_relay_proto::v1::{relay_frame, CallRequest, Caller, Invoke, Limits, ListSourcesRequest, ListSourcesResponse, OpDescriptor, RelayFrame, SourceDescriptor, SourceStatus};
+use ai_env_source::scope::NOT_GRANTED;
+use ai_env_worker::agent_env::LIST_TOKENS_MAX;
+use ai_env_worker::agent_jwt::{self, AgentFault, AgentRefusal, Trust, VerifiedAgent};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tonic::metadata::{MetadataMap, MetadataValue};
@@ -84,11 +89,35 @@ fn unauthenticated() -> Box<Refused> {
     Refused::new(tonic::Code::Unauthenticated, "authentication failed", "unauthenticated")
 }
 
+fn not_granted() -> Box<Refused> {
+    Refused::new(tonic::Code::PermissionDenied, NOT_GRANTED, "denied")
+}
+
+/// A call without an agent token: it reaches no source, whatever its session's grants say.
+fn no_agent_token() -> Box<Refused> {
+    Refused::new(tonic::Code::Unauthenticated, "no agent token: this source needs one", "unauthenticated")
+}
+
+/// The answer to a refused agent token: one text for every fault of its own, another while the relay's lists are missing.
+fn agent_refusal(fault: AgentFault) -> Box<Refused> {
+    match fault {
+        AgentFault::NotLoaded => Refused::new(tonic::Code::Unavailable, "agent tokens not loaded", "not_ready"),
+        _ => Refused::new(tonic::Code::Unauthenticated, "agent token refused", "unauthenticated"),
+    }
+}
+
+/// Whether a refused agent token counts against its connection (R-105): one that no Mac minted so. An ended, revoked or
+/// retired one is what an honest chat still holds, and a cut would end its other calls.
+fn forged(fault: AgentFault) -> bool {
+    use AgentFault::{BadClaim, BadClaims, BadHeader, BadLifetime, BadSignature, Malformed};
+    matches!(fault, Malformed | BadHeader | BadClaims | BadSignature | BadLifetime | BadClaim)
+}
+
 /// R-135: a signer with `grants` (R-134) reaches the grants they match, and is refused before any session state is
 /// made: its key mints no session it may not use. `None` keeps today's reach.
 fn signer_may(signer_grants: Option<&[String]>, grant_id: &str) -> Result<(), Box<Refused>> {
     match signer_grants {
-        Some(globs) if !globs.iter().any(|glob| ai_env_worker::globs::glob_match(glob, grant_id)) => Err(Refused::new(tonic::Code::PermissionDenied, "not granted", "denied")),
+        Some(globs) if !globs.iter().any(|glob| ai_env_worker::globs::glob_match(glob, grant_id)) => Err(not_granted()),
         _ => Ok(()),
     }
 }
@@ -132,6 +161,26 @@ impl RelayState {
                 Err(unauthenticated())
             }
         }
+    }
+
+    /// An agent token of a request on `conn`, verified with the two lists as they are now, each loaded and fresh. The
+    /// fault goes to relay.log, with the token's id once its signature was good; the caller never hears which it was.
+    fn agent_of(&self, token: &str, conn: &PrivateConn) -> Result<VerifiedAgent, AgentRefusal> {
+        let (now, max_stale) = (self.now(), self.max_stale());
+        let lists = self.live.agent_key.fresh(now, max_stale).zip(self.live.agent_revoked.fresh(now, max_stale));
+        let trust = match &lists {
+            Some((key, revoked)) => Trust::Relay { ring: &key.ring, revoked: &revoked.revoked },
+            None => Trust::NotLoaded,
+        };
+        agent_jwt::verify(token, trust, &self.cfg.relay_id, self.now_unix()).inspect_err(|r| {
+            let bucket = if r.jti.is_some() { &self.agent_fault_log } else { &self.fault_log };
+            if bucket.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(Instant::now()) {
+                tracing::info!(fault = r.fault.word(), jti = r.jti.as_deref().unwrap_or(""), "private face: an agent token was refused");
+            }
+            if forged(r.fault) {
+                conn.refused(self.cfg.limits.private_faults_max, Instant::now());
+            }
+        })
     }
 
     /// The request's connection (R-103): its watch registered it before tonic saw it. None only for a request that
@@ -195,24 +244,51 @@ impl relay_server::Relay for PrivateSvc {
     }
 }
 
-/// R-32: the token, its signer's grants (R-135), the session's bucket, the grants, then R-49.
+/// R-32: the session token, its signer's grants (R-135), the session's bucket, the agent tokens, then R-49: the ops they
+/// name. Without an agent token the list is empty.
 fn list(st: &RelayState, request: &tonic::Request<ListSourcesRequest>, conn: Option<&PrivateConn>, line: &mut ListFields) -> Result<ListSourcesResponse, Box<Refused>> {
     if request.extensions().get::<PeerInfo>().is_none() {
         return Err(Refused::new(tonic::Code::Internal, "no peer", "invalid"));
     }
     // A request whose connection is no longer watched is cut with it: refused unverified.
-    let VerifiedSession { claims, signer_grants } = st.caller_of(request.metadata(), conn.ok_or_else(unauthenticated)?)?;
+    let conn = conn.ok_or_else(unauthenticated)?;
+    let VerifiedSession { claims, signer_grants } = st.caller_of(request.metadata(), conn)?;
     line.caller = claims.caller_id.clone();
     line.session = claims.session_id.clone();
     line.vm = claims.vm_id.clone();
     line.grant = claims.grant_id.clone();
     signer_may(signer_grants.as_deref(), &claims.grant_id)?;
     st.sessions.enter(&claims.session_id, &claims.kid, false, Instant::now()).map_err(session_refusal)?;
-    let grants = st.live.grants.fresh(st.now(), st.max_stale()).ok_or_else(|| Refused::new(tonic::Code::Unavailable, "grants not loaded", "not_ready"))?;
-    // R-145: through `fresh`, so a list that is absent, refused or stale adds nothing. The list line keeps the token's.
-    let access = st.live.access.fresh(st.now(), st.max_stale());
-    let sources = filter_catalog(st.registry.statuses(), &effective(&grants, access.as_deref(), &claims, signer_grants.as_deref(), st.now_unix()));
-    let response = ListSourcesResponse { sources };
+    let sent = request.get_ref().agent_tokens.as_str();
+    let tokens: Vec<&str> = if sent.is_empty() { Vec::new() } else { sent.split(' ').take(LIST_TOKENS_MAX + 1).collect() };
+    if tokens.len() > LIST_TOKENS_MAX {
+        return Err(Refused::new(tonic::Code::InvalidArgument, format!("at most {LIST_TOKENS_MAX} agent tokens"), "invalid"));
+    }
+    let mut agents = Vec::with_capacity(tokens.len());
+    let mut refused = None;
+    for token in tokens {
+        // The connection's last allowed fault may be one of these: what follows it goes unverified (R-105).
+        if conn.faulted() {
+            return Err(unauthenticated());
+        }
+        match st.agent_of(token, conn) {
+            Ok(agent) => agents.push(agent),
+            Err(r) => refused = Some(r.fault),
+        }
+    }
+    if let (true, Some(fault)) = (agents.is_empty(), refused) {
+        return Err(agent_refusal(fault));
+    }
+    line.jti = agents.iter().map(|a| a.claims.jti.as_str()).collect::<Vec<_>>().join(",");
+    // R-145: through `fresh`, so a list that is absent, refused or stale approves nothing.
+    let (grants, access) = (st.live.grants.fresh(st.now(), st.max_stale()), st.live.access.fresh(st.now(), st.max_stale()));
+    let approved = grants.as_deref().map(|g| approvals(g, access.as_deref(), &claims, signer_grants.as_deref(), st.now_unix())).unwrap_or_default();
+    let reaches = |d: &SourceDescriptor, op: &str| {
+        agents.iter().any(|a| {
+            a.grant(d.kind, d.honors_scope, &d.name, op).is_some() && (!a.needs_approval(&d.name, op) || approved.iter().any(|g| g.allows(&d.name, op)))
+        })
+    };
+    let response = ListSourcesResponse { sources: filter_catalog(st.registry.statuses(), reaches) };
     if response.encoded_len() > st.cfg.limits.list_max_bytes as usize {
         return Err(Refused::new(tonic::Code::ResourceExhausted, "catalog too large", "too_large"));
     }
@@ -236,7 +312,8 @@ async fn call(
     // A request whose connection is no longer watched is cut with it: refused unverified.
     let Some(conn) = conn else { return Err(unauthenticated()) };
     let VerifiedSession { claims, signer_grants } = st.caller_of(request.metadata(), &conn)?;
-    let req = request.into_inner();
+    let mut req = request.into_inner();
+    let agent_token = std::mem::take(&mut req.agent_token);
     let valid = |s: &str| ai_env_worker::globs::valid_id(s);
     // R-62: names reach the log only when they are ids.
     if valid(&req.source) {
@@ -257,21 +334,40 @@ async fn call(
     if !valid(&req.source) || !valid(&req.op) {
         return Err(Refused::new(tonic::Code::InvalidArgument, "invalid source or op name", "invalid"));
     }
-    let grants = st.live.grants.fresh(st.now(), st.max_stale()).ok_or_else(|| Refused::new(tonic::Code::Unavailable, "grants not loaded", "not_ready"))?;
-    // R-145: through `fresh`, so a list that is absent, refused or stale adds nothing.
-    let access = st.live.access.fresh(st.now(), st.max_stale());
-    // R-48: the grant before the lookup, so a caller learns nothing of sources it may not use.
-    let Some(granted) = effective(&grants, access.as_deref(), &claims, signer_grants.as_deref(), st.now_unix()).into_iter().find(|g| g.allows(&req.source, &req.op)) else {
-        return Err(Refused::new(tonic::Code::PermissionDenied, "not granted", "denied"));
-    };
-    // R-145: the line and the worker name the grant the call went through, from here on.
-    fields.grant = granted.grant_id.clone();
+    if agent_token.is_empty() {
+        return Err(no_agent_token());
+    }
+    let agent = st.agent_of(&agent_token, &conn).map_err(|r| {
+        fields.jti = r.jti.unwrap_or_default();
+        agent_refusal(r.fault)
+    })?;
+    fields.jti = agent.claims.jti.clone();
+    // R-48: the scope before the lookup, so a caller learns nothing of sources it may not use.
+    if !agent.names(&req.source, &req.op) {
+        return Err(not_granted());
+    }
+    if agent.needs_approval(&req.source, &req.op) {
+        let grants = st.live.grants.fresh(st.now(), st.max_stale()).ok_or_else(|| Refused::new(tonic::Code::Unavailable, "grants not loaded", "not_ready"))?;
+        // R-145: through `fresh`, so a list that is absent, refused or stale approves nothing.
+        let access = st.live.access.fresh(st.now(), st.max_stale());
+        let approved = approvals(&grants, access.as_deref(), &claims, signer_grants.as_deref(), st.now_unix());
+        let Some(grant) = approved.into_iter().find(|g| g.allows(&req.source, &req.op)) else {
+            return Err(not_granted());
+        };
+        // R-145: the line and the worker name the grant that approved the call, from here on.
+        fields.grant = grant.grant_id.clone();
+    }
     let (live, descriptor) = match st.registry.route(&req.source) {
-        Route::Unknown => return Err(Refused::new(tonic::Code::NotFound, "no such source", "not_found")),
+        // As a source outside the scope: a scope's glob is no way to ask which sources there are.
+        Route::Unknown => return Err(Refused { outcome: "not_found", ..*not_granted() }.into()),
         Route::Live(h, d) => (Some(h), Some(d)),
         // R-31's order puts the op before `Offline`: an offline source keeps its descriptor (R-26).
         Route::Offline => (None, st.registry.descriptor(&req.source)),
     };
+    // The entry's kind and what it narrows, against what the source is (`Scope::grant`).
+    if descriptor.as_deref().is_some_and(|d| agent.grant(d.kind, d.honors_scope, &req.source, &req.op).is_none()) {
+        return Err(not_granted());
+    }
     let op = descriptor.as_deref().and_then(|d| d.ops.iter().find(|o| o.name == req.op));
     if descriptor.is_some() && op.is_none() {
         return Err(Refused::new(tonic::Code::NotFound, "no such op", "not_found"));
@@ -301,8 +397,8 @@ async fn call(
         }
     })?;
     let enqueueing = Enqueueing { table: Arc::clone(&handle.calls), state: Arc::clone(&state), armed: true };
-    // R-54: the caller is the token's; `chat_id` has no field and is not forwarded. R-145: the grant, the one that
-    // allowed this call.
+    // R-54: the caller is the session token's; `chat_id` has no field and is not forwarded, and nor is that token. R-145:
+    // the grant, the one that approved this call, else the session token's own.
     let caller = Caller { caller_id: claims.caller_id, session_id: claims.session_id, grant_id: fields.grant.clone(), vm_id: claims.vm_id };
     let left = deadline.saturating_duration_since(Instant::now()).as_millis();
     let invoke = Invoke {
@@ -313,6 +409,7 @@ async fn call(
         caller: Some(caller),
         deadline_ms: u32::try_from(left).unwrap_or(u32::MAX).max(1),
         limits: Some(limits),
+        agent_token,
     };
     // R-38: a bounded enqueue.
     let sent = handle.tx.send_timeout(Ok(RelayFrame { msg: Some(relay_frame::Msg::Invoke(invoke)) }), config::ms(l.enqueue_timeout_ms)).await;
@@ -430,24 +527,23 @@ pub fn effective_deadline_ms(requested: u32, cfg: &config::Limits) -> u32 {
     want.clamp(cfg.deadline_min_ms, cfg.deadline_max_ms)
 }
 
-/// R-145: what a token reaches, in the order a call tries them: its own grant, which `signer_may` has let through already,
-/// then the grants of the entry in force that names its chat, each only if `signer_may` lets it through too: an entry
-/// never takes a signer past its `signer_grants` (R-135), and `None` keeps every grant. A token with no `chat_id` matches
-/// no entry, and a name `grants` does not hold adds nothing.
-fn effective<'a>(grants: &'a Grants, access: Option<&Access>, c: &SessionClaims, signer_grants: Option<&[String]>, now: u64) -> Vec<&'a Grant> {
-    let more = c.chat_id.as_deref().and_then(|chat| access?.grants_of(chat, now)).unwrap_or_default();
-    let more = more.iter().filter(|g| **g != c.grant_id && signer_may(signer_grants, g).is_ok());
-    grants.get(&c.grant_id).into_iter().chain(more.filter_map(|g| grants.get(g))).collect()
+/// R-145: what the owner approved for the chat of a session token: the grants of the access list's entry in force that
+/// names it, each only if `signer_may` lets it through: an entry never takes a signer past its `signer_grants` (R-135),
+/// and `None` keeps every grant. The token's own grant is every chat's of its workspace, so it approves nothing. A token
+/// with no `chat_id` matches no entry, and a name `grants` does not hold adds nothing.
+fn approvals<'a>(grants: &'a Grants, access: Option<&Access>, c: &SessionClaims, signer_grants: Option<&[String]>, now: u64) -> Vec<&'a Grant> {
+    let listed = c.chat_id.as_deref().and_then(|chat| access?.grants_of(chat, now)).unwrap_or_default();
+    listed.iter().filter(|g| signer_may(signer_grants, g).is_ok()).filter_map(|g| grants.get(g)).collect()
 }
 
-/// R-49: the ops any of `grants` allows, in the catalog's order; with none, nothing.
-pub fn filter_catalog(statuses: Vec<SourceStatus>, grants: &[&Grant]) -> Vec<SourceStatus> {
+/// R-49: the ops that `reaches` says a caller may call, in the catalog's order; a source with none is left out.
+pub fn filter_catalog(statuses: Vec<SourceStatus>, reaches: impl Fn(&SourceDescriptor, &str) -> bool) -> Vec<SourceStatus> {
     let mut out: Vec<SourceStatus> = statuses
         .into_iter()
         .filter_map(|mut s| {
             let d = s.descriptor.as_mut()?;
-            let name = d.name.clone();
-            d.ops.retain(|op| grants.iter().any(|g| g.allows(&name, &op.name)));
+            let ops = std::mem::take(&mut d.ops);
+            d.ops = ops.into_iter().filter(|op| reaches(d, &op.name)).collect();
             (!d.ops.is_empty()).then_some(s)
         })
         .collect();
@@ -540,23 +636,16 @@ mod tests {
                 .collect()
         };
         let row = |name: &str, ops: &[&str], available: bool| (name.to_string(), ops.iter().map(|o| o.to_string()).collect::<Vec<String>>(), available);
-        assert_eq!(view(filter_catalog(statuses.clone(), &[&grant])), [row("example.alpha", &["get", "list"], true), row("example.beta", &["get"], false)]);
-        // R-145: the union of two grants, each source's ops in the catalog's order whichever grant allows them.
-        let put = Grant { grant_id: "g-put".into(), allow: vec!["example.alpha/put".into(), "other.*/get".into()] };
-        let get = Grant { grant_id: "g-get".into(), allow: vec!["example.alpha/get".into()] };
-        let want = [row("example.alpha", &["get", "put"], true), row("other.gamma", &["get"], true)];
-        assert_eq!(view(filter_catalog(statuses.clone(), &[&put, &get])), want);
-        assert_eq!(view(filter_catalog(statuses.clone(), &[&get, &put])), want, "either order");
-        assert_eq!(view(filter_catalog(statuses.clone(), &[&get])), [row("example.alpha", &["get"], true)]);
-        assert!(filter_catalog(statuses, &[]).is_empty(), "no grant: nothing");
+        let reaches = |d: &SourceDescriptor, op: &str| grant.allows(&d.name, op);
+        assert_eq!(view(filter_catalog(statuses.clone(), reaches)), [row("example.alpha", &["get", "list"], true), row("example.beta", &["get"], false)]);
+        assert!(filter_catalog(statuses, |_, _| false).is_empty(), "nothing reached: nothing listed");
     }
 
-    /// R-145: the token's own grant first, then its entry's in the entry's order; its own grant named again by the entry
-    /// comes once; a name no grant holds adds nothing; no chat, no list, another chat's entry or a lapsed one, nothing more.
-    /// What the entry adds passes the signer's globs, in the entry's order: no list keeps every one, a set keeps what it
-    /// matches, and one that matches none of them adds nothing.
+    /// R-145: a chat's approvals are its entry's grants, in the entry's order; the token's own grant is one only when the
+    /// entry names it; a name no grant holds adds nothing; no chat, no list, another chat's entry or a lapsed one: none.
+    /// What the entry adds passes the signer's globs: no list keeps every one, a set keeps what it matches.
     #[test]
-    fn a_token_reaches_its_own_grant_then_its_entrys() {
+    fn a_chats_approvals_are_its_own_entrys_grants() {
         const CHAT: &str = "0199a1b2-0000-7000-8000-0000000012a3";
         const OTHER: &str = "0199a1b2-0000-7000-8000-0000000012a4";
         let grant = |id: &str| Grant { grant_id: id.into(), allow: vec!["example.*/*".into()] };
@@ -574,26 +663,31 @@ mod tests {
         };
         const NOT_AFTER: &str = "2027-01-01T23:59:59Z";
         let until = ai_env_worker::policy::unix_of(NOT_AFTER).unwrap();
-        let access = Access {
-            entries: vec![ai_env_worker::policy::AccessEntry { chat: CHAT.into(), grants: vec!["g-a".into(), "g-gone".into(), "g-own".into(), "g-b".into()], not_after: NOT_AFTER.into() }],
+        let entry = |grants: &[&str]| Access {
+            entries: vec![ai_env_worker::policy::AccessEntry { chat: CHAT.into(), grants: grants.iter().map(|g| g.to_string()).collect(), not_after: NOT_AFTER.into() }],
         };
-        let reach_of = |c: &SessionClaims, access: Option<&Access>, signer: Option<&[String]>, now: u64| -> Vec<String> { effective(&grants, access, c, signer, now).iter().map(|g| g.grant_id.clone()).collect() };
-        let reach = |c: &SessionClaims, access: Option<&Access>, now: u64| reach_of(c, access, None, now);
-        let through = |globs: &[&str], own: &str| reach_of(&claims(own, Some(CHAT)), Some(&access), Some(&globs.iter().map(|g| g.to_string()).collect::<Vec<String>>()), until);
-        assert_eq!(through(&["no-grant", "g-*"], "no-grant"), ["g-a", "g-own", "g-b"], "every one of the entry's, in its order");
-        assert_eq!(through(&["no-grant", "g-a"], "no-grant"), ["g-a"], "one of the entry's");
-        assert_eq!(through(&["no-grant", "g-b*"], "no-grant"), ["g-b"], "by glob");
-        assert!(through(&["no-grant"], "no-grant").is_empty(), "none of the entry's");
-        assert_eq!(through(&["g-own", "g-b"], "g-own"), ["g-own", "g-b"], "own first, once");
-        assert_eq!(reach(&claims("g-own", Some(CHAT)), Some(&access), until), ["g-own", "g-a", "g-b"], "own first, once");
-        assert_eq!(reach(&claims("g-b", Some(CHAT)), Some(&access), until), ["g-b", "g-a", "g-own"]);
-        assert_eq!(reach(&claims("no-grant", Some(CHAT)), Some(&access), until), ["g-a", "g-own", "g-b"], "a token's name in no list adds nothing, and costs nothing");
+        let access = entry(&["g-a", "g-gone", "g-own", "g-b"]);
+        let of = |c: &SessionClaims, access: Option<&Access>, signer: Option<&[String]>, now: u64| -> Vec<String> { approvals(&grants, access, c, signer, now).iter().map(|g| g.grant_id.clone()).collect() };
+        let mine = claims("g-own", Some(CHAT));
+        assert_eq!(of(&mine, Some(&access), None, until), ["g-a", "g-own", "g-b"], "the entry's, in its order");
+        assert_eq!(of(&mine, Some(&entry(&["g-b"])), None, until), ["g-b"], "the token's own grant approves nothing");
         for c in [claims("g-own", None), claims("g-own", Some(OTHER))] {
-            assert_eq!(reach(&c, Some(&access), until), ["g-own"], "no entry names it");
+            assert!(of(&c, Some(&access), None, until).is_empty(), "no entry names it");
         }
-        assert_eq!(reach(&claims("g-own", Some(CHAT)), None, until), ["g-own"], "no list");
-        assert_eq!(reach(&claims("g-own", Some(CHAT)), Some(&access), until + 1), ["g-own"], "lapsed");
-        assert!(reach(&claims("no-grant", None), Some(&access), until).is_empty());
+        assert!(of(&mine, None, None, until).is_empty(), "no list");
+        assert!(of(&mine, Some(&access), None, until + 1).is_empty(), "lapsed");
+        let through = |globs: &[&str]| of(&mine, Some(&access), Some(&globs.iter().map(|g| g.to_string()).collect::<Vec<String>>()), until);
+        assert_eq!(through(&["g-*"]), ["g-a", "g-own", "g-b"]);
+        assert_eq!(through(&["g-own", "g-b*"]), ["g-own", "g-b"], "by glob");
+        assert!(through(&["no-grant"]).is_empty(), "none of the entry's");
+    }
+
+    /// Which refused agent tokens count against a connection: those no Mac minted so, never one an honest chat may hold.
+    #[test]
+    fn only_a_forged_agent_token_counts_against_its_connection() {
+        use AgentFault::{BadAud, BadClaim, BadClaims, BadHeader, BadIss, BadLifetime, BadSignature, Expired, KeyExpired, Malformed, NotLoaded, NotYetValid, Revoked, UnknownKid};
+        assert!([Malformed, BadHeader, BadClaims, BadSignature, BadLifetime, BadClaim].into_iter().all(forged));
+        assert!(![NotLoaded, UnknownKid, Revoked, NotYetValid, Expired, KeyExpired, BadAud, BadIss].into_iter().any(forged));
     }
 
     #[test]

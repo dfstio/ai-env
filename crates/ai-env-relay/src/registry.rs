@@ -561,6 +561,7 @@ pub(crate) mod tests {
             env: "test".into(),
             sensitivity: 2,
             ops: vec![OpDescriptor { name: "get".into(), output: 1, read_only: true, ..Default::default() }],
+            honors_scope: false,
         }
     }
 

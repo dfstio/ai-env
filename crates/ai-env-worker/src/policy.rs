@@ -1,5 +1,5 @@
 //! The five relay lists (WM-R7, R-85, R-143): `workers`, `token-signers`, `grants`, `peers` and `access`, each a compact
-//! JSON array in one SSM String parameter.
+//! JSON array in one SSM String parameter. What verifies agent tokens is `agent_lists`'.
 
 use std::collections::HashMap;
 
@@ -400,7 +400,7 @@ mod peers_tests {
     }
 }
 
-/// The access list (R-143): the grants a chat holds beyond its token's own, a fifth list of WM-R7's grammar. The relay
+/// The access list (R-143): the restricted grants a chat is approved for, a fifth list of WM-R7's grammar. The relay
 /// reads it on each request (R-145), so approving a chat changes this parameter and nothing in the chat or its VM.
 pub const ACCESS: &str = "/ai-env/relay/access";
 /// The most grants of one access entry.
@@ -687,14 +687,19 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// A list's text: at most 4096 bytes, a JSON array of at most 64 entries, unknown fields refused.
 fn parse_list<T: DeserializeOwned>(name: &str, json: &str) -> Result<Vec<T>, PolicyError> {
-    if json.len() > PARAMETER_MAX {
-        return Err(PolicyError(format!("{name}: {} bytes, over {PARAMETER_MAX}", json.len())));
+    parse_capped(name, json, PARAMETER_MAX, ENTRIES_MAX)
+}
+
+/// [`parse_list`] with caps of its own (`agent_lists`).
+pub(crate) fn parse_capped<T: DeserializeOwned>(name: &str, json: &str, bytes_max: usize, entries_max: usize) -> Result<Vec<T>, PolicyError> {
+    if json.len() > bytes_max {
+        return Err(PolicyError(format!("{name}: {} bytes, over {bytes_max}", json.len())));
     }
     // serde's own texts quote the values they met: only its position is kept.
     let items: Vec<serde_json::Value> =
         serde_json::from_str(json).map_err(|e| PolicyError(format!("{name}: not a JSON array (line {}, column {})", e.line(), e.column())))?;
-    if items.len() > ENTRIES_MAX {
-        return Err(PolicyError(format!("{name}: {} entries, over {ENTRIES_MAX}", items.len())));
+    if items.len() > entries_max {
+        return Err(PolicyError(format!("{name}: {} entries, over {entries_max}", items.len())));
     }
     items
         .into_iter()
@@ -723,9 +728,14 @@ fn entry_failure(e: &serde_json::Error) -> String {
 
 /// The compact JSON of an already checked and sorted list, at most 4096 bytes.
 fn render<T: Serialize>(name: &str, list: &[T]) -> Result<String, PolicyError> {
+    render_capped(name, list, PARAMETER_MAX)
+}
+
+/// [`render`] with a cap of its own (`agent_lists`).
+pub(crate) fn render_capped<T: Serialize>(name: &str, list: &[T], bytes_max: usize) -> Result<String, PolicyError> {
     let text = serde_json::to_string(list).map_err(|_| PolicyError(format!("{name}: does not render as JSON")))?;
-    if text.len() > PARAMETER_MAX {
-        return Err(PolicyError(format!("{name}: would be {} bytes, over {PARAMETER_MAX}", text.len())));
+    if text.len() > bytes_max {
+        return Err(PolicyError(format!("{name}: would be {} bytes, over {bytes_max}", text.len())));
     }
     Ok(text)
 }
@@ -863,6 +873,12 @@ fn check_grants(list: &[Grant]) -> Result<(), PolicyError> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct PolicyError(String);
+
+impl PolicyError {
+    pub(crate) fn new(text: String) -> PolicyError {
+        PolicyError(text)
+    }
+}
 
 #[cfg(test)]
 mod tests {

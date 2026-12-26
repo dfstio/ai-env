@@ -110,7 +110,7 @@ pub(crate) async fn serve(inner: &Arc<Inner>, stop: &Cancel) -> End {
         Err(end) => return end,
     };
     tracing::info!(relay_id = %est.report.relay_id, tunnel_id = %est.report.tunnel_id, sources = est.report.sources, "the relay tunnel is up");
-    let mut calls = Calls::new(inner.clone(), est.tx.clone());
+    let mut calls = Calls::new(inner.clone(), est.tx.clone(), est.report.relay_id.clone());
     let end = frame_loop(inner, &mut est.inbound, &mut calls, stop).await;
     calls.end().await;
     let authed_at = est.authed_at;

@@ -2,12 +2,14 @@
 //! address (no proxy, no environment read), TLS 1.3 under [`crate::tls::client_config`] with the session's server
 //! name, ALPN `h2` required, each step bounded; a tonic `Channel` over that connector, built lazily at the first call
 //! and dropped after [`CHANNEL_IDLE`] without one, so a VM that slept dials anew (LD-V9). Every RPC carries the
-//! session token in [`SESSION_HEADER`] and nothing else of the session (V-R21). No automatic retry.
+//! session token in [`SESSION_HEADER`] and nothing else of the session (V-R21); the agent tokens, which decide what a
+//! call may read, travel in its message. No automatic retry.
 use crate::convert::{failure_of_chunk, failure_of_status, request_id_of, source_entry};
 use crate::local::{Answer, Code, SourceEntry, CATALOG_MAX, DEADLINE_CAP_MS, LOCAL_V, MAX_BYTES_CAP, PARAMS_MAX};
 use crate::session::Session;
 use ai_env_relay_proto::v1;
 use ai_env_relay_proto::v1::relay_client::RelayClient;
+use ai_env_worker::agent_env::LIST_TOKENS_MAX;
 use rustls::pki_types::ServerName;
 use std::future::Future;
 use std::net::SocketAddrV4;
@@ -169,13 +171,16 @@ impl RelayLink {
         Ok(RelayLink { dialer: None, token, channel_idle: Duration::MAX, slot: Arc::new(Mutex::new(Slot { channel: Some(channel), generation: 0, busy: 0, last_used: Instant::now() })) })
     }
 
-    /// `ListSources` within [`CATALOG_CEILING`] (V-R22): each status with a descriptor as an entry, `source` keeping
-    /// that name alone; ops cleared from the end, then sources dropped from the end, until the answer's line fits
-    /// [`CATALOG_MAX`] (`true`).
-    pub async fn catalog(&self, source: Option<&str>) -> Result<(Vec<SourceEntry>, bool), Failure> {
+    /// `ListSources` for what `agent_tokens` name (at most [`LIST_TOKENS_MAX`]) within [`CATALOG_CEILING`] (V-R22): each
+    /// status with a descriptor as an entry, `source` keeping that name alone; ops cleared from the end, then sources
+    /// dropped from the end, until the answer's line fits [`CATALOG_MAX`] (`true`).
+    pub async fn catalog(&self, source: Option<&str>, agent_tokens: Vec<String>) -> Result<(Vec<SourceEntry>, bool), Failure> {
+        if agent_tokens.len() > LIST_TOKENS_MAX {
+            return Err(Failure::new(Code::BadRequest, format!("{} agent tokens (at most {LIST_TOKENS_MAX})", agent_tokens.len())));
+        }
         let (channel, _busy, before) = self.channel();
         let mut client = RelayClient::new(channel);
-        let mut req = tonic::Request::new(v1::ListSourcesRequest {});
+        let mut req = tonic::Request::new(v1::ListSourcesRequest { agent_tokens: agent_tokens.join(" ") });
         req.metadata_mut().insert(SESSION_HEADER, self.token.clone());
         let reply = match tokio::time::timeout(CATALOG_CEILING, client.list_sources(req)).await {
             Err(_) => return Err(Failure::new(Code::DeadlineExceeded, format!("the relay did not list its sources within {} s", CATALOG_CEILING.as_secs()))),
@@ -187,12 +192,13 @@ impl RelayLink {
         Ok((entries, truncated))
     }
 
-    /// `Call` (V-R23): `params` compact (at most [`PARAMS_MAX`] bytes), `deadline_ms` (0: the relay's 30 s), the byte cap
+    /// `Call` (V-R23) under `agent_token`: `params` compact (at most [`PARAMS_MAX`] bytes), `deadline_ms` (0: the relay's 30 s), the byte cap
     /// `max_bytes` clamped to 1 to [`MAX_BYTES_CAP`] as the call's limit; the stream read in order, cut at the limit
     /// (the stream dropped, which cancels the call at the relay). Past `min(deadline_ms + 5 s, DEADLINE_CAP_MS + 5 s)`
     /// (300 s without a deadline): `deadline_exceeded`. `cancel` resolving drops the call (V-R24). A failure once the
     /// stream's initial metadata named the call carries that request id unless it has its own.
-    pub async fn call(&self, source: &str, op: &str, params: &serde_json::Value, max_bytes: u64, deadline_ms: u32, cancel: impl Future<Output = ()>) -> Result<CallOut, Failure> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call(&self, source: &str, op: &str, params: &serde_json::Value, max_bytes: u64, deadline_ms: u32, agent_token: String, cancel: impl Future<Output = ()>) -> Result<CallOut, Failure> {
         let params_json = serde_json::to_vec(params).map_err(|e| Failure::new(Code::BadRequest, format!("params: {e}")))?;
         if params_json.len() > PARAMS_MAX {
             return Err(Failure::new(Code::BadRequest, format!("params are {} bytes (at most {PARAMS_MAX})", params_json.len())));
@@ -200,7 +206,7 @@ impl RelayLink {
         let limit = max_bytes.clamp(1, MAX_BYTES_CAP);
         let ceiling = local_ceiling(deadline_ms);
         let (channel, _busy, before) = self.channel();
-        let request = v1::CallRequest { source: source.to_string(), op: op.to_string(), params_json, deadline_ms, limits: Some(v1::Limits { max_bytes: limit, max_rows: 0, max_chunks: 0 }) };
+        let request = v1::CallRequest { source: source.to_string(), op: op.to_string(), params_json, deadline_ms, limits: Some(v1::Limits { max_bytes: limit, max_rows: 0, max_chunks: 0 }), agent_token };
         let mut head = None;
         let r = {
             let run = self.stream(channel, request, limit, before, &mut head);
@@ -356,7 +362,7 @@ pub(crate) fn local_ceiling(deadline_ms: u32) -> Duration {
 /// end, so no source's size hides another's name, and `source` still reaches a source's ops by its exact name, unless
 /// that source's own JSON passes the bound, when it answers with no ops there too; then, if the names alone do not fit,
 /// sources from the end.
-fn fit_catalog(entries: &mut Vec<SourceEntry>) -> bool {
+pub(crate) fn fit_catalog(entries: &mut Vec<SourceEntry>) -> bool {
     let empty = serde_json::to_vec(&Answer::Catalog { v: LOCAL_V, sources: Vec::new(), truncated: false }).map_or(0, |v| v.len());
     let sized = |e: &SourceEntry| serde_json::to_vec(e).map_or(usize::MAX / 2, |v| v.len());
     let mut sizes: Vec<usize> = entries.iter().map(sized).collect();

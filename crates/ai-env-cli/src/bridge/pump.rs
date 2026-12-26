@@ -105,6 +105,8 @@ use crate::bridge::remote::link::{LossCause, MoveKind, MoveWhy, RemoteSnapshot};
 use crate::bridge::remote::{note_account, note_continues, note_move_at_next, note_moving, note_restart_at_next, note_restarting};
 use crate::bridge::accounts::usage::{self, Observed, Recorded, Seen, UsageTap};
 use crate::bridge::park::QuietState;
+use crate::bridge::relay::vm_env::pasted::{Said, Taken};
+use crate::bridge::relay::vm_env::{variable, EnvFault, EnvFuture};
 use crate::bridge::remote::link::{request_of, MigrateTrigger};
 use crate::bridge::remote::{note_migrating, note_stayed, StayedThen, MIGRATE_PREP_TRIES};
 use crate::bridge::route::Mode;
@@ -697,6 +699,8 @@ pub enum ChildEvent {
     Link(bool),
     /// A remote transport note for the wrapper's log, never its stderr.
     Note(String),
+    /// A line for the owner of a remote chat, shown in it as [`Pump::note`] shows its own.
+    Say(String),
     /// S10 §B: a migration's phase A is done: the new VM is chosen, gated and holds the token.
     MoveReady(MoveReady),
     /// S10 §B: phase A failed, or its Touch ID went unanswered: the chat stays on its VM.
@@ -722,6 +726,7 @@ impl ChildEvent {
             ChildEvent::Rejected { .. } => "rejected",
             ChildEvent::Link(_) => "link",
             ChildEvent::Note(_) => "note",
+            ChildEvent::Say(_) => "say",
             ChildEvent::MoveReady(_) => "move_ready",
             ChildEvent::MoveFailed(_) => "move_failed",
             ChildEvent::Parked(_) => "parked",
@@ -1082,6 +1087,35 @@ enum Wake {
     ChildInClosed,
     Child(Option<ChildEvent>),
     Host(Option<HostIn>),
+    /// A message's agent tokens were stored, or not ([`Paste::store`]).
+    Stored(Result<Vec<String>, EnvFault>),
+}
+
+/// A host line whose agent tokens go into the `.env` in the chat's VM first, and what the host sent after it. The line is
+/// not recorded yet and no part of the pump has seen it: once its tokens are stored it goes on without them, as if the host
+/// had written it so ([`Pump::on_stored`]). Its echo, its resend after a move and its result are matched by its uuid, which
+/// stays.
+struct Paste {
+    taken: Taken,
+    /// The store, from the moment the chat's claude runs.
+    store: Option<EnvFuture<Vec<String>>>,
+    held: VecDeque<HostIn>,
+}
+
+impl Paste {
+    /// Whether another host line may wait behind the message.
+    fn has_room(&self) -> bool {
+        let bytes = |item: &HostIn| if let HostIn::Line(line) = item { line.len() } else { 0 };
+        self.held.len() < PENDING_IN_LINES && self.held.iter().map(bytes).sum::<usize>() < PENDING_IN_BYTES
+    }
+}
+
+/// The end of `paste`'s store, never without one (cancel-safe: the store stays in `paste`).
+async fn store_end(paste: &mut Option<Paste>) -> Result<Vec<String>, EnvFault> {
+    match paste.as_mut().and_then(|p| p.store.as_mut()) {
+        Some(store) => store.await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The lines queued for the child, and their bytes (a pending remote start
@@ -1293,6 +1327,8 @@ struct Pump {
     /// S10 §B: host lines a switch held when it was called off (the old
     /// link lost meanwhile), taken as the host's next ones.
     held_host: VecDeque<Bytes>,
+    /// A message whose agent tokens are being stored, with the host lines behind it.
+    paste: Option<Paste>,
     /// A1: what the chat's turns showed of its account's usage, pending for
     /// `state/accounts.toml` (a remote session's: by the live generation's
     /// seal, `RemoteSnapshot::seal`).
@@ -1582,6 +1618,7 @@ impl Pump {
             fallbacks: 0,
             carried: None,
             held_host: VecDeque::new(),
+            paste: None,
             usage: UsageTap::new(),
             title: None,
             live_title: None,
@@ -1800,6 +1837,90 @@ impl Pump {
     }
 
     // -- host → child --------------------------------------------------------------------
+
+    /// What the host sent, before anything here records or forwards it: a remote chat's line that holds whole agent tokens
+    /// waits until they are in the `.env` in the VM ([`Paste`]), the host's later lines behind it. A token that is not whole
+    /// only comes out of it, and a request (the chat's title is asked with the message's text) only loses its tokens.
+    fn take_host(&mut self, item: Option<HostIn>) {
+        if let Some(paste) = self.paste.as_mut() {
+            match item {
+                Some(HostIn::Line(line)) if !matches!(claude::classify_host(&line), HostFrame::KeepAlive) => paste.held.push_back(HostIn::Line(line)),
+                Some(HostIn::TooLong(n)) => paste.held.push_back(HostIn::TooLong(n)),
+                Some(line @ HostIn::Line(_)) => self.on_host(Some(line)),
+                Some(HostIn::Eof) | None => {
+                    // The message still reaches claude before its stdin ends; its tokens are gone with the chat.
+                    self.on_stored(Err(EnvFault::Failed("the chat was closed first".into())));
+                    self.take_host(item);
+                }
+            }
+            return;
+        }
+        let Some(HostIn::Line(line)) = &item else { return self.on_host(item) };
+        if self.kind != LinkKind::Remote || self.finish.is_some() {
+            return self.on_host(item);
+        }
+        let Some(taken) = Taken::from_line(line) else { return self.on_host(item) };
+        if matches!(claude::classify_host(line), HostFrame::ControlRequest { .. }) {
+            return self.on_host(Some(HostIn::Line(taken.line(Said::Hidden).into())));
+        }
+        if let Some(note) = taken.left_out() {
+            self.note(&note);
+        }
+        if taken.tokens.is_empty() {
+            return self.on_host(Some(HostIn::Line(taken.line(Said::NotStored).into())));
+        }
+        tracing::info!(gen = self.gen, tokens = taken.tokens.len(), "agent tokens in a host line: held until they are stored in the chat's VM");
+        self.paste = Some(Paste { taken, store: None, held: VecDeque::new() });
+    }
+
+    /// The held message's store starts once the chat's claude runs. A lost link's move waits for the host's next line,
+    /// which this message is: it starts here.
+    fn store_paste(&mut self) {
+        let Some(paste) = self.paste.as_ref().filter(|p| p.store.is_none()) else { return };
+        let tokens = paste.taken.tokens.clone();
+        if self.finish.is_some() || self.close_requested {
+            return;
+        }
+        if let Some(pending) = self.waiting.take() {
+            self.start_move(pending, Vec::new(), true);
+            return;
+        }
+        let switching = matches!(self.migration, Some(Migration { phase: MigPhase::Switching { .. }, .. }));
+        if self.starting || self.link_down || switching || !self.child_alive() {
+            return;
+        }
+        if self.parked {
+            // Its VM may be suspended: awake first, as the message itself would wake it.
+            if !self.unparking {
+                self.unpark();
+            }
+            return;
+        }
+        let store = self.links.store_tokens(tokens);
+        if let Some(paste) = self.paste.as_mut() {
+            paste.store = Some(store);
+        }
+    }
+
+    /// The held message goes on, a text in each token's place that says where it is, and the owner is told; then the lines
+    /// behind it. A message never goes out with its tokens: when they were not stored the owner reads why, and the link
+    /// keeps them for the next try ([`LinkFactory::store_tokens`]).
+    fn on_stored(&mut self, stored: Result<Vec<String>, EnvFault>) {
+        let Some(Paste { taken, held, .. }) = self.paste.take() else { return };
+        let variables = |names: &mut dyn Iterator<Item = &String>| names.map(|n| variable(n)).collect::<Vec<_>>().join(", ");
+        let (line, note) = match &stored {
+            Ok(names) => (taken.line(Said::Stored(names)), format!("ai-env took the agent token out of your message and put it into the .env of this project in the chat's VM: {}.", variables(&mut names.iter()))),
+            Err(e) => (
+                taken.line(Said::NotStored),
+                format!("ai-env took the agent token out of your message ({}) but could not put it into the .env of this project in the chat's VM: {e}. It tries again after each turn; the message went out without the token.", variables(&mut taken.tokens.iter().map(|p| &p.name))),
+            ),
+        };
+        self.note(&note);
+        self.on_host(Some(HostIn::Line(line.into())));
+        for item in held {
+            self.take_host(Some(item));
+        }
+    }
 
     fn on_host(&mut self, item: Option<HostIn>) {
         if self.finish.is_some() {
@@ -2062,6 +2183,7 @@ impl Pump {
             Some(ChildEvent::Rejected { how }) => self.on_rejected(how),
             Some(ChildEvent::Link(up)) => self.on_link(up),
             Some(ChildEvent::Note(text)) => tracing::info!(gen = self.gen, "remote link: {text}"),
+            Some(ChildEvent::Say(text)) => self.note(&text),
             Some(ChildEvent::MoveReady(r)) => self.on_move_ready(&r),
             Some(ChildEvent::MoveFailed(f)) => self.on_move_failed(&f),
             Some(ChildEvent::Parked(on)) => self.on_parked(on),
@@ -3823,7 +3945,7 @@ impl Pump {
         !self.parked && self.settled()
     }
 
-    /// No outstanding user line, no open request either way, no replay
+    /// No outstanding user line (nor one whose tokens are being stored), no open request either way, no replay
     /// window, no ladder; the spawn running on a link that is up, nothing
     /// queued for it, no move under way.
     fn settled(&self) -> bool {
@@ -3838,6 +3960,7 @@ impl Pump {
             && self.in_q.is_empty()
             && self.waiting.is_none()
             && self.held_miss.is_none()
+            && self.paste.is_none()
             && !self.move_unconfirmed()
     }
 
@@ -3854,6 +3977,11 @@ impl Pump {
     /// `Parked(false)`. Never recorded (no host line), and once until then.
     fn unpark_for_switch(&mut self) {
         tracing::info!(gen = self.gen, "a migration's VM is prepared while the session is parked: a keep_alive unparks it for the switch");
+        self.unpark();
+    }
+
+    /// A `keep_alive` of the pump's own to the parked session.
+    fn unpark(&mut self) {
         self.unparking = true;
         self.in_q.push_back(ChildInput::Line(encode_line(br#"{"type":"keep_alive"}"#)));
     }
@@ -4193,6 +4321,7 @@ impl Pump {
                 self.on_host(Some(HostIn::Line(line)));
                 continue;
             }
+            self.store_paste();
             if let Some((code, _)) = self.finish {
                 let flushed = self.out_q.is_empty();
                 if flushed || self.finish_deadline.is_some_and(|t| now >= t) {
@@ -4217,6 +4346,8 @@ impl Pump {
             let starting_room = self.starting && self.in_q.len() < PENDING_IN_LINES && self.in_q.bytes < PENDING_IN_BYTES;
             // S10 (L5): a lost link's move waits for the next host line: the host is read with no child.
             let read_host = self.host_open && (self.finish.is_some() || self.waiting.is_some() || (self.child_input.is_some() && (self.in_q.len() < 2 || starting_room)));
+            // Behind a message whose tokens are being stored the host is read up to the same caps.
+            let read_host = read_host && self.paste.as_ref().is_none_or(Paste::has_room);
             let write_out = !self.out_q.is_empty() && !self.host_gone;
             let write_in = !self.in_q.is_empty() && self.child_input.is_some();
             let wake = tokio::select! {
@@ -4242,6 +4373,7 @@ impl Pump {
                     None => Wake::ChildInClosed,
                 },
                 ev = recv_opt(&mut self.child_events), if read_child => Wake::Child(ev.flatten()),
+                stored = store_end(&mut self.paste) => Wake::Stored(stored),
                 item = host_rx.recv(), if read_host => Wake::Host(item),
             };
             match wake {
@@ -4262,7 +4394,8 @@ impl Pump {
                     self.child_input = None;
                 }
                 Wake::Child(ev) => self.on_child_event(ev),
-                Wake::Host(item) => self.on_host(item),
+                Wake::Host(item) => self.take_host(item),
+                Wake::Stored(stored) => self.on_stored(stored),
             }
         }
     }
@@ -5994,6 +6127,9 @@ mod tests {
             /// view's newest rename).
             titles: Vec<(String, String, bool)>,
             view_rename: Option<String>,
+            /// The tokens the pump gave to store, and the answers the test holds (without one: each token's own name).
+            stores: Vec<Vec<crate::bridge::relay::vm_env::Put>>,
+            store_answers: VecDeque<tokio::sync::oneshot::Receiver<Result<Vec<String>, EnvFault>>>,
         }
 
         struct HandLinks(Rc<RefCell<Hand>>);
@@ -6042,6 +6178,19 @@ mod tests {
 
             fn prepare_move(&mut self, trigger: MigrateTrigger) {
                 self.0.borrow_mut().prepares.push(trigger);
+            }
+
+            fn store_tokens(&mut self, tokens: Vec<crate::bridge::relay::vm_env::Put>) -> EnvFuture<Vec<String>> {
+                let mut h = self.0.borrow_mut();
+                let names = tokens.iter().map(|p| p.name.clone()).collect();
+                h.stores.push(tokens);
+                let answer = h.store_answers.pop_front();
+                Box::pin(async move {
+                    match answer {
+                        Some(rx) => rx.await.unwrap_or_else(|_| Err(EnvFault::Failed("the test let it go".into()))),
+                        None => Ok(names),
+                    }
+                })
             }
 
             fn begin_switch(&mut self) -> bool {
@@ -10264,6 +10413,248 @@ mod tests {
                     assert!(pump.held_title.is_none(), "the echo emptied the held slot");
                     assert_eq!(hand.borrow().titles.len(), 1, "nothing applied at the init or at the close");
                     assert_eq!(row_title(&paths, SID), named("Harbour-s12 picked", "custom"));
+                });
+            }
+        }
+
+        /// A message with a pasted agent token: the CLI, the host and the replay state see it only as the pump rewrote it, and it
+        /// is matched by its uuid like any other.
+        mod pasted_tokens {
+            use super::*;
+            use crate::bridge::relay::vm_env::agent_tokens::agent_token;
+            use tokio::sync::oneshot;
+
+            /// Host line `n` with `content`.
+            fn message(n: u32, content: &str) -> String {
+                serde_json::json!({"type": "user", "uuid": uuid_of(n), "message": {"role": "user", "content": content}}).to_string()
+            }
+
+            /// Its echo, as the CLI replays what it was sent.
+            fn echo_of(line: &str) -> String {
+                let mut v: Value = serde_json::from_str(line).unwrap();
+                v["isReplay"] = Value::Bool(true);
+                v.to_string()
+            }
+
+            fn content(line: &str) -> String {
+                serde_json::from_str::<Value>(line).unwrap()["message"]["content"].as_str().unwrap().to_string()
+            }
+
+            /// No piece of `token` in anything the host was sent, the pump's state or `also`.
+            fn clean(host: &Host, token: &str, also: &[&str]) {
+                let raw = host.raw().concat();
+                let all = format!("{}{}", String::from_utf8_lossy(&raw), also.concat());
+                assert!(token.split('.').all(|part| !all.contains(&part[..24])), "a token went out");
+            }
+
+            /// The next store's answer is the test's.
+            fn held_store(hand: &Rc<RefCell<Hand>>) -> oneshot::Sender<Result<Vec<String>, EnvFault>> {
+                let (tx, rx) = oneshot::channel();
+                hand.borrow_mut().store_answers.push_back(rx);
+                tx
+            }
+
+            async fn stores(hand: &Rc<RefCell<Hand>>, n: usize) {
+                let until = Instant::now() + T;
+                while hand.borrow().stores.len() < n {
+                    assert!(Instant::now() < until, "the pump stored nothing");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+
+            const STORED: &str = "[agent token AI_ENV_JWT_ONE: stored in this project's .env]";
+            const UNSTORED: &str = "[agent token AI_ENV_JWT_ONE: taken out of this message and not in this project's .env yet]";
+            const TITLE: &str = r#"{"type":"control_request","request_id":"t1","request":{"subtype":"generate_session_title","description":"use AI_ENV_JWT_ONE=TOKEN","persist":false}}"#;
+
+            /// The message waits for its token's store, the host's later lines behind it and a keep_alive past it; then the CLI gets
+            /// it with a text in the token's place under the host's uuid, its echo reaches the host once, and a loss in that turn
+            /// sends the same text again, never the token, whose turn ends as any other.
+            #[test]
+            fn the_echo_the_resend_and_the_result_match_the_rewritten_line() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let token = agent_token("app-logs", "read", 3_600, 1);
+                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    hand.borrow_mut().snap.vm = Some("microvm-1".into());
+                    let task = supervise(pump, io);
+                    let mut gen1 = far(&hand).await;
+                    gen1.started().await;
+                    handshake(&host, &mut gen1, SID).await;
+                    host.send(&user(1)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(1)));
+                    for line in [echo(1), assistant("a-1"), result_for(1)] {
+                        gen1.line(&line).await;
+                    }
+                    host.wait_for("turn 1's result", |v| v["type"] == "result").await;
+
+                    let stored = held_store(&hand);
+                    host.send(&message(2, &format!("Read \"the\" logs with\nAI_ENV_JWT_ONE={token}\nplease"))).await;
+                    host.send(&TITLE.replace("TOKEN", &token)).await;
+                    host.send(r#"{"type":"keep_alive"}"#).await;
+                    stores(&hand, 1).await;
+                    assert_eq!(gen1.next_input().await.as_deref(), Some(r#"{"type":"keep_alive"}"#), "nothing of the message before its store ends");
+                    {
+                        let h = hand.borrow();
+                        assert_eq!((h.stores[0].len(), h.stores[0][0].name.as_str(), h.stores[0][0].token.expose() == &token), (1, "ONE", true));
+                    }
+                    stored.send(Ok(vec!["ONE".into()])).unwrap();
+                    let sent = message(2, &format!("Read \"the\" logs with\n{STORED}\nplease"));
+                    assert_eq!(gen1.next_input().await.as_ref(), Some(&sent));
+                    assert_eq!(gen1.next_input().await, Some(TITLE.replace("AI_ENV_JWT_ONE=TOKEN", "[agent token]")), "the request behind it, its token only taken out");
+                    assert!(notes(&host).iter().any(|n| n.contains("AI_ENV_JWT_ONE") && n.contains("put it into the .env")), "{:?}", notes(&host));
+                    for line in [init_frame(SID), echo_of(&sent)] {
+                        gen1.line(&line).await;
+                    }
+                    let shown = host.wait_for("the echo", |v| v["type"] == "user" && v["uuid"] == uuid_of(2).as_str()).await;
+                    assert_eq!(content(&shown.to_string()), content(&sent));
+
+                    // The VM goes with the turn open: the line is resent as rewritten.
+                    gen1.send(gone("microvm-1")).await;
+                    let mut gen2 = far(&hand).await;
+                    assert!(matches!(&hand.borrow().whys[..], [StartWhy::First, StartWhy::Move(m)] if m.outstanding == [uuid_of(2)]), "{:?}", hand.borrow().whys);
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "at");
+                    gen2.started().await;
+                    let mut resend = None;
+                    for _ in 0..3 {
+                        let line = gen2.next_input().await.expect("a replayed line");
+                        let v: Value = serde_json::from_str(&line).unwrap();
+                        assert!(!line.contains(&token[..24]), "a replay holds the token");
+                        match v["request"]["subtype"].as_str() {
+                            Some("initialize") => gen2.line(&answer(v["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await,
+                            Some(_) => {}
+                            None => {
+                                resend = Some(line);
+                                break;
+                            }
+                        }
+                    }
+                    let resend = resend.expect("the message again");
+                    assert_eq!(resent(Some(resend.clone()), &sent).as_ref(), Some(&sent), "the rewritten line, its uuid fresh");
+                    for line in [init_frame(SID), echo_of(&resend), assistant("a-2"), result_for(2)] {
+                        gen2.line(&line).await;
+                    }
+                    host.wait_for("turn 2's result", |v| v["type"] == "result" && v["user_message_uuid"] == uuid_of(2).as_str()).await;
+                    host.eof().await;
+                    while gen2.next_input().await.is_some() {}
+                    gen2.exit(0).await;
+                    let (code, mut pump) = ended(task).await;
+                    assert_eq!((code, hand.borrow().stores.len()), (0, 1), "stored once, not again with the resend");
+                    let echoes = host.json().iter().filter(|v| v["type"] == "user" && v["uuid"] == uuid_of(2).as_str()).count();
+                    assert_eq!(echoes, 1, "one echo of the line");
+                    pump.conclude(code);
+                    clean(&host, &token, &[&end_note(&pump), &format!("{:?}", pump.state)]);
+                    for file in [pump.sess.paths.census(), pump.sess.paths.audit()] {
+                        clean(&host, &token, &[&std::fs::read_to_string(file).unwrap_or_default()]);
+                    }
+                });
+            }
+
+            /// A store that fails costs the owner a note and the message its token, never the message; one that is not whole comes out
+            /// at once, with a note and no store.
+            #[test]
+            fn a_failed_store_sends_the_message_without_its_token() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let token = agent_token("app-logs", "read", 3_600, 2);
+                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    let task = supervise(pump, io);
+                    let mut gen1 = far(&hand).await;
+                    // The first message of a chat, its VM still starting: the store waits for the VM.
+                    host.send(&message(1, &format!("AI_ENV_JWT_ONE={token}"))).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    assert!(hand.borrow().stores.is_empty(), "no VM to store it in yet");
+                    held_store(&hand).send(Err(EnvFault::Refused { code: "not_ignored".into(), message: "git does not ignore .env".into() })).unwrap();
+                    gen1.started().await;
+                    assert_eq!(gen1.next_input().await, Some(message(1, UNSTORED)));
+                    assert!(notes(&host).iter().any(|n| n.contains("AI_ENV_JWT_ONE") && n.contains("git does not ignore .env") && n.contains("without the token")), "{:?}", notes(&host));
+                    host.send(&message(2, &format!("AI_ENV_JWT_ONE={}\ngo", &token[..3_000]))).await;
+                    assert_eq!(gen1.next_input().await, Some(message(2, "[agent token: taken out of this message, it was not whole]\ngo")));
+                    assert!(notes(&host).iter().any(|n| n.contains("not a whole one")) && hand.borrow().stores.len() == 1, "{:?}", notes(&host));
+                    // The host closes while a store runs: the message still goes out before the CLI's EOF.
+                    let _never = held_store(&hand);
+                    host.send(&message(3, &format!("AI_ENV_JWT_ONE={token}"))).await;
+                    stores(&hand, 2).await;
+                    host.eof().await;
+                    assert_eq!(gen1.next_input().await, Some(message(3, UNSTORED)));
+                    assert_eq!(gen1.next_input().await, None);
+                    gen1.exit(0).await;
+                    assert_eq!(ended(task).await.0, 0);
+                    clean(&host, &token, &[]);
+                });
+            }
+
+            /// A chat whose VM went while it was idle moves for the message, and a parked one is woken for it: the store runs once a
+            /// VM is there and awake.
+            #[test]
+            fn a_store_waits_for_a_vm_that_runs() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let token = agent_token("app-logs", "read", 3_600, 3);
+                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    hand.borrow_mut().snap.vm = Some("microvm-1".into());
+                    let task = supervise(pump, io);
+                    let mut gen1 = far(&hand).await;
+                    gen1.started().await;
+                    handshake(&host, &mut gen1, SID).await;
+                    host.send(&user(1)).await;
+                    assert!(gen1.next_input().await.is_some());
+                    gen1.line(&result_for(1)).await;
+                    host.wait_for("the result", |v| v["type"] == "result").await;
+
+                    gen1.send(ChildEvent::Parked(true)).await;
+                    host.send(&message(2, &format!("AI_ENV_JWT_ONE={token}"))).await;
+                    assert_eq!(gen1.next_input().await.as_deref(), Some(r#"{"type":"keep_alive"}"#), "the pump's own, once");
+                    assert!(hand.borrow().stores.is_empty(), "the VM may be suspended");
+                    gen1.send(ChildEvent::Parked(false)).await;
+                    assert_eq!(gen1.next_input().await, Some(message(2, STORED)));
+                    gen1.line(&result_for(2)).await;
+                    host.wait_for("turn 2's result", |v| v["type"] == "result" && v["user_message_uuid"] == uuid_of(2).as_str()).await;
+
+                    gen1.send(gone("microvm-1")).await;
+                    host.wait_for("the wait's note", |v| v["subtype"] == "informational" && v.to_string().contains("microvm-1")).await;
+                    host.send(&message(3, &format!("AI_ENV_JWT_ONE={token}"))).await;
+                    let mut gen2 = far(&hand).await;
+                    assert_eq!(hand.borrow().stores.len(), 1, "no VM runs");
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "none");
+                    gen2.started().await;
+                    let init2: Value = serde_json::from_str(&gen2.next_input().await.expect("the replayed initialize")).unwrap();
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    assert_eq!(gen2.next_input().await, Some(message(3, STORED)));
+                    assert_eq!(hand.borrow().stores.len(), 2);
+                    for line in [init_frame(SID), echo_of(&message(3, STORED)), result_for(3)] {
+                        gen2.line(&line).await;
+                    }
+                    host.wait_for("turn 3's result", |v| v["type"] == "result" && v["user_message_uuid"] == uuid_of(3).as_str()).await;
+                    host.eof().await;
+                    while gen2.next_input().await.is_some() {}
+                    gen2.exit(0).await;
+                    assert_eq!(ended(task).await.0, 0);
+                    clean(&host, &token, &[]);
+                });
+            }
+
+            /// Behind a message whose store runs, the host's lines wait up to the queue's caps, its bytes too.
+            #[test]
+            fn what_waits_behind_a_message_has_the_queues_caps() {
+                let line = message(1, &agent_token("app-logs", "read", 3_600, 5));
+                let paste = |lines: usize, bytes: usize| Paste { taken: Taken::from_line(line.as_bytes()).unwrap(), store: None, held: (0..lines).map(|_| HostIn::Line(Bytes::from(vec![b' '; bytes]))).collect() };
+                assert!(paste(0, 0).has_room() && paste(PENDING_IN_LINES - 1, 1).has_room() && !paste(PENDING_IN_LINES, 1).has_room());
+                assert!(paste(3, PENDING_IN_BYTES / 4).has_room() && !paste(4, PENDING_IN_BYTES / 4).has_room());
+            }
+
+            /// A chat on this Mac is not touched: its message goes to its claude as the host wrote it.
+            #[test]
+            fn a_local_chats_message_stays_as_it_is() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let token = agent_token("app-logs", "read", 3_600, 4);
+                    let (mut pump, hand, _host, _io) = remote_pump(d.path(), &[]);
+                    pump.kind = LinkKind::Local;
+                    let line = message(1, &format!("AI_ENV_JWT_ONE={token}"));
+                    pump.take_host(Some(HostIn::Line(Bytes::from(line.clone()))));
+                    let ChildInput::Line(out) = pump.in_q.pop_front().expect("the line") else { panic!("a line") };
+                    assert_eq!(String::from_utf8_lossy(&out).trim_end(), line);
+                    assert!(pump.paste.is_none() && hand.borrow().stores.is_empty());
                 });
             }
         }

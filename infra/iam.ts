@@ -49,7 +49,7 @@ function render(names: pulumi.Output<Names>, build: (n: Names) => PolicyDocument
  * Three names objects carry what exists only once the egress stack created it, so each document waits for exactly the
  * resources it names: `deployNames` the VM subnet and security group ids (the deploy policy's CreateNetworkConnector
  * condition, S5), `runtimeNames` the connector's ARN (the runtime policy's ReadTheEgressConnector, S7 D5), `opsNames`
- * the proxy instance's id (the ops policy's ProxyInstance and ProxyCommands, S8 operators).
+ * the proxy instance's id (the ops policy's Instances and ProxyCommands, S8 operators).
  */
 export function createIam(
     names: pulumi.Output<Names>, deployNames: pulumi.Output<Names>, runtimeNames: pulumi.Output<Names>, opsNames: pulumi.Output<Names>,

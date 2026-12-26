@@ -131,9 +131,15 @@ fn ca_signed(dir: &Path, organization: &str, name: &str, algorithm: &[&str]) -> 
     (key, leaf, ca)
 }
 
-/// A port nobody listens on right now (s_server binds it next; a lost race is retried).
+/// A port nobody listens on right now (s_server binds it next; a lost race is retried): one that refuses a connection, since
+/// a child another test starts holds a copy of the listener let go here until its exec.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    loop {
+        let at = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        if std::net::TcpStream::connect(at).is_err() {
+            return at.port();
+        }
+    }
 }
 
 /// `openssl s_server` on 127.0.0.1 with one key, its certificate and one

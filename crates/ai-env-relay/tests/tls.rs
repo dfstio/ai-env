@@ -100,6 +100,13 @@ fn workers_under(ca: &Ca) -> Vec<policy::WorkerEntry> {
     default_workers().into_iter().zip([1, 2, 5]).map(|(entry, seed)| policy::WorkerEntry { tls_fp: tls_fp(&client_leaf(ca, seed)), ..entry }).collect()
 }
 
+/// The rig's agent key, its tokens held to nothing, and no revoked token.
+fn write_agent_lists(dir: &std::path::Path) {
+    let key = ai_env_worker::agent_lists::render_agent_key(&[common::rig::agent_entry(&["*/*"], &[])]).unwrap();
+    write(dir, ai_env_relay::lists::AGENT_KEY_FILE, key.as_bytes());
+    write(dir, ai_env_relay::lists::AGENT_REVOKED_FILE, b"[]");
+}
+
 fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> Box_ {
     let dir = tempfile::tempdir().unwrap();
     let ca = Ca::new("test relay CA", key_seed(11));
@@ -108,6 +115,7 @@ fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> 
     write(dir.path(), GRANTS_FILE, policy::render_grants(&default_grants()).unwrap().as_bytes());
     // The rig's peers (R-89): loopback and the two documentation ranges every test of this file dials from.
     write(dir.path(), ai_env_relay::lists::PEERS_FILE, policy::render_peers(&common::rig::default_peers()).unwrap().as_bytes());
+    write_agent_lists(dir.path());
     write(dir.path(), "fetched", format!("{T0}\n").as_bytes());
     if with_tls {
         write(dir.path(), TLS_FILE, certs::tls_pem(&leaf(&ca, 1, 12), &ca).as_bytes());
@@ -248,7 +256,7 @@ async fn the_relay_speaks_tls13_only() {
     let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
     let (task, public, private) = running(&b).await;
     let mut client = RelayClient::new(channel(private, client_config(&[&b.ca], &[&rustls::version::TLS13])).await);
-    let listed = client.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("ListSources over TLS 1.3");
+    let listed = client.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("ListSources over TLS 1.3");
     assert!(listed.into_inner().sources.is_empty());
     let worker = TestWorker::open_on(channel(public, client_config(&[&b.ca], &[&rustls::version::TLS13])).await).await.expect("the Challenge over TLS 1.3");
     drop(worker);
@@ -290,7 +298,7 @@ async fn no_tls_material_means_no_service() {
     b.app.poll_files();
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
     let mut old = RelayClient::new(channel(private, Arc::clone(&cfg)).await);
-    old.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("served once tls.pem is there");
+    old.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("served once tls.pem is there");
 
     let new_leaf = leaf(&b.ca, 2, 13);
     write(b.dir.path(), TLS_FILE, certs::tls_pem(&new_leaf, &b.ca).as_bytes());
@@ -298,7 +306,7 @@ async fn no_tls_material_means_no_service() {
     let fresh = tls_connect(private, Arc::clone(&cfg)).await.unwrap();
     let seen = fresh.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec();
     assert_eq!(seen, new_leaf.cert_der, "a new connection sees the new leaf");
-    old.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("an older connection keeps working");
+    old.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("an older connection keeps working");
     // A TLS connection that never speaks HTTP/2 would hold the drain to its 5 s.
     drop((fresh, old));
     b.app.shutdown();
@@ -484,7 +492,7 @@ async fn each_face_serves_its_one_service() {
     let (task, public, private) = running(&b).await;
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
     let mut wrong = RelayClient::new(channel(public, Arc::clone(&cfg)).await);
-    let s = wrong.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect_err("Relay is not on the public face");
+    let s = wrong.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect_err("Relay is not on the public face");
     assert_eq!(s.code(), Code::Unimplemented);
     assert!(!b.sink.lines().iter().any(|l| l.contains("\"ev\":\"list\"") || l.contains("\"ev\":\"call\"")), "no session or call line");
 
@@ -542,7 +550,7 @@ async fn refused_before_tls(app: &RelayApp, flight: &[u8], ip: &str) {
 /// with one accept a minute per address: a listed `/32` and an address inside a listed `/24` are admitted; an address
 /// beside them is refused `not_in_peers` five times and never `rate_limited` (the check precedes the bucket); a lapsed
 /// entry's address is refused; the file turned stale refuses a listed address `no_peers` while the private face still
-/// admits; `poll_files` gives six outcomes, peers and then access last (R-144, its absence admitted as ever). Each
+/// admits; `poll_files` gives eight outcomes, peers and access after tls (R-144, its absence admitted as ever). Each
 /// refusal answers no ClientHello and comes at once (`refused_before_tls`).
 #[tokio::test]
 async fn the_public_face_admits_listed_peers_only() {
@@ -559,7 +567,7 @@ async fn the_public_face_admits_listed_peers_only() {
     assert_eq!(public_refusals(&b), [("no_peers".to_string(), "127.0.0.1".to_string())]);
     tls_connect(private, Arc::clone(&cfg)).await.expect("the private face never reads the peers file");
     let mut client = RelayClient::new(channel(private, cfg).await);
-    client.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("a ListSources on the private face");
+    client.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("a ListSources on the private face");
     drop(client);
     b.app.shutdown();
     task.await.unwrap().unwrap();
@@ -572,7 +580,7 @@ async fn the_public_face_admits_listed_peers_only() {
     write(b.dir.path(), ai_env_relay::lists::PEERS_FILE, policy::render_peers(&list).unwrap().as_bytes());
     let polled = b.app.poll_files();
     let names: Vec<&str> = polled.iter().map(|(file, _)| *file).collect();
-    assert_eq!(names, ["workers", "token-signers", "grants", "tls", "peers", "access"]);
+    assert_eq!(names, ["workers", "token-signers", "grants", "tls", "peers", "access", "agent-key", "agent-revoked"]);
     assert!(matches!(polled[4].1, ai_env_relay::files::Poll::Loaded { .. }), "{polled:?}");
     assert_eq!(polled[5].1, ai_env_relay::files::Poll::Missing, "no access list written: {polled:?}");
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
@@ -603,12 +611,12 @@ async fn the_public_face_admits_listed_peers_only() {
     assert!(served.is_some() && client.is_ok(), "the private face never reads the peers file");
 }
 
-/// TLS 13 (R-91, R-144): `ai-env-relay check`, the built binary, on a temporary env file and live directory: six lines in
+/// TLS 13 (R-91, R-144): `ai-env-relay check`, the built binary, on a temporary env file and live directory: eight lines in
 /// poll order, the fifth `peers.json: loaded version=<16 hex> entries=1 age_s=<n>`, the sixth `access.json: loaded
-/// version=<16 hex> entries=1 age_s=<n>`, exit 0 with every file loaded and every list fresh. access.json refused: its
-/// line says so, the other five stand, and the exit is 1; removed: `access.json: missing` and the exit is 0, the list's
-/// state until the first approval. Every list stale, access.json among them: the exit is 1. peers.json refused, then
-/// removed: its line says so, the others stand, and the exit is 1.
+/// version=<16 hex> entries=1 age_s=<n>`, exit 0 with every file loaded and every list fresh. access.json, agent-key.json
+/// or agent-revoked.json refused: its line says so, the other seven stand, and the exit is 1; removed: `FILE: missing` and
+/// the exit is 0, the state of each until its first write. Every list stale, those among them: the exit is 1. peers.json
+/// refused, then removed: its line says so, the others stand, and the exit is 1. No line holds a value of a list.
 #[tokio::test]
 async fn check_prints_one_line_per_live_file() {
     let _serial = SERIAL.lock().await;
@@ -624,6 +632,7 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, ai_env_relay::lists::PEERS_FILE, peers.as_bytes());
     let access = policy::render_access(&[common::rig::access_entry(common::rig::CHAT, &["g-all"])]).unwrap();
     write(&live, ai_env_relay::lists::ACCESS_FILE, access.as_bytes());
+    write_agent_lists(&live);
     // `check` reads the real clock: the reload's stamp is now.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     write(&live, "fetched", format!("{now}\n").as_bytes());
@@ -639,39 +648,61 @@ async fn check_prints_one_line_per_live_file() {
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     let access_file = ai_env_relay::lists::ACCESS_FILE;
-    let files = [WORKERS_FILE, SIGNERS_FILE, GRANTS_FILE, TLS_FILE, ai_env_relay::lists::PEERS_FILE];
+    let agent_files = [ai_env_relay::lists::AGENT_KEY_FILE, ai_env_relay::lists::AGENT_REVOKED_FILE];
+    let files = [WORKERS_FILE, SIGNERS_FILE, GRANTS_FILE, TLS_FILE, ai_env_relay::lists::PEERS_FILE, access_file, agent_files[0], agent_files[1]];
+    // Every file loaded but the one at `but`.
+    let others_stand = |lines: &[&str], but: usize| lines.iter().zip(files).enumerate().all(|(i, (line, file))| i == but || line.starts_with(&format!("{file}: loaded ")));
 
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{stdout}");
-    for (line, file) in lines.iter().zip(files.iter().chain(&[access_file])) {
-        assert!(line.starts_with(&format!("{file}: loaded ")), "poll order: {stdout}");
-    }
+    assert_eq!(lines.len(), 8, "{stdout}");
+    assert!(others_stand(&lines, 8), "poll order: {stdout}");
     let version = ai_env_relay::files::content_version(peers.as_bytes());
     let fifth = lines[4].strip_prefix(&format!("peers.json: loaded version={version:016x} entries=1 age_s=")).unwrap_or_else(|| panic!("{stdout}"));
     assert!(fifth.parse::<u64>().is_ok_and(|age| age < 600), "a fresh list's age: {stdout}");
     let version = ai_env_relay::files::content_version(access.as_bytes());
     let sixth = lines[5].strip_prefix(&format!("access.json: loaded version={version:016x} entries=1 age_s=")).unwrap_or_else(|| panic!("{stdout}"));
     assert!(sixth.parse::<u64>().is_ok_and(|age| age < 600), "a fresh list's age: {stdout}");
-    assert!(!stdout.contains(common::rig::CHAT) && !stdout.contains("g-all"), "no value of the list: {stdout}");
+    for (line, entries) in lines[6..].iter().zip([1, 0]) {
+        assert!(line.contains(&format!(" entries={entries} age_s=")), "{stdout}");
+    }
+    let agent_key = common::rig::agent_entry(&[], &[]);
+    let values = [common::rig::CHAT, "g-all", "*", &agent_key.kid, &agent_key.public_key[..40]];
+    assert!(values.iter().all(|v| !stdout.contains(v)), "no value of a list: {stdout}");
     assert_eq!(code, Some(0), "{stdout}");
+
+    // An agent list: refused, exit 1; missing, exit 0.
+    for (at, file) in [(6, agent_files[0]), (7, agent_files[1])] {
+        let good = std::fs::read(live.join(file)).unwrap();
+        write(&live, file, b"[");
+        let (code, stdout) = check();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[at], format!("{file}: refused ({}: not a JSON array (line 1, column 1))", file.trim_end_matches(".json")));
+        assert!(lines.len() == 8 && others_stand(&lines, at) && code == Some(1), "{code:?}: {stdout}");
+        std::fs::remove_file(live.join(file)).unwrap();
+        let (code, stdout) = check();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[at], format!("{file}: missing"));
+        assert!(lines.len() == 8 && others_stand(&lines, at) && code == Some(0), "{code:?}: {stdout}");
+        write(&live, file, &good);
+    }
 
     // Refused: exit 1.
     write(&live, access_file, b"[");
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{stdout}");
+    assert_eq!(lines.len(), 8, "{stdout}");
     assert_eq!(lines[5], "access.json: refused (access: not a JSON array (line 1, column 1))");
-    assert!(lines[..5].iter().zip(files).all(|(line, file)| line.starts_with(&format!("{file}: loaded "))), "{stdout}");
+    assert!(others_stand(&lines, 5), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
 
     // Missing: exit 0.
     std::fs::remove_file(live.join(access_file)).unwrap();
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{stdout}");
+    assert_eq!(lines.len(), 8, "{stdout}");
     assert_eq!(lines[5], "access.json: missing");
-    assert!(lines[..5].iter().zip(files).all(|(line, file)| line.starts_with(&format!("{file}: loaded "))), "{stdout}");
+    assert!(others_stand(&lines, 5), "{stdout}");
     assert_eq!(code, Some(0), "{stdout}");
 
     // Stale: `fetched` is every list's, so the exit is 1 for all of them.
@@ -685,17 +716,17 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, ai_env_relay::lists::PEERS_FILE, b"[");
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{stdout}");
+    assert_eq!(lines.len(), 8, "{stdout}");
     assert_eq!(lines[4], "peers.json: refused (peers: not a JSON array (line 1, column 1))");
-    assert!(lines[..4].iter().zip(files).all(|(line, file)| line.starts_with(&format!("{file}: loaded "))), "{stdout}");
+    assert!(others_stand(&lines, 4), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
 
     std::fs::remove_file(live.join(ai_env_relay::lists::PEERS_FILE)).unwrap();
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{stdout}");
+    assert_eq!(lines.len(), 8, "{stdout}");
     assert_eq!(lines[4], "peers.json: missing");
-    assert!(lines[..4].iter().zip(files).all(|(line, file)| line.starts_with(&format!("{file}: loaded "))), "{stdout}");
+    assert!(others_stand(&lines, 4), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
 }
 
@@ -1221,7 +1252,7 @@ async fn an_idle_private_connection_is_cut_and_frees_its_slot() {
     let mut client = RelayClient::new(channel);
     for at in [2, 4] {
         tokio::time::sleep_until(accepted + Duration::from_secs(at)).await;
-        let s = client.list_sources(with_token(ListSourcesRequest {}, "v1.not-a-token.x")).await.expect_err("refused");
+        let s = client.list_sources(with_token(ListSourcesRequest::default(), "v1.not-a-token.x")).await.expect_err("refused");
         assert_eq!(s.code(), Code::Unauthenticated);
     }
     assert_eq!(closed_at(&closed).await - accepted, Duration::from_secs(5), "a refused request restarts nothing");
@@ -1245,7 +1276,7 @@ async fn an_idle_private_connection_is_cut_and_frees_its_slot() {
     }
     let (channel, closed) = vm_channel(&b.app, &private, Arc::clone(&cfg), vm).await;
     let mut client = RelayClient::new(channel);
-    client.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("a verified token");
+    client.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("a verified token");
     tokio::time::sleep(Duration::from_secs(10)).await;
     let started = tokio::time::Instant::now();
     let call = {
@@ -1278,9 +1309,9 @@ async fn an_idle_private_connection_is_cut_and_frees_its_slot() {
     let (channel, closed) = vm_channel(&b.app, &private, Arc::clone(&cfg), vm).await;
     let verified = tokio::time::Instant::now();
     let mut client = RelayClient::new(channel);
-    client.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("a verified token");
+    client.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("a verified token");
     tokio::time::sleep_until(verified + Duration::from_secs(300)).await;
-    let s = client.list_sources(with_token(ListSourcesRequest {}, "v1.not-a-token.x")).await.expect_err("refused");
+    let s = client.list_sources(with_token(ListSourcesRequest::default(), "v1.not-a-token.x")).await.expect_err("refused");
     assert_eq!(s.code(), Code::Unauthenticated);
     tokio::time::sleep_until(verified + Duration::from_secs(899)).await;
     assert!(closed.lock().unwrap().is_none(), "a refused request moved the idle cut");
@@ -1407,7 +1438,7 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     let mut w = TestWorker::open_on(channel(public, client_config(&[&b.ca], tls13)).await).await.expect("the Challenge");
     w.authenticate("worker-a", 1).await.expect("its own certificate, its own key");
     let mut vm = RelayClient::new(channel(private, client_bare(&[&b.ca], tls13)).await);
-    vm.list_sources(with_token(ListSourcesRequest {}, &token())).await.expect("a VM's client has no certificate");
+    vm.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("a VM's client has no certificate");
     let status = b.app.snapshot();
     assert_eq!((status.tls_loaded, status.client_certs), (true, true));
     drop((w, vm));
@@ -2194,7 +2225,7 @@ async fn agreed(b: &Box_, cfg: impl Fn() -> Arc<rustls::ClientConfig>) -> (Named
 }
 
 /// TLS 25 (through `admit`, on both faces): the key exchange each client gets. The VM's of this release has
-/// secp384r1MLKEM1024 in one round trip, and one of rustls' default groups, as the worker's endpoint is, X25519MLKEM768.
+/// secp384r1MLKEM1024 in one round trip, and one of rustls' default groups, as a worker before `relay-v0.3.0` is, X25519MLKEM768.
 /// One of rustls 0.23.46 lists that group last and sends no key share for it: it has it too, after a HelloRetryRequest.
 /// One with no hybrid group is served with X25519.
 #[tokio::test]

@@ -19,6 +19,8 @@ service WorkerTunnel {
 
 // Private face (VM clients). The caller's session token travels in the request
 // metadata (`x-ai-env-session`), is checked by the relay and is never forwarded.
+// It opens no source: each call also carries an agent token, which the relay checks
+// and forwards to the call's worker, in `Invoke.agent_token` alone.
 service Relay {
   rpc ListSources(ListSourcesRequest) returns (ListSourcesResponse);
   // A unary op answers with one final chunk; a streaming op with several.
@@ -88,6 +90,8 @@ message Invoke {
   Caller caller = 5;
   uint32 deadline_ms = 6;
   Limits limits = 7;
+  // The call's agent token, for the worker to check again.
+  string agent_token = 8;
 }
 
 // Asserted by the relay from the verified session token; never a credential.
@@ -162,6 +166,8 @@ message SourceDescriptor {
   string env = 5;
   Sensitivity sensitivity = 6;
   repeated OpDescriptor ops = 7;
+  // The worker checks agent tokens, and this source applies their narrowing.
+  bool honors_scope = 8;
 }
 
 message OpDescriptor {
@@ -197,7 +203,11 @@ message Chunk {
 
 // ---- the private face ----------------------------------------------------------------
 
-message ListSourcesRequest {}
+message ListSourcesRequest {
+  // The agent tokens the caller holds, a space between two: the answer lists what they name. Not a repeated field:
+  // empty entries of two bytes each would take twelve times the request's size in the relay's memory.
+  string agent_tokens = 1;
+}
 
 message SourceStatus {
   SourceDescriptor descriptor = 1;
@@ -215,6 +225,8 @@ message CallRequest {
   bytes params_json = 3;
   uint32 deadline_ms = 4;
   Limits limits = 5;
+  // Names the call's source and op in its scope; a call without one is refused.
+  string agent_token = 6;
 }
 
 message CallChunk {

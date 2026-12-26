@@ -95,6 +95,9 @@ pub struct Invoke {
     pub deadline_ms: u32,
     #[prost(message, optional, tag = "7")]
     pub limits: ::core::option::Option<Limits>,
+    /// The call's agent token, for the worker to check again.
+    #[prost(string, tag = "8")]
+    pub agent_token: ::prost::alloc::string::String,
 }
 /// Asserted by the relay from the verified session token; never a credential.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -163,6 +166,9 @@ pub struct SourceDescriptor {
     pub sensitivity: i32,
     #[prost(message, repeated, tag = "7")]
     pub ops: ::prost::alloc::vec::Vec<OpDescriptor>,
+    /// The worker checks agent tokens, and this source applies their narrowing.
+    #[prost(bool, tag = "8")]
+    pub honors_scope: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OpDescriptor {
@@ -210,8 +216,13 @@ pub struct Chunk {
     #[prost(bool, tag = "7")]
     pub truncated: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ListSourcesRequest {}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListSourcesRequest {
+    /// The agent tokens the caller holds, a space between two: the answer lists what they name. Not a repeated field:
+    /// empty entries of two bytes each would take twelve times the request's size in the relay's memory.
+    #[prost(string, tag = "1")]
+    pub agent_tokens: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceStatus {
     #[prost(message, optional, tag = "1")]
@@ -238,6 +249,9 @@ pub struct CallRequest {
     pub deadline_ms: u32,
     #[prost(message, optional, tag = "5")]
     pub limits: ::core::option::Option<Limits>,
+    /// Names the call's source and op in its scope; a call without one is refused.
+    #[prost(string, tag = "6")]
+    pub agent_token: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CallChunk {
@@ -703,6 +717,8 @@ pub mod relay_client {
     use tonic::codegen::http::Uri;
     /// Private face (VM clients). The caller's session token travels in the request
     /// metadata (`x-ai-env-session`), is checked by the relay and is never forwarded.
+    /// It opens no source: each call also carries an agent token, which the relay checks
+    /// and forwards to the call's worker, in `Invoke.agent_token` alone.
     #[derive(Debug, Clone)]
     pub struct RelayClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -857,6 +873,8 @@ pub mod relay_server {
     }
     /// Private face (VM clients). The caller's session token travels in the request
     /// metadata (`x-ai-env-session`), is checked by the relay and is never forwarded.
+    /// It opens no source: each call also carries an agent token, which the relay checks
+    /// and forwards to the call's worker, in `Invoke.agent_token` alone.
     #[derive(Debug)]
     pub struct RelayServer<T> {
         inner: Arc<T>,

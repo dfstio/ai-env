@@ -99,7 +99,7 @@ const runtimeNames: pulumi.Output<Names> = pulumi.all([names, net.connector.arn]
 // S8 operators: the ops policy waits for the proxy instance, whose ARN scopes start, stop and SendCommand (never a
 // tag); a replaced proxy gives the policy a new version. `make preview-scratch NEGATIVE=miswired` builds it from another
 // resource's id through the scratch:ops-names marker (check-plan holds the document to that dependency). S13: and for
-// the relay instance (its start and stop, RelayInstance).
+// the relay instance (its start and stop, Instances).
 const opsNames: pulumi.Output<Names> = pulumi.all([names, net.instance.id, relay.instance.id]).apply(([n, proxyInstanceId, relayInstanceId]) => ({ // scratch:ops-names
     ...n, egress: { ...n.egress, proxyInstanceId, relayInstanceId },
 }));

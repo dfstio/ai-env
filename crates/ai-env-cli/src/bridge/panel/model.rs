@@ -251,13 +251,13 @@ const ONE_TOUCH_ID: &str = "one Touch ID on this Mac (the runtime key), asked wh
 /// One Touch ID for the ops key, asked by the action's child, which alone holds it (R-151).
 const ONE_OPS_TOUCH_ID: &str = "one Touch ID on this Mac (the ops key), asked when the action runs, by a child that keeps it no longer";
 
-/// What a chat with no token hears on the confirm page: an approval reaches it from its next spawn (R-151).
+/// What a chat with no session token hears on the confirm page: its calls reach a source from its next spawn (R-151).
 fn token_note(row: &SessionRow) -> String {
     match row.relay.as_deref() {
         Some("minted") => String::new(),
-        Some("off") => " This chat's latest spawn holds no session token (off): [relay].grant or its workspace's relay_grant names none, so it reaches the grant from the first spawn after one does.".to_string(),
-        Some(word) => format!(" This chat's latest spawn holds no session token ({word}), so it reaches the grant from its next spawn: the session's Migrate makes one."),
-        None => " This chat's row names no session token, so it reaches the grant from its next spawn: the session's Migrate makes one.".to_string(),
+        Some("off") => " This chat's latest spawn holds no session token (off): [relay].grant or its workspace's relay_grant names none, so no call of it reaches a source until the first spawn after one does.".to_string(),
+        Some(word) => format!(" This chat's latest spawn holds no session token ({word}), so no call of it reaches a source until its next spawn: the session's Migrate makes one."),
+        None => " This chat's row names no session token, so no call of it reaches a source until its next spawn: the session's Migrate makes one.".to_string(),
     }
 }
 
@@ -327,7 +327,12 @@ fn relay_confirm(paths: &Paths, action: Action, target: &str) -> Result<(String,
         // The clock the child's write will read, never the lab's.
         let now = crate::wire::time::unix_now();
         let day = access_day(now, if restricted { RESTRICTED_DAYS_DEFAULT } else { ACCESS_DAYS_DEFAULT });
-        let sole = if restricted { sole_note(paths, &cfg, &row, grant) } else { String::new() };
+        // An approval is only the half of a restricted source, and nothing of any other's.
+        let sole = if restricted {
+            format!("{} It opens nothing by itself: the chat also needs an agent token that names the source (ai-env relay token mint).", sole_note(paths, &cfg, &row, grant))
+        } else {
+            format!(" {grant} is not restricted: its sources need no approval, an agent token alone opens them (ai-env relay token mint).")
+        };
         // A chat that must reopen hears that alone: its next start makes a token too, and no "no restart" stands beside it.
         let reopen = restricted && on_own_vm(paths, &row) == Some(false);
         let token = if reopen { String::new() } else { token_note(&row) };

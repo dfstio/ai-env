@@ -260,7 +260,7 @@ mod tests {
 
     fn hello(worker_id: &str, seed: u8) -> Hello {
         let key = test_key(seed).public_key();
-        Hello { worker_id: worker_id.into(), alg: SigAlg::Ed25519 as i32, public_key: key.bytes().to_vec(), protocol: 1, sdk_version: "0.1.0".into() }
+        Hello { worker_id: worker_id.into(), alg: SigAlg::Ed25519 as i32, public_key: key.bytes().to_vec(), protocol: ai_env_relay_proto::PROTOCOL, sdk_version: "0.1.0".into() }
     }
 
     fn sign(seed: u8, relay_id: &str, nonce: &[u8; NONCE_LEN], h: &Hello) -> AuthProof {
@@ -291,7 +291,7 @@ mod tests {
     }
 
     fn hello_of(worker_id: &str, key: &WorkerKey) -> Hello {
-        Hello { worker_id: worker_id.into(), alg: key.alg().wire() as i32, public_key: key.public_key().bytes().to_vec(), protocol: 1, sdk_version: "0.1.0".into() }
+        Hello { worker_id: worker_id.into(), alg: key.alg().wire() as i32, public_key: key.public_key().bytes().to_vec(), protocol: ai_env_relay_proto::PROTOCOL, sdk_version: "0.1.0".into() }
     }
 
     fn proof_of(key: &WorkerKey, h: &Hello) -> AuthProof {
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(verify_proof(Some(&w), "relay-test", &n, &h2, &sign(2, "relay-test", &n, &h2), cert, now), Err(AuthFault::UnknownWorker));
         let h0 = Hello { alg: 0, ..h.clone() };
         assert_eq!(verify_proof(Some(&w), "relay-test", &n, &h0, &sign(1, "relay-test", &n, &h0), cert, now), Err(AuthFault::BadAlg));
-        let hp = Hello { protocol: 2, ..h.clone() };
+        let hp = Hello { protocol: 1, ..h.clone() };
         assert_eq!(verify_proof(Some(&w), "relay-test", &n, &hp, &sign(1, "relay-test", &n, &hp), cert, now), Err(AuthFault::BadProtocol));
         let mut flipped = proof.clone();
         flipped.signature[10] ^= 0x01;
@@ -438,7 +438,7 @@ mod tests {
         let hb = Hello { worker_id: "worker-b".into(), ..h.clone() };
         let h2 = hello("worker-a", 2);
         let h0 = Hello { alg: 0, ..h.clone() };
-        let hp = Hello { protocol: 2, ..h.clone() };
+        let hp = Hello { protocol: 1, ..h.clone() };
         let mut flipped = good.clone();
         flipped.signature[10] ^= 0x01;
         let short = AuthProof { signature: good.signature[..63].to_vec() };
@@ -509,7 +509,7 @@ mod tests {
             let good = proof_of(&key, &h);
             let hb = hello_of("worker-b", &key);
             let h2 = hello_of("worker-a", &another);
-            let hp = Hello { protocol: 2, ..h.clone() };
+            let hp = Hello { protocol: 1, ..h.clone() };
             let huge = Hello { worker_id: "w".repeat(256 * 1024), ..h.clone() };
             let short_key = Hello { public_key: h.public_key[1..].to_vec(), ..h.clone() };
             let mut flipped = good.clone();
@@ -612,7 +612,7 @@ mod tests {
             let its_own = hello_of("worker-a", decoy);
             let mut cases = vec![
                 (None, its_own.clone(), now, AuthFault::NotLoaded),
-                (Some(&w), Hello { protocol: 2, ..its_own.clone() }, now, AuthFault::BadProtocol),
+                (Some(&w), Hello { protocol: 1, ..its_own.clone() }, now, AuthFault::BadProtocol),
                 (Some(&w), its_own.clone(), now, AuthFault::UnknownWorker),
                 (Some(&w), hello_of("worker-b", decoy), now, AuthFault::UnknownWorker),
                 (Some(&w), listed.clone(), lapsed, AuthFault::Expired),
@@ -648,16 +648,16 @@ mod tests {
             let (listed, unlisted) = (hello_of("worker-a", &key), hello_of("worker-a", &another));
             let no_signature = AuthProof { signature: vec![0; alg.signature_len()] };
             let mut cases = vec![
-                (None, Hello { protocol: 2, ..unlisted.clone() }, &no_signature, lapsed, AuthFault::NotLoaded),
-                (Some(&w), Hello { protocol: 2, ..unlisted.clone() }, &no_signature, lapsed, AuthFault::BadProtocol),
+                (None, Hello { protocol: 1, ..unlisted.clone() }, &no_signature, lapsed, AuthFault::NotLoaded),
+                (Some(&w), Hello { protocol: 1, ..unlisted.clone() }, &no_signature, lapsed, AuthFault::BadProtocol),
                 (Some(&w), unlisted.clone(), &no_signature, lapsed, AuthFault::UnknownWorker),
                 (Some(&w), listed.clone(), &no_signature, lapsed, AuthFault::Expired),
                 (Some(&w), listed.clone(), &no_signature, now, AuthFault::BadSignature),
             ];
             if alg == Alg::Ed25519 {
                 let unnamed = Hello { alg: 3, ..unlisted };
-                cases.push((None, Hello { protocol: 2, ..unnamed.clone() }, &no_signature, lapsed, AuthFault::NotLoaded));
-                cases.push((Some(&w), Hello { protocol: 2, ..unnamed.clone() }, &no_signature, lapsed, AuthFault::BadProtocol));
+                cases.push((None, Hello { protocol: 1, ..unnamed.clone() }, &no_signature, lapsed, AuthFault::NotLoaded));
+                cases.push((Some(&w), Hello { protocol: 1, ..unnamed.clone() }, &no_signature, lapsed, AuthFault::BadProtocol));
                 cases.push((Some(&w), unnamed, &no_signature, lapsed, AuthFault::BadAlg));
             }
             let good = proof_of(&key, &listed);

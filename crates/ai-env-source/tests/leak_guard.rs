@@ -20,10 +20,11 @@ const REQUIRED_DIRS: [&str; 7] = [
 ];
 /// The types a public file may implement the trait for (P-R88 (d)): the examples and the test doubles, each
 /// named for what it does, never for what it fronts. A slice that adds a double names it in its section.
-const ALLOWED_SOURCE_TYPES: [&str; 15] = [
+const ALLOWED_SOURCE_TYPES: [&str; 16] = [
     "EchoSource",
     "ScriptedSource",
     "HttpJsonSource",
+    "JournaldSource",
     "HandSource",
     "MacroSource",
     "DefaultsSource",

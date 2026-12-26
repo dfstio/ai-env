@@ -1637,6 +1637,26 @@ mod tests {
         v
     }
 
+    // ---- agent tokens (`relay::vm_env`) ----
+
+    /// A chat that goes from the Mac to a VM is refused for an agent token in it, however it was pasted: `jwt` finds it. The
+    /// message a remote chat's pump leaves of it, its token taken out, passes every rule, whatever became of the token.
+    #[test]
+    fn an_agent_token_in_a_chat_is_refused_and_the_text_in_its_place_passes() {
+        use crate::bridge::relay::vm_env::agent_tokens::agent_token;
+        use crate::bridge::relay::vm_env::pasted::{Said, Taken};
+        let token = agent_token("app-logs", "read", 3_600, 1);
+        for text in [token.clone(), format!("AI_ENV_JWT_ONE={token}"), format!("use this:\nexport AI_ENV_JWT_ONE=\"{token}\"\nplease")] {
+            let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}, "uuid": "00000001-0000-4000-8000-000000000001"}).to_string();
+            assert_eq!(hits(&line), ["jwt"]);
+            let taken = Taken::from_line(line.as_bytes()).expect("a token");
+            let names = vec!["ONE".to_string()];
+            for said in [Said::Stored(&names), Said::NotStored, Said::Hidden] {
+                assert_eq!(hits(&String::from_utf8(taken.line(said)).unwrap()), Vec::<String>::new(), "{said:?}");
+            }
+        }
+    }
+
     // ---- matcher ----
 
     #[test]

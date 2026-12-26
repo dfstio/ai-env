@@ -8,7 +8,7 @@ use ai_env_source::wire;
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet};
 
-/// The frozen table, 135 lines (§P-proto-sdk.2).
+/// The frozen table, 139 lines (§P-proto-sdk.2).
 const GOLDEN: &str = include_str!("golden/relay-v1.txt");
 
 /// A type name's last segment: `.ai_env.relay.v1.Challenge` is `Challenge`.
@@ -115,7 +115,7 @@ fn the_descriptor_matches_the_frozen_field_table() {
         assert_eq!(got, want, "line {}: the descriptor renders {got:?}, tests/golden/relay-v1.txt holds {want:?}", i + 1);
     }
     assert_eq!(rendered.len(), golden.len(), "the descriptor renders {} lines, the table holds {}", rendered.len(), golden.len());
-    assert_eq!(golden.len(), 135);
+    assert_eq!(golden.len(), 139);
 }
 
 /// P-T6.
@@ -136,6 +136,7 @@ fn known_frames_encode_to_their_golden_bytes() {
             }),
             deadline_ms: 30_000,
             limits: Some(v1::Limits { max_bytes: 1_048_576, max_rows: 1000, max_chunks: 16 }),
+            agent_token: String::new(),
         })),
     };
     let bytes = invoke.encode_to_vec();

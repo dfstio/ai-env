@@ -24,6 +24,8 @@ test = false
 
 [dependencies]
 ai-env-relay-proto = { path = "../ai-env-relay-proto" }
+# the shared formats alone, as the relay takes them: agent tokens and the `.env` lines that hold them
+ai-env-worker = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }

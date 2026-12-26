@@ -75,7 +75,7 @@ export interface EgressConfig {
     relayPort: number;
     relayInstanceType: string;
     relaySecurityGroupName: string;
-    /** S13: the relay's SSM parameters `<prefix>/{artifact,workers,grants,token-signers,peers,access,tls}`. */
+    /** S13: the relay's SSM parameters `<prefix>/<name>` for each of policies.ts RELAY_PARAMETERS. */
     relayParameterPrefix: string;
     relayLogGroup: string;
     relayLogRetentionDays: number;
@@ -863,7 +863,7 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         // S13: the relay's Elastic IP and its association (one name: the address is the relay's).
         ["aws:ec2/eip:Eip", [NET.relayEip]],
         ["aws:ec2/eipAssociation:EipAssociation", [NET.relayEip]],
-        // S13: the relay's artifact parameter (its other six are ai-env relay's, never Pulumi's: LD-I5).
+        // S13: the relay's artifact parameter (its other eight are ai-env relay's, never Pulumi's: LD-I5).
         ["aws:ssm/parameter:Parameter", [...PROXY_PARAMETERS.map((p) => `ai-env-proxy-${p}`), NET.relayArtifactParameter]],
         // S8 operators: the proxy's documents, the only ones ai-env-ops may send.
         ["aws:ssm/document:Document", DOCUMENT_ROLES.map((r) => documentNames(cfg)[r])],

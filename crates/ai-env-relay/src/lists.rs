@@ -1,8 +1,9 @@
-//! The five relay lists of WM-R7, R-85 and R-143, parsed by ai-env-worker's `policy` (R never renders one). The writer
+//! The relay's lists: the five of WM-R7, R-85 and R-143, parsed by ai-env-worker's `policy`, and the two an agent token is
+//! verified with, by its `agent_lists` (R never renders one). The writer
 //! (M's `ai-env relay allow|revoke` and grant commands) and this reader share one implementation (LD-R5); the relay
 //! adds only the 65 536-byte pre-check (`files::Watched`) and the unload on refusal (§R-relay.3.5).
 
-use ai_env_worker::policy;
+use ai_env_worker::{agent_lists, policy};
 
 pub use ai_env_worker::policy::{Grant, SignerEntry, WorkerEntry};
 
@@ -146,7 +147,7 @@ impl crate::files::Entries for Peers {
     }
 }
 
-/// The live directory's access file: the grants a chat holds beyond its token's own (R-144).
+/// The live directory's access file: the restricted grants each chat is approved for (R-144).
 pub const ACCESS_FILE: &str = "access.json";
 
 /// The access list (R-144): read on each request (R-145), and nothing is ever closed by it.
@@ -170,6 +171,55 @@ impl Access {
 }
 
 impl crate::files::Entries for Access {
+    fn entries(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// The live directory's agent key file: the key that agent tokens are signed with.
+pub const AGENT_KEY_FILE: &str = "agent-key.json";
+/// The live directory's file of the agent tokens and keys the owner took back.
+pub const AGENT_REVOKED_FILE: &str = "agent-revoked.json";
+
+/// The published agent key, none or one, and the ring that `agent_jwt::verify` takes, built once at load.
+#[derive(Debug, Clone, Default)]
+pub struct AgentKey {
+    /// Its entries.
+    pub entries: Vec<agent_lists::AgentKeyEntry>,
+    /// The same as keys to verify with.
+    pub ring: Vec<ai_env_worker::agent_jwt::RingKey>,
+}
+
+/// `agent_lists::parse_agent_key` of the bytes as UTF-8; refused whole on any fault, the text `PolicyError`'s.
+pub fn parse_agent_key(bytes: &[u8]) -> Result<AgentKey, String> {
+    let entries = agent_lists::parse_agent_key(text(bytes)?).map_err(|e| e.to_string())?;
+    let ring = agent_lists::ring_keys(&entries).map_err(|e| e.to_string())?;
+    Ok(AgentKey { entries, ring })
+}
+
+impl crate::files::Entries for AgentKey {
+    fn entries(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// The revoked agent tokens and keys.
+#[derive(Debug, Clone, Default)]
+pub struct AgentRevoked {
+    /// Its entries.
+    pub entries: Vec<agent_lists::RevokedEntry>,
+    /// The same as `agent_jwt::verify` asks them.
+    pub revoked: agent_lists::Revoked,
+}
+
+/// `agent_lists::parse_revoked`, the same.
+pub fn parse_agent_revoked(bytes: &[u8]) -> Result<AgentRevoked, String> {
+    let entries = agent_lists::parse_revoked(text(bytes)?).map_err(|e| e.to_string())?;
+    let revoked = agent_lists::Revoked::new(&entries);
+    Ok(AgentRevoked { entries, revoked })
+}
+
+impl crate::files::Entries for AgentRevoked {
     fn entries(&self) -> usize {
         self.entries.len()
     }
@@ -396,5 +446,38 @@ mod tests {
             assert_eq!(parse_access(bad.as_bytes()).unwrap_err(), shared, "PolicyError's text");
         }
         assert_eq!(parse_access(&[0xff, 0xfe]).unwrap_err(), "not UTF-8");
+    }
+
+    /// The two agent lists load as W's parsers read them, with what a verifier asks of them, and are refused whole with
+    /// those parsers' texts.
+    #[test]
+    fn the_agent_lists_load_as_the_shared_parsers_read_them() {
+        use crate::files::Entries;
+        const JTI: &str = "0199a1b2-0000-7000-8000-000000000001";
+        let public = crate::test_keys::test_mldsa_key(1).public_key().clone();
+        let entry = agent_lists::AgentKeyEntry { allow: Some(vec!["example.*/get".into()]), restricted: Some(vec!["example.b/*".into()]), ..agent_lists::key_entry("mac", &public, "2027-01-01T23:59:59Z", agent_lists::ACTIVE) };
+        let text = agent_lists::render_agent_key(&[entry]).unwrap();
+        let key = parse_agent_key(text.as_bytes()).expect("W's rendering loads");
+        assert_eq!((key.entries(), key.ring.len()), (1, 1));
+        let (ring, until) = (&key.ring[0], policy::unix_of("2027-01-01T23:59:59Z").unwrap());
+        assert_eq!((ring.iss.as_str(), &ring.kid, &ring.key, ring.not_after), ("mac", &public.kid(), &public, until));
+        assert_eq!((ring.allow.as_deref(), ring.restricted.as_slice()), (Some(["example.*/get".to_string()].as_slice()), ["example.b/*".to_string()].as_slice()));
+        for bad in [text.replacen("\"kid\"", "\"extra\":1,\"kid\"", 1), text.replace(",\"restricted\":[\"example.b/*\"]", ""), "[".to_string()] {
+            let shared = agent_lists::parse_agent_key(&bad).expect_err("the shared parser refuses it").to_string();
+            assert_eq!(parse_agent_key(bad.as_bytes()).unwrap_err(), shared, "PolicyError's text");
+        }
+        assert_eq!(parse_agent_key(&[0xff, 0xfe]).unwrap_err(), "not UTF-8");
+
+        let text = agent_lists::render_revoked(&[agent_lists::RevokedEntry { jti: Some(JTI.into()), exp: Some(1), kid: None }, agent_lists::RevokedEntry { jti: None, exp: None, kid: Some(public.kid()) }]).unwrap();
+        let revoked = parse_agent_revoked(text.as_bytes()).expect("W's rendering loads");
+        assert_eq!(revoked.entries(), 2);
+        assert!(revoked.revoked.holds(JTI, "") && revoked.revoked.holds("", &public.kid()) && !revoked.revoked.holds("", ""));
+        for bad in [text.replace(JTI, "not-a-uuid"), "[".to_string()] {
+            let shared = agent_lists::parse_revoked(&bad).expect_err("the shared parser refuses it").to_string();
+            assert_eq!(parse_agent_revoked(bad.as_bytes()).unwrap_err(), shared, "PolicyError's text");
+        }
+        assert_eq!(parse_agent_revoked(&[0xff, 0xfe]).unwrap_err(), "not UTF-8");
+        let none = (parse_agent_key(b"[]").expect("no key"), parse_agent_revoked(b"[]").expect("none revoked"));
+        assert_eq!((none.0.entries(), none.0.ring.len(), none.1.entries()), (0, 0, 0));
     }
 }

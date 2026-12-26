@@ -1,6 +1,6 @@
 //! P-T8: the Makefile still holds the S13 graph guards, lints and targets of P, W, M and R, word for word
 //! where a loosened word would pass a bad graph (plans/s13-contracts.md §P-proto-sdk.10). V's lines (its
-//! client's package, the shim pattern's `ai-env-relay`, its fifth `check-msrv` build) are pinned by V's own
+//! client's package, the shim pattern's `ai-env-relay`, its own `check-msrv` build) are pinned by V's own
 //! test (X-5). The gate (G-1, G-5) runs the guards over the real graphs; this test catches a guard dropped or
 //! loosened in the text.
 
@@ -111,6 +111,7 @@ fn the_makefile_guards_name_the_relay_crates() {
     for build in [
         "cargo +$(MSRV_OLD) build $(addprefix -p ,$(RELAY_LIBS))",
         "cargo +$(MSRV_OLD) build -p ai-env-worker --no-default-features",
+        "cargo +$(MSRV_OLD) build -p ai-env-worker --features journald",
         "cargo +$(MSRV_OLD) build -p ai-env-source --features testkit",
         "cargo +$(MSRV_OLD) build -p ai-env-relay",
     ] {

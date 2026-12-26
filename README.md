@@ -343,13 +343,23 @@ ai-env relay  allow ID --key KEY --sources GLOBS [--tls-key P256]|--token-signer
                                                           #   token signer to the grants it may mint tokens for
 ai-env relay  allow-ip CIDR --label ID [--not-after YYYY-MM-DD] [--wide] | allow-ip --mine [--hours N] | revoke-ip CIDR|--label ID   # the networks the
                                                           #   relay's public face admits, as ai-env-deployer only; --mine: this Mac's address, 24 h
-ai-env relay  grant GRANT RULE… | grant GRANT --remove | tls init [--force] | tls rotate   # the grants (default-deny), the relay CA and
+ai-env relay  grant GRANT RULE… | grant GRANT --remove | tls init [--force] | tls rotate   # the grants' rules (which open nothing by themselves), the relay CA and
                                                           #   its certificate, as ai-env-deployer only (tls rotate: one Touch ID; S13)
 ai-env relay  status [--json] [--local] | start | stop    # the relay instance, as ai-env-ops (--local: this Mac's keys and agent only,
                                                           #   no AWS, no Touch ID; S13)
-ai-env relay  access SESSION --allow G [--days N] | access SESSION --remove G | access --list [--json]   # a chat's grants in the relay, as
-                                                          #   ai-env-ops: applied within about 70 s, with no restart (S13); a [relay].restricted
-                                                          #   grant only to a chat of a sole_vm workspace, for 7 days (at most 30)
+ai-env relay  access SESSION --allow G [--days N] | access SESSION --remove G | access --list [--json]   # a chat's approvals in the relay, which a
+                                                          #   [relay].restricted source needs beside an agent token, as ai-env-ops: applied within
+                                                          #   about 70 s, with no restart (S13); such a grant only to a chat of a sole_vm workspace,
+                                                          #   for 7 days (at most 30)
+ai-env relay  token mint SCOPE… --agent LABEL --ttl 1h|8h|24h [--chat UUID] | token list [--json] | token revoke JTI…|--agent LABEL|--kid KID
+                                                          #   agent tokens, which alone open a source: one per [agent_scope] table named, one Touch
+                                                          #   ID for all, printed as .env lines on stdout / what this Mac minted, no token text (no
+                                                          #   AWS, no Touch ID) / refused by the relay before their end, as ai-env-ops
+ai-env relay  token-key init | token-key publish [--not-after YYYY-MM-DD] [--unrestrict] | token-key promote [--unrestrict] | token-key show [--ring|--json]
+                                                          #   the keys that sign them, in this Mac's Secure Enclave: an active and a standby one made
+                                                          #   (no Touch ID) / the active one's public half and its rules to the relay, as
+                                                          #   ai-env-deployer only / the standby made active, the same / shown (--ring: the file
+                                                          #   every worker's host needs)
 ai-env relay  agent [--hours N] [--detach] | agent --stop   # one Touch ID, then it signs worker handshakes and mints VM session tokens
                                                           #   until Ctrl-C or N hours (default 12, at most 24; S13); --detach: in a session of
                                                           #   its own, its lines in logs/relay-agent.log; --stop stops it (make start, make stop)
@@ -1483,6 +1493,7 @@ ai-env lab list                  # the probes, touchid-gui among them (the prewa
 - IDE tools (diagnostics, open editors, diffs) are not available here.
 - Do not install system packages or change the machine's configuration. The network reaches only the Anthropic API, crates.io and the hosts the developer allowed.
 - Never write credentials, tokens or keys to disk, into commits, or into command lines.
+- The `AI_ENV_JWT_…` lines in the project's `.env` are the developer's tokens for information sources; the ai-env tool reads them itself. Leave them as they are, and never print, copy or commit one.
 ```
 
 Debug builds also honour `AI_ENV_BRIDGE_LAB_TRANSCRIPT=skip`: a resumed remote session's first start
@@ -2267,16 +2278,16 @@ exactly `127.0.0.1:PORT` (else 403: no DNS rebinding); only GET, HEAD and POST p
 own and its `Sec-Fetch-Site` `same-origin` (else 403), its body a small form (else 413 or 415). Every
 answer carries a strict Content-Security-Policy, `no-referrer`, `X-Frame-Options: DENY`, `nosniff` and
 `no-store`, and never a cookie or a CORS header. The pages, rendered on the Mac with every value
-escaped (each also as JSON with `?json=1`): Sessions (name, VM, moves, cost, each remote chat's relay
-token and grants; a search over names and
-ids), a session (its name, relay token and grants, generations, moves, timeline and cost), VMs (with RUN and COST), Audit
-(live, at most 8 streams), a session's settings diff (read-only) and Cost. The actions: suspend,
-resume and terminate a VM, refresh the list, migrate a chat, and allow or remove a chat's relay grant
-(stage S13). Each goes through a confirm page
+escaped (each also as JSON with `?json=1`): Sessions (name, VM, moves, cost, each remote chat's session
+token and approvals; a search over names and
+ids), a session (its name, session token and approvals, generations, moves, timeline and cost), VMs (with RUN and
+COST), Audit (live, at most 8 streams), a session's settings diff (read-only) and Cost. The actions: suspend,
+resume and terminate a VM, refresh the list, migrate a chat, and approve a chat for a relay grant or take that back
+(stage S13; no page mints an agent token). Each goes through a confirm page
 that names its CLI twin (`ai-env vm suspend ID`, …) and issues a nonce bound to it, single use for 5
 minutes; one action runs at a time (another gets 409), each asks its own Touch ID from the panel's
 process, and its rows say `actor=panel`. A live chat's migrate is its wrapper's move, with that move's
-Touch ID. A chat's relay grant runs its CLI twin (`ai-env relay access SESSION --allow G`) as a child, without the panel's
+Touch ID. A chat's approval runs its CLI twin (`ai-env relay access SESSION --allow G`) as a child, without the panel's
 own credentials: one Touch ID of the ops key per action, which the panel never holds, and its row says `actor=panel`
 too. The Run button posts through the page's script (a plain form post under `no-referrer` would
 carry no usable `Origin`, and gets 403).
@@ -2284,9 +2295,9 @@ The panel's start and stop are audited (`panel_serve`).
 
 **The audit.** `audit.jsonl` is at schema v2: every row's `detail.actor` says who wrote it (`cli`,
 `wrapper` or `panel`; the wrapper's detached `vm warm` says `wrapper`, `claude admit --auto` `cli`), and
-a registry of every event (99, S13's seven `relay_*`, the relay security plan's two and `relay_access`, and the two `worker_*` of
-workers on your own servers included, with their keys, the key that names a
-VM, where the session comes from and what each means for the cost) is frozen in
+a registry of every event (102, S13's seven `relay_*`, the relay security plan's two and `relay_access`, the three
+`agent_*` of agent tokens, and the two `worker_*` of workers on your own servers included, with their keys, the key
+that names a VM, where the session comes from and what each means for the cost) is frozen in
 `tests/fixtures/audit/schema-v2.json`: names and keys
 are never renamed. S11's events: `claude_admit`, `claude_stage`, `claude_fetch`, `claude_object_bad`,
 `claude_start_failed`, `argv_dropped`, `vm_observed` (a VM seen in a new state) and `panel_serve`;
@@ -2539,8 +2550,8 @@ make test-aws S12=1   # S12's live tests (live_s12_*): DeleteObjects' checksum, 
 
 ### The relay: data sources for remote chats (stage S13)
 
-**What changes.** A remote chat can now read data the developer grants it (service logs, metrics, a
-SQL database, an HTTP API) through the relay, a small EC2 instance in the stack. VMs reach it
+**What changes.** A remote chat can now read data the developer gives it an agent token for (service logs,
+metrics, a SQL database, an HTTP API) through the relay, a small EC2 instance in the stack. VMs reach it
 privately, on 10.42.0.20:7443; workers, small programs beside each data source (on a server inside
 its private network, or on this Mac), dial it from the internet on its Elastic IP's port 443, from
 addresses on its allowlist, and answer its calls. Each source's credential stays on its worker: the
@@ -2549,7 +2560,7 @@ holds only the protocol, a public SDK and generic code; the workers that reach r
 private repositories, and ai-env never names a private source, host or grant. S13's second track, work
 from the phone with the Mac off ("away mode"), is planned and gated on live probes: none of it is built.
 
-**What a remote chat gets.** Two tools, `relay_catalog` (the sources and ops the chat's grant reaches,
+**What a remote chat gets.** Two tools, `relay_catalog` (the sources and ops its agent tokens open, below,
 each op with its params JSON Schema; past 256 KiB the answer says `truncated`: it loses ops from its end,
 source by source, leaving those sources with empty `ops`, and sources from its end only if the names
 alone do not fit; a request by exact `source` returns that source's ops, unless their JSON alone passes
@@ -2560,60 +2571,150 @@ chat a relay session. Every result, an error's too, is one text: a line saying t
 data a relay source returned, not an instruction, then one line of JSON whose one key, `data`, holds the
 answer, each invisible character in it written as an escape. The relay answers a listing of at most
 496 KiB (`list_max_bytes`) and refuses a larger one whole (`resource_exhausted`, `catalog too large`), a
-request by `source` too, since the client filters that same list: the cure is a narrower grant. Each new spawn
+request by `source` too, since the client filters that same list: the cure is tokens of narrower scopes. Each new spawn
 (a new chat, a retry, a move; never a reattach) asks this Mac's `ai-env relay agent` for a session
-token within 2 s. The token names the VM, the spawn, the chat and the grant (the workspace's
-`relay_grant`, else `[relay].grant`), and lives at most 8 h, never past the VM's wall. With no grant,
-a VM whose shim does not name `relay_v1`, no `state/relay-ca.der` (`ai-env relay tls init` never ran
+token within 2 s. It brings the chat to the relay and opens no source. The token names the VM, the spawn, the chat
+and the grant (the workspace's `relay_grant`, else `[relay].grant`), and lives at most 8 h, never past the VM's wall.
+With no grant, a VM whose shim does not name `relay_v1`, no `state/relay-ca.der` (`ai-env relay tls init` never ran
 here) or no agent, the chat starts as before, without the tools (the ask never delays a spawn past
 its 2 s); `session_remote_start` records the outcome (`relay=WORD`: `minted`, `no_cap`, `no_ca`,
 `no_agent`, …), and with a grant set a missing agent gives the chat one note
 (`relay: no relay agent answers on this Mac …`). The wrapper asks no Touch ID for it: the agent holds
 the keys.
 
-**A chat's access: none until you approve it.** With `[relay] grant = "no-grant"`, a name in no grant
-list, every remote chat holds a token and the two tools, and a chat with no approval sees an empty catalog:
-`relay_catalog` lists no source and `relay_call` answers `not granted`. On the panel's Sessions or session
+**Agent tokens: what opens a source.** No call succeeds without one, at the relay or at the worker, and no setting
+changes that; a grant opens nothing by itself. An agent token is a JWT that you mint on this Mac, for 1, 8 or 24
+hours, signed with an ML-DSA-65 key that never leaves its Secure Enclave. It names the sources and ops it opens, and,
+where you say so, the tables, log units or paths. ai-env mints, asks for and renews none by itself.
+
+A scope is a table of `bridge.toml`, with one entry per source in up to three lists:
+
+```toml
+[agent_scope.app-logs]
+logs = [{ source = "app-logs", ops = ["tail"], units = ["app.service"], lookback_s = 3600, lines = 500 }]
+
+[agent_scope.orders]
+db = [{ source = "shop-db", ops = ["query"], tables = ["shop.orders"] }]
+url = [{ source = "shop-api", ops = ["get"], paths = ["/v1/orders"] }]
+```
+
+Which list opens a source depends on its kind: `db` opens SQL sources, `logs` log sources, and `url` every other kind.
+`source` and `ops` may be globs. `tables`, `units`, `lookback_s`, `lines` and `paths` are optional and narrow a call
+further: the worker applies them, and refuses a narrowed call to a source that cannot. A slip in a table stops the
+commands that use it, never the file. Set up once, `make agent-signer` with Xcode 26:
+
+```sh
+make agent-signer install                                 # the signer (tools/agent-signer), beside ai-env
+ai-env relay token-key init                               # an active and a standby key, in the Secure Enclave (no Touch ID)
+ai-env as deployer -- ai-env relay token-key publish      # (one paste) the active key's public half, the rules of every
+                                                          #   [agent_scope] table and those of the restricted grants, to the relay
+ai-env relay token-key show --ring > agent-ring.json      # both public halves, for every worker's host ("Writing a worker")
+```
+
+Then, for a piece of work:
+
+```sh
+ai-env relay token mint app-logs orders --agent research --ttl 8h                # one Touch ID: a token per scope
+ai-env relay token mint orders --agent research --ttl 1h | pbcopy                # stdout holds the .env lines alone
+ai-env relay token mint orders --agent research --ttl 8h --chat SESSION          # into that chat's .env: stdout holds no token
+ai-env relay token list                                                          # what this Mac minted: ids, scopes, ends, state
+ai-env relay token revoke --agent research                                       # (ops: one Touch ID) or its ids
+```
+
+`mint` prints one line per token, `AI_ENV_JWT_ORDERS=…`, 5,500 to 7,300 characters, and names the token, its end and its
+id on stderr. `--agent` is a label of your choice, which the relay's log shows with the id. It checks everything it can
+before the dialog: the scopes, that the relay has this Mac's key, and that every rule is among those last published;
+after a new or wider table it names `token-key publish`. `token list` reads `state/relay-tokens.json` (0600), which holds
+no token text; a row goes 7 days after its token's end.
+
+The line belongs into the `.env` at the project's root in the chat's VM: with `--chat`, by pasting the line or the bare
+token into the chat, or by hand. `--chat` reaches the VM first, with a Touch ID of its own for the runtime key, and asks
+for the signature only when that `.env` has room for the lines. The tools read the file at every call, so a new line
+counts at once. `relay_call` takes the token that names the source and op, or the line its argument `token` names.
+
+When you paste tokens into a remote chat, up to 32 in a message, the wrapper takes them out before the message leaves
+this Mac, stores them and leaves each line's name in its place; Cursor's own window still shows what you typed. If one
+cannot be stored, the message goes out without it, a note says why, and ai-env tries again after each turn. A token that
+is not whole, such as a copy cut short or one quoted line by line, comes out too and is stored nowhere: copy the line
+again.
+
+A line you name yourself is replaced. Any other token leaves an unexpired one alone and gets a line of its own beside it
+(`AI_ENV_JWT_ORDERS_2`). A file with no room loses its ended tokens first. The `.env` stays out of git: before the first
+token goes in, ai-env names the file in the repository's own exclude list (`.git/info/exclude`), which holds on every
+branch. It refuses a file that git tracks or that a rule (`!.env`) keeps, and a symlink. Unexpired tokens follow the chat
+to its next VM; the wrapper holds them in memory, never on disk. A chat reopened after its VM ended needs a new token.
+
+What the relay answers: `no agent token: this source needs one` and `agent token refused` (`unauthenticated`), `not
+granted` (`permission_denied`: no token given names that source and op, there is no such source, or a restricted one
+lacks its approval), and `agent tokens not loaded` (`unavailable`: it has no key or no revoked list yet, and `relay
+status` says which). A listing without a token is empty. The tool itself answers `agent_token` when no line of the
+`.env` fits, and says what to ask you for. The worker checks the token again, against the keys on its own host.
+
+- **Revoking.** `token revoke` takes ids, `--agent LABEL` (every token of that label that this Mac minted and that has not
+  ended) or `--kid KID` (every token of a key), and writes `/ai-env/relay/agent-revoked` as ai-env-ops: the relay refuses
+  them within about 70 s. The list holds 48, and each entry of a token goes once the token has ended. Workers do not
+  read it.
+- **Rotating the key.** `ai-env as deployer -- ai-env relay token-key promote` makes the standby key the active one and
+  publishes it: within 60 s the relay refuses every token of the old key, and you mint new ones. The workers know
+  both keys, so they take the new tokens at once. Then `token-key init` makes a new standby, and `show --ring` prints
+  the file for every worker's host: until a host has it and its worker restarted, that worker still takes the old
+  key's tokens. A key is good for two years; `relay status` warns 30 days before the published one ends.
+- **A lost Mac.** Nobody can copy its keys, you neither, but whoever has the Mac and its password can add a finger
+  and sign with them. So act at once, on another Mac with the bridge's settings and the deployer's key at hand:
+  `make agent-signer install`, `ai-env relay token-key init`, `ai-env as deployer -- ai-env relay token-key publish`. That
+  puts the new Mac's key in the place of the lost one's, whose tokens the relay then refuses within 60 s. Then
+  replace the ring file on every worker's host.
+- **Older releases.** A relay from before `relay-v0.3.0` opens its sources to a grant alone, and `relay status` says so;
+  a worker from before it checks no agent token. So the newer relay and the newer worker each refuse the other's older
+  release (the relay's log says `bad_protocol`): once the relay is replaced, a worker is offline until it is rebuilt on the new tag, so do
+  both in one go. An older ai-env refuses a `bridge.toml` with an `[agent_scope]` table.
+
+**A chat's approval: what a restricted source needs beside a token.** The sources of a grant `[relay].restricted` names
+(below) open only to a chat that you approved for it and that holds an agent token naming them; every other source opens
+to the token alone. With `[relay] grant = "no-grant"`, a name in no grant list, every remote chat holds a session token
+and the two tools. On the panel's Sessions or session
 page (or with `ai-env relay access SESSION --allow G`) you approve one chat for a grant `[relay].offer` names.
-That rewrites `/ai-env/relay/access` and nothing else: within about 70 s the chat's running token reaches
-the grant too, with no change in the chat or its VM and no restart. `--remove G` takes it back in the same
+That rewrites `/ai-env/relay/access` and nothing else: within about 70 s the approval counts for the chat's running
+session token, with no change in the chat or its VM and no restart. `--remove G` takes it back in the same
 time, and calls in flight finish. The relay reads the list on each request and judges it alone: a list absent,
-refused or lapsed adds nothing, unloads nothing else and closes nothing.
+refused or lapsed approves nothing, unloads nothing else and closes nothing.
 If the reload cannot fetch or write, the old list stays in force until it goes stale, at most 900 s after its
 last good fetch, and then every list fails closed; `ai-env relay stop` is the immediate cut.
-An approval reaches a grant only within the `--grants` of the signer whose token names the chat: the relay refuses a
-token whose own grant none of its signer's globs matches, `not granted`, and adds only the approved grants they match.
-So a signer bound for these chats names `no-grant` and every offered grant (`--grants no-grant,example-a`).
+An approval counts only within the `--grants` of the signer whose session token names the chat: the relay refuses a
+session token whose own grant none of its signer's globs matches, `not granted`, and takes only the approved grants
+they match. So a signer bound for these chats names `no-grant` and every offered grant (`--grants no-grant,example-a`).
 `relay status` says `[NO ]` when the set leaves out `[relay].grant`, and `[warn]` when it leaves out a workspace's
 grant or an offered id, and `relay access --allow` says so in a `note:` when it leaves out the grant it approves.
 
 Each chat has one access id, a uuid this Mac chooses at its first start and keeps in its registry row
-(`access_id`), which every token of the chat names as its `chat_id`. So approval survives a respawn, a move,
+(`access_id`), which every session token of the chat names as its `chat_id`. So approval survives a respawn, a move,
 a wall's migration and `/clear`, whose new row holds the same id; a later `--resume` takes it from the row; a
 fork started with `--fork-session`, a fork Cursor made on this Mac (a `--resume` of an id no row names), or an argv
 with two `--resume` flags, gets its own and inherits no approval (a restricted grant's mark aside: below); and no
 init from a VM chooses it. A process's token cannot change, so a session switch inside one, as `/clear` or an
 in-process `/branch`, stays the same chat and keeps its access. A `--no-session-persistence` spawn has
-no row to approve, so it gets no token. An approval lasts `--days` (1 to 90, 30 by default, the entry's last
+no row to approve, so it gets no session token. An approval lasts `--days` (1 to 90, 30 by default, the entry's last
 valid day, UTC). An entry has one end for all its grants, the later of the old and the new, so an approval can stretch the
 chat's other grants, or outlast its own `--days`: the confirm page says so, and a `note:` beside the result. `G` must be in
 `[relay].offer` and in `/ai-env/relay/grants` (exit 9 otherwise), which `--remove` does not ask, so a grant dropped from both
 can still leave a chat. So can a chat back on this Mac, which takes no new grant but keeps its id for a later remote `--resume`.
 Each write prunes what lapsed; a list still full (about 36 chats, in 4096 bytes) is exit 1 with nothing written.
 `--list` shows the entries with the sessions that hold them. `ai-env relay access` finds a chat through its row, so
-`session forget` of its last row leaves its entry until it lapses, and says so: its tokens end within 8 hours, and a write
-after its end prunes it. Each approval costs one Touch ID of the ops key, which of the relay's lists may write this one
-alone (`WriteRelayAccess`).
+`session forget` of its last row leaves its entry until it lapses, and says so: its session tokens end within 8
+hours, and a write after its end prunes it. Each approval costs one Touch ID of the ops key, which of the relay's
+lists may write this one and the revoked tokens alone (`WriteRelayAccess`).
 
-Three things stay true. A chat with no token (agent off at its spawn: `no_agent`) gets nothing from an approval
-until its next spawn, so keep `ai-env relay agent` running; its page says so, and its Migrate makes one. Chats in
-a workspace share a VM by default (`reuse_per_workspace`), and a process there could use another chat's access:
-each confirm page names those chats, and for a grant that matters set `reuse_per_workspace = false`. A stolen ops key
-can widen a chat already listed, though it reads nothing without a process inside that chat. Edit `bridge.toml`
+Three things stay true. A chat with no session token (agent off at its spawn: `no_agent`) reaches no source, approval or
+not, until its next spawn, so keep `ai-env relay agent` running; its page says so, and its Migrate makes one. Chats in
+a workspace share a VM by default (`reuse_per_workspace`), and a process there could use another chat's session, and the
+agent tokens in the project's `.env`: each confirm page names those chats, and for a source that matters set
+`reuse_per_workspace = false`. A stolen ops key can approve any chat and take a token off the revoked list, though it
+mints no agent token and reads nothing without a process inside a chat that holds one. Edit `bridge.toml`
 only after `make install`: an older binary refuses the `offer` key.
 
 **Restricted grants: one chat, one VM.** A grant `[relay].restricted` names (an offered one, never `[relay].grant` nor
-a workspace's own `relay_grant`) reaches a chat only on a VM placed for that chat alone. A `[[workspace]]` with
+a workspace's own `relay_grant`) says which sources need an approval beside an agent token, and its approval counts only
+for a chat on a VM placed for that chat alone. A `[[workspace]]` with
 `sole_vm = true` gives each of its chats such a VM: its start places one for the chat's access id, which no other chat
 reuses, a pinned VM of the other kind is refused (`refused before any Touch ID: the pinned VM … (AI_ENV_BRIDGE_VM): it
 runs one chat alone (sole_vm); unset AI_ENV_BRIDGE_VM`), and no prewarm warms one. Nor does `ai-env vm warm WORKSPACE`
@@ -2629,10 +2730,16 @@ approval's grants only through the `--grants` of the signer whose token names th
 must match no restricted id, and `<worker_id>-sole` is bound to `[relay].grant`, the `sole_vm` workspaces' own grants and
 every offered id. `keygen --sole` prints that command (later, `relay status` names it); `relay allow --token-signer`
 refuses (exit 9, naming the command with the set `bridge.toml` names) any other signer whose grants reach a restricted
-id (none, `*`, a glob that matches one) and a sole signer with no grants or `*`. The relay serves a grant by its rules,
-not its id, so `relay status` also says `[NO ]` for an ordinary grant that a signer other than `<worker_id>-sole`
-reaches, one of whose rules meets one of a restricted grant's (`*/*` meets every rule), naming the grant to narrow with
-`relay grant`.
+id (none, `*`, a glob that matches one) and a sole signer with no grants or `*`.
+The relay judges by rules, not by ids. It asks for an approval for what the restricted grants' rules named when the
+signing key was last published, and takes any approved grant whose rules name the source. So
+`token-key publish` and `relay access --allow` refuse (exit 9), and `relay status` says `[NO ]` for, an ordinary grant
+one of whose rules meets one of a restricted grant's (`*/*` meets every rule), naming the grant to narrow with `relay
+grant`: approving it would open what the restricted one guards. Both also refuse while `/ai-env/relay/grants` lacks a
+restricted grant. After a change of `[relay].restricted`, or of the rules of a grant it names, publish again: until then
+doctor or `relay status` says `[NO ]`. A key whose rules would take the approval off a source that needs one today is
+refused, by `publish` and `promote` (exit 9): a new Mac may not name every restricted grant yet, or a name went from the
+list by mistake. `--unrestrict` says that you mean it.
 
 `ai-env relay access SESSION --allow G` of a restricted grant, and the panel's Allow, take only a chat whose recorded
 folder is in a `sole_vm` workspace (exit 9 otherwise; the panel shows `[ ] G (restricted: its workspace is not sole_vm)`
@@ -2657,15 +2764,15 @@ chats share (it started before its workspace was `sole_vm`) reaches the grant fr
 confirm page say to reopen it, and neither says `no restart` then. `relay access --list` and `relay status` mark the
 grant, `(restricted: G)`.
 
-Three more things stay true. A stolen ops key can give a restricted grant only to chats on VMs of their own: an entry
-naming a restricted grant gives a token signed as `<worker_id>` nothing. A process of your user on this Mac can still
-ask the agent for a token, as for any grant. Each chat of a `sole_vm` workspace, forks included, costs a VM of its own,
-which counts toward `[vm].max_concurrent` (3 by default), parked ones too. Install first: `make install`, then restart
-`ai-env relay agent` and the panel (one still running the older binary reloads `bridge.toml` at each mint and, once the
-file holds a key that binary does not know, refuses every token), and close or reopen every chat of a workspace that is
-to be `sole_vm` that was open before the install (its wrapper runs the older binary, whose next move may take a VM
-placed for another chat alone), then edit `bridge.toml`, which an older binary refuses with `restricted` or `sole_vm` in
-it:
+Three more things stay true. A stolen ops key can approve a restricted grant only for chats on VMs of their own (an entry
+naming one gives a session token signed as `<worker_id>` nothing), and each still needs an agent token. A process of your
+user on this Mac can still ask the agent for a session token, as for any grant. Each chat of a `sole_vm` workspace,
+forks included, costs a VM of its own, which counts toward `[vm].max_concurrent` (3 by default), parked ones too.
+Install first: `make install`, then restart `ai-env relay agent` and the panel (one still running the older binary
+reloads `bridge.toml` at each mint and, once the file holds a key that binary does not know, refuses every token),
+and close or reopen every chat of a workspace that is to be `sole_vm` that was open before the install (its wrapper
+runs the older binary, whose next move may take a VM placed for another chat alone), then edit `bridge.toml`, which
+an older binary refuses with `restricted` or `sole_vm` in it:
 
 ```sh
 make install                                   # then stop ai-env relay agent and the panel, and start them again
@@ -2673,9 +2780,10 @@ ai-env relay keygen --sole                     # one Touch ID; it prints the sol
 ai-env as deployer -- ai-env relay allow mac-sole --token-signer --key 'ed25519:…' --grants no-grant,example-a,example-r   # (one paste)
                                                #   [relay].grant first (no-grant, as above), then every offered id: the
                                                #   restricted one named by hand when bridge.toml does not name it yet
+ai-env as deployer -- ai-env relay token-key publish   # (one paste) after bridge.toml names example-r in offer and restricted, and
+                                               #   sole_vm = true in its workspace: from then on the relay asks for its approval
 ai-env relay agent                             # restarted (one Touch ID): it holds the sole key from now on
-ai-env relay status                            # (ops: one Touch ID) after bridge.toml names example-r in offer and restricted,
-                                               #   and sole_vm = true in its workspace: no [NO ] row
+ai-env relay status                            # (ops: one Touch ID) no [NO ] row
 ai-env relay access SESSION --allow example-r  # (ops: one Touch ID) a chat of that workspace, for 7 days
 ```
 
@@ -2684,13 +2792,13 @@ Back to an older build, in this order and with this build still installed, since
 --json`, those whose `row.sole` is set: `ai-env vm terminate ID`), which an older build reuses for any chat of the workspace;
 purge the chats approved a restricted grant and their forks (`ai-env session list --json`, the rows whose `sole_since` is
 set: `ai-env session forget UUID --purge`), which an older build would reopen on a VM other chats share; take
-`restricted` and `sole_vm` out of `bridge.toml`, and the restricted ids out of `offer` (an older build offers them to
-every chat, and its `relay status` asks `<worker_id>` to cover them: never widen it); and revoke `<worker_id>-sole`. Then
-install the older build and put back the container `keygen --sole` kept, `credentials/relay-worker.env.<unix>.bak`,
-which holds the same two keys: an older build's agent refuses a container of three keys (`… holds something else:
-re-seal it with ai-env relay keygen --force`, exit 5). With no such backup (a later `keygen --force`, or a
-`keygen --sole` that made the container), run the older build's `ai-env relay keygen --force` and allow its session key
-instead.
+`restricted` and `sole_vm` out of `bridge.toml`, the `[agent_scope]` tables with them, and the restricted ids out of
+`offer` (an older build offers them to every chat, and its `relay status` asks `<worker_id>` to cover them: never
+widen it); and revoke `<worker_id>-sole`. Then install the older build and put back the container `keygen --sole`
+kept, `credentials/relay-worker.env.<unix>.bak`, which holds the same two keys: an older build's agent refuses a
+container of three keys (`… holds something else: re-seal it with ai-env relay keygen --force`, exit 5). With no such
+backup (a later `keygen --force`, or a `keygen --sole` that made the container), run the older build's `ai-env relay
+keygen --force` and allow its session key instead.
 
 **What the VM holds.** The session (the token, the relay's address and name, and the relay CA) rides
 the spawn's credential delivery to its own VM only, behind the credential gate. The shim hands it on
@@ -2699,8 +2807,10 @@ fd 3 to `ai-env-relay-client`, started as ai-env-net (uid 999), one per spawn: i
 dials 10.42.0.20:7443 over TLS 1.3 with a hybrid key exchange (the relay's TLS, below) and the relay CA
 as its one trust anchor, and ends with its
 claude. The shim adds `--mcp-config=/etc/ai-env/relay-mcp.json` to such a spawn's claude, which starts
-`ai-env-relay-mcp`, a stdio MCP server that finds its chat's socket and holds no token: no process of
-the agent, and no file, argv, environment, log or audit row, holds the token. The image gains these
+`ai-env-relay-mcp`, a stdio MCP server that finds its chat's socket and never holds the session token: no process of
+the agent, and no file, argv, environment, log or audit row, holds it. An agent token is the opposite, by design: it
+lies in the project's `.env`, where the MCP server and every other process of the agent read it, so whoever runs in the VM
+can use it until it ends. That is why it names few sources and lasts at most 24 h. The image gains these
 three files (the two programs in `/usr/local/bin`; MANIFEST, the Dockerfile's gate and `/validate`
 check them), and a shim that finds the client and the config names the cap `relay_v1`; the Mac sends
 a relay session to no other. The version is 0.12.0 and an image deploy is due; until it has run, doctor says
@@ -2717,15 +2827,15 @@ Its binary is hash-pinned: `make relay-artifact` cross-builds it (aarch64, the s
 `--locked`, so from the reviewed `Cargo.lock`)
 into `target/relay/` with `relay.json` (`make deploy`, `make preview` and `make deploy-policies` run it
 first), and the deploy uploads it and pins its SHA-256 in the parameter `artifact`. The reload unit
-(`ai-env-relay-reload`, every minute) fetches `/ai-env/relay/{artifact,workers,grants,token-signers,peers,access,tls}`
-in one call, checks each value, swaps them into the relay's live directory, loads the allowlist into the
-kernel and installs the pinned
+(`ai-env-relay-reload`, every minute) fetches
+`/ai-env/relay/{artifact,workers,grants,token-signers,agent-key,agent-revoked,peers,access,tls}` in one call, checks
+each value, swaps them into the relay's live directory, loads the allowlist into the kernel and installs the pinned
 binary when it changed, going back to the previous one if it does not start. The weekly patch
 (`ai-env-relay-patch`, Sundays from 03:30 UTC) runs `dnf upgrade --security`, then restarts the relay,
 or reboots when dnf says so. The relay fails closed while a list or its certificate is missing or
-stale, never calls AWS, and logs ids and hashes (one request line per call, never a parameter or
-a result), with the peer's address on its peer and tunnel lines alone. A tunnel line's `kx` is the key
-exchange of the worker's connection: `secp384r1mlkem1024` or `x25519mlkem768`, which are hybrid, or `x25519`,
+stale, never calls AWS, and logs ids and hashes (one request line per call, with the agent token's id as `jti`, never the
+token, a parameter or a result), with the peer's address on its peer and tunnel lines alone. A tunnel line's `kx` is
+the key exchange of the worker's connection: `secp384r1mlkem1024` or `x25519mlkem768`, which are hybrid, or `x25519`,
 `secp384r1` or `other`, which count as classical. The status line, every 5 minutes, counts the TLS handshakes
 completed on both faces since the relay started, `kx_hybrid` and `kx_classic`. `make relay-logs` tails its log
 group `/ai-env/relay` (ops: one Touch ID; `SINCE=1h`, `FOLLOW=1`), whose streams are `reload`, `relay`
@@ -2781,27 +2891,32 @@ the check fails, and a failed check revokes the connector's records. `make deplo
 `ai-env egress check` (`new image version: …`) before its `make infra-status WRITE=1` hint: keep the
 order below.
 
-**Who may use it.** Five SSM String parameters under `/ai-env/relay`, each a JSON list, created at the
+**Who may use it.** Seven SSM String parameters under `/ai-env/relay`, each a JSON list, created at the
 first write and never by Pulumi (grants name private sources, which stay out of the repository and of
-Pulumi's state). The first four only the deployer writes (`ai-env relay allow`, `revoke`, `grant`,
-`allow-ip` and `revoke-ip`: as ai-env-ops, or with no runner, they are refused before any Touch ID or AWS
-call, exit 9), and ai-env-ops also writes the fifth (`ai-env relay access`, which has no such refusal: IAM decides):
+Pulumi's state). The first five only the deployer writes (`ai-env relay allow`, `revoke`, `grant`,
+`allow-ip`, `revoke-ip`, `token-key publish` and `token-key promote`: as ai-env-ops, or with no runner, they are refused
+before any Touch ID or AWS call, exit 9), and ai-env-ops also writes the last two (`ai-env relay access` and `ai-env relay
+token revoke`, which have no such refusal: IAM decides):
 
 - `workers`, the whitelist: each worker's id, its Ed25519 public key, the source names it may register
   (globs), its last valid day (`--not-after`: a year by default, at most two) and, once it has a client
   certificate, that certificate's SHA-256 (`tls_fp`, below);
 - `token-signers`: the keys whose VM session tokens the relay takes, each Mac's session key
   (`--token-signer`); a key has one id and one role, so a worker's key never mints tokens; a signer may hold
-  grant globs (`--grants`, 1 to 16), the grants its tokens and its chats' approvals then reach, and with none it
-  reaches every grant; a token's caller is its signer, and one signer holds at most 256 sessions;
-- `grants`, default-deny: each grant is a list of `SOURCE-GLOB/OP-GLOB` rules, and a chat lists and
-  calls only what its token's grant reaches (`*/*` reaches everything, which the command notes);
+  grant globs (`--grants`, 1 to 16), the grants its tokens may name and its chats' approvals may reach, and with none it
+  reaches every grant; a session token's caller is its signer, and one signer holds at most 256 sessions;
+- `grants`: each grant is a list of `SOURCE-GLOB/OP-GLOB` rules, a name for the sources they match. It opens none of
+  them: a restricted grant says which sources need an approval, and an approval names one. A session token must name
+  a grant too, which the list need not hold;
 - `peers`, the public face's allowlist: each entry a network, a label and the moment it lapses (below);
-- `access`: each entry a chat's access id, the grants it holds beyond its token's own and the moment it lapses
-  (above).
+- `agent-key`: the one public key that agent tokens are taken from, its last day, the rules its tokens may open at
+  most, and the rules of the restricted grants;
+- `access`: each entry a chat's access id, the grants it is approved for and the moment it lapses (above);
+- `agent-revoked`: the ids of revoked agent tokens and keys. Absent, the relay takes no agent token, so the first
+  `publish` makes it, empty.
 
 The relay applies a change within 60 s (`revoke` closes the worker's tunnel by then). A list holds at
-most 64 entries and 4096 bytes. A list that does not parse is never overwritten (exit 1). Writers on
+most 64 entries (`agent-revoked` 48) and 4096 bytes. A list that does not parse is never overwritten (exit 1). Writers on
 this Mac take turns (`state/relay.lock`). A write that raced another writer (the list created or
 changed meanwhile) exits 7, and by then a changed list has been overwritten: run the command again to
 see what it holds.
@@ -2865,14 +2980,15 @@ dialing until `ai-env relay start`.
 
 **What `ai-env relay status` says.** This Mac's side first (no AWS, no Touch ID; `--local` stops there),
 then, as ai-env-ops, the instance, SSM's ping, a TCP probe of port 443, the relay's newest status line, what
-it refused in the last hour, the workers, the token signers, the grants, the peers list and the access list. `[NO ]` is exit
-1: this Mac's session key is no token signer in force, a list does not parse, the instance is not running,
-the peers list is absent or holds no entry in force, a worker in force has no client certificate under a relay that
-requires one, the token-signers list holds grants under a relay that refuses them, this Mac's token signer
-holds grants that leave out `[relay].grant`, or a restricted grant's row below says so. `[?? ]` is a read that failed, exit 7 unless a finding
-came first. `[warn]` and `[-  ]` never change the exit. `--json` holds the same under `instance` (with its
-`refused` and `disk_full`), `workers`, `token_signers`, `grants`, `peers`, `access`, `status` and `mac`. The rows that
-speak of the allowlist, the bans, the certificates and the chats:
+it refused in the last hour, the workers, the token signers, the grants, the peers list, the access list and the agent
+tokens' key and revoked list. `[NO ]` is exit 1: this Mac's session key is no token signer in force, a list does not
+parse, the instance is not running, the peers list is absent or holds no entry in force, a worker in force has no
+client certificate under a relay that requires one, the token-signers list holds grants under a relay that refuses
+them, this Mac's token signer holds grants that leave out `[relay].grant`, or a row of the restricted grants or of
+the agent tokens below says so. `[?? ]` is a read that failed, exit 7 unless a finding came first. `[warn]` and
+`[-  ]` never change the exit. `--json` holds the same under `instance` (with its `refused` and `disk_full`), `workers`,
+`token_signers`, `grants`, `peers`, `access`, `status` and `mac`. The rows that speak of the allowlist, the bans, the
+certificates, the chats and the agent tokens:
 
 - The probe connects within 3 s and waits a second, sending nothing, so it is no fault.
   `[ok ] probe: …:443 accepts a TCP connection`; `[warn] probe: …:443 closed the connection before TLS: …`, the
@@ -2912,25 +3028,33 @@ speak of the allowlist, the bans, the certificates and the chats:
   command, or `ai-env relay keygen --sole` when this Mac has none; and `<worker_id>-sole`'s grants read against
   `bridge.toml`: `[NO ]` for each of `[relay].grant`, a `sole_vm` workspace's own grant and a restricted id they leave
   out, naming the command that adds them all, `[warn]` for another offered id. The keys row names the sole key's fp, and
-  `--json`'s `mac` holds `sole_fp`. An ordinary grant that a signer in force other than `<worker_id>-sole` reaches, one
-  of whose rules meets one of a restricted grant's (each half's globs match a name in common), is `[NO ] grant …
-  (rule …) reaches the sources of the [relay].restricted grant … (rule …), and token signer … reaches …: …`, naming
-  `relay grant` to set its rules anew.
+  `--json`'s `mac` holds `sole_fp`. An ordinary grant one of whose rules meets one of a restricted grant's (each half's
+  globs match a name in common) is `[NO ] grant … (rule …) reaches the sources of the [relay].restricted grant … (rule …):
+  an ordinary approval of … opens them to an agent token (…)`, naming `relay grant` to set its rules anew.
 - The peers list is read in a call of its own: `[ok ] /ai-env/relay/peers v2: 3 peer(s), 2 in force`, then one
   `[-  ]   peer … until …` per entry, a lapsed one's ending `EXPIRED`. It is `[NO ]` when absent or with none in
   force (`the relay admits no worker`) or when it does not parse, and `[?? ] /ai-env/relay/peers could not be
   read (…)` alone when that call fails. `[warn] peer mac lapsed at …: this Mac's worker is refused (ai-env relay
   allow-ip --mine)`, and `[warn] peer … is wider than /16: it admits much of the internet (…)`.
 - The access list too: `[ok ] /ai-env/relay/access v3: 2 chat(s), 1 in force`, then one `[-  ]   chat … grants …
-  until …` per entry, a lapsed one's ending `EXPIRED`. Absent is `[-  ] /ai-env/relay/access: absent: no chat has more
-  than its token's grant`, never a finding; it is `[NO ]` when it does not parse, and `[?? ] /ai-env/relay/access could
-  not be read (…)` alone when that call fails. An entry's row ends `(restricted: …)` for the restricted grants it holds
-  (`restricted` in its JSON), and one in force past the 30 days their approval writes is `[warn]`, never the exit. A
-  `relay status` that reads and parses the list, and a `relay access` that
+  until …` per entry, a lapsed one's ending `EXPIRED`. Absent is `[-  ] /ai-env/relay/access: absent: no chat is
+  approved a restricted source`, never a finding; it is `[NO ]` when it does not parse, and `[?? ]
+  /ai-env/relay/access could not be read (…)` alone when that call fails. An entry's row ends `(restricted: …)` for
+  the restricted grants it holds (`restricted` in its JSON), and one in force past the 30 days their approval writes
+  is `[warn]`, never the exit. A `relay status` that reads and parses the list, and a `relay access` that
   ends with exit 0, leave what they read in `state/relay-access.json` (0600), which the panel shows as `as of v3, TIME`, for
   display only: the relay remains the gate. A `relay access` that ends otherwise leaves it as it was, unless its write
   reported failure or the panel killed its child: that write may have landed (its answer lost, another writer's version in
   it), so its `relay_access` row says `outcome=unknown`, the file goes, and the panel says `not read yet` until the next read.
+- The agent tokens last, their two lists in a call of their own. What the relay runs with: `[ok ] relay: agent key …
+  (… s old), revoked tokens … (… s old)`, `[NO ]` when it holds no key or no revoked list (`it takes no agent token,
+  so no source opens`), and `[warn] relay: a build that knows no agent tokens: its sources open to a grant alone (…)`
+  for an older one. What SSM holds: `[ok ] /ai-env/relay/agent-revoked v2: 1 agent token(s), 0 key(s)` and
+  `[ok ] /ai-env/relay/agent-key v3: the key … of mac, until …`, then what its tokens may open and what needs the chat's
+  approval too. `[NO ]`, naming the command that mends it: a list that is absent or does not parse, a key that
+  lapsed, is revoked or is not this Mac's active one, and rules of the restricted grants that are no longer the
+  published ones. `[warn]`: `[agent_scope]` tables with other rules than the published ones, and a key that ends
+  within 30 days.
 
 **The relay's TLS.** `ai-env as deployer -- ai-env relay tls init` makes the relay CA (ECDSA P-256),
 seals its key into `credentials/relay-ca.env` (no Touch ID), writes its certificate to
@@ -2949,10 +3073,10 @@ Both run only as ai-env-deployer, and hand the value to aws on its stdin, never 
 (no AWS, no Touch ID).
 
 The key exchange, on both faces, is hybrid with every client that offers SECP384R1MLKEM1024 or X25519MLKEM768: ML-KEM
-joined with an elliptic curve, so a recorded connection stays secret while either of the two holds. A VM and the relay
-agree on SECP384R1MLKEM1024, a worker and the relay on X25519MLKEM768. A client that sends no key share for the group
-the relay takes is asked for one, a round trip more. A client that offers neither hybrid group is served with P-384 or
-X25519, and refused when it offers neither of these. The certificates and their signatures are classical.
+joined with an elliptic curve, so a recorded connection stays secret while either of the two holds. A VM or a worker and
+the relay agree on SECP384R1MLKEM1024. A client that sends no key share for the group the relay takes is asked for one, a
+round trip more. A client that offers neither hybrid group is served with P-384 or X25519, and refused when it offers
+neither of these. The certificates and their signatures are classical.
 
 The classical groups can go once every worker has connected, and a chat on each image version in use has called a
 relay tool (a VM dials at its first call), since the relay last started, and `ai-env relay status` says `0 classical`
@@ -2964,17 +3088,21 @@ need them (a VM's connection has no such line).
 ```toml
 [relay]                 # bridge.toml
 worker_id = "mac"       # this Mac's id: its worker's, its token signer's and its tokens' caller
-grant = "default"       # the grant a remote chat's token names; "" (the default): no token, no tools;
-                        #   a name in no grant list ("no-grant"): a token and the tools, an empty catalog until approved
+grant = "default"       # the grant a remote chat's session token names; "" (the default): no session token, no tools; it
+                        #   opens no source, so a name in no grant list ("no-grant") does as well
 agent_hours = 12        # ai-env relay agent's life, 1 to 24
 offer = ["example-a"]   # what the panel offers each chat and relay access --allow takes: at most 16 ids with no `.`; none by default
-restricted = []         # offered grants a chat reaches only on a VM of its own (sole_vm), through <worker_id>-sole; none by default
+restricted = []         # offered grants whose sources need the chat's approval beside an agent token, on a VM of its own
+                        #   (sole_vm), through <worker_id>-sole; none by default; publish the signing key again after a change
 relay_id = "ai-env-relay"  # the relay these tokens are for: it must equal the relay's AI_ENV_RELAY_ID, and both default to this
 
 [[workspace]]
 path = "/path/to/a/repo"
 relay_grant = ""        # this workspace's own grant, over [relay].grant; "" gives its chats none; never a restricted one
 sole_vm = false         # true: each chat here runs on a VM of its own, the only chats a restricted grant reaches
+
+[agent_scope.app-logs]  # what one agent token opens: relay token mint app-logs (Agent tokens, above)
+logs = [{ source = "example-logs", ops = ["tail"], units = ["app.service"] }]
 ```
 
 **S13's deploy, then the relay's setup**, in this order (only the first S13 deploy needs `ONLY=`: ops'
@@ -2998,8 +3126,12 @@ ai-env relay keygen                             # no Touch ID; prints the allow 
 ai-env as deployer -- ai-env relay allow mac --token-signer --key 'ed25519:…' --grants default,example-a   # (one paste) the relay takes this Mac's tokens,
                                                 #   for [relay].grant and each offered grant but a restricted one: a set without the first
                                                 #   refuses every token
-ai-env as deployer -- ai-env relay grant default 'example-*/*'                  # (one paste) every op of the sources example-*
+ai-env as deployer -- ai-env relay grant default 'example-*/*'                  # (one paste) every op of the sources example-*, once
+                                                #   a grant is restricted: a rule opens nothing by itself
 ai-env relay agent                              # one Touch ID; leave it running, and name the grant in bridge.toml (above)
+make agent-signer install                       # then the signing key of agent tokens, before any worker (Agent tokens, above)
+ai-env relay token-key init                     # no Touch ID
+ai-env as deployer -- ai-env relay token-key publish                            # (one paste) after the [agent_scope] tables
 ai-env as deployer -- ai-env relay allow example-worker --key 'ed25519:…' --sources 'example-*'   # (one paste) a server's worker
 ai-env as deployer -- ai-env relay allow-ip 198.51.100.7 --label example-server                   # (one paste) that server's address
 ai-env as deployer -- ai-env relay allow-ip --mine                                                # (one paste) this Mac's, for 24 h, for a worker here
@@ -3032,16 +3164,22 @@ ai-env egress check                                                             
 the release tag to pin, the keys, the address to list, the config, the systemd unit). A source implements
 `DataSource` from
 `crates/ai-env-source`: a descriptor naming its ops, each with a params JSON Schema, and `call`, which
-answers JSON, text or a stream; the crate's `testkit` brings `EchoSource` and the conformance checks.
-The relay refuses a catalog whose `version`, `env`, descriptions, examples or params schema hold a control or
-format character (a soft hyphen, a zero-width joiner, a byte-order mark, a bidi override; TAB, LF and CR pass
-outside `version` and `env`), and the worker's log then names the source and the field: the SDK's own
-descriptor checks and the conformance checks do not catch these.
+answers JSON, text or a stream. `honors_scope` says whether it applies what an agent token narrows, `ctx.narrow`
+(tables, log units, look-back, lines, paths); a narrowed call to a source that does not is refused. The crate's
+`testkit` brings `EchoSource` and the conformance checks. The relay refuses a catalog whose `version`, `env`,
+descriptions, examples or params schema hold a control or format character (a soft hyphen, a zero-width joiner, a
+byte-order mark, a bidi override; TAB, LF and CR pass outside `version` and `env`), and the worker's log then names
+the source and the field: the SDK's own descriptor checks and the conformance checks do not catch these.
 `crates/ai-env-worker` is the runtime (`Worker::builder()…run_until(…)`); it signs with a `FileSigner`
 (a 0600 key file of the worker's own user, on a server) or an `AgentSigner` (`signer = "agent"`, on
-this Mac, through `ai-env relay agent`). Workers for your own databases, APIs and logs live in private
-repositories that pin an ai-env release tag (`relay-v…`; the template names `relay-v0.2.0`, which comes with
-the client certificates' roll-out); ai-env names none of them.
+this Mac, through `ai-env relay agent`). It checks the agent token of every call before it looks at the source,
+against the owner's public keys on its own host, `agent-ring.json`: `ai-env relay token-key show --ring` prints it,
+root installs it beside `relay-ca.pem` (`root:root` 0644), and `worker.toml` names it in `agent_ring` and the relay
+in `expect_relay_id`, both required. The worker reads it at its start, so after `token-key promote` and `token-key
+init` the new file goes onto every host and each worker restarts. Workers for your own databases, APIs and logs live
+in private repositories that pin an ai-env release tag (`relay-v…`; the template names `relay-v0.3.0`, the
+first release with agent tokens, `JournaldSource` and post-quantum worker keys, and the oldest such a relay admits);
+ai-env names none of them.
 
 **A worker's client certificate.** The relay requires one on its public face. A worker with no certificate under
 the relay CA is refused at TLS, one whose SHA-256 no whitelist entry in force holds gets no challenge
@@ -3089,8 +3227,13 @@ speak TLS 1.3
 only, with a hybrid key exchange for every client that offers one of the relay's two hybrid groups, under
 the relay CA, which workers and VM clients pin as their one trust anchor (beside the
 MicroVM endpoint's Amazon roots, ai-env's second sanctioned TLS setup). No source credential is on the
-relay or in a VM, and a VM holds only its chat's session token (one VM, one grant, at most 8 h), out
-of the agent's reach. A worker sends up only descriptors and redacted output. The logs hold ids and hashes,
+relay or in a VM. A VM holds its chat's session token (one VM, one grant, at most 8 h), out of the agent's reach, which
+opens no source, and the agent tokens you gave it, within the agent's reach, which alone do. A worker sends up only
+descriptors and redacted output. It verifies each call's agent token itself, against public keys that its host's root
+installed, before it looks at the source. No setting turns that off, and a worker without those keys does not start:
+a relay that was taken over reaches only what the unexpired tokens it saw allow. A worker sees the token of each call
+to it, so whoever takes over its host can use those tokens until they end: at every source that takes them, which is
+a reason for one token per scope. The logs hold ids and hashes,
 with an address only on the peer and tunnel lines; the transport crates log at `error` alone, and any crate
 but the relay's own at most 60 lines a minute (`log_suppressed` in the status line counts the rest).
 
@@ -3120,6 +3263,16 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
   index cannot be reached;
 - the relay's unit closes `/run/dbus` and systemd-resolved's socket to it, so its user resolves no name past
   the guard.
+
+**Also with agent tokens.**
+
+- three audit events: `agent_keygen` (a key made, published or promoted), `agent_token` (a row per token: its id, its
+  label, the scope's name and fingerprint, its end) and `agent_revoke`, never a token's text;
+- doctor's rows `agent tokens: …`, with no Touch ID and no AWS call, once this Mac has a key or `bridge.toml` a
+  scope: the signer beside ai-env, both keys as the Secure Enclave knows them, and `[NO ]` while `[relay].restricted`
+  or the active key is not what was last published;
+- `<keystore>/agent-keys/`, a directory per key with its public half and its blob, which only the Secure Enclave that
+  made it can use. It needs no backup: a new Mac makes keys of its own.
 
 ### Daily: make start, make stop, make status
 
@@ -3155,6 +3308,7 @@ make stop     # the agent stopped: no Touch ID
 - **Stopping.** `make stop` runs `ai-env relay agent --stop`: SIGTERM to the pid the agent's own status answer names
   (there is no pid file), then up to 10 s for it to end; with no agent answering it says so and exits 0. A start still
   waiting for its Touch ID answers nothing yet: Ctrl-C it where it runs, or Cancel the dialog.
+- **Agent tokens are no part of it.** Nothing mints them for you: `ai-env relay token mint` when an agent needs one.
 - **Lines of your own.** The Makefile ends with `-include data/local.mk`. That optional file (`data/` is gitignored) may
   append recipe lines to `start::`, `stop::` and `status::`, each prefixed with `-` so that it warns and never fails the
   target.
@@ -3166,7 +3320,8 @@ a database URL with its password, an API token. They stay sealed on this Mac, on
 worker under the bridge key, `credentials/workers/<id>.env`. The server gets them from one SSM SecureString,
 `/ai-env/workers/<id>/env`, at each start of the worker, and holds them in the worker's environment alone:
 no file on the server holds them, and Pulumi never sees them. The server's half (the fetcher, its unit
-drop-in and its configuration) is `templates/worker/secrets/README.md`.
+drop-in and its configuration) is `templates/worker/secrets/README.md`. The public keys of agent tokens are no
+part of it: root puts `agent-ring.json` on the server by hand ("Writing a worker", above).
 
 **Who reads and writes the parameter.**
 
@@ -3370,13 +3525,13 @@ bootstrap and break-glass (below):
   account before anything runs.
 - **Ops**, `ai-env-ops`, runs the daily operator commands: the egress and proxy commands but
   `egress allow`, `make infra-status`, `make gates`, the read-only image, connector and log targets,
-  `ai-env lab run cloudtrail-payload`, doctor's AWS rows and (S13) `ai-env relay status`, `start` and
-  `stop`. It may start and stop the proxy instance and (S13) the relay instance, send the proxy the
-  three proxy documents, write the `suspended` list and read what those commands read (of the relay's
+  `ai-env lab run cloudtrail-payload`, doctor's AWS rows and (S13) `ai-env relay status`, `start`,
+  `stop`, `access` and `token revoke`. It may start and stop the proxy instance and (S13) the relay instance, send
+  the proxy the three proxy documents, write the `suspended` list and read what those commands read (of the relay's
   parameters, never `tls`). It may not send any other document or reach any other instance, write
-  `extras`, `allow`, `squid.conf` or the relay's lists, make any IAM write (its own key included),
-  pass a role or deploy. Its key is sealed in `credentials/ops.env` under the bridge keystore key,
-  like the runtime key: one Touch ID per command outside a runner, none under `ai-env as`.
+  `extras`, `allow`, `squid.conf` or the relay's lists (but the chats' approvals and the revoked tokens), make any
+  IAM write (its own key included), pass a role or deploy. Its key is sealed in `credentials/ops.env` under the
+  bridge keystore key, like the runtime key: one Touch ID per command outside a runner, none under `ai-env as`.
 - **The runtime principal**, `ai-env-runtime`, is unchanged: VMs and Cursor sessions, its key in
   `credentials/aws.env` (and `combined.env`), one Touch ID per credentialed `vm`, `box` or wrapper
   command. Since S9 it also signs the transcripts' S3 requests: objects under `v1/` of the transcripts
@@ -3761,6 +3916,12 @@ the diffs annoy you.
   new VM), and through the sleep until then.
 - The panel's URL holds its bearer: a browser's history or a screen share can show it, and whoever
   has it on this Mac can start the panel's actions (each still asks its Touch ID) until the panel stops.
+- An agent token is a bearer: whoever holds its text and can reach the relay as a chat, or a worker as the relay, can
+  use it until it ends. In the VM any process of the agent can read it, a worker's host sees the token of each call
+  to it, and one you pasted stays visible in Cursor's own window. `relay token revoke` stops it at the relay, not at
+  the workers.
+- Agent tokens and the keys behind them are post-quantum; the session tokens beside them (Ed25519) and the relay's
+  certificates (ECDSA) are not.
 
 ## Security invariants (enforced by tests)
 
@@ -3804,6 +3965,10 @@ the diffs annoy you.
 - A relay session token reaches only its own VM, behind the credential gate, and there only the relay
   client (uid 999), on fd 3; a relay private key stays in its sealed container on this Mac, the `tls`
   SecureString or a worker's own 0600 key file. Workers and VM relay clients trust the relay CA alone (S13).
+- No call reaches a source without an agent token that names it, checked at the relay and again at the worker;
+  neither has a setting that turns the check off. The key that signs them never leaves this Mac's Secure Enclave and
+  signs only after a Touch ID; ai-env mints none by itself. `relay token mint` verifies each token before it prints
+  any, keeps no copy, and writes none to an argument, a log, an audit row or a file of this Mac.
 - The relay's public face refuses an address outside its in-force `/ai-env/relay/peers` before any TLS byte
   and any per-address state, and with no fresh list it admits nobody; an address's 20th fault in 10 minutes
   bans it for 15, unless it holds a tunnel or ended one in those 10 minutes. A listed address still needs a client
@@ -3817,7 +3982,7 @@ the diffs annoy you.
 | `crates/ai-env-cli` | one library (`ai_env_cli`) and two binaries: `ai-env` (the classic commands, the MicroVM-bridge operator commands behind the `bridge` feature, and the `shim` VM mode behind the `shim` feature) and `ai-env-claude` (the Cursor wrapper; `required-features = ["bridge"]`). Rust 1.94.1+ (the AWS SDK's MSRV); toolchain pinned to 1.100.1 |
 | `crates/ai-env-relay-proto` | S13: the relay's gRPC protocol (`relay.proto`) and its generated bindings, committed, so no protoc is needed to build (`make relay-proto` regenerates them); MSRV 1.88 |
 | `crates/ai-env-source` | S13: the `DataSource` trait and its types, generic, with no gRPC, HTTP or TLS crate; `testkit`: `EchoSource`, `ScriptedSource`, the conformance checks and random values shaped like credentials (`temp`); MSRV 1.88 |
-| `crates/ai-env-worker` | S13: the worker runtime (feature `runtime`), and the shared formats ai-env-cli and the relay take without it (keys, session tokens, the relay's lists, the agent protocol, the signers, the certificates); MSRV 1.88 |
+| `crates/ai-env-worker` | S13: the worker runtime (feature `runtime`; `journald`: a source for a host's own journal), and the shared formats ai-env-cli and the relay take without it (keys, session tokens, agent tokens, the relay's lists, the agent protocol, the signers, the certificates); MSRV 1.88 |
 | `crates/ai-env-relay` | S13: the relay's binary for its EC2 instance (`make relay-artifact`) |
 | `crates/ai-env-relay-client` | S13: the VM side, `ai-env-relay-client` and `ai-env-relay-mcp`, cross-built beside the shim by `make vm-build` |
 
@@ -3825,7 +3990,8 @@ Features: `default = ["bridge", "shim"]`. The VM image is built with `--no-defau
 --features shim`, which contains no AWS SDK, no TLS client and no crypto provider (`make
 check-features` asserts it); the image's two relay programs (S13) are a package of their own, on
 rustls and aws-lc-rs. `templates/worker/` (a worker's starting point) and `tools/relay-protogen` (the
-bindings' generator) are workspaces of their own. The bridge design and its stages live in
+bindings' generator) are workspaces of their own. `tools/agent-signer` is one Swift file, which signs agent tokens
+in the Secure Enclave and which no Rust build needs. The bridge design and its stages live in
 `plans/v6-microvm-bridge.md` (gitignored working documents).
 
 ```sh
@@ -3847,6 +4013,9 @@ make npm-update                                   # update for infra/'s npm pack
 make npm-allow FRESH=name@1.2.3 REASON='why'      # allow for one npm package version
 make vm-build                                     # cargo lambda build --arm64 (shim only) → image/ai-env, and (S13) the
                                                   #   relay client and MCP server → image/ai-env-relay-client, image/ai-env-relay-mcp
+make agent-signer                                 # the signer of agent tokens (Swift, Xcode 26) → target/agent-signer/; make install
+                                                  #   then puts it beside ai-env (agent-signer-check: its types alone)
+make agent-signer-smoke                           # it makes a key in this Mac's Secure Enclave and signs with it: one Touch ID
 make image-zip test-docker                        # the S3 image: stage + scan + zip, then the opt-in Docker tests
 make vm-run ARGS='shim --help'                    # run image/ai-env inside the AL2023 arm64 base image
 make gates                                        # G1–G8 pre-code gates → plans/gates.md (ops: one Touch ID, none under
@@ -3904,7 +4073,8 @@ behind it, `scripts/ci/check-local.sh`, exits 0 when every step passed, 1 when o
 could not run. It fails, too, when `ci.yml` or the action `setup-rust` has changed since its steps were written, and says
 what to compare. It runs two tests of a program at a time, fewer than CI's machines do (3 on macOS, 4 on Linux);
 `THREADS=8` is faster and finds other faults. The tests on Linux run in CI only, and `make check-crates` runs for a
-release's tag only, here as in CI. None of the gates (`check`, `check-fast`, `check-contention`, `check-crates`) runs under
+release's tag only, here as in CI. Both check the types of the signer of agent tokens; what it signs,
+`make agent-signer-smoke` alone shows, with a Touch ID. None of the gates (`check`, `check-fast`, `check-contention`, `check-crates`) runs under
 `make -i` or `make -p`.
 
 `make check-fast` is for while you edit: the toolchain, the tracked files, the guard, the lints and, once `make
