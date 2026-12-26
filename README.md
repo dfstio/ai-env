@@ -254,8 +254,9 @@ ai-env keys    rotate NAME --rekey DIR… [--recipient-file PATH]… [--label TE
 ai-env rekey   [DIR] [--to NAME] [--dry-run] [--yes]      # re-encrypt containers under DIR (--to: only those of the key
                                                           #   that `keys rotate NAME` replaced, to NAME)
 ai-env verify-recovery NAME                               # the quarterly drill
-ai-env doctor [--json]                                    # environment + repo health check (exit 1 on any [NO ] row);
-                                                          #   its AWS rows only under ai-env as: ai-env as ops -- ai-env doctor
+ai-env doctor [--json] [--tls]                            # environment + repo health check (exit 1 on any [NO ] row);
+                                                          #   its AWS rows only under ai-env as: ai-env as ops -- ai-env doctor;
+                                                          #   --tls: only the key exchange each AWS endpoint agrees to
 ai-env gates  [--json] [--only G1,G3] [--out FILE]        # MicroVM bridge pre-code gates → plans/gates.md (bridge feature);
                                                           #   --only re-measures a subset: nothing is written, go/no-go is not evaluated;
                                                           #   G2 and G7 run as the operator, G7 simulating ai-env-deployer and ai-env-ops
@@ -398,6 +399,12 @@ runs under; every row is printed first. Rows marked `[-  ]` (not configured yet)
 never change the exit code. Doctor never unseals a key: its AWS rows run only under an identity
 `ai-env as` declared, so `ai-env as ops -- ai-env doctor` (one Touch ID) is the full check (see
 Identities).
+
+`ai-env doctor --tls` prints other rows alone: which key exchange SSM, STS, Lambda, CloudWatch Logs, S3 and the
+endpoint of this Mac's newest MicroVM agree to with ai-env's own TLS client. `[ok ]` is a post-quantum hybrid; `[!! ]` a
+classical one, whose recorded traffic a quantum computer could open one day, or no handshake. It makes a TLS handshake
+with each and sends no request, so it needs no credential and no Touch ID. The aws CLI, which writes the relay's
+parameters, has a TLS of its own that this does not measure.
 
 ### The Cursor wrapper (stages S1–S2)
 

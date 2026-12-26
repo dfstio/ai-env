@@ -165,6 +165,10 @@ pub enum Cmd {
         /// Machine-readable output
         #[arg(long)]
         json: bool,
+        /// Only this: which key exchange each AWS endpoint agrees to, by a TLS handshake alone (it dials out; no credential, no Touch ID)
+        #[cfg(feature = "bridge")]
+        #[arg(long)]
+        tls: bool,
     },
     /// Run the G1–G8 pre-code gates of the MicroVM bridge and write plans/gates.md
     #[cfg(feature = "bridge")]
@@ -2018,7 +2022,9 @@ pub fn run(cli: Cli) -> Result<()> {
             let age = age_cmd::AgeTool::probe()?;
             commands::verify_recovery(&store, &age, &name)
         }
-        Cmd::Doctor { json } => doctor(&store, &default_file(), json),
+        #[cfg(feature = "bridge")]
+        Cmd::Doctor { json, tls: true } => commands::doctor_report_under("ai-env doctor --tls", &crate::bridge::tlsprobe::rows(), json, false),
+        Cmd::Doctor { json, .. } => doctor(&store, &default_file(), json),
         #[cfg(feature = "bridge")]
         Cmd::Gates { json, out, only } => crate::bridge::gates::main(json, out, only),
         #[cfg(feature = "bridge")]

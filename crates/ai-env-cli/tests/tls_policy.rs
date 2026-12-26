@@ -384,6 +384,66 @@ fn ssl_cert_file_is_never_read() {
     assert!(stdout.contains("tls_policy child: only the SDK's own client trusts the CA of SSL_CERT_FILE"), "{stdout}");
 }
 
+/// `doctor --tls`'s probe reads the group a server agreed to, from the handshake alone: a server of this test's that
+/// takes one group, by turns a hybrid and classical ones, sees no byte of data. A server that closes, one that says nothing
+/// and one under another CA are errors, the silent one in the time it was given.
+#[test]
+fn a_probe_reads_the_agreed_key_exchange_group() {
+    use ai_env_cli::bridge::tlsprobe::agreed_group;
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::Arc;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let ca = ai_env_worker::certs::relay_ca(now).unwrap();
+    let leaf = ai_env_worker::certs::relay_leaf(&ca, std::net::Ipv4Addr::LOCALHOST, now).unwrap();
+    let client = |ca: &[u8]| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.to_vec())).unwrap();
+        Arc::new(rustls::ClientConfig::builder_with_provider(tls::crypto_provider()).with_protocol_versions(tls::PROTOCOL_VERSIONS).unwrap().with_root_certificates(roots).with_no_client_auth())
+    };
+    let probe = |ca: &[u8], port: u16, within: Duration| agreed_group(client(ca), "ai-env-relay", (std::net::Ipv4Addr::LOCALHOST, port).into(), Instant::now() + within);
+    // One connection, served with `group` alone; what it read of the client's data.
+    let serve = |group: &'static dyn rustls::crypto::SupportedKxGroup| {
+        let provider = CryptoProvider { kx_groups: vec![group], ..default_provider() };
+        let key = PrivateKeyDer::Pkcs8(leaf.key_pkcs8.to_vec().into());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider)).with_protocol_versions(tls::PROTOCOL_VERSIONS).unwrap();
+        let config = Arc::new(config.with_no_client_auth().with_single_cert(vec![CertificateDer::from(leaf.cert_der.clone())], key).unwrap());
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(LIMIT)).unwrap();
+            let mut conn = rustls::ServerConnection::new(config).unwrap();
+            let mut data = Vec::new();
+            let _ = rustls::Stream::new(&mut conn, &mut tcp).read_to_end(&mut data);
+            data
+        });
+        (port, served)
+    };
+    for group in [kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1] {
+        let (port, served) = serve(group);
+        assert_eq!(probe(&ca.cert_der, port, LIMIT), Ok(group.name()));
+        assert_eq!(served.join().unwrap(), b"", "no data");
+    }
+    let (port, served) = serve(kx_group::X25519MLKEM768);
+    let stranger = ai_env_worker::certs::relay_ca(now).unwrap();
+    assert!(probe(&stranger.cert_der, port, LIMIT).unwrap_err().starts_with("invalid peer certificate"));
+    served.join().unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let started = Instant::now();
+    assert_eq!(probe(&ca.cert_der, port, Duration::from_millis(300)), Err("no answer in time".into()));
+    assert!(started.elapsed() >= Duration::from_millis(250), "it waited");
+    let closes = std::thread::spawn(move || {
+        // The silent probe's connection is still first in the queue.
+        drop(listener.accept().unwrap());
+        let (mut tcp, _) = listener.accept().unwrap();
+        let _ = tcp.read(&mut [0u8; 4096]);
+    });
+    assert!(probe(&ca.cert_der, port, LIMIT).is_err());
+    closes.join().unwrap();
+}
+
 /// This binary again, running only [`child_mode`] with `mode`, the
 /// environment cleared but for `env`: its stdout once it passed.
 fn child(mode: &str, env: &[(&str, &str)]) -> String {

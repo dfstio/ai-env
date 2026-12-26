@@ -94,6 +94,9 @@ impl Enclave {
         let helper = bin_dir.join("ai-env-agent-signer");
         fs::copy(fake("agent-signer.sh"), &helper).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        // Its first start, without a limit: macOS looks at a new file then, for seconds on a busy Mac. An argument ends it at once.
+        let first = std::process::Command::new(&helper).arg("first").env("FAKE_AGENT_SIGNER_DIR", &mailbox).status().unwrap();
+        assert_eq!(first.code(), Some(2));
         super::program::install_built(Path::new(bin()), &bin_dir.join("ai-env"));
         let (state, stop) = (Arc::new(Mutex::new(State::default())), Arc::new(AtomicBool::new(false)));
         let thread = std::thread::spawn({

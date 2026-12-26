@@ -500,6 +500,9 @@ async fn a_command_gets_its_request_on_stdin_through_the_real_shim() {
     let program = dir.join("relay-mcp");
     std::fs::write(&program, "#!/bin/sh\n[ \"$2\" = old ] && exit 2\n[ \"$2\" = bad ] && { echo 'broken here' >&2; exit 3; }\nprintf '{\"set\":{\"names\":[\"%s\",\"%s\",\"%s\"]}}\\n' \"$*\" \"$(pwd -P)\" \"$(shasum -a 256 | cut -c1-64)\"\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Its first start, without a limit: macOS looks at a new file then, for seconds on a busy Mac.
+    let first = std::process::Command::new(&program).args(["--env-file", "old"]).status().unwrap();
+    assert_eq!(first.code(), Some(2));
     let project = dir.join("project");
     std::fs::create_dir(&project).unwrap();
     let token = agent_token_at(&["app-logs"], "read", NOW + 60, 1);

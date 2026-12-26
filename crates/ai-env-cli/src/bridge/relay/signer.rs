@@ -268,7 +268,9 @@ mod tests {
         let exe = dir.path().join("ai-env");
         std::fs::write(&exe, "").unwrap();
         let ask = |body: &str| {
-            script(dir.path(), &format!("cat > /dev/null\n{body}"), 0o755);
+            let helper = script(dir.path(), &format!("cat > /dev/null\n{body}"), 0o755);
+            // Its first start, without a limit: macOS looks at a new file then, for seconds on a busy Mac.
+            std::process::Command::new(helper).stdin(std::process::Stdio::null()).output().unwrap();
             Helper::beside(&exe).unwrap().public_key(b"blob").unwrap_err()
         };
         for ((word, code, fault), exit) in SignerFault::WORDS.into_iter().zip([1, 1, 3, 3, 1, 5]) {
