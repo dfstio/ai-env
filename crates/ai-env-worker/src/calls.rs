@@ -1,4 +1,7 @@
-//! Calls (WM-R18 to WM-R30, WM-R34): admission and the queue, each call's task, and its output as chunks.
+//! Calls (WM-R18 to WM-R30, WM-R34): the agent token, admission and the queue, each call's task, and its output as chunks.
+//!
+//! No call reaches a source, or learns whether one exists, before the worker itself verified its agent token and found the
+//! source and the op in the token's scope. No setting turns that off.
 //!
 //! The frame loop owns the in-flight map and the queue (no lock). Each running call is a tokio task with a
 //! cancel token that is a child of the tunnel's; it sends its own chunks through the bounded outbound queue
@@ -10,15 +13,17 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ai_env_relay_proto::v1::{worker_frame, Chunk, Invoke, WorkerFrame};
+use ai_env_source::scope::{Narrow, NOT_GRANTED};
 use ai_env_source::{wire, Body, CallContext, CallRequest, Caller, Cancel, Code, Limits, Output, Redactor, SourceError, TextStream};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_stream::Stream;
 
+use crate::agent_jwt::{self, Trust, VerifiedAgent};
 use crate::tunnel::OUTBOUND_FRAMES;
 use crate::worker::{Inner, SourceEntry};
 
@@ -26,10 +31,12 @@ use crate::worker::{Inner, SourceEntry};
 const DEADLINE_MARGIN: Duration = Duration::from_millis(100);
 /// The longest request id (WM-R18).
 const REQUEST_ID_MAX: usize = 64;
+/// The one answer to a call without a token that verifies: why is in the worker's own log alone.
+const TOKEN_REFUSED: &str = "agent token refused";
 
 /// 1 to 64 printable ASCII bytes (WM-R18).
 pub(crate) fn valid_request_id(id: &str) -> bool {
-    (1..=REQUEST_ID_MAX).contains(&id.len()) && id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    (1..=REQUEST_ID_MAX).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// A refusal: one final chunk at once, `seq` 0, no data (WM-R18).
@@ -73,13 +80,40 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(drop)
 }
 
+/// Who a call is. Its log lines name the caller and the session the relay gives, by which the owner finds the chat, and the
+/// token this worker verified. Its source is told what that token says, and nothing on the relay's word alone.
+#[derive(Default)]
+struct Who {
+    relay: Caller,
+    agent: Caller,
+    /// Empty, as `jti`, without a verified token.
+    kid: String,
+    jti: String,
+}
+
+impl Who {
+    /// Of a call whose token is not verified.
+    fn of(inv: &Invoke) -> Who {
+        Who { relay: crate::map::caller_of(inv.caller.as_ref()), ..Who::default() }
+    }
+
+    fn verified(mut self, v: &VerifiedAgent) -> Who {
+        self.agent = Caller::new(v.claims.iss.as_str(), v.claims.sub.as_str(), "", "");
+        self.kid.clone_from(&v.kid);
+        self.jti.clone_from(&v.claims.jti);
+        self
+    }
+}
+
 /// A call accepted and not started yet.
 struct Pending {
     request_id: String,
     entry: Arc<SourceEntry>,
     op: String,
     params: serde_json::Value,
-    caller: Caller,
+    who: Who,
+    /// What the token's scope holds the call to.
+    narrow: Narrow,
     limits: Limits,
     deadline: Instant,
     /// The effective deadline, for the message of its passing.
@@ -97,6 +131,8 @@ struct Running {
 pub(crate) struct Calls {
     inner: Arc<Inner>,
     tx: mpsc::Sender<WorkerFrame>,
+    /// The relay of the challenge this tunnel accepted: an agent token names it as its audience.
+    relay_id: String,
     /// Every call's token is a child of this one (WM-R19).
     tunnel: Cancel,
     in_flight: HashMap<String, Running>,
@@ -112,12 +148,13 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
-    pub(crate) fn new(inner: Arc<Inner>, tx: mpsc::Sender<WorkerFrame>) -> Calls {
+    pub(crate) fn new(inner: Arc<Inner>, tx: mpsc::Sender<WorkerFrame>, relay_id: String) -> Calls {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let side_max = inner.max_queued + OUTBOUND_FRAMES;
         Calls {
             inner,
             tx,
+            relay_id,
             tunnel: Cancel::new(),
             in_flight: HashMap::new(),
             queue: VecDeque::new(),
@@ -159,16 +196,34 @@ impl Calls {
     }
 
     /// A refusal of `inv` (WM-R18), logged as its call's one line (WM-R30).
-    fn refuse(&mut self, inv: &Invoke, code: Code, message: &str) {
-        let caller = crate::map::caller_of(inv.caller.as_ref());
-        tracing::info!(request_id = %inv.request_id, source = ?inv.source, op = ?inv.op, caller_id = %caller.caller_id, session_id = %caller.session_id,
-            outcome = code.name(), bytes = 0u64, chunks = 1u64, ms = 0u64, "relay call");
+    fn refuse(&mut self, inv: &Invoke, who: &Who, code: Code, message: &str) {
+        tracing::info!(request_id = %inv.request_id, source = ?inv.source, op = ?inv.op, caller_id = %who.relay.caller_id, session_id = %who.relay.session_id,
+            kid = %who.kid, jti = %who.jti, outcome = code.name(), bytes = 0u64, chunks = 1u64, ms = 0u64, "relay call");
         self.send_now(refusal(&inv.request_id, code, message));
     }
 
-    /// WM-R18 to WM-R20: check, then start, queue or refuse busy. The source is never called for a refused
-    /// `Invoke`.
-    pub(crate) fn invoke(&mut self, inv: Invoke, received: Instant) {
+    /// The agent token of `inv`, verified with the keys of the worker's own host, for this tunnel's relay; `None` once the
+    /// refusal and its reason are logged. The token's text goes no further than here.
+    fn admit(&self, inv: &Invoke, token: String) -> Option<VerifiedAgent> {
+        // Before 1970 no token is in its time.
+        let now = (self.inner.wall)().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let verified = if token.is_empty() {
+            Err(("missing", None))
+        } else {
+            agent_jwt::verify(&token, Trust::Worker { ring: self.inner.agent_ring.keys() }, &self.relay_id, now).map_err(|e| (e.fault.word(), e.jti))
+        };
+        match verified {
+            Ok(v) => Some(v),
+            Err((fault, jti)) => {
+                tracing::warn!(request_id = %inv.request_id, source = ?inv.source, op = ?inv.op, fault, jti = %jti.unwrap_or_default(), "agent token refused");
+                None
+            }
+        }
+    }
+
+    /// WM-R18 to WM-R20: the token and its scope, then check, then start, queue or refuse busy. The source is never called
+    /// for a refused `Invoke`. A token is checked once: a call that waits or runs goes on past the token's end.
+    pub(crate) fn invoke(&mut self, mut inv: Invoke, received: Instant) {
         if !valid_request_id(&inv.request_id) {
             tracing::warn!("dropped an invoke without a usable request id ({} bytes)", inv.request_id.len());
             return;
@@ -177,14 +232,27 @@ impl Calls {
             tracing::warn!(request_id = %inv.request_id, "dropped an invoke whose request id is already in flight or queued");
             return;
         }
+        let token = std::mem::take(&mut inv.agent_token);
+        let who = Who::of(&inv);
+        let Some(agent) = self.admit(&inv, token) else {
+            return self.refuse(&inv, &who, Code::Unauthenticated, TOKEN_REFUSED);
+        };
+        let who = who.verified(&agent);
+        // Before any lookup: a call outside its token's scope does not learn what this worker has.
+        if !agent.names(&inv.source, &inv.op) {
+            return self.refuse(&inv, &who, Code::PermissionDenied, NOT_GRANTED);
+        }
         let Some(&index) = self.inner.by_name.get(&inv.source) else {
             let message = format!("no source {} on this worker", inv.source);
-            return self.refuse(&inv, Code::NotFound, &message);
+            return self.refuse(&inv, &who, Code::NotFound, &message);
         };
         let entry = self.inner.sources[index].clone();
+        let Some(narrow) = agent.grant(entry.descriptor.kind.wire(), entry.honors_scope, &inv.source, &inv.op) else {
+            return self.refuse(&inv, &who, Code::PermissionDenied, NOT_GRANTED);
+        };
         let Some(op) = entry.descriptor.op_named(&inv.op) else {
             let message = format!("source {} has no op {}", inv.source, inv.op);
-            return self.refuse(&inv, Code::NotFound, &message);
+            return self.refuse(&inv, &who, Code::NotFound, &message);
         };
         let params = if inv.params_json.len() > wire::PARAMS_MAX {
             Err(format!("params_json of {} bytes is over {}", inv.params_json.len(), wire::PARAMS_MAX))
@@ -199,8 +267,12 @@ impl Calls {
         };
         let params = match params {
             Ok(p) => p,
-            Err(message) => return self.refuse(&inv, Code::InvalidArgument, &message),
+            Err(message) => return self.refuse(&inv, &who, Code::InvalidArgument, &message),
         };
+        if self.in_flight.len() >= self.inner.max_in_flight && self.queue.len() >= self.inner.max_queued {
+            let message = format!("worker busy: {} calls in flight, {} queued", self.in_flight.len(), self.queue.len());
+            return self.refuse(&inv, &who, Code::ResourceExhausted, &message);
+        }
         let limits = op.effective_limits(crate::map::limits_of(inv.limits.as_ref()));
         let effective = op.effective_deadline(inv.deadline_ms);
         let deadline = (received + effective).checked_sub(DEADLINE_MARGIN).map_or(received, |d| d.max(received));
@@ -209,7 +281,8 @@ impl Calls {
             entry: entry.clone(),
             op: inv.op.clone(),
             params,
-            caller: crate::map::caller_of(inv.caller.as_ref()),
+            who,
+            narrow,
             limits,
             deadline,
             deadline_ms: effective.as_millis(),
@@ -217,11 +290,8 @@ impl Calls {
         };
         if self.in_flight.len() < self.inner.max_in_flight {
             self.start(pending);
-        } else if self.queue.len() < self.inner.max_queued {
-            self.queue.push_back(pending);
         } else {
-            let message = format!("worker busy: {} calls in flight, {} queued", self.in_flight.len(), self.queue.len());
-            self.refuse(&inv, Code::ResourceExhausted, &message);
+            self.queue.push_back(pending);
         }
     }
 
@@ -273,8 +343,8 @@ impl Calls {
     }
 
     fn never_started(&mut self, p: &Pending, code: Code, message: &str) {
-        tracing::info!(request_id = %p.request_id, source = %p.entry.descriptor.name, op = %p.op, caller_id = %p.caller.caller_id,
-            session_id = %p.caller.session_id, outcome = code.name(), bytes = 0u64, chunks = 1u64, ms = p.received.elapsed().as_millis() as u64, "relay call");
+        tracing::info!(request_id = %p.request_id, source = %p.entry.descriptor.name, op = %p.op, caller_id = %p.who.relay.caller_id,
+            session_id = %p.who.relay.session_id, kid = %p.who.kid, jti = %p.who.jti, outcome = code.name(), bytes = 0u64, chunks = 1u64, ms = p.received.elapsed().as_millis() as u64, "relay call");
         self.send_now(refusal(&p.request_id, code, message));
     }
 
@@ -511,7 +581,7 @@ enum Answer {
 /// One call, from the source's `call` to its final chunk (WM-R19 to WM-R30).
 async fn run(p: Pending, cancel: Cancel, tx: mpsc::Sender<WorkerFrame>, done: Done) {
     let entry = p.entry.clone();
-    let ctx = CallContext::new(p.request_id.clone(), entry.descriptor.name.clone(), p.caller.clone(), p.limits, p.deadline, cancel.clone());
+    let ctx = CallContext::new(p.request_id.clone(), entry.descriptor.name.clone(), p.who.agent.clone(), p.limits, p.deadline, cancel.clone()).narrowed(p.narrow);
     let mut out = Out { request_id: p.request_id.clone(), content_type: "", seq: 0, bytes: 0, tx, cancel: cancel.clone(), deadline: p.deadline, deadline_ms: p.deadline_ms };
     // WM-R24: `call` itself may panic before it returns its future (a hand-written impl).
     let answer = match guarded(|| entry.source.call(CallRequest::new(p.op.clone(), p.params), ctx)) {
@@ -544,8 +614,8 @@ async fn run(p: Pending, cancel: Cancel, tx: mpsc::Sender<WorkerFrame>, done: Do
         }
         Answer::Output(output) => emit(&mut out, output, &entry.redactor, p.limits).await,
     };
-    tracing::info!(request_id = %p.request_id, source = %entry.descriptor.name, op = %p.op, caller_id = %p.caller.caller_id, session_id = %p.caller.session_id,
-        outcome, bytes = out.bytes, chunks = out.seq, ms = p.received.elapsed().as_millis() as u64, "relay call");
+    tracing::info!(request_id = %p.request_id, source = %entry.descriptor.name, op = %p.op, caller_id = %p.who.relay.caller_id, session_id = %p.who.relay.session_id,
+        kid = %p.who.kid, jti = %p.who.jti, outcome, bytes = out.bytes, chunks = out.seq, ms = p.received.elapsed().as_millis() as u64, "relay call");
     drop(done);
 }
 
@@ -656,13 +726,12 @@ async fn stream_out(out: &mut Out, mut stream: TextStream, redactor: &Redactor, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::SystemTime;
 
     use ai_env_relay_proto::v1::Pong;
 
     use crate::endpoint::RelayEndpoint;
     use crate::signer::FileSigner;
-    use crate::test_keys::test_key;
+    use crate::test_keys::{test_key, test_ring};
     use crate::worker::Tuning;
 
     /// A tunnel's calls over `tx`: no source, `max_queued` 0.
@@ -671,6 +740,7 @@ mod tests {
             worker_id: "worker-a".into(),
             endpoint: RelayEndpoint::new("relay.example.com").expect("an address"),
             signer: Arc::new(FileSigner::from_key(test_key(1))),
+            agent_ring: test_ring(),
             sources: Vec::new(),
             by_name: HashMap::new(),
             catalog: WorkerFrame { msg: None },
@@ -679,7 +749,7 @@ mod tests {
             tuning: Tuning::default(),
             wall: Arc::new(SystemTime::now),
         };
-        Calls::new(Arc::new(inner), tx)
+        Calls::new(Arc::new(inner), tx, "relay-test".into())
     }
 
     fn pong(seq: u64) -> WorkerFrame {

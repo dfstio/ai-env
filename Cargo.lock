@@ -120,6 +120,7 @@ name = "ai-env-relay-client"
 version = "0.12.0"
 dependencies = [
  "ai-env-relay-proto",
+ "ai-env-worker",
  "base64 0.22.1",
  "clap",
  "hex",
@@ -150,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "ai-env-source"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ai-env-relay-proto",
  "ai-env-source",
@@ -166,10 +167,11 @@ dependencies = [
 
 [[package]]
 name = "ai-env-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ai-env-relay-proto",
  "ai-env-source",
+ "ai-env-worker",
  "async-trait",
  "aws-lc-rs",
  "base64 0.22.1",
@@ -187,6 +189,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 

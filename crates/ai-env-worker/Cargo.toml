@@ -1,6 +1,6 @@
 [package]
 name = "ai-env-worker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -18,10 +18,12 @@ default = ["runtime"]
 runtime = ["tls", "dep:tonic", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:hyper-util", "dep:tower", "dep:tokio-stream"]
 # The key exchange of the relay's links (src/tls.rs), which the relay takes without the runtime.
 tls = ["dep:rustls"]
+# JournaldSource (src/journald.rs): a host's own journal, read with journalctl. No crate more, and none of the runtime.
+journald = ["tokio/process"]
 
 [dependencies]
 ai-env-relay-proto = { path = "../ai-env-relay-proto", version = "0.1" }
-ai-env-source = { path = "../ai-env-source", version = "0.1" }
+ai-env-source = { path = "../ai-env-source", version = "0.2" }
 # Guarded (G-1): aws-lc-rs is the only crypto provider; no default features (no ring-io, ring-sig-verify).
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
@@ -45,10 +47,14 @@ tower = { version = "0.5", default-features = false, features = ["util"], option
 tokio-stream = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
-ai-env-source = { path = "../ai-env-source", version = "0.1", features = ["testkit"] }
+ai-env-source = { path = "../ai-env-source", version = "0.2", features = ["testkit"] }
+# The crate's own tests build JournaldSource under a plain `cargo test --workspace`.
+ai-env-worker = { path = ".", default-features = false, features = ["journald"] }
 # One `#[async_trait]` signer in the tests (Q-WM19): the trait takes the form async-trait expands to.
 async-trait = "0.1"
 tempfile = "3"
+# The log lines of a call, as a worker's binary writes them.
+tracing-subscriber = "0.3"
 # `test-util`: the runtime tests run on a paused clock.
 tokio = { version = "1.40", features = ["full", "test-util"] }
 # `tls-aws-lc` turns tonic's `_tls-any` on in the test build, as a private repo's graph may:

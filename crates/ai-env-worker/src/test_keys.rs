@@ -28,3 +28,10 @@ pub(crate) fn test_key(n: u8) -> SigningKey {
 pub(crate) fn test_mldsa_key(n: u8) -> MlDsa65Key {
     MlDsa65Key::from_seed(&key_seed(n)).expect("a key")
 }
+
+/// A worker's ring of ML-DSA-65 key 1, whose issuer is `mac`.
+#[cfg(feature = "runtime")]
+pub(crate) fn test_ring() -> crate::AgentRing {
+    use crate::agent_lists::{key_entry, ACTIVE};
+    crate::AgentRing::of(&[key_entry("mac", test_mldsa_key(1).public_key(), "2099-12-31T23:59:59Z", ACTIVE)]).expect("a ring")
+}

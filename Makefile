@@ -2,7 +2,7 @@
 # `make help` lists targets from `## comments`.
 .PHONY: help build check-bins check test test-workspace test-worker-shared test-none test-shim test-bridge test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
-        relay-proto relay-proto-check wycheproof check-advisories update allow check-crates check-deny check-msrv-cli start stop status \
+        relay-proto relay-proto-check agent-signer agent-signer-check agent-signer-smoke wycheproof check-advisories update allow check-crates check-deny check-msrv-cli start stop status \
         check-fast check-contention check-build-env check-tracked no-keys
 .DEFAULT_GOAL := help
 
@@ -403,11 +403,12 @@ perf-wrapper: ## T1.2 overhead: ai-env-claude (release) vs a bare exec of the fa
 	$(if $(filter 1,$(call cmdline,PREWARM)),AI_ENV_PERF_TESTS=1 $(CARGO) test --release -p $(PKG) --features bridge --test prewarm -- --ignored overhead --nocapture --test-threads=1)
 
 # The build never sees an operator key (D18): part B0 runs make install in the account root's terminal, its key there.
-install: ## cargo install both bins (ai-env + ai-env-claude) into $(INSTALL_ROOT)/bin with the committed Cargo.lock; asserts one version
+install: ## cargo install both bins (ai-env + ai-env-claude) into $(INSTALL_ROOT)/bin with the committed Cargo.lock; asserts one version; the signer of agent tokens beside them, once make agent-signer built it
 	$(NO_KEY) $(CARGO) install --path crates/$(PKG) --locked --root "$(INSTALL_ROOT)"
 	@a=$$("$(INSTALL_ROOT)/bin/ai-env" --version); b=$$("$(INSTALL_ROOT)/bin/ai-env-claude" --version); echo "$$a / $$b"; \
 	  test "$${a##* }" = "$${b##* }" || { echo "install: version skew between the two bins"; exit 1; }
 	@case ":$$PATH:" in *":$(INSTALL_ROOT)/bin:"*) ;; *) echo "note: $(INSTALL_ROOT)/bin is not on PATH";; esac
+	@test ! -f $(AGENT_SIGNER) || { h="$(INSTALL_ROOT)/bin/$(notdir $(AGENT_SIGNER))"; cp $(AGENT_SIGNER) "$$h.new" && chmod 755 "$$h.new" && mv -f "$$h.new" "$$h" && echo "installed $$h"; }
 
 # Daily (go-live W1): `make start` once a day, `make stop`, `make status`, all through the INSTALLED ai-env (what `make
 # install` put there), never $(AI_ENV), which is `cargo run` of this tree and honours the lab knobs of a debug build.
@@ -564,6 +565,7 @@ check-msrv: ## T0.2: ai-env-age builds on $(MSRV_OLD); ai-env-cli refuses (requi
 	cargo +$(MSRV_OLD) build -p ai-env-age
 	cargo +$(MSRV_OLD) build $(addprefix -p ,$(RELAY_LIBS))
 	cargo +$(MSRV_OLD) build -p ai-env-worker --no-default-features
+	cargo +$(MSRV_OLD) build -p ai-env-worker --features journald
 	cargo +$(MSRV_OLD) build -p ai-env-source --features testkit
 	cargo +$(MSRV_OLD) build -p ai-env-relay
 	cargo +$(MSRV_OLD) build -p $(RELAY_PKG)
@@ -602,6 +604,26 @@ wycheproof: ## ai-env-worker's ML-DSA-65 verify on C2SP's Wycheproof cases: one 
 	  test -n "$$got" || { echo "wycheproof: neither sha256sum nor shasum works here"; exit 1; }; \
 	  test "$$got" = $(WYCHEPROOF_SHA256) || { echo "wycheproof: $(WYCHEPROOF_FILE) is not the pinned file: delete it and run again"; exit 1; }
 	AI_ENV_WYCHEPROOF="$(CURDIR)/$(WYCHEPROOF_FILE)" $(CARGO) test -p ai-env-worker --test mldsa -- --nocapture
+
+# The Swift helper that signs agent tokens with a key in this Mac's Secure Enclave, which `ai-env relay token` and
+# `relay token-key` run beside themselves. Of these targets the smoke alone runs it: it makes a key and asks one Touch ID.
+AGENT_SIGNER := target/agent-signer/ai-env-agent-signer
+SWIFTC        = $(NO_KEY) xcrun --sdk macosx swiftc -swift-version 6 -target arm64-apple-macos26.0
+# ML-DSA-65 in the Secure Enclave is in the SDK of macOS 26 and later.
+SWIFT_SDK     = v=$$($(NO_KEY) xcrun --sdk macosx --show-sdk-version 2>/dev/null); test "$${v%%.*}" -ge 26 2>/dev/null || { echo "$@: the macOS SDK here is $${v:-none}: it needs 26 or newer (Xcode 26, chosen with xcode-select -s)"; exit 2; }
+agent-signer: ## Build the signer of agent tokens (tools/agent-signer, Swift, needs Xcode 26); make install then puts it beside ai-env
+	@$(SWIFT_SDK)
+	@rm -f $(AGENT_SIGNER)
+	@mkdir -p $(dir $(AGENT_SIGNER))
+	$(SWIFTC) -O -o $(AGENT_SIGNER) tools/agent-signer/main.swift
+	@codesign --force --sign - $(AGENT_SIGNER) || { rm -f $(AGENT_SIGNER); echo "agent-signer: codesign failed, so nothing was built"; exit 1; }
+
+agent-signer-check: ## Type-check tools/agent-signer; builds and runs nothing
+	@$(SWIFT_SDK)
+	$(SWIFTC) -typecheck tools/agent-signer/main.swift
+
+agent-signer-smoke: agent-signer ## One Touch ID: the built signer makes a key in this Mac's Secure Enclave and signs two inputs with it, and the signatures verify
+	AI_ENV_AGENT_SIGNER="$(CURDIR)/$(AGENT_SIGNER)" $(NO_KEY) $(CARGO) test -p $(PKG) --features bridge --test agent_signer -- --ignored --nocapture
 
 # What it refuses, and what to do instead: python3 -I scripts/ci/guard.py --explain. What may stay: guard-allowed.toml there.
 .PHONY: guard test-scripts

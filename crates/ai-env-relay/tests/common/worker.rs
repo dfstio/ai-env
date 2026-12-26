@@ -21,7 +21,7 @@ pub const PATIENCE: Duration = Duration::from_secs(120);
 /// A Hello of a seed's key.
 pub fn hello(worker_id: &str, seed: u8) -> Hello {
     let key = test_key(seed).public_key();
-    Hello { worker_id: worker_id.into(), alg: SigAlg::Ed25519 as i32, public_key: key.bytes().to_vec(), protocol: 1, sdk_version: "0.1.0".into() }
+    Hello { worker_id: worker_id.into(), alg: SigAlg::Ed25519 as i32, public_key: key.bytes().to_vec(), protocol: ai_env_relay_proto::PROTOCOL, sdk_version: "0.1.0".into() }
 }
 
 /// The proof of `hello` for `challenge`, signed with a seed's key.

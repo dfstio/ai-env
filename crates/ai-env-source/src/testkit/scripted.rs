@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::scope::Narrow;
 use crate::{
     stream_iter, BoxFuture, CallContext, CallRequest, Caller, DataSource, Health, Limits, Output, Redactor, SourceDescriptor, SourceError,
     TextStream,
@@ -45,6 +46,8 @@ pub struct RecordedCall {
     pub caller: Caller,
     /// The context's limits.
     pub limits: Limits,
+    /// What the context narrows the call to.
+    pub narrow: Narrow,
     /// `ctx.remaining()` when the call was invoked.
     pub remaining: Duration,
 }
@@ -66,13 +69,14 @@ pub struct ScriptedSource {
     state: Arc<Mutex<State>>,
     health: Health,
     redactor: Redactor,
+    honors_scope: bool,
 }
 
 impl ScriptedSource {
     /// A source of this descriptor with an empty script.
     #[must_use]
     pub fn new(descriptor: SourceDescriptor) -> Self {
-        ScriptedSource { descriptor, state: Arc::default(), health: Health::Ok, redactor: Redactor::new() }
+        ScriptedSource { descriptor, state: Arc::default(), health: Health::Ok, redactor: Redactor::new(), honors_scope: false }
     }
 
     /// The same source with one more general step.
@@ -105,6 +109,13 @@ impl ScriptedSource {
     #[must_use]
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    /// The same source answering `honors_scope()` with `yes`: it applies nothing and records what it should have.
+    #[must_use]
+    pub fn with_honors_scope(mut self, yes: bool) -> Self {
+        self.honors_scope = yes;
         self
     }
 
@@ -224,6 +235,7 @@ impl DataSource for ScriptedSource {
                 params: req.params.clone(),
                 caller: ctx.caller.clone(),
                 limits: ctx.limits,
+                narrow: ctx.narrow.clone(),
                 remaining: ctx.remaining(),
             });
             if known {
@@ -255,6 +267,10 @@ impl DataSource for ScriptedSource {
 
     fn redactor(&self) -> Redactor {
         self.redactor.clone()
+    }
+
+    fn honors_scope(&self) -> bool {
+        self.honors_scope
     }
 }
 
@@ -313,13 +329,14 @@ mod tests {
         let first = &calls[0];
         assert_eq!(first.request_id, "0199a1b2-0000-7000-8000-000000000001");
         assert_eq!((first.source.as_str(), &first.params, &first.caller), ("test-scripted", &json!({"op": "b"}), &caller()));
-        assert_eq!((first.limits, first.remaining), (Limits::DEFAULT, Duration::from_secs(30)));
+        assert_eq!((first.limits, first.remaining, &first.narrow), (Limits::DEFAULT, Duration::from_secs(30), &Narrow::default()));
 
-        let ctx = context("test-scripted", Limits::new(1, 2, 3), Duration::from_secs(7));
+        let narrow = Narrow { lines: Some(5), ..Narrow::default() };
+        let ctx = context("test-scripted", Limits::new(1, 2, 3), Duration::from_secs(7)).narrowed(narrow.clone());
         tokio::time::advance(Duration::from_secs(2)).await;
         let _ = source.call(CallRequest::new("a", json!({})), ctx).await;
         let last = source.calls().pop().expect("recorded");
-        assert_eq!((last.limits, last.remaining), (Limits::new(1, 2, 3), Duration::from_secs(5)));
+        assert_eq!((last.limits, last.remaining, last.narrow), (Limits::new(1, 2, 3), Duration::from_secs(5), narrow));
         assert_eq!((source.in_flight(), source.max_in_flight(), source.cancelled()), (0, 1, 0));
 
         let shaped = ScriptedSource::new(descriptor()).with_health(Health::Down("off".into())).with_redactor(Redactor::none());
@@ -328,6 +345,7 @@ mod tests {
         assert_eq!(ScriptedSource::new(descriptor()).health().await, Health::Ok);
         assert_eq!(ScriptedSource::new(descriptor()).redactor().rules(), crate::redact::Rule::ALL);
         assert_eq!(shaped.descriptor(), descriptor());
+        assert!(!shaped.honors_scope() && shaped.with_honors_scope(true).honors_scope());
     }
 
     /// P-T32.

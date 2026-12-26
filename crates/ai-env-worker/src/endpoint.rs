@@ -137,7 +137,7 @@ impl RelayEndpoint {
         let Some(roots) = self.roots.clone() else {
             return Ok(());
         };
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(crate::tls::transition_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| EndpointError(format!("TLS 1.3 with aws-lc-rs: {e}")))?
@@ -415,7 +415,7 @@ mod tests {
 
     use crate::certs;
     use crate::signer::FileSigner;
-    use crate::test_keys::test_key;
+    use crate::test_keys::{test_key, test_ring};
     use crate::worker::{Tuning, Worker, WorkerError};
 
     const RELAY_NAME: &str = "ai-env-relay";
@@ -532,7 +532,9 @@ mod tests {
     fn worker(endpoint: RelayEndpoint) -> Worker {
         let tuning = Tuning { connect_timeout: Duration::from_secs(5), handshake_timeout: Duration::from_secs(5), ..Tuning::default() };
         let signer = Arc::new(FileSigner::from_key(test_key(1)));
-        Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer).source(Arc::new(ai_env_source::testkit::EchoSource::new())).tuning(tuning).build().expect("a worker")
+        let endpoint = endpoint.expect_relay_id("relay-test").expect("an id");
+        let builder = Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer).agent_ring(test_ring());
+        builder.source(Arc::new(ai_env_source::testkit::EchoSource::new())).tuning(tuning).build().expect("a worker")
     }
 
     /// What `ClosedWrites` does with a write.

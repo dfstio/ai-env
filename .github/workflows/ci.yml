@@ -233,6 +233,11 @@ jobs:
         run: make check-tracked
       - name: make check-features lint check-msrv check-msrv-cli
         run: make check-features lint check-msrv check-msrv-cli
+      # The signer of agent tokens needs macOS 26's SDK. Type-checked only: a runner has no Touch ID.
+      - name: make agent-signer-check
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          DEVELOPER_DIR="${xcode:?no Xcode 26 on this runner}/Contents/Developer" make agent-signer-check
       - name: The locks are unchanged
         run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
 

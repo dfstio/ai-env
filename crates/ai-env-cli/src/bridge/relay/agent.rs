@@ -38,7 +38,7 @@ use crate::bridge::registry::ensure_private_dir;
 use crate::bridge::remote::prewarm::{newest_verdict, PROMPTED, TOUCHID_PROBE};
 use crate::bridge::signals::{self, Stop};
 use crate::bridge::vm::lock::{try_lock_exclusive, FlockGuard};
-use crate::bridge::vm::registry::{read_row, RowStatus, GATE_PASSED};
+use crate::bridge::vm::registry::{read_row, RowStatus, VmRow, GATE_PASSED};
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
 use crate::wire::time::{rfc3339_utc, unix_now};
@@ -656,6 +656,11 @@ struct Shared {
     active: AtomicUsize,
 }
 
+/// Whether `row` is a vpc VM that runs, or sleeps, at `now` and passed its egress gate: what a session token is minted for.
+pub(crate) fn live_vm(row: &VmRow, now: u64) -> bool {
+    !matches!(row.status, RowStatus::Pending | RowStatus::Terminated) && row.egress == "vpc" && row.egress_gate.as_deref() == Some(GATE_PASSED) && row.wall_deadline.is_none_or(|w| w > now)
+}
+
 impl Shared {
     fn expired(&self) -> bool {
         self.clock.now_unix() > self.until
@@ -725,8 +730,7 @@ impl Shared {
             Ok(Some(row)) => row,
             _ => return Shared::refuse(OP, "unknown_vm", "no live vpc VM of this Mac passed its egress gate under that id"),
         };
-        let live = !matches!(row.status, RowStatus::Pending | RowStatus::Terminated) && row.egress == "vpc" && row.egress_gate.as_deref() == Some(GATE_PASSED) && row.wall_deadline.is_none_or(|w| w > now);
-        if !live {
+        if !live_vm(&row, now) {
             return Shared::refuse(OP, "unknown_vm", "no live vpc VM of this Mac passed its egress gate under that id");
         }
         let cfg = BridgeConfig::load(&self.paths).ok().flatten().unwrap_or_default();

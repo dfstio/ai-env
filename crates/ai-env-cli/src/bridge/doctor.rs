@@ -1561,6 +1561,69 @@ pub fn row_relay(state: &Result<Option<InfraState>, BridgeError>, described: Opt
     }
 }
 
+/// The keys that sign agent tokens, from this Mac's files and the Secure Enclave, which `pubkey` asks without a dialog: no
+/// AWS call. None when this Mac has no such key and bridge.toml no `[agent_scope]` table. `[NO ]` is what makes `ai-env relay
+/// token mint` refuse; what the relay holds is `ai-env relay status`'s to say.
+#[must_use]
+pub fn rows_agent_tokens(cfg: &BridgeConfig, store: &Keystore, now: u64) -> Vec<DoctorLine> {
+    use crate::bridge::relay::signer::{Helper, SignerFault};
+    use crate::bridge::relay::token_key::{restricted_ids, AgentKeys};
+    const INIT: &str = "ai-env relay token-key init";
+    const PUBLISH: &str = "ai-env as deployer -- ai-env relay token-key publish";
+    let row = |tag: Tag, text: String, cure: &str| DoctorLine::row(tag, format!("agent tokens: {text}  <- {cure}"));
+    let keys = match AgentKeys::load(store.root()) {
+        Ok(keys) => keys,
+        Err(e) => return vec![DoctorLine::row(Tag::No, format!("agent tokens: {e}"))],
+    };
+    if !keys.enrolled() && cfg.agent_scope.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    match Helper::find() {
+        Err(e) => lines.push(DoctorLine::row(Tag::No, format!("agent tokens: {}", e.message))),
+        Ok(helper) => {
+            for (standing, key) in [("active", &keys.active), ("standby", &keys.standby)] {
+                let Some(key) = key else { continue };
+                match helper.public_key(&key.blob) {
+                    Ok(public) if public == key.public => {}
+                    Ok(_) => lines.push(row(Tag::No, format!("the {standing} key {} is another key in the Secure Enclave", key.kid), INIT)),
+                    Err(e) if e.fault == SignerFault::KeyInvalid => lines.push(row(Tag::No, format!("the {standing} key {} is of no use here ({})", key.kid, e.message), INIT)),
+                    Err(e) => lines.push(DoctorLine::row(Tag::Warn, format!("agent tokens: the {standing} key {} not checked: {}", key.kid, e.message))),
+                }
+            }
+        }
+    }
+    let Some(active) = &keys.active else {
+        lines.push(row(Tag::No, "this Mac has no signing key".to_string(), INIT));
+        return lines;
+    };
+    match keys.published.as_ref() {
+        Some(p) if p.kid != active.kid => lines.push(row(Tag::No, format!("the relay has the key {}, not the active one {}", p.kid, active.kid), PUBLISH)),
+        None => lines.push(row(Tag::No, format!("the active key {} was never published", active.kid), PUBLISH)),
+        Some(p) => {
+            if now > p.not_after_unix() {
+                lines.push(row(Tag::No, format!("the published key ended {}", p.not_after), PUBLISH));
+            }
+            if p.restricted_grants != restricted_ids(cfg) {
+                lines.push(row(Tag::No, "[relay].restricted changed since the key was published, so the relay asks for other approvals".to_string(), PUBLISH));
+            }
+            match cfg.agent_ceiling() {
+                Err(e) => lines.push(DoctorLine::row(Tag::Warn, format!("agent tokens: {e}"))),
+                Ok(rules) if rules != p.allow => lines.push(row(Tag::Warn, "the [agent_scope] tables have other rules than the published key".to_string(), PUBLISH)),
+                Ok(_) => {}
+            }
+        }
+    }
+    if keys.standby.is_none() {
+        lines.push(row(Tag::Warn, "no standby key, so a rotation needs a new file on every worker first".to_string(), INIT));
+    }
+    if lines.is_empty() {
+        let until = keys.published.as_ref().map_or("", |p| p.not_after.as_str());
+        lines.push(DoctorLine::row(Tag::Ok, format!("agent tokens: key {} published until {until}, a standby beside it", active.kid)));
+    }
+    lines
+}
+
 /// Row for a `settings.json` that could not be parsed at all.
 #[must_use]
 pub fn row_settings_unparseable(path: &Path, err: &str) -> DoctorLine {
@@ -2078,6 +2141,7 @@ pub fn rows(store: &Keystore) -> BridgeDoctor {
             // S13: the relay row, one more operator call for a recorded relay (a state without it makes none).
             let relay_described = op.and_then(|op| relay_call(true, recorded).map(|id| aws_cmd_as("ec2", &relay_describe_args(id), op).and_then(|cmd| run_capture_cmd(cmd, None, Duration::from_secs(15)))));
             lines.push(row_relay(&state, relay_described.as_ref().map(|r| r.as_deref().map_err(String::as_str))));
+            lines.extend(rows_agent_tokens(&cfg, store, unix_now()));
             lines.push(match &vms {
                 Ok(vms) => row_vm_registry(vms, unix_now()),
                 Err(e) => DoctorLine::row(Tag::Warn, format!("vm registry unreadable: {e}")),

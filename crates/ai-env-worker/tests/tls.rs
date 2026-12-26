@@ -13,15 +13,16 @@ use ai_env_worker::certs::{self, CertError};
 use ai_env_worker::{CheckReport, RelayEndpoint, Worker, WorkerError};
 use common::certs::{openssl, pki, Pair, LIMIT};
 use common::fake_relay::{ping, FakeRelay, WAIT};
-use common::{quick, signer, sources};
+use common::{agent_tokens, quick, signer, sources};
 
 /// Set only in the child process `proxy_variables_are_ignored` re-executes.
 const CHILD: &str = "AI_ENV_WORKER_PROXY_CHILD";
 
 /// A worker for `addr` pinning `ca_pem`, checking the certificate against `name`.
 fn worker(addr: &str, ca_pem: &[u8], name: &str) -> Arc<Worker> {
-    let endpoint = RelayEndpoint::new(addr).expect("an address").ca_pem(ca_pem).expect("a CA").server_name(name).expect("a name");
-    Arc::new(Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer()).source(sources::echo()).tuning(quick()).build().expect("builds"))
+    let endpoint = RelayEndpoint::new(addr).expect("an address").ca_pem(ca_pem).expect("a CA").server_name(name).expect("a name").expect_relay_id("relay-test").expect("an id");
+    let builder = Worker::builder().worker_id("worker-a").relay(endpoint).signer(signer()).agent_ring(agent_tokens::ring());
+    Arc::new(builder.source(sources::echo()).tuning(quick()).build().expect("builds"))
 }
 
 /// `check` against `relay`: when its tunnel comes, the relay pings and the check accepts.

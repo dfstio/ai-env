@@ -85,6 +85,8 @@
 //! `/usr/local/bin` the agent cannot change) and `jq` works, and an import in
 //! a spawn's working directory writes no `__pycache__` (the shim's
 //! `PYTHONDONTWRITEBYTECODE=1`).
+#[path = "common/agent_tokens.rs"]
+mod agent_tokens;
 #[path = "common/curl.rs"]
 mod curl;
 #[path = "common/program.rs"]
@@ -3265,11 +3267,27 @@ fn relay_spawn(token: &str) -> RelaySpawn {
 }
 
 /// S13: the stand-in claude of [`l2_relay_client_serves_the_session_to_its_claude_alone`]: `--version` prints the
-/// lock's line; otherwise its argv and ids, then (after one stdin line) the image's MCP server on [`MCP_IN`].
+/// lock's line; otherwise its argv and ids, then (after one stdin line) the image's MCP server on [`MCP_IN`], started in the
+/// project [`relay_project`] planted, as claude starts it.
 fn relay_claude(version: &str) -> String {
     format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\necho \"argv=$*\"\necho \"ids=$(id -u):$(id -g) pid=$$\"\nread -r go\n/usr/local/bin/ai-env-relay-mcp < /opt/fake/mcp-in.jsonl\necho \"mcp_exit=$?\"\n"
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\necho \"argv=$*\"\necho \"ids=$(id -u):$(id -g) pid=$$\"\nread -r go\ncd /opt/fake/project/src\n/usr/local/bin/ai-env-relay-mcp < /opt/fake/mcp-in.jsonl\necho \"mcp_exit=$?\"\n"
     )
+}
+
+/// A checkout (as far as a `.git` makes one) `project` under `dir`, whose `.env` holds one agent token, made now, for every
+/// source and op: without one the MCP server asks the relay nothing. Answers the token.
+fn relay_project(dir: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let token = agent_tokens::agent_token("*", "*", 3_000, 0xa1);
+    let project = dir.join("project");
+    for d in [project.clone(), project.join(".git"), project.join("src")] {
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(project.join(".env"), format!("{}\n", ai_env_worker::agent_env::line("ALL", &token))).unwrap();
+    std::fs::set_permissions(project.join(".env"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    token
 }
 
 /// S13: what the stand-in claude feeds the MCP server: `initialize`, the `initialized` notification, `tools/list`, a
@@ -3313,6 +3331,7 @@ fn l2_relay_client_serves_the_session_to_its_claude_alone() {
     std::fs::set_permissions(fake.path().join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(fake.path().join("mcp-in.jsonl"), MCP_IN).unwrap();
     std::fs::set_permissions(fake.path().join("mcp-in.jsonl"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let agent_token = relay_project(fake.path());
     std::fs::set_permissions(fake.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let mount = format!("{}:/opt/fake:ro", fake.path().display());
     let vm = Vm::started(l2_with(&["-v", &mount], &[("--claude", "/opt/fake/claude")]), Some(fake), 120);
@@ -3346,7 +3365,7 @@ fn l2_relay_client_serves_the_session_to_its_claude_alone() {
     // 6. A process outside the session: refused whatever its uid; without --socket, no session is found.
     let ask = format!("{}\n{}\n", MCP_IN.lines().next().unwrap(), MCP_IN.lines().nth(3).unwrap());
     for user in ["1000", "999", "0"] {
-        let out = c.exec_input(user, &["/usr/local/bin/ai-env-relay-mcp", "--socket", &socket], ask.as_bytes());
+        let out = c.exec_input(user, &["sh", "-c", &format!("cd /opt/fake/project && exec /usr/local/bin/ai-env-relay-mcp --socket {socket}")], ask.as_bytes());
         let answer = String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains("\"id\":3")).map(str::to_string).unwrap_or_default();
         assert!(answer.contains("\"isError\":true") && answer.contains("forbidden_peer"), "as {user}: {answer}");
     }
@@ -3387,6 +3406,7 @@ fn l2_relay_client_serves_the_session_to_its_claude_alone() {
     assert!(logs.contains(&format!("ai-env: relay {} ai-env-relay-client: catalog outcome=unavailable", l.id)), "{logs}");
     assert!(logs.contains(&format!("ai-env: relay {} ai-env-relay-client: call - outcome=unavailable", l.id)), "{logs}");
     assert!(!logs.contains(&token), "the token in the log");
+    assert!(agent_token.split('.').all(|part| !logs.contains(&part[..24]) && !text.contains(&part[..24])), "the agent token in the log or in an answer");
 }
 
 /// S13 (P0-A2's offline half, LD-V5, LD-V11): the pinned claude (or the claude under test) started as a remote
@@ -3439,6 +3459,10 @@ fn l2_the_pinned_claude_starts_the_relay_mcp_server() {
         found = started(c, 30);
     }
     assert!(found, "claude started no ai-env-relay-mcp as 1000:1000: {}\n{}", children(c), c.logs());
+    // It runs in claude's own directory, the chat's: the server finds the project's .env from there.
+    let cwds = c.sh(&format!("for p in {0} $(ps -o pid=,comm= --ppid {0} | awk '$2 == \"ai-env-relay-mc\" {{ print $1 }}'); do readlink /proc/$p/cwd; done", l.pid));
+    let cwds: Vec<&str> = cwds.lines().collect();
+    assert!(cwds.len() >= 2 && cwds.iter().all(|d| *d == cwds[0]), "claude's directory, then its MCP server's: {cwds:?}");
     // mcp_status, when this claude answers it.
     seq += 1;
     a.stdin_chunk(&l.id, seq, b"{\"request_id\":\"mcps0001\",\"type\":\"control_request\",\"request\":{\"subtype\":\"mcp_status\"}}\n");

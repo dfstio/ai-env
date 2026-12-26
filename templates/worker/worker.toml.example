@@ -2,6 +2,7 @@
 worker_id = "example-worker"               # as the deployer allowed it: ai-env relay allow <worker_id> ...
 relay = "203.0.113.10:443"                 # the relay's public address and port (documentation range)
 server_name = "ai-env-relay"               # the name in the relay's certificate
+expect_relay_id = "ai-env-relay"           # the relay's id, [relay].relay_id: whom an agent token must be for
 relay_ca = "/etc/ai-env-worker/relay-ca.pem"   # the relay CA's certificate: the only trust anchor
 # The client certificate the relay asks for, and its key (both, or neither). On the Mac (signer = "agent"),
 # the bridge's state/relay-client.pem and state/relay-client.key, the key made by this binary's tls-keygen.
@@ -9,6 +10,9 @@ relay_ca = "/etc/ai-env-worker/relay-ca.pem"   # the relay CA's certificate: the
 # relay_client_key = "/etc/ai-env-worker/relay-client.key"   # 0600, owned by the worker's user; made by `my-worker tls-keygen`
 signer = "file"                            # "file" on a server; "agent" on the Mac (ai-env relay agent)
 key_file = "/etc/ai-env-worker/worker.key" # 0600, owned by the worker's user; made by `my-worker keygen`
+# The owner's public keys, which every call's agent token is verified with (README.md, "Agent tokens"): what
+# `ai-env relay token-key show --ring` prints, as root:root 0644. Read at the start; without it the worker does not start.
+agent_ring = "/etc/ai-env-worker/agent-ring.json"
 max_in_flight = 8
 
 [[source]]
@@ -19,4 +23,9 @@ name = "example-echo"
 # kind = "http_json"
 # name = "example-http"
 # base_url = "https://api.example.com"
-# paths = ["/v1/status"]
+# paths = ["/v1/status"]                   # each starts with "/"; a "*" is any run inside one segment
+
+# [[source]]
+# kind = "journald"                       # its unit needs SupplementaryGroups=systemd-journal
+# name = "example-journal"
+# units = ["example.service"]             # full names, with their type

@@ -388,7 +388,7 @@ const names: Names = {
         // The proxy instance's id, which the ops policy names (S8 operators): likewise its oldState id, unknown only
         // while the instance is created or replaced (then so is the ops policy's document, which iamDoc accepts).
         proxyInstanceId: idOf(one(T.instance, NET.instance)) ?? UNKNOWN,
-        // S13: the relay instance's id, which the ops policy names too (RelayInstance), the same way.
+        // S13: the relay instance's id, which the ops policy names too (Instances), the same way.
         relayInstanceId: idOf(one(T.instance, NET.relayInstance)) ?? UNKNOWN,
     },
     // S9: the transcripts bucket (the account's), and the S3 gateway endpoint's id, which the bucket policy names: its
@@ -956,7 +956,7 @@ for (const p of MANAGED_POLICIES) {
     absent(r, ["namePrefix"]);
 }
 const opsPolicyRes = one(T.policy, OPS_POLICY_NAME);
-for (const [target, why] of [[inst, "ProxyInstance and ProxyCommands name the proxy instance"], [relayInst, "RelayInstance names the relay instance"]] as const) {
+for (const [target, why] of [[inst, "Instances and ProxyCommands name the proxy instance"], [relayInst, "Instances names the relay instance"]] as const) {
     if (opsPolicyRes !== EMPTY && target !== EMPTY && !(opsPolicyRes.deps.policy ?? []).includes(target.urn)) {
         bad(`${opsPolicyRes.type} ${OPS_POLICY_NAME}: policy does not depend on ${target.urn.split("::").slice(-2).join("::")} (opsPolicy's ${why})`);
     }

@@ -2,11 +2,13 @@
 //! root, reads its session from fd 3 once, makes its socket in a directory only it may write, and serves one request
 //! per connection to the spawn's processes alone (the agent's uid, the leader among their ancestors), at most
 //! [`MAX_CONNS`] at once. It ends on SIGTERM or when its leader is gone. Its lines are §V-vm.3.8's alone: never the
-//! token, the CA, a parameter, a result, a source or an op name.
+//! token, the CA, a parameter, a result, a source or an op name; of an agent token at most its id.
 use crate::dial::RelayLink;
 use crate::local::{Answer, Code, Request, DEADLINE_CAP_MS, DEFAULT_MAX_BYTES, LOCAL_V, REQUEST_MAX};
 use crate::peer::{admit, alive, parent_of};
 use crate::session::{read_fd, Session};
+use ai_env_worker::agent_env::LIST_TOKENS_MAX;
+use ai_env_worker::agent_jwt::{peek, TOKEN_MAX};
 use std::future::Future;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -282,24 +284,31 @@ async fn connection(mut stream: UnixStream, opts: Arc<ServeOpts>, link: Arc<Rela
     let started = Instant::now();
     let ms = || started.elapsed().as_millis();
     match request {
-        Request::Catalog { source, .. } => {
+        Request::Catalog { source, agent_tokens, .. } => {
+            let sent = agent_tokens.len();
+            if sent > LIST_TOKENS_MAX || agent_tokens.iter().any(|t| t.0.len() > TOKEN_MAX) {
+                say(&format!("catalog outcome=bad_request sources=0 truncated=false ms={}", ms()));
+                let _ = write_answer(&mut wr, &Answer::error(Code::BadRequest, format!("agent_tokens are at most {LIST_TOKENS_MAX}, each of at most {TOKEN_MAX} characters"))).await;
+                return;
+            }
+            let agent_tokens = agent_tokens.into_iter().map(|t| t.0).collect();
             let answer = tokio::select! {
-                r = link.catalog(source.as_deref()) => Some(r),
+                r = link.catalog(source.as_deref(), agent_tokens) => Some(r),
                 () = cancel => None,
             };
             match answer {
-                None => say(&format!("catalog outcome=cancelled sources=0 truncated=false ms={}", ms())),
+                None => say(&format!("catalog outcome=cancelled sources=0 truncated=false ms={} tokens={sent}", ms())),
                 Some(Ok((sources, truncated))) => {
-                    say(&format!("catalog outcome=ok sources={} truncated={truncated} ms={}", sources.len(), ms()));
+                    say(&format!("catalog outcome=ok sources={} truncated={truncated} ms={} tokens={sent}", sources.len(), ms()));
                     let _ = write_answer(&mut wr, &Answer::Catalog { v: LOCAL_V, sources, truncated }).await;
                 }
                 Some(Err(f)) => {
-                    say(&format!("catalog outcome={} sources=0 truncated=false ms={}", f.code.word(), ms()));
+                    say(&format!("catalog outcome={} sources=0 truncated=false ms={} tokens={sent}", f.code.word(), ms()));
                     let _ = write_answer(&mut wr, &Answer::error(f.code, f.message)).await;
                 }
             }
         }
-        Request::Call { source, op, params, max_bytes, deadline_ms, .. } => {
+        Request::Call { source, op, params, max_bytes, deadline_ms, agent_token, .. } => {
             let params = match params {
                 serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
                 p @ serde_json::Value::Object(_) => p,
@@ -317,7 +326,15 @@ async fn connection(mut stream: UnixStream, opts: Arc<ServeOpts>, link: Arc<Rela
                 }
                 d => d.unwrap_or(0),
             };
-            let r = link.call(&source, &op, &params, max_bytes.unwrap_or(DEFAULT_MAX_BYTES), deadline, cancel).await;
+            let agent_token = agent_token.map_or_else(String::new, |t| t.0);
+            if agent_token.len() > TOKEN_MAX {
+                say(&format!("call - outcome=bad_request bytes=0 truncated=false ms={}", ms()));
+                let _ = write_answer(&mut wr, &Answer::error(Code::BadRequest, format!("agent_token is over {TOKEN_MAX} characters"))).await;
+                return;
+            }
+            // What the token says of itself, and only when it is an id's shape.
+            let jti = log_id(peek(&agent_token).map_or_else(|_| String::new(), |c| c.jti).as_str());
+            let r = link.call(&source, &op, &params, max_bytes.unwrap_or(DEFAULT_MAX_BYTES), deadline, agent_token, cancel).await;
             match r {
                 // `<request_id|->`: the relay's id when it named the call (its status, its stream's head, its error
                 // chunk), `-` when it never did or not with a canonical UUID (`log_id`); a caller that went away gets
@@ -325,14 +342,14 @@ async fn connection(mut stream: UnixStream, opts: Arc<ServeOpts>, link: Arc<Rela
                 Err(f) => {
                     let caller_gone = gone.load(Ordering::SeqCst);
                     let outcome = if caller_gone { "cancelled" } else { f.code.word() };
-                    say(&format!("call {} outcome={outcome} bytes=0 truncated=false ms={}", log_id(f.request_id.as_deref().unwrap_or_default()), ms()));
+                    say(&format!("call {} outcome={outcome} bytes=0 truncated=false ms={} jti={jti}", log_id(f.request_id.as_deref().unwrap_or_default()), ms()));
                     if !caller_gone {
                         let _ = write_answer(&mut wr, &Answer::error(f.code, f.message)).await;
                     }
                 }
                 Ok(out) => {
                     let bytes = u64::try_from(out.data.len()).unwrap_or(u64::MAX);
-                    say(&format!("call {} outcome=ok bytes={bytes} truncated={} ms={}", log_id(&out.request_id), out.truncated, ms()));
+                    say(&format!("call {} outcome=ok bytes={bytes} truncated={} ms={} jti={jti}", log_id(&out.request_id), out.truncated, ms()));
                     let body = crate::convert::body_of_output(&out.content_type, &out.data, out.truncated);
                     let answer = Answer::Result { v: LOCAL_V, request_id: out.request_id, content_type: out.content_type, truncated: out.truncated, bytes, limit: out.limit, body };
                     let _ = write_answer(&mut wr, &answer).await;

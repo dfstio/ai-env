@@ -5,7 +5,8 @@
 //! answers [`DataSource::call`] with an [`Output`] or a [`SourceError`]. The crate is generic and
 //! holds no gRPC, HTTP or TLS crate: the worker runtime (ai-env-worker) maps these types to the
 //! relay protocol. [`wire`] holds the protocol's constants and the handshake's signed bytes, so
-//! every peer of the relay shares one definition. The `testkit` feature adds `ScriptedSource`, `EchoSource`,
+//! every peer of the relay shares one definition. [`scope`] holds what an agent token may
+//! reach and the narrowing a source applies. The `testkit` feature adds `ScriptedSource`, `EchoSource`,
 //! `temp` (secret-looking values made at run time) and the conformance checks a private repo runs on its own sources.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -18,6 +19,7 @@ pub mod names;
 mod output;
 mod read;
 pub mod redact;
+pub mod scope;
 mod source;
 #[cfg(feature = "testkit")]
 pub mod testkit;

@@ -22,8 +22,10 @@ pub struct Config {
     pub relay_client_cert: Option<PathBuf>,
     /// Its 0600 P-256 key, made by `my-worker tls-keygen`; with `relay_client_cert`, or neither.
     pub relay_client_key: Option<PathBuf>,
-    /// The relay id its challenge must carry, if set.
-    pub expect_relay_id: Option<String>,
+    /// The relay id its challenge must carry, which is also whom an agent token must be for.
+    pub expect_relay_id: String,
+    /// The owner's public keys, which every call's agent token is verified with: a file of root's.
+    pub agent_ring: PathBuf,
     /// Who signs the handshake.
     pub signer: Signer,
     /// The 0600 key file (`signer = "file"`).
@@ -55,6 +57,8 @@ pub enum SourceConfig {
     Echo { name: String },
     /// `HttpJsonSource`.
     HttpJson { name: String, base_url: String, paths: Vec<String>, timeout_ms: Option<u64> },
+    /// The SDK's `JournaldSource`: this host's journal, for these units.
+    Journald { name: String, units: Vec<String> },
     // your own kinds here
 }
 

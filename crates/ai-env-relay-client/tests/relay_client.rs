@@ -164,7 +164,13 @@ impl Drop for Tls12 {
 impl Tls12 {
     fn start(pki: &Pki) -> Tls12 {
         for _ in 0..5 {
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            // A port let go, once it refuses: a child another test starts has a copy of the listener until its exec.
+            let port = loop {
+                let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+                if std::net::TcpStream::connect(at).is_err() {
+                    break at.port();
+                }
+            };
             let mut child = {
                 let _held = SPAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 std::process::Command::new(openssl())
@@ -633,4 +639,107 @@ async fn no_line_of_the_client_holds_the_token() {
         assert!(!text.contains(&ca), "{what} holds the CA");
     }
     assert!(r.client.log().contains(&format!("ready leader={} socket={} relay={} name=127.0.0.1 ca=", std::process::id(), r.client.socket.display(), r.relay.addr)), "{}", r.client.log());
+}
+
+/// The Mac's side of the `.env`, as it runs it in the VM: `ai-env-relay-mcp --env-file set`, then `read`, started below the
+/// project's root. The answers are the JSON `bridge::relay::vm_env` reads; the token is in no argument; stderr is empty.
+#[test]
+fn the_env_file_command_sets_and_reads_token_lines() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").status().unwrap();
+    assert!(git.success());
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(dir.path().join(".env"), "MODE=private\n").unwrap();
+    let run = |op: &str, input: String| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ai-env-relay-mcp"))
+            .args(["--env-file", op])
+            .current_dir(dir.path().join("sub"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{op}: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let token = common::agent_token("app-logs", "read", 600, 7);
+    let set = |name: &str, token: &str| serde_json::json!({"tokens": [{"name": name, "token": token, "place": "free"}]}).to_string();
+    assert_eq!(run("set", set("APP_LOGS", &token)), serde_json::json!({"set": {"names": ["APP_LOGS"]}}));
+    assert_eq!(run("read", String::new()), serde_json::json!({"held": {"lines": [{"name": "APP_LOGS", "token": token}], "damaged": []}}), "no other line of the file");
+    assert_eq!(std::fs::read_to_string(dir.path().join(".env")).unwrap(), format!("MODE=private\nAI_ENV_JWT_APP_LOGS={token}\n"));
+    std::fs::write(dir.path().join(".gitignore"), "!.env\n").unwrap();
+    let refused = run("set", set("OTHER", &common::agent_token("shop-api", "get", 600, 8)));
+    assert_eq!(refused["refused"]["code"], "not_ignored", "{refused}");
+}
+
+/// The owner's rule from the tool to the relay, with the real binaries: started below the project's root, the MCP
+/// server finds the `.env` at the top; the call carries the token that names it and the catalog every unexpired one; a
+/// line written while the server runs counts at the next call; without a token that fits nothing reaches the relay; and
+/// the client's lines hold the token's id, no line or answer the token.
+#[tokio::test]
+async fn an_agent_token_travels_from_the_env_file_to_the_relay() {
+    let r = Rig::new(echo_sources(), &[]).await;
+    let (echo, other, gone) = (agent_token("echo", "*", 3_000, 0xa1), agent_token("lines", "tail", 2_000, 0xa2), agent_token("fail", "denied", -60, 0xa3));
+    let dir = project(&[("OTHER", &other), ("GONE", &gone)]);
+    let mut m = Mcp::start_in(&dir.path().join("sub"), &["--socket-dir", r.client.socket.parent().unwrap().to_str().unwrap()]).await;
+
+    let (text, is_error) = tool_data(&mut m, 1, "relay_call", json!({"source": "echo", "op": "echo"})).await;
+    assert!(is_error && text["error"]["code"] == "agent_token", "{text}");
+    assert!(text["error"]["message"].as_str().unwrap().contains(" names echo/echo (it holds AI_ENV_JWT_OTHER, AI_ENV_JWT_GONE)"), "{text}");
+    let (text, is_error) = tool_data(&mut m, 2, "relay_call", json!({"source": "fail", "op": "denied"})).await;
+    assert!(is_error && text["error"]["message"].as_str().unwrap().starts_with("The agent token AI_ENV_JWT_GONE, which names fail/denied, ended 1 min ago"), "{text}");
+    assert_eq!(r.relay.requests(), 0, "nothing reached the relay");
+
+    let env = dir.path().join(".env");
+    let set = ai_env_worker::agent_env::upsert(&read_all(&env), &[("ECHO".to_string(), echo.clone())]);
+    std::fs::write(&env, set).unwrap();
+    let (text, is_error) = tool_data(&mut m, 3, "relay_call", json!({"source": "echo", "op": "echo", "params": {"x": 1}})).await;
+    assert!(!is_error && text["json"] == json!({"x": 1}), "{text}");
+    let (text, is_error) = tool_data(&mut m, 4, "relay_catalog", json!({})).await;
+    assert!(!is_error && text["note"].as_str().is_some_and(|n| n.starts_with("Ended agent tokens: AI_ENV_JWT_GONE ")), "{text}");
+    assert_eq!(*r.relay.seen.agent_tokens.lock().unwrap(), [vec![echo.clone()], vec![echo.clone(), other.clone()]]);
+
+    let call = " outcome=ok bytes=7 truncated=false ms=";
+    let logged = || {
+        let log = r.client.log();
+        log.lines().any(|l| l.contains(call) && l.ends_with(&format!(" jti={}", agent_jti(0xa1)))) && log.lines().any(|l| l.contains("catalog outcome=ok ") && l.ends_with(" tokens=2"))
+    };
+    assert!(eventually(LIMIT, logged).await, "{}", r.client.log());
+    m.close();
+    let _ = tokio::time::timeout(LIMIT, m.child.wait()).await;
+    for (what, text) in [("client stderr", r.client.log()), ("mcp stdout", m.stdout_seen.clone()), ("mcp stderr", m.stderr.lock().unwrap().clone())] {
+        for token in [&echo, &other, &gone] {
+            assert!(token.split('.').all(|part| !text.contains(&part[..24])), "{what} holds an agent token");
+        }
+    }
+}
+
+/// The client's bounds on agent tokens: ten in a catalog, each no longer than a token gets; past them `bad_request`,
+/// and nothing reaches the relay. A line without the fields, as an older MCP server writes it, is still taken.
+#[tokio::test]
+async fn the_client_bounds_agent_tokens_and_takes_a_line_without_them() {
+    use ai_env_relay_client::local::REQUEST_MAX;
+    use ai_env_worker::agent_env::LIST_TOKENS_MAX;
+    use ai_env_worker::agent_jwt::TOKEN_MAX;
+    let r = Rig::new(echo_sources(), &[]).await;
+    let many = json!({"kind": "catalog", "v": 1, "agent_tokens": vec!["x"; LIST_TOKENS_MAX + 1]}).to_string();
+    let long = json!({"kind": "catalog", "v": 1, "agent_tokens": ["x".repeat(TOKEN_MAX + 1)]}).to_string();
+    let call = json!({"kind": "call", "v": 1, "source": "echo", "op": "echo", "agent_token": "x".repeat(TOKEN_MAX + 1)}).to_string();
+    for line in [many, long, call] {
+        assert!(line.len() < REQUEST_MAX);
+        let answer = r.client.ask(&line).await;
+        assert_eq!(answer["code"], "bad_request", "{answer}");
+        assert!(answer["message"].as_str().unwrap().starts_with("agent_token"), "{answer}");
+    }
+    assert_eq!(r.relay.requests(), 0, "nothing reached the relay");
+    let full = json!({"kind": "catalog", "v": 1, "agent_tokens": vec!["x".repeat(TOKEN_MAX); LIST_TOKENS_MAX]}).to_string();
+    assert_eq!(r.client.ask(&full).await["kind"], "catalog");
+    assert_eq!(r.client.ask(r#"{"kind":"catalog","v":1}"#).await["kind"], "catalog");
+    assert_eq!(r.client.ask(r#"{"kind":"call","v":1,"source":"echo","op":"echo"}"#).await["kind"], "result");
+    assert_eq!(r.relay.seen.agent_tokens.lock().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [LIST_TOKENS_MAX, 0, 0]);
+    assert!(eventually(LIMIT, || r.client.log().lines().any(|l| l.contains("outcome=ok bytes=2 ") && l.ends_with(" jti=-"))).await, "{}", r.client.log());
 }

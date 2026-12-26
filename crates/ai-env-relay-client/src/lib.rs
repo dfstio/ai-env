@@ -6,15 +6,22 @@
 //! spawn's processes ([`serve`], [`local`]), admitting a peer by uid and ancestry ([`peer`]), and dials the relay's
 //! private face over TLS 1.3 with the session's CA as its one anchor ([`tls`], [`dial`]); the relay's answers become
 //! the socket's ([`convert`]). claude starts the MCP server ([`mcp`]), which finds the socket by its own ancestry and
-//! answers `relay_catalog` and `relay_call`: no process of the agent ever holds the token.
+//! answers `relay_catalog` and `relay_call`: no process of the agent ever holds the session token.
+//!
+//! The session brings a chat to the relay and opens nothing there. What opens a source is an agent token, which the owner
+//! mints and puts into the project's `.env`: the MCP server reads it at each call ([`tokens`]) and hands it to the client
+//! with the request.
+//! The Mac reads and sets those lines through the same program ([`envfile`]).
 pub mod convert;
 pub mod dial;
+pub mod envfile;
 pub mod local;
 pub mod mcp;
 pub mod peer;
 pub mod serve;
 pub mod session;
 pub mod tls;
+pub mod tokens;
 
 /// One line on stderr, written whole (a reader that went away is ignored): the client's log lines (§V-vm.3.8) and the
 /// MCP server's one error line.

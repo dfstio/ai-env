@@ -93,7 +93,7 @@ const names: Names = {
         connectorArn: args.get("connector-arn") ?? `arn:aws:lambda:${REGION}:${accountId}:network-connector:nc-00000000000000000`,
         // And the proxy instance's id (S8 operators: opsPolicy scopes start, stop and SendCommand to exactly it).
         proxyInstanceId: args.get("proxy-instance-id") ?? "i-0123456789abcdef0",
-        // S13: and the relay instance's (opsPolicy's RelayInstance), another placeholder of the real shape.
+        // S13: and the relay instance's (opsPolicy's Instances), another placeholder of the real shape.
         relayInstanceId: args.get("relay-instance-id") ?? "i-0123456789abcdef1",
     },
     // S9: the transcripts bucket (the account's) and the S3 gateway endpoint's id (a placeholder of the real shape).

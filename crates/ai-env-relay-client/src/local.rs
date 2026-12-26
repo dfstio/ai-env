@@ -1,7 +1,9 @@
 //! The socket protocol between `ai-env-relay-mcp` and `ai-env-relay-client` (§V-vm.3.6): one connection carries one
 //! request line and one answer line, then closes. The types fix the keys and their order; a reader takes them in any
 //! order. A body is exactly one of `json`, `text` and `b64` (V-R26). Codes are google.rpc.Code's words, plus the
-//! local ones (`no_session`, `forbidden_peer`, `bad_request`, `busy`).
+//! local ones (`no_session`, `forbidden_peer`, `bad_request`, `busy`, `agent_token`).
+use ai_env_worker::agent_env::LIST_TOKENS_MAX;
+use ai_env_worker::agent_jwt::TOKEN_MAX;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -9,8 +11,10 @@ use std::path::{Path, PathBuf};
 pub const LOCAL_V: u32 = 1;
 /// The clients' sockets, `<leader pid>.sock` (= `ai_env_cli::wire::relay::SOCKET_DIR`; each side's test pins it).
 pub const SOCKET_DIR: &str = "/run/ai-env/relay";
-/// One request line: 64 KiB of params and 4 KiB.
-pub const REQUEST_MAX: usize = 69_632;
+/// One request line: 4 KiB, and a catalog's [`LIST_TOKENS_MAX`] agent tokens, each the longest there may be with its
+/// quotes and comma, which is more than a call's 64 KiB of params and its one token.
+pub const REQUEST_MAX: usize = 4_096 + LIST_TOKENS_MAX * (TOKEN_MAX + 3);
+const _: () = assert!(REQUEST_MAX >= 4_096 + PARAMS_MAX + TOKEN_MAX);
 /// One answer line.
 pub const ANSWER_MAX: usize = 2_097_152;
 /// A call's params, compact (P's `wire::PARAMS_MAX`, R-34's default).
@@ -30,7 +34,20 @@ pub fn socket_path(dir: &Path, leader: u32) -> PathBuf {
     dir.join(format!("{leader}.sock"))
 }
 
-/// One request line.
+/// An agent token on its way to the relay: the project's `.env` holds it, the MCP server reads it there, the client
+/// sends it. Neither writes it anywhere else.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentToken(pub String);
+
+/// Without the token.
+impl std::fmt::Debug for AgentToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AgentToken({} bytes)", self.0.len())
+    }
+}
+
+/// One request line. A peer that knows no agent tokens leaves their field out: the relay then opens nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
@@ -39,6 +56,9 @@ pub enum Request {
         v: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+        /// At most [`LIST_TOKENS_MAX`]: the catalog is what they name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agent_tokens: Vec<AgentToken>,
     },
     /// One op of one source.
     Call {
@@ -51,6 +71,8 @@ pub enum Request {
         max_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_token: Option<AgentToken>,
     },
 }
 
@@ -112,6 +134,8 @@ pub enum Code {
     BadRequest,
     /// Eight connections or calls already.
     Busy,
+    /// The MCP server has no agent token for the call, or the one it sent was refused.
+    AgentToken,
     Cancelled,
     Unknown,
     InvalidArgument,
@@ -139,6 +163,7 @@ impl Code {
             Code::ForbiddenPeer => "forbidden_peer",
             Code::BadRequest => "bad_request",
             Code::Busy => "busy",
+            Code::AgentToken => "agent_token",
             Code::Cancelled => "cancelled",
             Code::Unknown => "unknown",
             Code::InvalidArgument => "invalid_argument",
@@ -257,7 +282,7 @@ mod tests {
         for n in [0, 17, -1] {
             assert_eq!(code_of_grpc(n), Code::Unknown, "{n}");
         }
-        for (code, word) in [(Code::NoSession, "no_session"), (Code::ForbiddenPeer, "forbidden_peer"), (Code::BadRequest, "bad_request"), (Code::Busy, "busy")] {
+        for (code, word) in [(Code::NoSession, "no_session"), (Code::ForbiddenPeer, "forbidden_peer"), (Code::BadRequest, "bad_request"), (Code::Busy, "busy"), (Code::AgentToken, "agent_token")] {
             assert_eq!(code.word(), word);
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{word}\""));
         }
@@ -266,16 +291,16 @@ mod tests {
     /// §V-vm.3.6's lines: each written as the contract shows it and read back; a reader takes keys in any order.
     #[test]
     fn the_local_lines_are_the_contracts() {
-        let catalog = Request::Catalog { v: 1, source: None };
+        let catalog = Request::Catalog { v: 1, source: None, agent_tokens: Vec::new() };
         assert_eq!(serde_json::to_string(&catalog).unwrap(), r#"{"kind":"catalog","v":1}"#);
-        let one = Request::Catalog { v: 1, source: Some("echo".into()) };
+        let one = Request::Catalog { v: 1, source: Some("echo".into()), agent_tokens: Vec::new() };
         assert_eq!(serde_json::to_string(&one).unwrap(), r#"{"kind":"catalog","v":1,"source":"echo"}"#);
-        let call = Request::Call { v: 1, source: "echo".into(), op: "echo".into(), params: serde_json::json!({"x": 1}), max_bytes: Some(65_536), deadline_ms: Some(30_000) };
+        let call = Request::Call { v: 1, source: "echo".into(), op: "echo".into(), params: serde_json::json!({"x": 1}), max_bytes: Some(65_536), deadline_ms: Some(30_000), agent_token: None };
         let line = r#"{"kind":"call","v":1,"source":"echo","op":"echo","params":{"x":1},"max_bytes":65536,"deadline_ms":30000}"#;
         assert_eq!(serde_json::to_string(&call).unwrap(), line);
         assert_eq!(serde_json::from_str::<Request>(line).unwrap(), call);
         let reordered = r#"{"op":"echo","source":"echo","v":1,"kind":"call"}"#;
-        assert_eq!(serde_json::from_str::<Request>(reordered).unwrap(), Request::Call { v: 1, source: "echo".into(), op: "echo".into(), params: serde_json::Value::Null, max_bytes: None, deadline_ms: None });
+        assert_eq!(serde_json::from_str::<Request>(reordered).unwrap(), Request::Call { v: 1, source: "echo".into(), op: "echo".into(), params: serde_json::Value::Null, max_bytes: None, deadline_ms: None, agent_token: None });
         let result = Answer::Result { v: 1, request_id: "0199a1b2-0000-7000-8000-00000000000a".into(), content_type: "application/json".into(), truncated: false, bytes: 7, limit: 65_536, body: Body::Json(serde_json::json!({"x": 1})) };
         let line = r#"{"kind":"result","v":1,"request_id":"0199a1b2-0000-7000-8000-00000000000a","content_type":"application/json","truncated":false,"bytes":7,"limit":65536,"json":{"x":1}}"#;
         assert_eq!(serde_json::to_string(&result).unwrap(), line);
@@ -313,5 +338,30 @@ mod tests {
         assert_eq!(serde_json::to_string(&answer).unwrap(), line);
         assert_eq!(serde_json::from_str::<Answer>(line).unwrap(), answer);
         assert_eq!(socket_path(Path::new(SOCKET_DIR), 42), PathBuf::from("/run/ai-env/relay/42.sock"));
+    }
+
+    /// The agent tokens' fields, last in their lines, and left out without one; the longest request of each kind fits
+    /// its bound; `Debug` shows a length alone.
+    #[test]
+    fn the_agent_tokens_ride_the_request_lines() {
+        let token = |c: char| AgentToken(c.to_string().repeat(TOKEN_MAX));
+        let catalog = Request::Catalog { v: 1, source: None, agent_tokens: vec![AgentToken("a.b.c".into()), AgentToken("d.e.f".into())] };
+        let line = r#"{"kind":"catalog","v":1,"agent_tokens":["a.b.c","d.e.f"]}"#;
+        assert_eq!(serde_json::to_string(&catalog).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Request>(line).unwrap(), catalog);
+        let call = Request::Call { v: 1, source: "echo".into(), op: "echo".into(), params: serde_json::json!({}), max_bytes: None, deadline_ms: None, agent_token: Some(AgentToken("a.b.c".into())) };
+        let line = r#"{"kind":"call","v":1,"source":"echo","op":"echo","params":{},"agent_token":"a.b.c"}"#;
+        assert_eq!(serde_json::to_string(&call).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Request>(line).unwrap(), call);
+        for (request, shown) in [(catalog, "AgentToken(5 bytes), AgentToken(5 bytes)"), (call, "Some(AgentToken(5 bytes))")] {
+            let debug = format!("{request:?}");
+            assert!(debug.contains(shown) && !debug.contains("a.b.c"), "{debug}");
+        }
+        let most = Request::Catalog { v: 1, source: Some("s".repeat(64)), agent_tokens: vec![token('t'); LIST_TOKENS_MAX] };
+        assert!(serde_json::to_vec(&most).unwrap().len() <= REQUEST_MAX);
+        let params = serde_json::json!({"x": "y".repeat(PARAMS_MAX - 8)});
+        assert_eq!(serde_json::to_vec(&params).unwrap().len(), PARAMS_MAX);
+        let most = Request::Call { v: 1, source: "s".repeat(64), op: "o".repeat(64), params, max_bytes: Some(MAX_BYTES_CAP), deadline_ms: Some(DEADLINE_CAP_MS), agent_token: Some(token('t')) };
+        assert!(serde_json::to_vec(&most).unwrap().len() <= REQUEST_MAX);
     }
 }

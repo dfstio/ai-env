@@ -14,6 +14,8 @@ use super::common::green_world::age_material;
 #[path = "../common/age_material.rs"]
 mod age_material;
 
+/// The CLI's last note of an approval that no source asks for.
+const NO_APPROVAL_NEEDED: &str = "note: this grant is not in [relay].restricted, so its sources need no approval: an agent token alone opens them (ai-env relay token mint)";
 const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
 const KEY: &str = "ai-env-bridge";
 const ACCESS: &str = "/ai-env/relay/access";
@@ -186,10 +188,10 @@ fn relay_access_runs_its_cli_twin_as_a_child() {
         format!("[ ] g-a <a href=\"./confirm?action=relay-allow&amp;target={allow_a}\">Allow</a>"),
         format!("[ ] g-b <a href=\"./confirm?action=relay-allow&amp;target={allow_b}\">Allow</a>"),
         "<td class=\"relay\">minted<br>[ ] g-a ".to_string(),
-        "<td class=\"relay\">no token (no_agent)<br>".to_string(),
+        "<td class=\"relay\">no session token (no_agent)<br>".to_string(),
         "no access id: it last ran before this ai-env, so reopen the chat".to_string(),
         "Relay agent: not running (ai-env relay agent): a chat spawned now holds no session token.".to_string(),
-        "Access list: not read yet (ai-env relay status); the relay remains the gate.".to_string(),
+        "Access list: not read yet (ai-env relay status); the relay remains the gate. A source opens to an agent token (ai-env relay token mint), a restricted one only with the chat's approval too.".to_string(),
     ] {
         assert!(page.contains(&want), "{want}\n{page}");
     }
@@ -211,11 +213,12 @@ fn relay_access_runs_its_cli_twin_as_a_child() {
     assert!(what.contains(SID) && what.contains(title) && what.contains(CHAT) && what.contains("no restart"), "{what}");
     assert!(what.contains(&format!("grant g-a until {}:", day(30))), "the day, never a span an entry's end could outrun: {what}");
     assert!(!what.contains("holds no session token") && !what.contains("Its entry"), "no entry yet: {what}");
+    assert!(what.contains(" g-a is not restricted: its sources need no approval, an agent token alone opens them (ai-env relay token mint)."), "what the approval is good for: {what}");
     let page = p.get(&format!("confirm?action=relay-allow&target={allow_a}")).text();
     assert!(page.contains("Other chats on this chat&#39;s VM") || page.contains("Other chats on this chat's VM"), "{page}");
     assert!(page.contains(&format!("<li>{SID_OTHER}</li>")) && !page.contains("<script>alert") && page.contains(&format!("<code>ai-env relay access {SID} --allow g-a</code>")), "{page}");
     let doc = p.get(&format!("confirm?action=relay-allow&target={SID_NO_TOKEN}_g-a&json=1")).json();
-    assert!(doc["what"].as_str().is_some_and(|t| t.contains("latest spawn holds no session token (no_agent), so it reaches the grant from its next spawn")), "{doc}");
+    assert!(doc["what"].as_str().is_some_and(|t| t.contains("latest spawn holds no session token (no_agent), so no call of it reaches a source until its next spawn")), "{doc}");
     let doc = p.get(&format!("confirm?action=relay-allow&target={SID_OFF}_g-a&json=1")).json();
     assert!(doc["what"].as_str().is_some_and(|t| t.contains("latest spawn holds no session token (off): [relay].grant or its workspace's relay_grant names none")), "{doc}");
     // What its form takes and what it refuses: a bad target, a chat on this Mac or with no id, a grant not offered, a `.`.
@@ -257,9 +260,9 @@ fn relay_access_runs_its_cli_twin_as_a_child() {
     assert_eq!(access(&w), (vec![policy::AccessEntry { chat: CHAT.into(), grants: vec!["g-a".into(), "g-b".into()], not_after: end.clone() }], 2));
     assert_eq!((done1["state"].as_str(), done1["code"].as_i64(), done1["id"].as_str()), (Some("done"), Some(0), Some(n1.as_str())), "{done1}\n{}", p.stderr());
     assert_eq!(done1["twin"].as_str(), Some(format!("ai-env relay access {SID} --allow g-a").as_str()));
-    assert_eq!(done1["line"].as_str(), Some(format!("allowed chat {CHAT} (session {SID}) grant g-a until {end} ({ACCESS} v1, 1 chat(s)); the relay applies it within about 70 s, with no restart").as_str()), "the CLI's line: {done1}");
+    assert_eq!(done1["line"].as_str(), Some(format!("{NO_APPROVAL_NEEDED}\nallowed chat {CHAT} (session {SID}) grant g-a until {end} ({ACCESS} v1, 1 chat(s)); the relay applies it within about 70 s, with no restart").as_str()), "the CLI's line: {done1}");
     assert_eq!((done2["state"].as_str(), done2["id"].as_str()), (Some("done"), Some(n2.as_str())), "{done2}");
-    assert_eq!(done2["line"].as_str(), Some(format!("note: chat {CHAT}'s entry holds g-a too: one end, {end}, covers them all\nallowed chat {CHAT} (session {SID}) grant g-b until {end} ({ACCESS} v2, 1 chat(s)); the relay applies it within about 70 s, with no restart").as_str()), "the CLI's note reaches the action: {done2}");
+    assert_eq!(done2["line"].as_str(), Some(format!("note: chat {CHAT}'s entry holds g-a too: one end, {end}, covers them all\n{NO_APPROVAL_NEEDED}\nallowed chat {CHAT} (session {SID}) grant g-b until {end} ({ACCESS} v2, 1 chat(s)); the relay applies it within about 70 s, with no restart").as_str()), "the CLI's note reaches the action: {done2}");
     // An entry that ends later than the page's own day, as the cache has it: both days, the entry's the later. Lapsed: none.
     let cache = w.bridge().join("state").join("relay-access.json");
     let kept = std::fs::read(&cache).unwrap();
@@ -305,7 +308,7 @@ fn relay_access_runs_its_cli_twin_as_a_child() {
     // A child's failure is the action's: its line and its code; offered, but in no grant list: exit 9.
     let (_, done) = p.act("relay-allow", &format!("{SID}_g-c"));
     assert_eq!((done["state"].as_str(), done["code"].as_i64()), (Some("failed"), Some(9)), "{done}");
-    assert_eq!(done["line"].as_str(), Some(format!("relay access: grant g-c is not in {GRANTS} v4, so this chat would reach nothing through it: ai-env as deployer -- ai-env relay grant g-c '<source-glob>/<op-glob>'").as_str()), "{done}");
+    assert_eq!(done["line"].as_str(), Some(format!("relay access: grant g-c is not in {GRANTS} v4, so there is nothing to approve: ai-env as deployer -- ai-env relay grant g-c '<source-glob>/<op-glob>'").as_str()), "{done}");
     // A chat with no token: allowed, and the action's line says when it reaches the chat, first.
     let (_, done) = p.act("relay-allow", &format!("{SID_NO_TOKEN}_g-a"));
     assert_eq!(done["state"].as_str(), Some("done"), "{done}");
@@ -404,7 +407,7 @@ fn a_restricted_grant_goes_only_to_a_chat_that_runs_alone() {
     assert!(what.contains(&format!(" Its VM {vm} was not placed for it alone, so it reaches g-c from its next start: reopen the chat.")) && !what.contains("session token"), "{what}");
     assert!(what.contains("within about 70 s, with no change in the chat or its VM. ") && !what.contains("no restart"), "never \"no restart\" beside the reopen: {what}");
     let what = p.get(&format!("confirm?action=relay-allow&target={SID}_g-a&json=1")).json()["what"].as_str().expect("what").to_string();
-    assert!(what.contains(&format!("grant g-a until {}:", day(30))) && !what.contains("restricted"), "an ordinary grant as before: {what}");
+    assert!(what.contains(&format!("grant g-a until {}:", day(30))) && what.ends_with(" g-a is not restricted: its sources need no approval, an agent token alone opens them (ai-env relay token mint)."), "an ordinary grant: {what}");
     // The action: its child marks the chat, writes a week, and says so.
     let (_, done) = p.act("relay-allow", &format!("{SID}_g-c"));
     assert_eq!((done["state"].as_str(), done["code"].as_i64()), (Some("done"), Some(0)), "{done}\n{}", p.stderr());
@@ -413,7 +416,7 @@ fn a_restricted_grant_goes_only_to_a_chat_that_runs_alone() {
     for want in [
         "note: token signer mac-sole is not in /ai-env/relay/token-signers, and only it carries g-c".to_string(),
         format!("note: chat {CHAT} runs alone from now on: each start places it on a VM of its own, and a reopen outside a [[workspace]] with sole_vm = true is refused (marked: session {SID})"),
-        format!("note: session {SID} runs on {vm}, a VM not placed for this chat alone, whose tokens never reach g-c: the chat reaches it from its next start, on a VM of its own: reopen the chat"),
+        format!("note: session {SID} runs on {vm}, a VM not placed for this chat alone, whose session tokens never carry g-c: the chat reaches it from its next start, on a VM of its own: reopen the chat"),
         format!("allowed chat {CHAT} (session {SID}) grant g-c until {end} ({ACCESS} v1, 1 chat(s)); the relay applies it within about 70 s, and the chat reaches it from its next start"),
     ] {
         assert!(line.contains(&want), "{want}\n{line}");

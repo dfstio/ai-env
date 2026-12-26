@@ -10,8 +10,9 @@ pub use prost;
 pub use tonic;
 pub use tonic_prost;
 
-/// The protocol version carried in `Challenge.protocol` and `Hello.protocol`.
-pub const PROTOCOL: u32 = 1;
+/// The protocol version carried in `Challenge.protocol` and `Hello.protocol`. 2: every `Invoke` brings an agent token,
+/// which the worker verifies itself. A worker of version 1 would skip that field and answer, so the relay refuses it.
+pub const PROTOCOL: u32 = 2;
 
 /// The encoded `FileDescriptorSet` of `relay.proto`, for gRPC reflection.
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("gen/descriptor.bin");

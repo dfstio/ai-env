@@ -50,6 +50,40 @@ pub fn token() -> String {
     format!("relay-test-{:08x}-{:04x}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))
 }
 
+/// An agent token's shape for `source/op` that ends in `ends_in` seconds, an hour after its start, its signature `fill` over and
+/// over: nothing in these tests verifies one.
+pub fn agent_token(source: &str, op: &str, ends_in: i64, fill: u8) -> String {
+    use ai_env_worker::agent_jwt::{assemble, signing_input, AgentClaims};
+    use ai_env_worker::ai_env_source::scope::{Scope, UrlEntry};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let exp = now.checked_add_signed(ends_in).unwrap();
+    let claims = AgentClaims {
+        iss: "mac".into(),
+        sub: "research".into(),
+        aud: "relay-test".into(),
+        iat: exp - 3_600,
+        exp,
+        ttl: 3_600,
+        jti: agent_jti(fill),
+        scope: Scope { url: vec![UrlEntry { source: source.into(), ops: vec![op.into()], paths: None }], ..Scope::default() },
+    };
+    assemble(&signing_input(&"k".repeat(43), &claims).expect("an input"), &[fill; 3_309])
+}
+
+/// The id of [`agent_token`]'s token of `fill`.
+pub fn agent_jti(fill: u8) -> String {
+    format!("0199a1b2-0000-7000-8000-0000000000{fill:02x}")
+}
+
+/// A checkout (as far as a `.git` makes one) whose `.env` holds `lines` (names and tokens), and a directory below it.
+pub fn project(lines: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join(".env"), lines.iter().map(|(n, t)| ai_env_worker::agent_env::line(n, t) + "\n").collect::<String>()).unwrap();
+    dir
+}
+
 // ---- certificates ------------------------------------------------------------------------------
 
 /// The OpenSSL CLI: Homebrew's when present, else the PATH's (OpenSSL 3; macOS's own is LibreSSL).
@@ -128,6 +162,8 @@ pub struct Seen {
     pub dropped: AtomicUsize,
     /// The last call's `deadline_ms` and `limits.max_bytes`.
     pub last_call: Mutex<Option<(u32, Option<u64>)>>,
+    /// Each request's agent tokens, in order: a catalog's, or a call's one (none when it was empty).
+    pub agent_tokens: Mutex<Vec<Vec<String>>>,
 }
 
 /// The fake's handlers.
@@ -151,7 +187,7 @@ pub fn echo_sources() -> Vec<SourceStatus> {
         examples: vec!["{\"x\":1}".into()],
     };
     vec![
-        SourceStatus { descriptor: Some(SourceDescriptor { name: "echo".into(), version: "0.1.0".into(), description: "Echo its parameters".into(), kind: 7, env: "test".into(), sensitivity: 2, ops: vec![op] }), available: true, last_seen_unix_ms: 1_761_730_000_000 },
+        SourceStatus { descriptor: Some(SourceDescriptor { name: "echo".into(), version: "0.1.0".into(), description: "Echo its parameters".into(), kind: 7, env: "test".into(), sensitivity: 2, ops: vec![op], honors_scope: false }), available: true, last_seen_unix_ms: 1_761_730_000_000 },
         SourceStatus { descriptor: None, available: false, last_seen_unix_ms: 0 },
     ]
 }
@@ -162,7 +198,7 @@ pub const ECHO_CATALOG_TEXT: &str = r#"{"sources":[{"name":"echo","version":"0.1
 /// `n` sources of one `description_len`-byte description each (`test-<i>`).
 pub fn many_sources(n: usize, description_len: usize) -> Vec<SourceStatus> {
     (0..n)
-        .map(|i| SourceStatus { descriptor: Some(SourceDescriptor { name: format!("test-{i}"), version: "0.1.0".into(), description: "d".repeat(description_len), kind: 7, env: "test".into(), sensitivity: 1, ops: Vec::new() }), available: true, last_seen_unix_ms: 1 })
+        .map(|i| SourceStatus { descriptor: Some(SourceDescriptor { name: format!("test-{i}"), version: "0.1.0".into(), description: "d".repeat(description_len), kind: 7, env: "test".into(), sensitivity: 1, ops: Vec::new(), honors_scope: false }), available: true, last_seen_unix_ms: 1 })
         .collect()
 }
 
@@ -207,6 +243,7 @@ async fn count_drop(tx: ChunkTx, seen: Arc<Seen>) {
 impl Relay for Fake {
     async fn list_sources(&self, req: tonic::Request<ListSourcesRequest>) -> Result<tonic::Response<ListSourcesResponse>, tonic::Status> {
         self.check(&req)?;
+        self.seen.agent_tokens.lock().unwrap().push(req.into_inner().agent_tokens.split(' ').filter(|t| !t.is_empty()).map(str::to_string).collect());
         Ok(tonic::Response::new(ListSourcesResponse { sources: self.sources.clone() }))
     }
 
@@ -215,6 +252,7 @@ impl Relay for Fake {
     async fn call(&self, req: tonic::Request<CallRequest>) -> Result<tonic::Response<Self::CallStream>, tonic::Status> {
         self.check(&req)?;
         let r = req.into_inner();
+        self.seen.agent_tokens.lock().unwrap().push(Some(r.agent_token).filter(|t| !t.is_empty()).into_iter().collect());
         *self.seen.last_call.lock().unwrap() = Some((r.deadline_ms, r.limits.map(|l| l.max_bytes)));
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let send = |c: CallChunk| {
@@ -507,13 +545,22 @@ pub struct Mcp {
     stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     pub stdout_seen: String,
     pub stderr: Arc<Mutex<String>>,
+    /// Where it was started, unless the test holds the directory.
+    _project: Option<tempfile::TempDir>,
 }
 
 impl Mcp {
-    /// `ai-env-relay-mcp <args>`, initialized.
+    /// `ai-env-relay-mcp <args>`, initialized, in a project of its own whose one token names every source and op.
     pub async fn start(args: &[&str]) -> Mcp {
+        let dir = project(&[("ALL", &agent_token("*", "*", 3_000, 1))]);
+        let mcp = Mcp::start_in(dir.path(), args).await;
+        Mcp { _project: Some(dir), ..mcp }
+    }
+
+    /// The same in `dir`.
+    pub async fn start_in(dir: &Path, args: &[&str]) -> Mcp {
         let mut cmd = tokio::process::Command::new(mcp_bin());
-        cmd.args(args).env_clear().env("PATH", "/usr/bin:/bin").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        cmd.args(args).current_dir(dir).env_clear().env("PATH", "/usr/bin:/bin").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = {
             let _held = SPAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cmd.spawn().unwrap()
@@ -527,7 +574,7 @@ impl Mcp {
         });
         let stdin = child.stdin.take();
         let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut m = Mcp { child, stdin, stdout, stdout_seen: String::new(), stderr };
+        let mut m = Mcp { child, stdin, stdout, stdout_seen: String::new(), stderr, _project: None };
         m.send(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "relay-test", "version": "0"}}})).await;
         let init = m.next().await;
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");

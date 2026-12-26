@@ -46,7 +46,7 @@ pub enum Script {
     RefuseProof,
     /// The test drives from right after the AuthProof (no AuthOk yet).
     AfterProof,
-    /// A challenge of protocol 0: an older relay.
+    /// A challenge of protocol 1: a relay from before the agent tokens.
     OldProtocol,
 }
 
@@ -307,7 +307,7 @@ async fn next_msg(inbound: &mut Streaming<WorkerFrame>) -> Option<worker_frame::
 async fn handshake(shared: Arc<Shared>, script: Script, mut inbound: Streaming<WorkerFrame>, tx: mpsc::Sender<Result<RelayFrame, Status>>) {
     let mut nonce = vec![0u8; wire::NONCE_LEN];
     aws_lc_rs::rand::fill(&mut nonce).expect("random");
-    let protocol = if script == Script::OldProtocol { 0 } else { 1 };
+    let protocol = if script == Script::OldProtocol { 1 } else { ai_env_worker::PROTOCOL };
     let challenge = Challenge { nonce: nonce.clone(), relay_id: RELAY_ID.into(), protocol };
     if tx.send(Ok(RelayFrame { msg: Some(relay_frame::Msg::Challenge(challenge)) })).await.is_err() {
         return;
@@ -472,7 +472,8 @@ impl Tunnel {
     }
 }
 
-/// An `Invoke` of `op` on `source` with `params`, a deadline and limits (0: not given).
+/// An `Invoke` of `op` on `source` with `params`, a deadline and limits (0: not given), under the owner's token for
+/// everything.
 pub fn invoke(request_id: &str, source: &str, op: &str, params: &str, deadline_ms: u32, limits: (u64, u32, u32)) -> relay_frame::Msg {
     relay_frame::Msg::Invoke(Invoke {
         request_id: request_id.into(),
@@ -487,7 +488,16 @@ pub fn invoke(request_id: &str, source: &str, op: &str, params: &str, deadline_m
         }),
         deadline_ms,
         limits: Some(Limits { max_bytes: limits.0, max_rows: limits.1, max_chunks: limits.2 }),
+        agent_token: super::agent_tokens::good_token().into(),
     })
+}
+
+/// The same `Invoke` under this token.
+pub fn with_token(msg: relay_frame::Msg, token: &str) -> relay_frame::Msg {
+    match msg {
+        relay_frame::Msg::Invoke(inv) => relay_frame::Msg::Invoke(Invoke { agent_token: token.into(), ..inv }),
+        other => other,
+    }
 }
 
 /// A `Cancel`.

@@ -77,6 +77,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use crate::bridge::agent::ParkReport;
 use crate::bridge::config::VmCfg;
+use crate::bridge::relay::vm_env::{EnvFault, EnvFuture, Put, TokenKeeper};
 use crate::bridge::remote::{MIGRATE_PREP_TRIES, MOVE_HOLD};
 
 /// While a remote start is pending, the pump keeps reading the host until
@@ -135,6 +136,15 @@ pub trait LinkFactory {
     /// factory asks for a code-out (`codeout::CodeoutTrigger::request`,
     /// non-blocking and coalescing). A local one does nothing.
     fn on_result(&mut self) {}
+
+    /// Agent tokens the pump took out of a message go into the `.env` in the
+    /// chat's live VM (`relay::vm_env::TokenKeeper::store`): the name of each
+    /// one's line. On a failure a remote factory keeps them for each turn's
+    /// end and the next VM; the pump asks no second time.
+    fn store_tokens(&mut self, tokens: Vec<Put>) -> EnvFuture<Vec<String>> {
+        drop(tokens);
+        Box::pin(std::future::ready(Err(EnvFault::Failed("this chat runs in no VM".into()))))
+    }
 
     /// What the census end row and the registry row take from a remote link
     /// now; `None` for a local one.
@@ -305,6 +315,7 @@ impl RemoteLinks {
             shared.snap.access_id.clone_from(&plan.access_id);
             shared.snap.access_foreign.clone_from(&plan.access_foreign);
             shared.snap.sole_inherited.clone_from(&plan.sole_inherited);
+            shared.env_tokens = Rc::clone(&plan.env_tokens);
         }
         plan.set_quiet(links.quiet.subscribe());
         links.view = plan.view_sync();
@@ -403,6 +414,14 @@ impl LinkFactory for RemoteLinks {
         if let Some(trigger) = &shared.trigger {
             trigger.request();
         }
+        drop(shared);
+        // Beside that fetch: what the chat's `.env` holds now is what a next VM gets.
+        read_env_tokens(&self.shared);
+    }
+
+    fn store_tokens(&mut self, tokens: Vec<Put>) -> EnvFuture<Vec<String>> {
+        let keeper = Rc::clone(&self.shared.borrow().env_tokens);
+        Box::pin(async move { keeper.store(tokens).await })
     }
 
     fn snapshot(&self) -> Option<RemoteSnapshot> {
@@ -482,6 +501,10 @@ impl LinkFactory for RemoteLinks {
         }
         // S10 §B: a migration's phase A dies with the session (its Touch ID's dialog with it), its prepared VM let go.
         abandon_migration(&self.shared, self.plan.as_deref(), "the session closes");
+        // No next VM comes in this process: a command still running in this one would only hold its closing suspend.
+        for task in self.shared.borrow_mut().env_reads.drain(..) {
+            task.abort();
+        }
         let tasks = std::mem::take(&mut self.tasks);
         let trigger = self.shared.borrow_mut().trigger.take();
         let plan = self.plan.clone();
@@ -645,6 +668,26 @@ fn send_live(shared: &Rc<RefCell<Shared>>, ev: ChildEvent) {
     }
 }
 
+/// A turn's end for the chat's agent tokens (`TokenKeeper::after_turn`), a task of its own: no turn waits for it. A line for
+/// the owner goes to the live link, or waits for the next one's `Started`.
+fn read_env_tokens(shared: &Rc<RefCell<Shared>>) {
+    let (keeper, share) = (Rc::clone(&shared.borrow().env_tokens), Rc::clone(shared));
+    let task = tokio::task::spawn_local(async move {
+        let Some(line) = keeper.after_turn(crate::wire::time::unix_now()).await else { return };
+        let tx = share.borrow().events.clone();
+        let unsent = match tx {
+            Some(tx) => tx.send(ChildEvent::Say(line)).await.err().map(|e| e.0),
+            None => Some(ChildEvent::Say(line)),
+        };
+        if let Some(ChildEvent::Say(line)) = unsent {
+            keeper.keep_line(line);
+        }
+    });
+    let mut s = shared.borrow_mut();
+    s.env_reads.retain(|t| !t.is_finished());
+    s.env_reads.push(task);
+}
+
 /// [`send_live`], waiting for the live link's room (never holding the share across the wait).
 async fn send_live_async(shared: &Rc<RefCell<Shared>>, ev: ChildEvent) {
     let tx = shared.borrow().events.clone();
@@ -723,6 +766,9 @@ struct Shared {
     migration: MigrationState,
     /// S12 (T): an ensure that came while no trigger was live, for the next generation's.
     title_unsent: Option<crate::bridge::title::Ensure>,
+    /// The chat's agent tokens (the plan's: `SessionPlan::env_tokens`), and its reads under way.
+    env_tokens: Rc<TokenKeeper>,
+    env_reads: Vec<JoinHandle<()>>,
 }
 
 /// S10 §B: a migration as the remote factory runs it.
@@ -1534,6 +1580,14 @@ impl Adapter {
         if let Some(ev) = unsent {
             tracing::info!(gen = self.gen, event = ev.kind(), "a migration's event kept while no generation was live: handed on");
             self.push(ev);
+        }
+        if first {
+            let keeper = Rc::clone(&self.shared.borrow().env_tokens);
+            for line in keeper.take_lines() {
+                self.push(ChildEvent::Say(line));
+            }
+            // A reopened chat's VM may be lost before a turn of this process ends there.
+            read_env_tokens(&self.shared);
         }
     }
 
@@ -2870,6 +2924,67 @@ mod tests {
                 Ok(SpawnOutcome { spawn_id: SpawnId::new_v7(), exit, parked_close: false })
             })
         })
+    }
+
+    /// The chat's agent tokens on a remote link: a line of theirs that waited goes to the pump once the spawn runs; the lines
+    /// are read as the spawn starts and at each result; a message's are stored in the live VM, and when that failed the next
+    /// result tries again and says so. A move's generation drops nothing of it, and the close ends a read under way.
+    #[test]
+    fn the_chats_agent_tokens_are_read_at_each_result_and_stored_from_a_message() {
+        use crate::bridge::relay::vm_env::tests::{line_of, vm};
+        use crate::bridge::relay::vm_env::Place;
+        async fn said(link: &mut ChildLink) -> String {
+            loop {
+                match next(link).await {
+                    Some(ChildEvent::Say(line)) => return line,
+                    Some(_) => {}
+                    None => panic!("the link ended"),
+                }
+            }
+        }
+        async fn reads(one: &crate::bridge::relay::vm_env::tests::FakeVm, n: u32) {
+            let until = tokio::time::Instant::now() + T;
+            while one.reads.get() < n {
+                assert!(tokio::time::Instant::now() < until, "{} reads of {n}", one.reads.get());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        on_local(async {
+            let running: Script = Box::new(|mut io: SpawnIo| {
+                Box::pin(async move {
+                    let _ = io.events.send(started_event(Some(AUTH_TIMERS.claude)));
+                    while io.control.recv().await.is_some() {}
+                    Err(BridgeError::Transport("the link went".into()))
+                })
+            });
+            let mut links = remote_links(d.path(), vec![Gen::Session(Duration::ZERO, running)]);
+            let keeper = Rc::clone(&links.shared.borrow().env_tokens);
+            let one = vm("microvm-1");
+            let now = crate::wire::time::unix_now();
+            keeper.arrive(Rc::new(Rc::clone(&one)), true, now).await;
+            keeper.keep_line("a line that waited".into());
+            let mut link = start(&mut links);
+            assert_eq!(said(&mut link).await, "a line that waited");
+            reads(&one, 1).await;
+            links.on_result();
+            reads(&one, 2).await;
+            let put = |exp: u64, fill: u8| Put { name: "ONE".into(), token: line_of("ONE", exp, fill).token, place: Place::Named };
+            assert_eq!(links.store_tokens(vec![put(now + 600, 1)]).await, Ok(vec!["ONE".to_string()]));
+            one.refuse.borrow_mut().push_back(EnvFault::Failed("no answer".into()));
+            assert_eq!(links.store_tokens(vec![put(now + 600, 2)]).await, Err(EnvFault::Failed("no answer".into())));
+            links.on_result();
+            assert!(said(&mut link).await.contains("1 agent token that waited is in the .env"));
+            assert_eq!(one.sets.borrow().len(), 3);
+            reads(&one, 3).await;
+            links.on_result();
+            let task = links.shared.borrow().env_reads.last().map(JoinHandle::abort_handle).expect("a read");
+            let closing = links.close(Duration::from_secs(5));
+            drop(link);
+            closing.await;
+            tokio::task::yield_now().await;
+            assert!(task.is_finished() && links.shared.borrow().env_reads.is_empty());
+        });
     }
 
     /// S11 (A.4, LD-6): V's fetch for the next generation (`PipelineEnd::after_output`) starts at the CLI's first

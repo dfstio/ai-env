@@ -1,7 +1,8 @@
-//! The worker's integration harness (§WM-worker-mac.8.2): the test PKI (`certs`), the scripted relay
-//! (`fake_relay`), the testkit's sources (`sources`), and a worker wired to them.
+//! The worker's integration harness (§WM-worker-mac.8.2): the owner's keys and tokens (`agent_tokens`), the test PKI
+//! (`certs`), the scripted relay (`fake_relay`), the testkit's sources (`sources`), and a worker wired to them.
 #![allow(dead_code)]
 
+pub mod agent_tokens;
 pub mod certs;
 pub mod fake_relay;
 pub mod sources;
@@ -72,13 +73,17 @@ pub fn endpoint(relay: &fake_relay::FakeRelay) -> RelayEndpoint {
         .expect("CA A")
         .server_name("ai-env-relay")
         .expect("a name")
+        .expect_relay_id("relay-test")
+        .expect("an id")
         .dialer(relay.dialer())
 }
 
-/// A builder for `worker-a` against the fake, with short timings and a wall clock in step with tokio's: the
-/// real one runs on while a paused clock stands, and the worker would take that for a sleep (WM-R17).
+/// A builder for `worker-a` against the fake, with the owner's ring, short timings and a wall clock that starts at
+/// [`agent_tokens::NOW`] in step with tokio's: the real one runs on while a paused clock stands, and the worker would take
+/// that for a sleep (WM-R17).
 pub fn builder(relay: &fake_relay::FakeRelay) -> WorkerBuilder {
     let start = Instant::now();
-    let wall = Arc::new(move || SystemTime::UNIX_EPOCH + start.elapsed());
-    ai_env_worker::Worker::builder().worker_id("worker-a").relay(endpoint(relay)).signer(signer()).tuning(quick()).wall_clock(wall)
+    let wall = Arc::new(move || SystemTime::UNIX_EPOCH + Duration::from_secs(agent_tokens::NOW) + start.elapsed());
+    let builder = ai_env_worker::Worker::builder().worker_id("worker-a").relay(endpoint(relay)).signer(signer());
+    builder.agent_ring(agent_tokens::ring()).tuning(quick()).wall_clock(wall)
 }

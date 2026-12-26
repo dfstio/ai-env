@@ -8,22 +8,24 @@
 //! connect to `<public ip>:443` when it runs (informational, LD-WM15: no TLS dial, and no byte sent, so no fault,
 //! R-102), the newest `ev:"status"` line of the relay's request log in CloudWatch (B-12), what the relay refused in
 //! the last hour and a root volume near full (§RS.3.2 row 4, never the exit code), the three lists in one
-//! `get-parameters`, and the peers list and the access list in one each of their own (until a deploy the ops policy
-//! cannot read them, and IAM refuses a whole call for one such name).
+//! `get-parameters`, the peers list and the access list in one each of their own, and the two lists of agent tokens in
+//! another (until a deploy the ops policy cannot read them, and IAM refuses a whole call for one such name).
 //! Findings are `[NO ]` and exit 1: this Mac's session key is not an in-force token signer under
 //! `[relay].worker_id`, a list does not parse, the instance is not running, the peers list is absent or holds no
 //! entry in force, a worker in force has no client certificate under a relay that requires one, this Mac's token signer
 //! holds grants that leave out `[relay].grant`; with `[relay].restricted` naming a grant (R-157), a token signer other than
 //! `<worker_id>-sole` that reaches one, this Mac's sole key not an in-force token signer as `<worker_id>-sole`, or that
 //! signer's grants leaving out `[relay].grant`, a `sole_vm` workspace's own grant or a restricted id; an absent access list is
-//! no finding, since no chat is then more than its token's grant (R-146). A read that failed
+//! no finding, since no chat is then approved a restricted source (R-146). Of the agent tokens: a list of theirs that is
+//! absent, does not parse or is not loaded, a key that lapsed, is revoked or is not this Mac's active one, restricted rules
+//! that are not the `[relay].restricted` grants' own, and another grant that reaches a restricted source. A read that failed
 //! is `[?? ]` and exit 7 when nothing was found first. `start` and `stop` wait as `proxy start|stop` do, their polls
 //! scaled by the lab knob; a relay that stops answers VM relay tools `unavailable`, and workers keep dialing until it
 //! starts again.
 use super::agent::{runs_detached, time_left, RENEW_BELOW_S};
 use super::cli::{audit, note, runtime, say, shell_word, RelayCtx};
 use super::keys::{read_notes, MacKeyNotes};
-use super::params::{access_day, fp16, restricted_in, restricted_mark, restricted_reached, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX, WIDE_BELOW};
+use super::params::{access_day, fp16, overlaps, restricted_in, restricted_mark, restricted_reached, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX, WIDE_BELOW};
 use crate::bridge::audit::event::{RELAY_START, RELAY_STOP};
 use crate::bridge::awscli::aws_json;
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
@@ -31,8 +33,10 @@ use crate::bridge::egress::ops::{self, arr, text, Wait};
 use crate::bridge::egress::{local_pass, EgressVerified, LocalPass, RELAY_LOG_GROUP};
 use crate::bridge::infra::read_infra_state;
 use crate::errors::{CliError, Result};
+use crate::store::Keystore;
 use crate::wire::time::{rfc3339_utc, unix_now, unix_now_ms};
 use ai_env_worker::agent::{request, AgentStatus, Request, Response};
+use ai_env_worker::agent_lists::{self, AGENT_KEY, AGENT_REVOKED};
 use ai_env_worker::globs::{glob_match, valid_id};
 use ai_env_worker::keys::PublicKey;
 use ai_env_worker::policy::{self, ACCESS, GRANTS, PEERS, TOKEN_SIGNERS, WORKERS};
@@ -71,6 +75,9 @@ const AGENT_WAIT: Duration = Duration::from_secs(1);
 /// go-live W1: with this much left or less, the egress record's row warns; `make start`'s `egress check --if-due 24`
 /// then runs the check.
 const EGRESS_DUE_S: u64 = 24 * 3600;
+
+/// With this much left or less, the row of the key that signs agent tokens warns.
+const AGENT_KEY_DUE_S: u64 = 30 * 86_400;
 
 /// What a row says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +270,7 @@ pub(crate) fn agent_status(paths: &Paths) -> Option<AgentStatus> {
 }
 
 /// `ai-env relay status [--json] [--local]` (WM-R47).
-pub fn cmd_status(json: bool, local: bool) -> Result<()> {
+pub fn cmd_status(store: &Keystore, json: bool, local: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     let cfg = BridgeConfig::load(&paths)?.unwrap_or_default();
     let mut report = Report::default();
@@ -288,9 +295,10 @@ pub fn cmd_status(json: bool, local: bool) -> Result<()> {
         }
     };
     let stance = instance_rows(&ctx, &instance, &mut report);
-    list_rows(&cfg, notes.as_ref(), stance, &mut report);
+    let grants = list_rows(&cfg, notes.as_ref(), stance, &mut report);
     peer_rows(&mut report);
     access_rows(&paths, &cfg.relay, &mut report);
+    agent_rows(store, &paths, &cfg, grants.as_deref(), &mut report);
     report.finish(json)
 }
 
@@ -608,15 +616,16 @@ fn disk_full(instance: &str, report: &mut Report) -> Value {
 }
 
 /// The three lists in one `get-parameters`, each entry shown, and this Mac's session key judged, its grants against what
-/// `cfg` names; `stance` is what the newest status line says of the workers' certificates.
-fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance, report: &mut Report) {
+/// `cfg` names; `stance` is what the newest status line says of the workers' certificates. The grants come back, `None` when
+/// they could not be read.
+fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance, report: &mut Report) -> Option<Vec<policy::Grant>> {
     let worker_id = cfg.relay.worker_id.as_str();
     let names: Vec<String> = [WORKERS, TOKEN_SIGNERS, GRANTS].iter().map(|n| (*n).to_string()).collect();
     let (got, _) = match ops::get_parameters(&names) {
         Ok(g) => g,
         Err(e) => {
             report.row(Mark::Unknown, format!("lists: {e}"));
-            return;
+            return None;
         }
     };
     let now = unix_now();
@@ -652,7 +661,6 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
     // token signers, and this Mac's session key and sole key among them
     let mut in_force = false;
     let mut sole_in_force = false;
-    let mut signers: Vec<policy::SignerEntry> = Vec::new();
     let sole_id = RelayCfg::sole_id_of(worker_id);
     // RO-6, RO-8: part D's deploy carries part H, so a status line with `client_certs` (R-132) is a relay that parses a
     // signer's `grants`. A line without it is one that refuses them; with none read, it is not known.
@@ -698,7 +706,6 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
             sole_in_force = notes.and_then(|n| n.sole_key.as_ref()).is_some_and(|k| list.iter().any(|s| s.signer_id == sole_id && s.public_key == k.b64() && now <= s.not_after_unix()));
             let docs: Vec<Value> = list.iter().map(|s| json!({"id": s.signer_id, "fp": fp(&s.public_key), "grants": s.grants, "not_after": s.not_after, "expired": now > s.not_after_unix()})).collect();
             report.doc.insert("token_signers".into(), Value::Array(docs));
-            signers = list;
         }
     }
     match notes {
@@ -715,16 +722,21 @@ fn list_rows(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, stance: CertStance
         None => {
             report.row(Mark::Note, format!("{GRANTS}: absent (ai-env relay grant creates it)"));
             report.doc.insert("grants".into(), json!([]));
+            Some(Vec::new())
         }
-        Some((Err(e), n)) => report.row(Mark::No, format!("{GRANTS} v{n} does not parse ({e})")),
+        Some((Err(e), n)) => {
+            report.row(Mark::No, format!("{GRANTS} v{n} does not parse ({e})"));
+            None
+        }
         Some((Ok(list), n)) => {
             report.row(Mark::Ok, format!("{GRANTS} v{n}: {} grant(s)", list.len()));
             for g in &list {
                 report.row(Mark::Note, format!("  grant {}: {}", g.grant_id, g.allow.join(" ")));
             }
-            overlap_rows(&list, &signers, cfg, now, report);
+            overlap_rows(&list, cfg, report);
             let docs: Vec<Value> = list.iter().map(|g| json!({"id": g.grant_id, "rules": g.allow})).collect();
             report.doc.insert("grants".into(), Value::Array(docs));
+            Some(list)
         }
     }
 }
@@ -824,73 +836,19 @@ fn restricted_row(s: &policy::SignerEntry, cfg: &BridgeConfig, mine: bool, refus
     Some(format!("token signer {id} reaches the [relay].restricted grant {} ({held}), which only {} may: a token it mints on a VM chats share reaches it through an approval ({cure})", reached.join(","), cfg.relay.sole_id()))
 }
 
-/// R-157, by the grants' rules: a grant other than a `[relay].restricted` one that an in-force token signer other than this
-/// Mac's sole signer reaches (its `grants` match the id, or it has none), one of whose rules meets one of a restricted grant's
-/// ([`rules_meet`]): such a signer's token, minted on a VM chats share, reaches the restricted grant's sources through it,
-/// whatever the ids say, since the relay serves a grant by its rules. `[NO ]` for each such pair, naming the first rules that
-/// meet and the command that sets the grant's rules anew; the guard and the other rows compare ids alone.
-fn overlap_rows(grants: &[policy::Grant], signers: &[policy::SignerEntry], cfg: &BridgeConfig, now: u64, report: &mut Report) {
-    let sole_id = cfg.relay.sole_id();
-    let restricted: Vec<&policy::Grant> = grants.iter().filter(|g| cfg.relay.is_restricted(&g.grant_id)).collect();
-    if restricted.is_empty() {
-        return;
+/// Each grant outside `[relay].restricted` with a rule that meets a restricted one's ([`overlaps`]): `[NO ]`, since the relay
+/// opens a restricted source to a chat that is approved any grant naming it, so an ordinary approval of this one would. The
+/// row names the first rules that meet and the command that sets the grant's rules anew.
+fn overlap_rows(grants: &[policy::Grant], cfg: &BridgeConfig, report: &mut Report) {
+    for (open, ours, guarded, theirs) in overlaps(grants, &cfg.relay.restricted) {
+        report.row(
+            Mark::No,
+            format!(
+                "grant {0} (rule {ours}) reaches the sources of the [relay].restricted grant {1} (rule {theirs}): an ordinary approval of {0} opens them to an agent token (ai-env as deployer -- ai-env relay grant {0} '<rules that leave them out>')",
+                open.grant_id, guarded.grant_id
+            ),
+        );
     }
-    let reaching = |grant: &str| -> Vec<&str> {
-        signers
-            .iter()
-            .filter(|s| s.signer_id != sole_id && now <= s.not_after_unix())
-            .filter(|s| s.grants.as_ref().is_none_or(|globs| globs.iter().any(|glob| glob_match(glob, grant))))
-            .map(|s| s.signer_id.as_str())
-            .collect()
-    };
-    for g in grants.iter().filter(|g| !cfg.relay.is_restricted(&g.grant_id)) {
-        let by = reaching(&g.grant_id);
-        if by.is_empty() {
-            continue;
-        }
-        for r in &restricted {
-            let Some((ours, theirs)) = g.allow.iter().find_map(|a| r.allow.iter().find(|b| rules_meet(a, b)).map(|b| (a, b))) else { continue };
-            report.row(
-                Mark::No,
-                format!(
-                    "grant {0} (rule {ours}) reaches the sources of the [relay].restricted grant {1} (rule {theirs}), and token signer {2} reaches {0}: a token it mints on a VM chats share reaches those sources through it (ai-env as deployer -- ai-env relay grant {0} '<rules that leave them out>')",
-                    g.grant_id,
-                    r.grant_id,
-                    by.join(",")
-                ),
-            );
-        }
-    }
-}
-
-/// Whether two rules (`<source-glob>/<op-glob>`) match a source and an op in common: each half's globs meet
-/// ([`globs_meet`]). A rule that is no rule meets nothing.
-fn rules_meet(a: &str, b: &str) -> bool {
-    match (a.split_once('/').filter(|_| ai_env_worker::globs::valid_rule(a)), b.split_once('/').filter(|_| ai_env_worker::globs::valid_rule(b))) {
-        (Some((a_source, a_op)), Some((b_source, b_op))) => globs_meet(a_source, b_source) && globs_meet(a_op, b_op),
-        _ => false,
-    }
-}
-
-/// Whether two globs (`*` any run of name characters, the empty one too) match a name in common: `meet[i][j]` says
-/// whether `a[i..]` and `b[j..]` do, from the ends back. A `*` stands for nothing, or takes the other's next character
-/// (two `*` that both take one may each take one fewer, so one of them standing for nothing is enough). The name's own
-/// grammar (its first character, its length) is not asked: a finding errs toward saying so.
-fn globs_meet(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut meet = vec![vec![false; b.len() + 1]; a.len() + 1];
-    for i in (0..=a.len()).rev() {
-        for j in (0..=b.len()).rev() {
-            meet[i][j] = match (a.get(i), b.get(j)) {
-                (None, None) => true,
-                (Some(b'*'), _) => meet[i + 1][j] || (j < b.len() && meet[i][j + 1]),
-                (_, Some(b'*')) => meet[i][j + 1] || (i < a.len() && meet[i + 1][j]),
-                (Some(x), Some(y)) => x == y && meet[i + 1][j + 1],
-                _ => false,
-            };
-        }
-    }
-    meet[0][0]
 }
 
 /// R-157: this Mac's sole signer (`<worker_id>-sole`), in force, against what `bridge.toml` names, when `[relay].restricted`
@@ -1010,7 +968,7 @@ fn access_rows(paths: &Paths, relay: &RelayCfg, report: &mut Report) {
         }
     };
     let Some(param) = got.get(ACCESS) else {
-        report.row(Mark::Note, format!("{ACCESS}: absent: no chat has more than its token's grant"));
+        report.row(Mark::Note, format!("{ACCESS}: absent: no chat is approved a restricted source"));
         report.doc.insert("access".into(), json!([]));
         write_access_cache(paths, 0, &[]);
         return;
@@ -1051,6 +1009,97 @@ fn access_rows(paths: &Paths, relay: &RelayCfg, report: &mut Report) {
         .collect();
     report.doc.insert("access".into(), Value::Array(docs));
     write_access_cache(paths, n, &list);
+}
+
+/// What the newest status line says of the two lists behind agent tokens. Without either the relay takes no token, so
+/// nothing opens; a relay whose line lacks these keys knows no agent token.
+fn agent_line_rows(line: &Value, report: &mut Report) {
+    let version = |k: &str| line.get(k).and_then(Value::as_str);
+    let (Some(key), Some(revoked)) = (version("agent_keys_version"), version("revoked_version")) else {
+        report.row(Mark::Warn, "relay: a build that knows no agent tokens: its sources open to a grant alone (make image, then replace the relay)".to_string());
+        return;
+    };
+    let age = |k: &str| line.get(k).and_then(Value::as_u64).map_or_else(|| "-".to_string(), |v| v.to_string());
+    let missing: Vec<&str> = [(key, AGENT_KEY), (revoked, AGENT_REVOKED)].iter().filter(|(v, _)| v.is_empty()).map(|(_, name)| *name).collect();
+    if missing.is_empty() {
+        report.row(Mark::Ok, format!("relay: agent key {key} ({} s old), revoked tokens {revoked} ({} s old)", age("agent_keys_age_s"), age("revoked_age_s")));
+    } else {
+        report.row(Mark::No, format!("relay: {} not loaded: it takes no agent token, so no source opens (make relay-logs says why)", missing.join(" and ")));
+    }
+}
+
+/// The key that signs agent tokens and the revoked ones, in a `get-parameters` of their own as row 8's. `[NO ]` is what stops
+/// every token or lets a source open without the approval it needs: a list that is absent or does not parse; a key that
+/// lapsed, is revoked, or is not this Mac's active one; restricted rules that are not those of the `[relay].restricted`
+/// grants in `grants` now. `[warn]`: `[agent_scope]` rules the key lacks or no longer needs, an end within
+/// [`AGENT_KEY_DUE_S`]. The revoked list is kept for `relay token list`.
+fn agent_rows(store: &Keystore, paths: &Paths, cfg: &BridgeConfig, grants: Option<&[policy::Grant]>, report: &mut Report) {
+    const PUBLISH: &str = "ai-env as deployer -- ai-env relay token-key publish";
+    if let Some(line) = report.doc.get("instance").and_then(|i| i.get("status_line")).filter(|l| l.is_object()).cloned() {
+        agent_line_rows(&line, report);
+    }
+    let read_at = unix_now();
+    let mut got = match ops::get_parameters(&[AGENT_KEY.to_string(), AGENT_REVOKED.to_string()]) {
+        Ok((got, _)) => got,
+        Err(e) => {
+            report.row(Mark::Unknown, format!("{AGENT_KEY}, {AGENT_REVOKED} could not be read ({e})"));
+            return;
+        }
+    };
+    let mut revoked = Vec::new();
+    match got.remove(AGENT_REVOKED).map(|p| (agent_lists::parse_revoked(&p.value), p.version)) {
+        None => report.row(Mark::No, format!("{AGENT_REVOKED}: absent: the relay takes no agent token without it ({PUBLISH} makes it, empty)")),
+        Some((Err(e), n)) => report.row(Mark::No, format!("{AGENT_REVOKED} v{n} does not parse ({e}): the relay takes no agent token")),
+        Some((Ok(list), n)) => {
+            report.row(Mark::Ok, format!("{AGENT_REVOKED} v{n}: {} agent token(s), {} key(s)", list.iter().filter(|e| e.jti.is_some()).count(), list.iter().filter(|e| e.kid.is_some()).count()));
+            if let Err(e) = super::token::saw_revoked(paths, n, &list, read_at) {
+                note(&format!("warning: the revoked list was not kept for relay token list: {e}"));
+            }
+            revoked = list;
+        }
+    }
+    let (entry, n) = match got.remove(AGENT_KEY).map(|p| (agent_lists::parse_agent_key(&p.value), p.version)) {
+        None => return report.row(Mark::No, format!("{AGENT_KEY}: absent: no agent token opens anything ({PUBLISH})")),
+        Some((Err(e), n)) => return report.row(Mark::No, format!("{AGENT_KEY} v{n} does not parse ({e}): no agent token opens anything")),
+        Some((Ok(list), n)) => match list.into_iter().next() {
+            Some(entry) => (entry, n),
+            None => return report.row(Mark::No, format!("{AGENT_KEY} v{n} holds no key: no agent token opens anything ({PUBLISH})")),
+        },
+    };
+    let now = unix_now();
+    let end = entry.not_after_unix();
+    let (allow, restricted) = (entry.allow.clone().unwrap_or_default(), entry.restricted.clone().unwrap_or_default());
+    let mine = super::token_key::AgentKeys::load(store.root());
+    let fault = match &mine {
+        _ if now > end => Some(format!("lapsed at {}: no agent token opens anything ({PUBLISH})", entry.not_after)),
+        _ if revoked.iter().any(|e| e.kid.as_deref() == Some(entry.kid.as_str())) => Some("is revoked: no agent token opens anything (ai-env as deployer -- ai-env relay token-key promote)".to_string()),
+        Err(e) => Some(format!("could not be compared with this Mac's: {e}")),
+        Ok(keys) => match &keys.active {
+            Some(active) if active.kid != entry.kid => Some(format!("is not this Mac's active key {}: this Mac's tokens open nothing ({PUBLISH})", active.kid)),
+            _ => None,
+        },
+    };
+    let shown = format!("{AGENT_KEY} v{n}: the key {} of {}", entry.kid, entry.iss);
+    match fault {
+        Some(why) => report.row(Mark::No, format!("{shown} {why}")),
+        None => report.row(Mark::Ok, format!("{shown}, until {}", entry.not_after)),
+    }
+    let list = |rules: &[String]| if rules.is_empty() { "none".to_string() } else { rules.join(" ") };
+    report.row(Mark::Note, format!("  its tokens may open: {}", list(&allow)));
+    report.row(Mark::Note, format!("  and need the chat's approval too for: {}", list(&restricted)));
+    match grants.map(|grants| super::token_key::guarded_rules(&cfg.relay.restricted, grants)) {
+        Some(Err(why)) => report.row(Mark::No, why),
+        Some(Ok(rules)) if rules != restricted => report.row(Mark::No, format!("{AGENT_KEY} asks for an approval for {}, but the [relay].restricted grants name {} now ({PUBLISH})", list(&restricted), list(&rules))),
+        _ => {}
+    }
+    match cfg.agent_ceiling() {
+        Err(e) => report.row(Mark::Warn, format!("bridge.toml: {e}")),
+        Ok(rules) if rules != allow => report.row(Mark::Warn, format!("{AGENT_KEY} does not hold the rules of the [agent_scope] tables as they are now, {} ({PUBLISH})", list(&rules))),
+        Ok(_) => {}
+    }
+    if now <= end && end - now < AGENT_KEY_DUE_S {
+        report.row(Mark::Warn, format!("{AGENT_KEY}: the key ends {} ({PUBLISH})", entry.not_after));
+    }
 }
 
 /// An aws failure of `what`: exit 7.
@@ -1142,21 +1191,6 @@ mod tests {
         report.rows.iter().map(|(m, l)| (*m, l.as_str())).collect()
     }
 
-    /// R-157, by the grants' rules: two globs meet when a name matches both (a `*` takes any run, the empty one too), in
-    /// either order; two rules when both halves meet. A rule that is no rule meets nothing.
-    #[test]
-    fn globs_and_rules_meet_where_a_name_matches_both() {
-        for (a, b) in [("*", "vault-a"), ("*", "*"), ("vault-*", "vault-a"), ("vault-*", "*-a"), ("v*t-*", "vault-*"), ("*a*", "*b*"), ("a*", "*a"), ("ab", "a*b"), ("a*b", "ab"), ("x*y*z", "x*z")] {
-            assert!(globs_meet(a, b) && globs_meet(b, a), "{a} {b}");
-        }
-        for (a, b) in [("vault-*", "public-*"), ("mac-*", "silo-*"), ("a", "b"), ("a*", "b*"), ("*a", "*b"), ("ab", "a"), ("a*b", "a*c"), ("x*y", "x*z")] {
-            assert!(!globs_meet(a, b) && !globs_meet(b, a), "{a} {b}");
-        }
-        assert!(rules_meet("*/*", "vault-*/list") && rules_meet("vault-*/l*", "*-a/list"));
-        assert!(!rules_meet("vault-*/get", "vault-*/list") && !rules_meet("public-*/*", "vault-*/list"));
-        assert!(!rules_meet("*", "*/*") && !rules_meet("*/*", "a/b/c") && !rules_meet("*****/*", "*/*"), "no rule meets nothing");
-    }
-
     /// WM-T60's probe (§RS.3.2 row 2): the real command only dials port 443, which a test cannot bind without root, so
     /// `probe_at` meets three loopback servers: one that closes the connection at once (`refused`, within the second),
     /// one that keeps it open and reads no byte from it, the probe having sent none (`open`, after the second), and
@@ -1187,10 +1221,13 @@ mod tests {
         assert!(started.elapsed() >= PROBE_CLOSE_WAIT, "it waits out the second: {:?}", started.elapsed());
         assert_eq!(t.join().unwrap(), Vec::<u8>::new(), "no byte sent, so no fault (R-102)");
         assert_eq!(rows(&report), [(Mark::Ok, format!("probe: {at} accepts a TCP connection").as_str())]);
-        // Nothing listens.
-        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let at = gone.local_addr().unwrap();
-        drop(gone);
+        // Nothing listens: a port let go, once it refuses (a child another test spawns has a copy of the listener until its exec).
+        let at = loop {
+            let at = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+            if std::net::TcpStream::connect(at).is_err() {
+                break at;
+            }
+        };
         let mut report = Report::default();
         assert_eq!(probe_at(at, &mut report), "not_listening");
         assert_eq!(rows(&report), [(Mark::Warn, format!("probe: {at} refused the connection: nothing listens there, so the relay is not running or is still booting (make relay-logs)").as_str())]);

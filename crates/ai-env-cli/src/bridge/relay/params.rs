@@ -1,10 +1,14 @@
 //! The relay's five lists (S13, WM-R41 to WM-R45, WM-R7; the relay security plan, §RS.4, §RS.13): `/ai-env/relay/workers`
 //! (the whitelist of worker keys and the source names each may register), `/ai-env/relay/token-signers` (the keys
-//! whose VM session tokens the relay takes: each Mac's session key), `/ai-env/relay/grants` (the source and op rules
-//! a token's grant reaches), `/ai-env/relay/peers` (the networks the public face admits) and `/ai-env/relay/access`
-//! (the grants each chat holds beyond its token's own). Each is one SSM String parameter holding a compact JSON array,
-//! rendered and parsed by `ai_env_worker::policy` (the relay reads them with the same code), the first four written
-//! only by ai-env-deployer and the access list by ai-env-ops too.
+//! whose VM session tokens the relay takes: each Mac's session key), `/ai-env/relay/grants` (named sets of source and op
+//! rules), `/ai-env/relay/peers` (the networks the public face admits) and `/ai-env/relay/access` (the grants each chat is
+//! approved). Each is one SSM String parameter holding a compact JSON array, rendered and parsed by
+//! `ai_env_worker::policy` (the relay reads them with the same code), the first four written only by ai-env-deployer and
+//! the access list by ai-env-ops too. The two lists of agent tokens are `token_key`'s and `token`'s.
+//!
+//! A grant opens no source: an agent token does (`token`). `[relay].grant` or a workspace's own says whether a chat gets a
+//! session token at all, without which no call of it reaches a source; and an approval of a `[relay].restricted` grant is
+//! what a source that this grant names needs beside an agent token.
 //!
 //! - The identity gate (WM-R41): no marker (the resolver would pick `credentials/ops.env`) and an ops marker are
 //!   refused, exit 9, before any unseal or AWS call: the lists decide who reaches private data. A deployer,
@@ -60,6 +64,7 @@ use crate::errors::{CliError, Result};
 use crate::store::Keystore;
 use crate::wire::time::{parse_rfc3339_utc, rfc3339_utc, unix_now};
 use ai_env_worker::certs::{self, ClientPoint};
+use ai_env_worker::ai_env_source::scope::globs_meet;
 use ai_env_worker::globs::{glob_match, valid_glob, valid_id, valid_rule};
 use ai_env_worker::keys::{Alg, KeyRef, PublicKey};
 use ai_env_worker::policy::{self, AccessEntry, Grant, PeerEntry, SignerEntry, WorkerEntry, ACCESS, ENTRIES_MAX, GRANTS, PARAMETER_MAX, PEERS, RULES_MAX, SIGNER_GRANTS_MAX, SOURCES_MAX, TOKEN_SIGNERS, WORKERS};
@@ -326,6 +331,45 @@ pub(crate) fn set_grant(list: &mut Vec<Grant>, grant_id: &str, rules: &[String])
     }
 }
 
+/// Whether two rules (`<source-glob>/<op-glob>`) match a source and an op in common: each half's globs meet. A rule that is
+/// no rule meets nothing.
+pub(crate) fn rules_meet(a: &str, b: &str) -> bool {
+    match (a.split_once('/').filter(|_| valid_rule(a)), b.split_once('/').filter(|_| valid_rule(b))) {
+        (Some((a_source, a_op)), Some((b_source, b_op))) => globs_meet(a_source, b_source) && globs_meet(a_op, b_op),
+        _ => false,
+    }
+}
+
+/// Whether `outer` matches everything that `inner` does, both `<source-glob>/<op-glob>`: a `*` of `inner` is a character that
+/// only a `*` of `outer` matches.
+pub(crate) fn rule_within(inner: &str, outer: &str) -> bool {
+    fn within(inner: &[u8], outer: &[u8]) -> bool {
+        match (inner.first(), outer.first()) {
+            (None, None) => true,
+            (_, Some(b'*')) => within(inner, &outer[1..]) || (!inner.is_empty() && within(&inner[1..], outer)),
+            (Some(a), Some(b)) => a == b && within(&inner[1..], &outer[1..]),
+            _ => false,
+        }
+    }
+    match (inner.split_once('/').filter(|_| valid_rule(inner)), outer.split_once('/').filter(|_| valid_rule(outer))) {
+        (Some((inner_source, inner_op)), Some((outer_source, outer_op))) => within(inner_source.as_bytes(), outer_source.as_bytes()) && within(inner_op.as_bytes(), outer_op.as_bytes()),
+        _ => false,
+    }
+}
+
+/// The first pair of rules, one of `a` and one of `b`, that meet.
+pub(crate) fn meeting<'a>(a: &'a Grant, b: &'a Grant) -> Option<(&'a str, &'a str)> {
+    a.allow.iter().find_map(|ours| b.allow.iter().find(|theirs| rules_meet(ours, theirs)).map(|theirs| (ours.as_str(), theirs.as_str())))
+}
+
+/// Each grant of `grants` outside `restricted` (`[relay].restricted`) with a rule that meets a restricted one's: its id and
+/// rule, the restricted grant's id and rule. The relay opens a restricted source to a chat whose access entry holds any
+/// grant that names it, so an ordinary approval of such a grant would.
+pub(crate) fn overlaps<'a>(grants: &'a [Grant], restricted: &[String]) -> Vec<(&'a Grant, &'a str, &'a Grant, &'a str)> {
+    let (guarded, open): (Vec<&Grant>, Vec<&Grant>) = grants.iter().partition(|g| restricted.contains(&g.grant_id));
+    open.iter().flat_map(|g| guarded.iter().filter_map(|r| meeting(g, r).map(|(ours, theirs)| (*g, ours, *r, theirs)))).collect()
+}
+
 /// The grant `grant_id` out of `list`: whether there was one.
 pub(crate) fn remove_grant(list: &mut Vec<Grant>, grant_id: &str) -> bool {
     let before = list.len();
@@ -532,15 +576,15 @@ pub(crate) fn remove_access(list: &mut Vec<AccessEntry>, chat: &str, grant: &str
 
 /// One list as SSM holds it now: a missing parameter reads as `[]` at version 0 (B-4).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Held {
-    name: &'static str,
-    value: String,
-    version: u64,
-    exists: bool,
+pub(crate) struct Held {
+    pub(crate) name: &'static str,
+    pub(crate) value: String,
+    pub(crate) version: u64,
+    pub(crate) exists: bool,
 }
 
 /// `names` in one `get-parameters` (WM-R42): exit 7 when it fails.
-fn read(what: &str, names: &[&'static str]) -> Result<Vec<Held>> {
+pub(crate) fn read(what: &str, names: &[&'static str]) -> Result<Vec<Held>> {
     let wanted: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
     let (mut got, _missing) = ops::get_parameters(&wanted).map_err(|e| CliError::Aws(format!("relay {what}: {e}")))?;
     Ok(names
@@ -553,13 +597,13 @@ fn read(what: &str, names: &[&'static str]) -> Result<Vec<Held>> {
 }
 
 /// A list that does not parse: exit 1, nothing written.
-fn unparsed(what: &str, name: &str, e: &policy::PolicyError) -> CliError {
+pub(crate) fn unparsed(what: &str, name: &str, e: &policy::PolicyError) -> CliError {
     CliError::Msg(format!("relay {what}: {name} does not parse ({e}); nothing was written: correct it first (aws ssm put-parameter)"))
 }
 
 /// `list` rendered by `render` within the parameter's limits (64 entries, 4096 bytes), else exit 1 naming the
 /// count or the size; nothing is written either way.
-fn rendered<T: serde::Serialize>(what: &str, name: &str, list: &[T], render: impl Fn(&[T]) -> std::result::Result<String, policy::PolicyError>) -> Result<String> {
+pub(crate) fn rendered<T: serde::Serialize>(what: &str, name: &str, list: &[T], render: impl Fn(&[T]) -> std::result::Result<String, policy::PolicyError>) -> Result<String> {
     if list.len() > ENTRIES_MAX {
         return Err(CliError::Msg(format!("relay {what}: {name} would be {} entries, over its limit of {ENTRIES_MAX}; nothing was written", list.len())));
     }
@@ -580,7 +624,7 @@ fn rendered<T: serde::Serialize>(what: &str, name: &str, list: &[T], render: imp
 /// Write `value` to `held`'s parameter as `op` (WM-R42): created when it was missing (`ParameterAlreadyExists`:
 /// exit 7, another writer), else overwritten; the version answered must be the read one plus one, else exit 7
 /// naming both. `Ok` is the new version.
-fn write(ctx: &RelayCtx, op: &Operator, what: &str, held: &Held, value: &str) -> Result<u64> {
+pub(crate) fn write(ctx: &RelayCtx, op: &Operator, what: &str, held: &Held, value: &str) -> Result<u64> {
     let version = if held.exists {
         ops::put_parameter(&ctx.state_dir(), held.name, value).map_err(|e| CliError::Aws(format!("relay {what}: {e}")))?
     } else {
@@ -603,9 +647,14 @@ fn write(ctx: &RelayCtx, op: &Operator, what: &str, held: &Held, value: &str) ->
 
 /// `f` under `state/relay.lock` (WM-R42): every read-modify-write of the lists, so two deployers never lose
 /// each other's edit.
-fn locked<T>(ctx: &RelayCtx, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn locked<T>(ctx: &RelayCtx, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    locked_at(&ctx.paths, f)
+}
+
+/// [`locked`], for what also keeps this Mac's own record of the relay (the agent tokens' keys and rows).
+pub(crate) fn locked_at<T>(paths: &Paths, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let rt = runtime()?;
-    let guard = rt.block_on(lock_exclusive(&ctx.paths.relay_lock(), LOCK_BUDGET, "the relay lock"))?;
+    let guard = rt.block_on(lock_exclusive(&paths.relay_lock(), LOCK_BUDGET, "the relay lock"))?;
     let out = f();
     drop(guard);
     out
@@ -615,7 +664,7 @@ fn locked<T>(ctx: &RelayCtx, f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// `--not-after` (WM-R43): a real UTC day, today or later, at most 731 days ahead; none is today plus 365.
 /// `Err` is the usage error's text.
-fn not_after_day(given: Option<&str>, now: u64) -> std::result::Result<String, String> {
+pub(crate) fn not_after_day(given: Option<&str>, now: u64) -> std::result::Result<String, String> {
     let today = now - now % DAY_S;
     let Some(day) = given else {
         return Ok(rfc3339_utc(today + NOT_AFTER_DEFAULT_DAYS * DAY_S)[..10].to_string());
@@ -727,7 +776,7 @@ pub(crate) fn fp16(tls_fp: &str) -> &str {
 }
 
 /// One `note: …` line on stderr (never a panic on a closed pipe): stdout keeps the lines the contract gives it.
-fn side_note(line: &str) {
+pub(crate) fn side_note(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "note: {line}");
 }
 
@@ -1319,18 +1368,28 @@ pub fn cmd_grant(grant_id: &str, rules: &[String], remove: bool) -> Result<()> {
         if remove {
             pairs.extend([("outcome", "removed".to_string()), ("version", version.to_string())]);
             audit(&ctx.paths, RELAY_GRANT, &pairs);
-            say(&format!("removed grant {grant_id} ({} v{version}): tokens naming it are refused within 60 s", held.name));
+            say(&format!("removed grant {grant_id} ({} v{version}): session tokens naming it are refused within 60 s", held.name));
         } else {
             pairs.extend([("outcome", "set".to_string()), ("rules", set.len().to_string()), ("version", version.to_string())]);
             audit(&ctx.paths, RELAY_GRANT, &pairs);
-            let every = if set.iter().any(|r| r == "*/*") { "; this grant reaches every source and op" } else { "" };
-            say(&format!("grant {grant_id}: {} rule(s) ({} v{version}){every}", set.len(), held.name));
+            say(&format!("grant {grant_id}: {} rule(s) ({} v{version}); it opens no source by itself: an agent token does", set.len(), held.name));
+        }
+        if ctx.cfg.relay.is_restricted(grant_id) {
+            side_note(&format!("{grant_id} is in [relay].restricted, and the relay asks for an approval for the rules it had when the key was last published: ai-env as deployer -- ai-env relay token-key publish"));
+        }
+        for (open, ours, guarded, theirs) in overlaps(&list, &ctx.cfg.relay.restricted).into_iter().filter(|(open, _, guarded, _)| open.grant_id == grant_id || guarded.grant_id == grant_id) {
+            side_note(&format!("grant {} (rule {ours}) reaches sources of the [relay].restricted grant {} (rule {theirs}): an ordinary approval of it would open them, and relay token-key publish refuses until one of them changes", open.grant_id, guarded.grant_id));
         }
         Ok(())
     })
 }
 
 // ---- the access list ----------------------------------------------------------------------------
+
+/// What an approval of a `[relay].restricted` grant leaves to do.
+pub(crate) const ALSO_A_TOKEN: &str = "an approval opens nothing by itself: the chat also needs an agent token that names the source (ai-env relay token mint)";
+/// What an approval of any other grant is good for.
+pub(crate) const NO_APPROVAL_NEEDED: &str = "this grant is not in [relay].restricted, so its sources need no approval: an agent token alone opens them (ai-env relay token mint)";
 
 /// `relay access`'s arguments, as clap parsed them.
 pub struct AccessArgs<'a> {
@@ -1481,8 +1540,15 @@ pub fn cmd_access(args: &AccessArgs<'_>) -> Result<()> {
         let mut list = policy::parse_access(&held.value).map_err(|e| unparsed("access", held.name, &e))?;
         if allowing {
             let known = policy::parse_grants(&grants.value).map_err(|e| unparsed("access", grants.name, &e))?;
+            if let Some(gone) = relay.restricted.iter().find(|id| id.as_str() != grant && !known.iter().any(|g| g.grant_id == **id)) {
+                return Err(CliError::Policy(format!("relay access: the [relay].restricted grant {gone} is not in {} v{}, so nobody can say whether {grant} reaches its sources: add it again (ai-env as deployer -- ai-env relay grant {gone} '<source-glob>/<op-glob>'), or take it out of {}", grants.name, grants.version, paths.config.display())));
+            }
+            // A restricted source opens through any approved grant that names it, whose own days and VM are not a restricted one's.
+            if let Some((_, ours, guarded, theirs)) = overlaps(&known, &relay.restricted).into_iter().find(|(open, ..)| open.grant_id == grant) {
+                return Err(CliError::Policy(format!("relay access: grant {grant} (rule {ours}) reaches sources of the [relay].restricted grant {} (rule {theirs}), so this approval would open them: approve that one, or ai-env as deployer -- ai-env relay grant {grant} '<rules that leave them out>'", guarded.grant_id)));
+            }
             if !known.iter().any(|g| g.grant_id == grant) {
-                return Err(CliError::Policy(format!("relay access: grant {grant} is not in {} v{}, so this chat would reach nothing through it: ai-env as deployer -- ai-env relay grant {grant} '<source-glob>/<op-glob>'", grants.name, grants.version)));
+                return Err(CliError::Policy(format!("relay access: grant {grant} is not in {} v{}, so there is nothing to approve: ai-env as deployer -- ai-env relay grant {grant} '<source-glob>/<op-glob>'", grants.name, grants.version)));
             }
         }
         let now = unix_now();
@@ -1512,7 +1578,8 @@ pub fn cmd_access(args: &AccessArgs<'_>) -> Result<()> {
             registry::mark_sole(&ctx.paths, sid).map_err(|e| CliError::Msg(format!("relay access: session {sid}'s chat could not be marked to run alone ({e}); nothing was written")))
         };
         // What an allow says on stderr, whatever it wrote: the signer that carries the grant, the mark, the chat's VM, and an
-        // ordinary approval held back by a restricted grant's end.
+        // ordinary approval held back by a restricted grant's end; last of all what an approval is good for.
+        let good_for = if sole { ALSO_A_TOKEN } else { NO_APPROVAL_NEEDED };
         let notes = |marked: &[String], until: &str| {
             if let Some(says) = &signer_says {
                 side_note(says);
@@ -1521,7 +1588,7 @@ pub fn cmd_access(args: &AccessArgs<'_>) -> Result<()> {
                 side_note(&format!("chat {access} runs alone from now on: each start places it on a VM of its own, and a reopen outside a [[workspace]] with sole_vm = true is refused (marked: session {})", marked.join(",")));
             }
             if elsewhere {
-                side_note(&format!("session {sid} runs on {}, a VM not placed for this chat alone, whose tokens never reach {grant}: the chat reaches it from its next start, on a VM of its own: reopen the chat", row.microvm_id.as_deref().unwrap_or("-")));
+                side_note(&format!("session {sid} runs on {}, a VM not placed for this chat alone, whose session tokens never carry {grant}: the chat reaches it from its next start, on a VM of its own: reopen the chat", row.microvm_id.as_deref().unwrap_or("-")));
             }
             if let Some((_, kept)) = before.as_ref().filter(|(end, kept)| allowing && !sole && !kept.is_empty() && asked > *end) {
                 side_note(&format!("chat {access}'s entry holds the [relay].restricted grant {kept}, so its end stays {until}: only an approval of that grant moves it"));
@@ -1536,6 +1603,7 @@ pub fn cmd_access(args: &AccessArgs<'_>) -> Result<()> {
                 Some(until) => {
                     say(&format!("{chat} holds grant {grant} until {until} ({} v{}); nothing written", held.name, held.version));
                     notes(&marked, &until);
+                    side_note(good_for);
                 }
                 None => say(&format!("{chat} does not hold grant {grant} ({} v{}); nothing written", held.name, held.version)),
             }
@@ -1571,9 +1639,10 @@ pub fn cmd_access(args: &AccessArgs<'_>) -> Result<()> {
                 match row.relay.as_deref() {
                     _ if elsewhere => {}
                     None | Some("minted") => {}
-                    Some("off") => side_note(&format!("session {sid}'s latest spawn holds no session token (relay=off): [relay].grant or its workspace's relay_grant names none, so the chat reaches this grant from the first spawn after one does")),
-                    Some(word) => side_note(&format!("session {sid}'s latest spawn holds no session token (relay={word}): the chat reaches this grant from its next spawn (ai-env session migrate {sid})")),
+                    Some("off") => side_note(&format!("session {sid}'s latest spawn holds no session token (relay=off): [relay].grant or its workspace's relay_grant names none, so no call of the chat reaches a source until the first spawn after one does")),
+                    Some(word) => side_note(&format!("session {sid}'s latest spawn holds no session token (relay={word}), so no call of the chat reaches a source until its next spawn (ai-env session migrate {sid})")),
                 }
+                side_note(good_for);
             }
             None => say(&format!("removed grant {grant} from {chat} ({} v{version}, {} chat(s)){swept}; the relay refuses it within about 70 s, and calls in flight finish", held.name, list.len())),
         }
@@ -1629,7 +1698,7 @@ fn access_list(json: bool) -> Result<()> {
         return Ok(());
     }
     if !held.exists {
-        say(&format!("{ACCESS}: absent: no chat has more than its token's grant"));
+        say(&format!("{ACCESS}: absent: no chat is approved a restricted source"));
         return Ok(());
     }
     let in_force = list.iter().filter(|a| now <= a.not_after_unix()).count();
@@ -1663,6 +1732,33 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    /// Two rules meet when both halves do; one lies within another when that matches everything it does, a `*` of its own
+    /// included. A rule that is no rule does neither.
+    #[test]
+    fn rules_meet_and_lie_within_each_other_half_by_half() {
+        assert!(rules_meet("*/*", "vault-*/list") && rules_meet("vault-*/l*", "*-a/list"));
+        assert!(!rules_meet("vault-*/get", "vault-*/list") && !rules_meet("public-*/*", "vault-*/list"));
+        assert!(!rules_meet("*", "*/*") && !rules_meet("*/*", "a/b/c") && !rules_meet("*****/*", "*/*"));
+        for (inner, outer) in [("shop-db/query", "shop-db/query"), ("shop-db/query", "shop-*/query"), ("shop-d*/query", "shop-*/*"), ("shop-*/*", "shop-*/*"), ("a*b/x", "a*/x"), ("*/x", "**/x")] {
+            assert!(rule_within(inner, outer), "{inner} within {outer}");
+        }
+        for (inner, outer) in [("shop-*/query", "shop-db/query"), ("shop-*/query", "shop-d*/query"), ("shop-db/*", "shop-db/query"), ("a*/x", "a*b/x"), ("shop-db/query", "shop/query"), ("shop-db", "*/*"), ("shop-db/query", "*")] {
+            assert!(!rule_within(inner, outer), "{inner} not within {outer}");
+        }
+    }
+
+    /// A restricted source opens through any approved grant that names it, so a grant outside `[relay].restricted` that does
+    /// is found, whatever its id is.
+    #[test]
+    fn an_open_grant_that_reaches_a_restricted_source_is_found() {
+        let grant = |id: &str, allow: &[&str]| Grant { grant_id: id.into(), allow: s(allow) };
+        let grants = [grant("all", &["*/*"]), grant("logs", &["app-logs/tail"]), grant("ops", &["shop-db/query", "vault/list"]), grant("vault", &["vault/*"])];
+        let found = |restricted: &[&str]| overlaps(&grants, &s(restricted)).iter().map(|(a, x, b, y)| format!("{} {x} {} {y}", a.grant_id, b.grant_id)).collect::<Vec<_>>();
+        assert_eq!(found(&["vault"]), ["all */* vault vault/*", "ops vault/list vault vault/*"]);
+        assert_eq!(found(&["vault", "ops", "all"]), ["logs app-logs/tail all */*"]);
+        assert!(found(&[]).is_empty() && found(&["gone"]).is_empty());
     }
 
     /// WM-T35: the pure edits. An allow adds; a second allow with a new key replaces and names the old key; the

@@ -1,5 +1,5 @@
-//! W/M's token (WM-R5, WM-R6), verified through ai-env-worker (R-51 to R-54). The relay holds no second token
-//! parser (Q-R2): it adds the header and freshness steps around `session::verify_for`, and verifies on every request,
+//! W/M's token (WM-R5, WM-R6), verified through ai-env-worker (R-51 to R-54). The relay holds no token
+//! parser of its own (Q-R2; an agent token's is `ai_env_worker::agent_jwt`): it adds the header and freshness steps around `session::verify_for`, and verifies on every request,
 //! with no cache (R-53).
 
 use crate::lists::Signers;

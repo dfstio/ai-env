@@ -14,12 +14,12 @@ import time
 
 SELF = "ai-env-relay-reload"
 # In this order (infra/policies.ts RELAY_PARAMETERS, bridge::egress::RELAY_PARAMETERS); `tls` alone is a SecureString.
-PARAMETERS = ["artifact", "workers", "grants", "token-signers", "peers", "access", "tls"]
-LISTS = ["workers", "grants", "token-signers", "peers", "access"]
+PARAMETERS = ["artifact", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access", "tls"]
+LISTS = ["workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access"]
 BINARY_RE = re.compile(r"ai-env-relay-([0-9a-f]{16})")
 BINARY_MAX = 64 << 20
-# PEM markers built from parts: no key block in this file (I-R78).
-D5 = "-" * 5
+# The label of the TLS pair's key block (PKCS#8). block() writes a marker's dashes as a count: no key block in this file (I-R78).
+KEY_LABEL = "PRIVATE KEY"
 # R-94: a peer's cidr and not_after as R-86 holds them (ASCII digits: json.loads turns \u escapes into any digit), and
 # the kernel's table, replaced whole by each load.
 CIDR_RE = re.compile(r"(?:(?:0|[1-9][0-9]{0,2})\.){3}(?:0|[1-9][0-9]{0,2})/(?:0|[1-9][0-9]?)")
@@ -38,10 +38,10 @@ table inet ai_env_relay_peers {
 
 
 def block(label):
-    return D5 + "BEGIN " + label + D5 + r"\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+" + D5 + "END " + label + D5
+    return r"-{5}BEGIN %s-{5}\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-{5}END %s-{5}" % (label, label)
 
 
-TLS_RE = re.compile(r"\s*(?:" + block("CERTIFICATE") + r"\s*)+" + block("PRIVATE" + " KEY") + r"\s*")
+TLS_RE = re.compile(r"\s*(?:" + block("CERTIFICATE") + r"\s*)+" + block(KEY_LABEL) + r"\s*")
 
 
 class Run:

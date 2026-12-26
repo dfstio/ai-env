@@ -1,5 +1,5 @@
-//! The key exchange of the relay's links, as rustls providers on aws-lc-rs for the relay's two faces. A hybrid group
-//! joins ML-KEM with an elliptic curve: a recorded connection stays secret while either of the two holds. Only the key
+//! The key exchange of the relay's links, as rustls providers on aws-lc-rs for the relay's two faces and the worker's
+//! endpoint. A hybrid group joins ML-KEM with an elliptic curve: a recorded connection stays secret while either of the two holds. Only the key
 //! exchange is hybrid; certificates and signatures are classical.
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};

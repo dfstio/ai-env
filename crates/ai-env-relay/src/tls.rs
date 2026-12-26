@@ -449,7 +449,8 @@ impl PrivateConn {
         }
     }
 
-    /// R-105: a token refused (`Missing` or `Token`, never the relay's own `NotLoaded`); true when this refusal
+    /// R-105: a token refused (a session token's `Missing` or `Token`, never the relay's own `NotLoaded`; an agent token
+    /// that no Mac minted so); true when this refusal
     /// faulted the connection, at `max`.
     pub(crate) fn refused(&self, max: u32, now: Instant) -> bool {
         let mut s = self.state();
@@ -1116,8 +1117,8 @@ mod tests {
         }
     }
 
-    /// The clients of this release, the VM's (its own config) on the private face and one like the worker's (rustls'
-    /// default groups, with a certificate; the endpoint itself meets `relay_provider` in ai-env-worker's tests) on the
+    /// The clients of this release, the VM's (its own config) on the private face and one like the worker's (its
+    /// endpoint's groups, with a certificate; the endpoint itself meets `relay_provider` in ai-env-worker's tests) on the
     /// public one, against the relays of other releases: one that takes the hybrid groups alone (`relay_provider`)
     /// serves both in one round trip, and so does one of rustls 0.23.46's list, where both get X25519MLKEM768. A client
     /// that has X25519 alone is refused by the first and served by this release's.
@@ -1132,14 +1133,14 @@ mod tests {
         let certificate = ca.client_leaf(2, "worker-a", seed());
         let provider_of = |kx_groups: &[&'static dyn SupportedKxGroup]| CryptoProvider { kx_groups: kx_groups.to_vec(), ..default_provider() };
         let vm = || ai_env_relay_client::tls::client_config(&ca.cert_der).unwrap();
-        let worker = || client_on(default_provider(), &ca, Some(&certificate));
+        let worker = || client_on(ai_env_worker::tls::transition_provider(), &ca, Some(&certificate));
         let agreed = |server: &Arc<rustls::ServerConfig>, client: rustls::ClientConfig| {
             handshaken(server, client).map(|(client, _)| (client.negotiated_key_exchange_group().unwrap().name(), client.handshake_kind().unwrap()))
         };
 
         let after = server_config_on(ai_env_worker::tls::relay_provider(), pem.as_bytes()).unwrap();
         assert_eq!(agreed(&after.private, vm()), Ok((NamedGroup::secp384r1MLKEM1024, Full)));
-        assert_eq!(agreed(&after.public, worker()), Ok((NamedGroup::X25519MLKEM768, Full)));
+        assert_eq!(agreed(&after.public, worker()), Ok((NamedGroup::secp384r1MLKEM1024, Full)));
 
         let older = [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1, kx_group::X25519MLKEM768];
         let before = server_config_on(provider_of(&older), pem.as_bytes()).unwrap();

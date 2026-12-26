@@ -1,24 +1,27 @@
 //! my-worker: a worker behind the ai-env relay (from ai-env's `templates/worker`).
 //!
-//! `my-worker keygen --out <path>` makes its 0600 Ed25519 key and prints the public key, which the deployer
-//! allows (`ai-env relay allow`); `tls-keygen --out <path>` makes its 0600 P-256 TLS key and prints the key's
+//! `my-worker keygen --out <path>` makes its 0600 key, a post-quantum one (ML-DSA-65) with `--pq` and an Ed25519 one
+//! without, and prints what the deployer allows (`ai-env relay allow`); `tls-keygen --out <path>` makes its 0600 P-256 TLS key and prints the key's
 //! point, for which the deployer issues its client certificate (`ai-env relay allow … --tls-key`); `check
 //! --config <path>` builds the worker and, without `--offline`, dials the relay once; `run --config <path>`
-//! serves until SIGINT or SIGTERM. A process starts with its parent's signal mask, so `main` unblocks both before
+//! serves until SIGINT or SIGTERM. Every call needs an agent token, which the worker verifies with the keys in
+//! `agent_ring`: no option turns that off. A process starts with its parent's signal mask, so `main` unblocks both before
 //! any thread exists: one a shell blocked would never arrive. Logs go to stderr (`RUST_LOG`, default `info`);
 //! nothing prints a private key.
 
-mod config;
-mod sources;
+pub mod config;
+pub mod sources;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use ai_env_worker::certs;
 use ai_env_worker::keys::{self, SigningKey};
+use ai_env_worker::mldsa::MlDsa65Key;
 use ai_env_worker::signer::{AgentSigner, FileSigner, Signer};
-use ai_env_worker::{RelayEndpoint, Worker};
+use ai_env_worker::{AgentRing, RelayEndpoint, Worker};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nix::sys::signal::{SigSet, Signal};
@@ -35,11 +38,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Make the worker's Ed25519 key (a new 0600 file); prints only its public key
+    /// Make the worker's key (a new 0600 file); prints only what `ai-env relay allow --key` takes
     Keygen {
         /// The key file to make
         #[arg(long)]
         out: PathBuf,
+        /// A post-quantum key (ML-DSA-65), which a relay before relay-v0.3.0 does not take; else Ed25519
+        #[arg(long)]
+        pq: bool,
         /// Replace an existing key file
         #[arg(long)]
         force: bool,
@@ -53,7 +59,7 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Print the public key of a key file
+    /// Print what `keygen` printed of a key file
     Pubkey {
         #[arg(long)]
         key: PathBuf,
@@ -73,7 +79,16 @@ enum Cmd {
     },
 }
 
+/// How the ring file is read.
+pub type ReadRing = fn(&Path) -> Result<AgentRing>;
+
 fn main() -> ExitCode {
+    ExitCode::from(start(std::env::args_os().collect(), |path| Ok(AgentRing::read(path)?)))
+}
+
+/// All of `main`, and its exit code. The tests start it with a reader of their own, because the binary's takes only a file
+/// of root's, which they cannot make; the binary has no other.
+pub fn start(args: Vec<OsString>, read_ring: ReadRing) -> u8 {
     // First, while this is the only thread: each thread starts with the mask of the one that made it, the runtime's
     // too, so a signal the parent left blocked would stay blocked in all of them and never reach `shutdown`.
     let unblocked = stop_signals().thread_unblock();
@@ -84,18 +99,25 @@ fn main() -> ExitCode {
     if let Err(e) = unblocked {
         tracing::warn!("SIGINT and SIGTERM could not be unblocked ({e}): one the parent blocked cannot stop the worker");
     }
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(Cli::parse_from(args), read_ring) {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("my-worker: {e:#}");
-            ExitCode::from(1)
+            1
         }
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli, read_ring: ReadRing) -> Result<()> {
     match cli.cmd {
-        Cmd::Keygen { out, force } => {
+        Cmd::Keygen { out, pq: true, force } => {
+            let key = MlDsa65Key::generate()?;
+            let pem = Zeroizing::new(certs::pem("PRIVATE KEY", &key.to_pkcs8_der()?));
+            keys::write_private_pem(&out, pem.as_bytes(), force)?;
+            println!("{}", key.public_key().text());
+            Ok(())
+        }
+        Cmd::Keygen { out, pq: false, force } => {
             let key = SigningKey::generate()?;
             keys::write_key_file(&out, &key, force)?;
             println!("{}", key.public_key().text());
@@ -107,16 +129,16 @@ fn run(cli: Cli) -> Result<()> {
             let pem = Zeroizing::new(certs::pem("PRIVATE KEY", &key));
             keys::write_private_pem(&out, pem.as_bytes(), force)?;
             println!("{point}");
-            println!("next, on the Mac: ai-env as deployer -- ai-env relay allow <worker-id> --key <its ed25519 key> --sources <its globs> --tls-key {point}; the certificate it prints goes to relay_client_cert");
+            println!("next, on the Mac: ai-env as deployer -- ai-env relay allow <worker-id> --key <its key> --sources <its globs> --tls-key {point}; the certificate it prints goes to relay_client_cert");
             Ok(())
         }
         Cmd::Pubkey { key } => {
             println!("{}", keys::read_key_file(&key)?.public_key().text());
             Ok(())
         }
-        Cmd::Check { config, offline } => tokio::runtime::Runtime::new()?.block_on(check(&config, offline)),
+        Cmd::Check { config, offline } => tokio::runtime::Runtime::new()?.block_on(check(&config, offline, read_ring)),
         Cmd::Run { config } => tokio::runtime::Runtime::new()?.block_on(async {
-            let worker = build(&config::Config::load(&config)?).await?;
+            let worker = build(&config::Config::load(&config)?, read_ring).await?;
             tracing::info!(worker_id = worker.worker_id(), key_fp = %worker.public_key().fingerprint(), "serving");
             worker.run_until(shutdown()).await?;
             Ok(())
@@ -124,9 +146,9 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn check(path: &Path, offline: bool) -> Result<()> {
+async fn check(path: &Path, offline: bool, read_ring: ReadRing) -> Result<()> {
     let cfg = config::Config::load(path)?;
-    let worker = build(&cfg).await?;
+    let worker = build(&cfg, read_ring).await?;
     if offline {
         // The certificate in the file, as `ai-env relay status` shows its cert fp (RO-4): a running worker keeps the one it
         // started with, so this says what its next start presents.
@@ -145,16 +167,13 @@ async fn check(path: &Path, offline: bool) -> Result<()> {
     Ok(())
 }
 
-/// The worker of a config: the relay pinned to its CA, the client certificate it presents, the signer, the
-/// sources.
-async fn build(cfg: &config::Config) -> Result<Worker> {
+/// The worker of a config: the relay pinned to its CA and its id, the client certificate it presents, the signer, the
+/// sources, and the ring that agent tokens are verified with.
+async fn build(cfg: &config::Config, read_ring: ReadRing) -> Result<Worker> {
     let ca = std::fs::read(&cfg.relay_ca).with_context(|| format!("relay_ca {}", cfg.relay_ca.display()))?;
-    let mut endpoint = RelayEndpoint::new(&cfg.relay)?.ca_pem(&ca)?;
+    let mut endpoint = RelayEndpoint::new(&cfg.relay)?.ca_pem(&ca)?.expect_relay_id(&cfg.expect_relay_id)?;
     if let Some(name) = &cfg.server_name {
         endpoint = endpoint.server_name(name)?;
-    }
-    if let Some(id) = &cfg.expect_relay_id {
-        endpoint = endpoint.expect_relay_id(id)?;
     }
     if let (Some(cert), Some(key)) = (&cfg.relay_client_cert, &cfg.relay_client_key) {
         let cert_pem = std::fs::read(cert).with_context(|| format!("relay_client_cert {}", cert.display()))?;
@@ -170,10 +189,10 @@ async fn build(cfg: &config::Config) -> Result<Worker> {
     if let Some(n) = cfg.max_in_flight {
         builder = builder.max_in_flight(n);
     }
-    for source in sources::build_sources(&cfg.sources) {
+    for source in sources::build_sources(&cfg.sources)? {
         builder = builder.source(source);
     }
-    Ok(builder.build()?)
+    Ok(builder.agent_ring(read_ring(&cfg.agent_ring)?).build()?)
 }
 
 /// The signals `shutdown` waits for, which `main` unblocks first.

@@ -8,8 +8,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ai_env_worker::agent_lists::{render_agent_ring, ACTIVE};
+
 /// The template's two ai-env dependencies, as it pins them.
-const PINNED: &str = r#"git = "https://github.com/dfstio/ai-env", tag = "relay-v0.2.0""#;
+const PINNED: &str = r#"git = "https://github.com/dfstio/ai-env", tag = "relay-v0.3.0""#;
 
 fn tree() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the tree")
@@ -151,30 +153,46 @@ fn the_template_builds_against_this_tree() {
     let bin = target.join("debug/my-worker");
 
     let key = copy.path().join("k");
-    let printed = run_ok(Command::new(&bin).arg("keygen").arg("--out").arg(&key));
+    let printed = run_ok(Command::new(&bin).args(["keygen", "--pq", "--out"]).arg(&key));
     let lines: Vec<&str> = printed.lines().collect();
     assert_eq!(lines.len(), 1, "keygen prints one line: {printed:?}");
-    assert!(lines[0].len() == 52 && lines[0].starts_with("ed25519:"), "{}", lines[0]);
+    assert!(lines[0].len() == 72 && lines[0].starts_with("mldsa65:"), "{}", lines[0]);
     assert_eq!(std::fs::metadata(&key).expect("the key").permissions().mode() & 0o777, 0o600);
     assert_eq!(run_ok(Command::new(&bin).arg("pubkey").arg("--key").arg(&key)), printed);
 
     let ca = copy.path().join("relay-ca.pem");
     std::fs::write(&ca, &common::certs::pki().ca_a).expect("the CA");
-    let example = std::fs::read_to_string(copy.path().join("worker.toml.example")).expect("the example");
-    let config = example
-        .replace("\"/etc/ai-env-worker/relay-ca.pem\"", &format!("{:?}", ca.display().to_string()))
-        .replace("\"/etc/ai-env-worker/worker.key\"", &format!("{:?}", key.display().to_string()));
-    assert_ne!(config, example);
+    let ring = copy.path().join("agent-ring.json");
+    std::fs::write(&ring, render_agent_ring(&[common::agent_tokens::owner().entry(ACTIVE)]).expect("a ring")).expect("the ring file");
+    let mut config = std::fs::read_to_string(copy.path().join("worker.toml.example")).expect("the example");
+    for (installed, here) in [("relay-ca.pem", &ca), ("worker.key", &key), ("agent-ring.json", &ring)] {
+        let installed = format!("= \"/etc/ai-env-worker/{installed}\"");
+        assert_eq!(config.matches(&installed).count(), 1, "the example names {installed}");
+        config = config.replace(&installed, &format!("= {:?}", here.display().to_string()));
+    }
     let config_path = copy.path().join("worker.toml");
     std::fs::write(&config_path, config).expect("a config");
-    let fp = ai_env_worker::keys::read_key_file(&key).expect("the key").public_key().fingerprint();
-    let checked = run_ok(Command::new(&bin).arg("check").arg("--config").arg(&config_path).arg("--offline"));
-    assert_eq!(checked.trim(), format!("config ok: worker example-worker, 1 source(s), key fp {fp}"));
+    let mut check = Command::new(&bin);
+    check.arg("check").arg("--config").arg(&config_path).arg("--offline");
+    let uid = nix::unistd::geteuid().as_raw();
+    if uid == 0 {
+        let fp = ai_env_worker::keys::read_key_file(&key).expect("the key").public_key().fingerprint();
+        assert_eq!(run_ok(&mut check).trim(), format!("config ok: worker example-worker, 1 source(s), key fp {fp}"));
+    } else {
+        // The example's config passes up to the last thing `build` reads, the owner's keys: a file that is not root's is
+        // refused by the binary a server runs. The template's own tests go past it.
+        let out = common::certs::output_within(&mut check);
+        let refused = format!("my-worker: {}: is owned by uid {uid}, not root\n", ring.display());
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(1), refused.as_str()));
+    }
 
     let tested = run_ok(&mut cargo(&["test", "--offline"]));
     for test in [
         "the_example_sources_conform",
         "the_http_source_refuses_paths_outside_its_prefixes",
+        "a_scopes_paths_narrow_the_http_source",
+        "a_worker_does_not_start_without_the_owners_keys",
+        "keygen_makes_either_key",
         "tls_keygen_writes_its_key_and_the_config_takes_both_files",
         "run_stops_on_sigint_and_sigterm_started_with_both_blocked",
     ] {

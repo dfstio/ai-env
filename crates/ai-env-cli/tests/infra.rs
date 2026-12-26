@@ -16,6 +16,8 @@ mod aws_keys;
 mod temp_values;
 #[path = "common/release_key.rs"]
 mod release_key;
+#[path = "common/program.rs"]
+mod program;
 #[path = "infra/scan.rs"]
 mod scan;
 #[path = "infra/pin.rs"]
@@ -38,6 +40,8 @@ mod handover;
 mod relay;
 #[path = "infra/relay_mac.rs"]
 mod relay_mac;
+#[path = "infra/relay_agent.rs"]
+mod relay_agent;
 #[path = "infra/relay_joint.rs"]
 mod relay_joint;
 #[path = "infra/workers.rs"]

@@ -324,7 +324,7 @@ mod tests {
         };
         let bare = v1::OpDescriptor { name: "tail".into(), description: String::new(), params_json_schema: "{".into(), output: 9, read_only: false, default_limits: None, max_limits: None, examples: Vec::new() };
         let status = v1::SourceStatus {
-            descriptor: Some(v1::SourceDescriptor { name: "echo".into(), version: "0.1.0".into(), description: "Echo its parameters".into(), kind: v1::SourceKind::Other as i32, env: "test".into(), sensitivity: v1::Sensitivity::Internal as i32, ops: vec![op, bare] }),
+            descriptor: Some(v1::SourceDescriptor { name: "echo".into(), version: "0.1.0".into(), description: "Echo its parameters".into(), kind: v1::SourceKind::Other as i32, env: "test".into(), sensitivity: v1::Sensitivity::Internal as i32, ops: vec![op, bare], honors_scope: false }),
             available: true,
             last_seen_unix_ms: 1_761_730_000_000,
         };
@@ -390,7 +390,7 @@ mod tests {
             examples,
         };
         let status = v1::SourceStatus {
-            descriptor: Some(v1::SourceDescriptor { name: "echo".into(), version: format!("0.1.0{dirty}"), description: dirty.into(), kind: v1::SourceKind::Other as i32, env: format!("test{dirty}"), sensitivity: v1::Sensitivity::Internal as i32, ops: vec![op] }),
+            descriptor: Some(v1::SourceDescriptor { name: "echo".into(), version: format!("0.1.0{dirty}"), description: dirty.into(), kind: v1::SourceKind::Other as i32, env: format!("test{dirty}"), sensitivity: v1::Sensitivity::Internal as i32, ops: vec![op], honors_scope: false }),
             available: true,
             last_seen_unix_ms: 1,
         };

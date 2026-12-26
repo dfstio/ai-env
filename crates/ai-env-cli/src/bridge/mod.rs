@@ -78,6 +78,7 @@ pub mod testruns;
 pub mod timeline;
 pub mod title;
 pub mod tls;
+pub mod tlsprobe;
 pub mod transport;
 pub mod unseal;
 pub mod view;

@@ -65,11 +65,11 @@ fn confirm_href(root: &str, action: Action, target: &str) -> String {
     format!("{root}confirm?action={}&target={target}", action.word())
 }
 
-/// A chat's mint word (R-151): `minted`, else so that a chat with no token says so (`no token (no_agent)`).
+/// A chat's mint word (R-151): `minted`, else so that a chat with no session token says so (`no session token (no_agent)`).
 fn mint_word(r: &SessionRow) -> String {
     match r.relay.as_deref() {
         Some("minted") => "minted".to_string(),
-        Some(word) => format!("no token ({word})"),
+        Some(word) => format!("no session token ({word})"),
         None => "-".to_string(),
     }
 }
@@ -109,12 +109,13 @@ fn access_lines(root: &str, r: &SessionRow, a: &AccessPanel) -> Vec<String> {
 }
 
 /// What the Sessions and session pages say of the access list and the agent (R-151, R-152): `as of v<n>, <time>`, the
-/// relay remaining the gate; the agent's state, since a chat spawned with none holds no token.
+/// relay remaining the gate; that no approval opens a source; the agent's state, since a chat spawned with none holds no
+/// session token.
 fn access_note(a: &AccessPanel) -> String {
     let agent = a.agent.map_or_else(|| "not running (ai-env relay agent): a chat spawned now holds no session token".to_string(), |(pid, until)| format!("running (pid {pid}, until {})", crate::wire::time::rfc3339_utc(until)));
     let list = a.cache.as_ref().map_or_else(|| "not read yet (ai-env relay status)".to_string(), |c| format!("as of v{}, {}", c.version, c.at));
     let problem = a.problem.as_ref().map_or_else(String::new, |p| format!(" {p}."));
-    format!("<p class=\"note\">Relay agent: {}. Access list: {}; the relay remains the gate.{}</p>\n", esc(&agent), esc(&list), esc(&problem))
+    format!("<p class=\"note\">Relay agent: {}. Access list: {}; the relay remains the gate. A source opens to an agent token (ai-env relay token mint), a restricted one only with the chat's approval too.{}</p>\n", esc(&agent), esc(&list), esc(&problem))
 }
 
 /// A page: the head (its stylesheet and script, the list pages' refresh), the navigation, `main`.
@@ -482,7 +483,7 @@ mod tests {
         assert_eq!(access_lines(TOP, &local(Some(CHAT)), &with(vec![entry(&["g-b", "g-old"], "2026-11-01T23:59:59Z")])), [remove("g-b"), remove("g-old")]);
         assert!(access_lines(TOP, &local(Some(CHAT)), &with(Vec::new())).is_empty());
         assert!(access_lines(TOP, &local(None), &with(Vec::new())).is_empty());
-        assert_eq!((mint_word(&chat), mint_word(&row(Some(CHAT), Some("no_agent"))), mint_word(&bare)), ("minted".to_string(), "no token (no_agent)".to_string(), "-".to_string()));
+        assert_eq!((mint_word(&chat), mint_word(&row(Some(CHAT), Some("no_agent"))), mint_word(&bare)), ("minted".to_string(), "no session token (no_agent)".to_string(), "-".to_string()));
         // R-156: a restricted grant says so; outside a sole_vm workspace it has no link, and what it holds stays removable.
         let restricted = |alone: bool, entries: Vec<AccessEntry>| AccessPanel { restricted: vec!["g-b".into()], alone: if alone { [SID.to_string()].into() } else { std::collections::BTreeSet::new() }, ..with(entries) };
         assert_eq!(access_lines(TOP, &chat, &restricted(false, Vec::new())), [allow("g-a"), "[ ] g-b (restricted: its workspace is not sole_vm)".to_string()]);
@@ -492,6 +493,6 @@ mod tests {
         }
         // The note: the agent's state, `as of v<n>, <time>`, a [relay] that does not validate.
         let note = access_note(&AccessPanel { agent: Some((42, now + 3600)), problem: Some("[relay].offer[0] = \"<G>\" is not an id".into()), ..held });
-        assert_eq!(note, "<p class=\"note\">Relay agent: running (pid 42, until 2026-10-23T01:00:00Z). Access list: as of v3, 2026-10-22T10:00:00Z; the relay remains the gate. [relay].offer[0] = &quot;&lt;G&gt;&quot; is not an id.</p>\n");
+        assert_eq!(note, "<p class=\"note\">Relay agent: running (pid 42, until 2026-10-23T01:00:00Z). Access list: as of v3, 2026-10-22T10:00:00Z; the relay remains the gate. A source opens to an agent token (ai-env relay token mint), a restricted one only with the chat's approval too. [relay].offer[0] = &quot;&lt;G&gt;&quot; is not an id.</p>\n");
     }
 }

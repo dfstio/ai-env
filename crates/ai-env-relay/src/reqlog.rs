@@ -80,13 +80,13 @@ impl Sink for MemorySink {
     }
 }
 
-/// A call line's keys (R-60).
-pub const CALL_KEYS: [&str; 20] = [
-    "ts", "ev", "request_id", "caller", "session", "vm", "grant", "source", "op", "worker", "tunnel", "params_hmac", "params_bytes", "bytes", "chunks",
+/// A call line's keys (R-60; `jti`, the id of the agent token the call went under).
+pub const CALL_KEYS: [&str; 21] = [
+    "ts", "ev", "request_id", "caller", "session", "vm", "grant", "jti", "source", "op", "worker", "tunnel", "params_hmac", "params_bytes", "bytes", "chunks",
     "truncated", "duration_ms", "outcome", "code", "suppressed",
 ];
-/// A list line's keys (R-61).
-pub const LIST_KEYS: [&str; 12] = ["ts", "ev", "request_id", "caller", "session", "vm", "grant", "sources", "duration_ms", "outcome", "code", "suppressed"];
+/// A list line's keys (R-61; `jti`, the ids of the agent tokens that verified, with commas between).
+pub const LIST_KEYS: [&str; 13] = ["ts", "ev", "request_id", "caller", "session", "vm", "grant", "jti", "sources", "duration_ms", "outcome", "code", "suppressed"];
 /// A tunnel line's keys (R-65; `kx`, the connection's key exchange group).
 pub const TUNNEL_KEYS: [&str; 13] = ["ts", "ev", "tunnel", "worker", "peer", "sdk", "kx", "phase", "outcome", "reason", "sources", "duration_ms", "suppressed"];
 /// A reload line's keys.
@@ -94,11 +94,12 @@ pub const RELOAD_KEYS: [&str; 7] = ["ts", "ev", "file", "outcome", "version", "e
 /// A peer line's keys.
 pub const PEER_KEYS: [&str; 6] = ["ts", "ev", "face", "peer", "reason", "suppressed"];
 /// The status line's keys (R-67; `log_suppressed`, F23; `peers_version`, `peers_age_s` and `client_certs`, §RS.3.1;
-/// `access_version` and `access_age_s`, R-146; `kx_hybrid` and `kx_classic`, the handshakes of each key exchange).
-pub const STATUS_KEYS: [&str; 27] = [
+/// `access_version` and `access_age_s`, R-146; the agent key's and the revoked list's; `kx_hybrid` and `kx_classic`, the
+/// handshakes of each key exchange).
+pub const STATUS_KEYS: [&str; 31] = [
     "ts", "ev", "relay_version", "protocol", "uptime_s", "tunnels", "sources_live", "sources_offline", "calls_in_flight", "sessions", "workers_version",
     "workers_age_s", "signers_version", "signers_age_s", "grants_version", "grants_age_s", "peers_version", "peers_age_s", "access_version", "access_age_s",
-    "tls_loaded", "client_certs", "kx_hybrid", "kx_classic", "unknown_frames", "log_dropped", "log_suppressed",
+    "agent_keys_version", "agent_keys_age_s", "revoked_version", "revoked_age_s", "tls_loaded", "client_certs", "kx_hybrid", "kx_classic", "unknown_frames", "log_dropped", "log_suppressed",
 ];
 
 /// R-63: the first 16 hex characters of HMAC-SHA256(key, params).
@@ -147,6 +148,14 @@ pub struct StatusLine {
     pub access_version: String,
     /// Seconds since its last confirmed fetch.
     pub access_age_s: u64,
+    /// `agent-key.json`'s version, or "" when not loaded.
+    pub agent_keys_version: String,
+    /// Seconds since its last confirmed fetch.
+    pub agent_keys_age_s: u64,
+    /// `agent-revoked.json`'s version, or "" when not loaded.
+    pub revoked_version: String,
+    /// Seconds since its last confirmed fetch.
+    pub revoked_age_s: u64,
     /// Whether a TLS config is loaded.
     pub tls_loaded: bool,
     /// Whether a TLS config is loaded and its public face requires client certificates (R-132).
@@ -304,6 +313,7 @@ pub(crate) struct CallFields {
     pub(crate) session: String,
     pub(crate) vm: String,
     pub(crate) grant: String,
+    pub(crate) jti: String,
     pub(crate) source: String,
     pub(crate) op: String,
     pub(crate) worker: String,
@@ -335,6 +345,7 @@ pub(crate) struct ListFields {
     pub(crate) session: String,
     pub(crate) vm: String,
     pub(crate) grant: String,
+    pub(crate) jti: String,
     pub(crate) sources: u64,
 }
 
@@ -390,6 +401,7 @@ impl RequestLog {
             .str("session", &f.session)
             .str("vm", &f.vm)
             .str("grant", &f.grant)
+            .str("jti", &f.jti)
             .str("source", &f.source)
             .str("op", &f.op)
             .str("worker", &f.worker)
@@ -416,6 +428,7 @@ impl RequestLog {
             .str("session", &f.session)
             .str("vm", &f.vm)
             .str("grant", &f.grant)
+            .str("jti", &f.jti)
             .num("sources", f.sources)
             .num("duration_ms", duration_ms)
             .str("outcome", outcome)
@@ -485,6 +498,10 @@ impl RequestLog {
             .num("peers_age_s", s.peers_age_s)
             .str("access_version", &s.access_version)
             .num("access_age_s", s.access_age_s)
+            .str("agent_keys_version", &s.agent_keys_version)
+            .num("agent_keys_age_s", s.agent_keys_age_s)
+            .str("revoked_version", &s.revoked_version)
+            .num("revoked_age_s", s.revoked_age_s)
             .bool("tls_loaded", s.tls_loaded)
             .bool("client_certs", s.client_certs)
             .num("kx_hybrid", s.kx_hybrid)
@@ -692,6 +709,10 @@ mod tests {
             peers_age_s: 7,
             access_version: "fedcba9876543210".into(),
             access_age_s: 9,
+            agent_keys_version: "0011223344556677".into(),
+            agent_keys_age_s: 11,
+            revoked_version: "7766554433221100".into(),
+            revoked_age_s: 13,
             tls_loaded: false,
             client_certs: true,
             kx_hybrid: 3,
@@ -702,12 +723,13 @@ mod tests {
         });
         let lines = sink.lines();
         assert_eq!(lines.len(), 6);
-        assert_eq!(STATUS_KEYS.len(), 27, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic");
+        assert_eq!((CALL_KEYS.len(), LIST_KEYS.len()), (21, 13), "jti in both");
+        assert_eq!(STATUS_KEYS.len(), 31, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic; four of the agent lists");
         assert_eq!(STATUS_KEYS[16..20], ["peers_version", "peers_age_s", "access_version", "access_age_s"], "R-146: right after peers_age_s");
-        // The peers, access, client_certs and kx keys in their place, each with its own value.
+        // The peers, access, agent list, client_certs and kx keys in their place, each with its own value.
         assert!(
             lines[5].contains(
-                r#""grants_age_s":0,"peers_version":"0123456789abcdef","peers_age_s":7,"access_version":"fedcba9876543210","access_age_s":9,"tls_loaded":false,"client_certs":true,"kx_hybrid":3,"kx_classic":4,"unknown_frames":0"#
+                r#""grants_age_s":0,"peers_version":"0123456789abcdef","peers_age_s":7,"access_version":"fedcba9876543210","access_age_s":9,"agent_keys_version":"0011223344556677","agent_keys_age_s":11,"revoked_version":"7766554433221100","revoked_age_s":13,"tls_loaded":false,"client_certs":true,"kx_hybrid":3,"kx_classic":4,"unknown_frames":0"#
             ),
             "{}",
             lines[5]

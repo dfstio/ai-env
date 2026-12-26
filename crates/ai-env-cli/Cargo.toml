@@ -249,6 +249,13 @@ name = "panel"
 path = "tests/panel.rs"
 required-features = ["bridge"]
 
+# The signer of agent tokens (tools/agent-signer): its source as text, and the program itself in an ignored test (`make
+# agent-signer-smoke`).
+[[test]]
+name = "agent_signer"
+path = "tests/agent_signer.rs"
+required-features = ["bridge"]
+
 # Negative fixture for `make lint-negative`: clippy must REJECT it (every clippy.toml
 # disallowed method is called once). Built only with the lint-negative feature.
 [[example]]

@@ -179,17 +179,24 @@ on_links!(
         let (status, took) = h.wait_close(link);
         eprintln!("sigterm_is_forwarded_and_exits_within_1000ms ({link:?}): SIGTERM -> exit {} ms", took.as_millis());
         if link.is_remote() {
-            wait_file(&mut h, "the child's TERM trap ran", &term_log, "TERM\n");
+            // Once the CLI is gone its log is whole. One that a busy machine holds in its trap until the ladder's TERM has
+            // two lines: the first is then the stop's own, the second the ladder's, so no earlier than that (but for the
+            // clocks' grain).
+            h.assert_remote_end(link);
+            let terms = std::fs::read_to_string(&term_log).unwrap_or_default();
+            assert!(["TERM\n", "TERM\nTERM\n"].contains(&terms.as_str()), "the child's TERM trap ran: {terms:?}\n{}", h.transcript());
             let trapped = std::fs::metadata(&term_log).and_then(|m| m.modified()).expect("the trap's log has a time");
             let trapped_ms = trapped.duration_since(UNIX_EPOCH).expect("a time after 1970").as_millis();
             let stopped_ms = h.logged_at("pump: SIGTERM").unwrap_or_else(|| panic!("the wrapper logged no SIGTERM\n{}", h.transcript()));
+            let ladder_ms = u128::from(stopped_ms) + LADDER_TERM_AFTER.as_millis();
             assert!(
-                trapped_ms < u128::from(stopped_ms) + LADDER_TERM_AFTER.as_millis(),
-                "the TERM reached the CLI at {trapped_ms}, the wrapper's SIGTERM came at {stopped_ms}: only the shim's ladder sent it\n{}",
+                if terms == "TERM\n" { trapped_ms < ladder_ms } else { trapped_ms + 100 >= ladder_ms },
+                "the CLI's log {terms:?} was last written at {trapped_ms}, the wrapper's SIGTERM came at {stopped_ms}: one TERM is the stop's own, a second only the ladder's\n{}",
                 h.transcript()
             );
+        } else {
+            assert_eq!(std::fs::read_to_string(&term_log).unwrap_or_default(), "TERM\n", "the child got exactly one SIGTERM\n{}", h.transcript());
         }
-        assert_eq!(std::fs::read_to_string(&term_log).unwrap_or_default(), "TERM\n", "the child got exactly one SIGTERM\n{}", h.transcript());
         assert_eq!(status.code(), Some(143), "the child's own code (its trap exits 143)\n{}", h.transcript());
         let note = h.end_note();
         assert!(note_has(&note, "end:sigterm"), "{note}");

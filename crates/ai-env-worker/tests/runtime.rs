@@ -216,11 +216,11 @@ async fn the_handshake_signs_the_challenge_and_pushes_the_catalog() {
     assert_eq!(tunnel.hello.worker_id, "worker-a");
     assert_eq!(tunnel.hello.alg, SigAlg::Ed25519 as i32);
     assert_eq!(tunnel.hello.public_key, key().public_key().bytes().to_vec());
-    assert_eq!(tunnel.hello.protocol, 1);
+    assert_eq!(tunnel.hello.protocol, 2);
     assert_eq!(tunnel.hello.sdk_version, ai_env_worker::SDK_VERSION);
     assert!(tunnel.proof_ok, "the proof verifies over §P's transcript");
     let catalog = tunnel.catalog.clone().expect("a catalog");
-    assert_eq!(catalog.sources, vec![map::descriptor(&echo.descriptor()), map::descriptor(&sleeper.descriptor())]);
+    assert_eq!(catalog.sources, vec![map::descriptor(&echo.descriptor(), false), map::descriptor(&sleeper.descriptor(), false)]);
     let more: Vec<_> = tunnel.drain(Duration::from_millis(300)).await;
     assert!(!more.iter().any(|m| matches!(m, worker_frame::Msg::Catalog(_))), "exactly one catalog: {more:?}");
     assert_eq!(relay.alpn(), vec![Some(b"h2".to_vec())], "the worker offered ALPN h2");
@@ -242,11 +242,11 @@ async fn the_handshake_signs_with_an_ml_dsa_key() {
     assert_eq!(tunnel.hello.worker_id, "worker-a");
     assert_eq!(tunnel.hello.alg, SigAlg::MlDsa65 as i32);
     assert_eq!((tunnel.hello.public_key.len(), tunnel.hello.public_key.as_slice()), (1952, public.bytes()));
-    assert_eq!(tunnel.hello.protocol, 1);
+    assert_eq!(tunnel.hello.protocol, 2);
     assert_eq!(tunnel.hello.sdk_version, ai_env_worker::SDK_VERSION);
     assert!(tunnel.proof_ok, "the proof verifies over §P's transcript");
     assert_eq!(relay.proofs(), 1);
-    assert_eq!(tunnel.catalog.clone().expect("a catalog").sources, vec![map::descriptor(&echo.descriptor())]);
+    assert_eq!(tunnel.catalog.clone().expect("a catalog").sources, vec![map::descriptor(&echo.descriptor(), false)]);
     tunnel.send(invoke(&rid(1), "echo", "echo", r#"{"text":"msg"}"#, 30_000, (0, 0, 0))).await;
     assert_eq!(data(&tunnel.call(&rid(1), WAIT).await), br#"{"text":"msg"}"#);
     let _ = stop.send(());
@@ -836,7 +836,7 @@ async fn frames_out_of_order_end_the_tunnel() {
     let mut after = relay.tunnel(WAIT).await;
     let gap = relay.dials()[1].saturating_duration_since(sent);
     assert!(gap < t.refused_floor, "transient: {gap:?}");
-    after.send(relay_frame::Msg::Challenge(ai_env_relay_proto::v1::Challenge { nonce: vec![0; 32], relay_id: "relay-test".into(), protocol: 1 })).await;
+    after.send(relay_frame::Msg::Challenge(ai_env_relay_proto::v1::Challenge { nonce: vec![0; 32], relay_id: "relay-test".into(), protocol: 2 })).await;
     assert!(after.ended(WAIT).await);
     // A frame with no arm before AuthOk.
     let mut unknown = relay.tunnel(WAIT).await;
@@ -863,6 +863,9 @@ async fn build_refuses_what_it_cannot_serve() {
     assert_eq!(refusal(builder(&relay).worker_id("A").source(echo())), BuildError::BadWorkerId("A".into()));
     assert_eq!(refusal(Worker::builder().worker_id("w1").signer(common::signer()).source(echo())), BuildError::MissingRelay);
     assert_eq!(refusal(Worker::builder().worker_id("w1").relay(common::endpoint(&relay)).source(echo())), BuildError::MissingSigner);
+    assert_eq!(refusal(Worker::builder().worker_id("w1").relay(common::endpoint(&relay)).signer(common::signer()).source(echo())), BuildError::MissingAgentRing);
+    let nameless = ai_env_worker::RelayEndpoint::new("ai-env-relay:443").expect("an address").ca_pem(&pki().ca_a).expect("CA A");
+    assert_eq!(refusal(builder(&relay).relay(nameless).source(echo())), BuildError::UnnamedRelay, "or any relay could say for whom a token is");
     assert_eq!(refusal(builder(&relay)), BuildError::NoSource);
     let mut many = builder(&relay);
     for i in 0..65 {
@@ -952,7 +955,7 @@ async fn check_reports_and_closes() {
     tunnel.send(ping(1)).await;
     let report = checking.await.expect("joined").expect("accepted");
     assert_eq!(report.relay_id, fake_relay::RELAY_ID);
-    assert_eq!(report.protocol, 1);
+    assert_eq!(report.protocol, 2);
     assert_eq!(report.tunnel_id, fake_relay::TUNNEL_ID);
     assert_eq!(report.whitelist_version, fake_relay::WHITELIST_VERSION);
     assert_eq!(report.sources, 2);

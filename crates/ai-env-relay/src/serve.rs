@@ -134,6 +134,8 @@ pub(crate) struct RelayState {
     pub(crate) kx: Mutex<KxCounts>,
     /// Token faults to `relay.log`, at the request log's refusal rate (R-53, R-66).
     pub(crate) fault_log: Mutex<TokenBucket>,
+    /// The same for the agent tokens whose signature was good: forged ones, which anybody can send, never use it up.
+    pub(crate) agent_fault_log: Mutex<TokenBucket>,
     /// The private face's connections, each watched from its accept to its close (R-103, R-105).
     pub(crate) private_conns: PrivateConns,
     /// Calls to `Registry::install` (R-110; `RelayApp::catalog_installs`, for the tests).
@@ -196,6 +198,7 @@ impl RelayApp {
             dropped_chunks: AtomicU64::new(0),
             kx: Mutex::default(),
             fault_log: Mutex::new(TokenBucket::new(l.log_refusals_per_min, l.log_refusals_per_min, Instant::now())),
+            agent_fault_log: Mutex::new(TokenBucket::new(l.log_refusals_per_min, l.log_refusals_per_min, Instant::now())),
             private_conns: PrivateConns::default(),
             catalog_installs: AtomicU64::new(0),
             started: Instant::now(),
@@ -209,7 +212,7 @@ impl RelayApp {
     /// One poll of the live directory, with R-18's revocations and R-26's sweep, then R-90's judgement of every live
     /// tunnel's peer; tests call it instead of waiting for the tick. The access list has no such step: nothing is ever
     /// closed by it (R-144), and each request reads it (R-145).
-    pub fn poll_files(&self) -> [(&'static str, files::Poll); 6] {
+    pub fn poll_files(&self) -> [(&'static str, files::Poll); 8] {
         let st = &self.state;
         let now = st.now();
         let outcomes = st.live.poll(now, st.max_stale());
@@ -225,6 +228,8 @@ impl RelayApp {
                 "grants" => described(st, &st.live.grants.loaded()),
                 "peers" => described(st, &st.live.peers.loaded()),
                 "access" => described(st, &st.live.access.loaded()),
+                "agent-key" => described(st, &st.live.agent_key.loaded()),
+                "agent-revoked" => described(st, &st.live.agent_revoked.loaded()),
                 _ => described(st, &st.live.tls.loaded()),
             };
             let version = if matches!(outcome, Poll::Missing) { String::new() } else { version };
@@ -594,6 +599,8 @@ impl RelayApp {
         let (grants_version, _, grants_age_s) = described(st, &st.live.grants.loaded());
         let (peers_version, _, peers_age_s) = described(st, &st.live.peers.loaded());
         let (access_version, _, access_age_s) = described(st, &st.live.access.loaded());
+        let (agent_keys_version, _, agent_keys_age_s) = described(st, &st.live.agent_key.loaded());
+        let (revoked_version, _, revoked_age_s) = described(st, &st.live.agent_revoked.loaded());
         let kx = *st.kx.lock().unwrap_or_else(PoisonError::into_inner);
         StatusLine {
             relay_version: crate::RELAY_VERSION.to_string(),
@@ -615,6 +622,10 @@ impl RelayApp {
             peers_age_s,
             access_version,
             access_age_s,
+            agent_keys_version,
+            agent_keys_age_s,
+            revoked_version,
+            revoked_age_s,
             tls_loaded: st.live.tls.loaded().is_some(),
             // R-132: every config `tls::server_config` builds requires client certificates on the public face.
             client_certs: st.live.tls.loaded().is_some(),

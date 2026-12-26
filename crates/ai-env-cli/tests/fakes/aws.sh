@@ -616,6 +616,10 @@ case "${1:-} ${2:-}" in
     fi ;;
   "ssm get-parameters")
     if [ -z "${FAKE_AWS_SSM_DIR:-}" ]; then echo "fake aws: FAKE_AWS_SSM_DIR is not set" >&2; exit 2; fi
+    if [ "$(printf '%s\n' "$names" | sed '/^$/d' | wc -l)" -gt 10 ]; then
+      printf "\nAn error occurred (ValidationException) when calling the GetParameters operation: 1 validation error detected: Value at 'names' failed to satisfy constraint: Member must have length less than or equal to 10\n" >&2
+      exit 254
+    fi
     found=
     missing=
     for n in $(printf '%s\n' "$names" | sed '/^$/d'); do

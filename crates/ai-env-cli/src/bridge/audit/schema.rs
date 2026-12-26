@@ -166,8 +166,18 @@ pub mod event {
     /// microvm61b: `worker push` wrote `/ai-env/workers/<worker_id>/env`: `worker_id`, `version`, `fp16` (the
     /// canonical text's 16-hex fingerprint), `names` (a count); `from` (`prev` with `--prev`).
     pub const WORKER_PUSH: &str = "worker_push";
+    /// `relay token-key`: `op` (`make`, `publish`, `promote`), `kid`, `outcome` (`made`, `published`, `promoted`,
+    /// `unchanged`); for the last three `version`, `not_after` and the counts `rules` and `restricted`.
+    pub const AGENT_KEYGEN: &str = "agent_keygen";
+    /// `relay token mint`, a row a token: `outcome` (`minted`, `cancelled`, `timeout`, `failed`), `jti`, `agent`, `kid`,
+    /// `ttl` (seconds), `scope` (its name), `scope_fp` (its 16-hex fingerprint), `batch` (how many tokens one touch
+    /// signed), `exp`; `session` with `--chat`. Never the token.
+    pub const AGENT_TOKEN: &str = "agent_token";
+    /// `relay token revoke`, a row an entry: `kind` (`jti`, `kid`), `id`, `outcome` (`revoked`, `unchanged`, `unknown`);
+    /// `agent` with `--agent`; `version`, and `pruned`, the ended entries that the write took out.
+    pub const AGENT_REVOKE: &str = "agent_revoke";
     /// Every event above, in the registry's order.
-    pub const ALL: [&str; 56] = [
+    pub const ALL: [&str; 59] = [
         VM_RUN,
         VM_REUSE,
         VM_ADOPT,
@@ -224,6 +234,9 @@ pub mod event {
         RELAY_ACCESS,
         WORKER_IMPORT,
         WORKER_PUSH,
+        AGENT_KEYGEN,
+        AGENT_TOKEN,
+        AGENT_REVOKE,
     ];
 }
 
@@ -257,7 +270,7 @@ const fn ev(name: &'static str, required: &'static [&'static str], optional: &'s
 
 use SessionFrom::{Detail, Envelope, None as NoSession};
 
-/// Every event, in this order: `remote::audit_event::ALL` (37), `accounts::audit_event::ALL` (6), [`event::ALL`] (56).
+/// Every event, in this order: `remote::audit_event::ALL` (37), `accounts::audit_event::ALL` (6), [`event::ALL`] (59).
 pub static EVENTS: &[EventSpec] = &[
     // ---- remote::audit_event (S8 to S10, A1; then S11 part A's six) ----
     // S13 (WM-R53): `relay`, the spawn's session-token word (`minted`, `no_agent`, …), unless it is `off`.
@@ -378,6 +391,10 @@ pub static EVENTS: &[EventSpec] = &[
     // microvm61b: ids, counts, words and a 16-hex fingerprint; never a variable's name nor a value.
     ev("worker_import", &["worker_id", "names", "sources"], &["update"], NO, NoSession, NONE),
     ev("worker_push", &["worker_id", "version", "fp16", "names"], &["from"], NO, NoSession, NONE),
+    // Agent tokens: ids, a scope's and an agent's name, counts and a 16-hex fingerprint; never a token.
+    ev("agent_keygen", &["op", "kid", "outcome"], &["version", "not_after", "rules", "restricted"], NO, NoSession, NONE),
+    ev("agent_token", &["outcome", "jti", "agent", "kid", "ttl", "scope", "scope_fp", "batch", "exp"], &["session"], NO, Detail("session"), NONE),
+    ev("agent_revoke", &["kind", "id", "outcome"], &["agent", "version", "pruned"], NO, NoSession, NONE),
 ];
 
 /// The registered event `name`.
@@ -509,7 +526,7 @@ mod tests {
         let modules: Vec<&str> = crate::bridge::remote::audit_event::ALL.iter().chain(crate::bridge::accounts::audit_event::ALL.iter()).chain(event::ALL.iter()).copied().collect();
         let names: Vec<&str> = EVENTS.iter().map(|s| s.name).collect();
         assert_eq!(names, modules, "EVENTS is remote::audit_event::ALL, then accounts::audit_event::ALL, then event::ALL");
-        assert_eq!(EVENTS.len(), 99);
+        assert_eq!(EVENTS.len(), 102);
         let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "unique names");
         for s in EVENTS {

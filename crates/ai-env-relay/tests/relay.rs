@@ -6,12 +6,13 @@ mod common;
 use std::time::Duration;
 
 use ai_env_relay::files::{content_version, Poll, FETCHED_FILE};
-use ai_env_relay::lists::{ACCESS_FILE, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
+use ai_env_relay::lists::{ACCESS_FILE, AGENT_KEY_FILE, AGENT_REVOKED_FILE, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
 use ai_env_relay::reqlog::{CALL_KEYS, STATUS_KEYS};
 use ai_env_relay::Limits;
 use ai_env_relay_proto::v1::{relay_frame, worker_frame, CallChunk, CallRequest, Catalog, Chunk, Limits as WireLimits, WorkerFrame};
 use ai_env_worker::session::SessionClaims;
-use common::keys::{key_seed, test_key};
+use common::keys::{key_seed, test_key, test_mldsa_key};
+use common::logs::{hear_the_relay, Written};
 use common::rig::*;
 use common::worker::*;
 use tokio::time::Instant;
@@ -41,7 +42,7 @@ async fn a_worker_authenticates_and_its_catalog_is_listed() {
     let mut a = TestWorker::open(&rig).await;
     assert_eq!(a.challenge.nonce.len(), 32);
     assert_eq!(a.challenge.relay_id, "relay-test");
-    assert_eq!(a.challenge.protocol, 1);
+    assert_eq!(a.challenge.protocol, 2);
     let ok = a.authenticate("worker-a", 1).await.expect("authenticated");
     assert_eq!(uuid::Uuid::parse_str(&ok.tunnel_id).unwrap().get_version_num(), 7);
     assert_eq!(ok.whitelist_version, content_version(&rig.read(WORKERS_FILE)));
@@ -122,7 +123,7 @@ async fn each_auth_fault_is_the_same_authentication_failed() {
             "bad_protocol",
             false,
             Box::new(|c| {
-                let h = ai_env_relay_proto::v1::Hello { protocol: 2, ..hello("worker-a", 1) };
+                let h = ai_env_relay_proto::v1::Hello { protocol: 1, ..hello("worker-a", 1) };
                 let p = proof(c, &h, 1);
                 vec![worker_frame::Msg::Hello(h), worker_frame::Msg::AuthProof(p)]
             }),
@@ -349,6 +350,7 @@ async fn a_missing_or_refused_whitelist_fails_closed_at_once() {
     rig.write(WORKERS_FILE, &good);
     rig.poll();
     let _a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
+    rig.write_agent_key(&[agent_entry(&["*/*"], &["example.alpha/*"])]);
     rig.remove(GRANTS_FILE);
     rig.poll();
     let mut client = rig.client().await;
@@ -436,7 +438,7 @@ async fn mldsa_tunnel(rig: &Rig, seed: u8) -> Result<TestWorker, tonic::Status> 
 /// log or relay.log holds a key, a digest or an algorithm's name.
 #[tokio::test]
 async fn an_ml_dsa_worker_serves_until_its_entry_names_another_key() {
-    let (rig, written, _guard) = access_rig().await;
+    let (rig, written, _guard) = access_rig(&[]).await;
     let mut workers = default_workers();
     workers[0] = mldsa_entry("worker-a", 1, &["example.alpha*"], NOT_AFTER);
     rig.write_workers(&workers);
@@ -640,8 +642,8 @@ async fn a_narrower_catalog_after_a_restart_drops_the_old_names() {
     let _t2 = TestWorker::connect(&rig, "worker-a", 1, vec![source("example.alpha", &["get", "list"])]).await.serve(Script::echo("worker-a"));
     let listed = list(&mut client, &token).await.unwrap();
     assert_eq!(names(&listed), vec![("example.alpha".to_string(), true)]);
-    let gone = call(&mut client, &token, "example.alpha.logs", "get", b"{}").await.expect_err("dropped");
-    assert_eq!((gone.code(), gone.message()), (Code::NotFound, "no such source"));
+    call(&mut client, &token, "example.alpha.logs", "get", b"{}").await.expect_err("dropped");
+    assert_eq!(rig.lines("call").pop().unwrap()["outcome"], "not_found", "gone, not offline");
     let (chunks, _) = drain(call(&mut client, &token, "example.alpha", "get", b"{}").await.expect("routed to tunnel 2")).await;
     assert_eq!(chunks.len(), 1);
     let s = rig.app.snapshot();
@@ -669,8 +671,8 @@ async fn a_stopped_worker_revoked_or_narrowed_is_listed_no_more() {
     rig.write_workers(&default_workers()[1..]);
     rig.poll();
     assert_eq!(names(&list(&mut client, &token).await.unwrap()), vec![("example.beta".to_string(), false)]);
-    let gone = call(&mut client, &token, "example.alpha", "get", b"{}").await.expect_err("revoked");
-    assert_eq!((gone.code(), gone.message()), (Code::NotFound, "no such source"));
+    call(&mut client, &token, "example.alpha", "get", b"{}").await.expect_err("revoked");
+    assert_eq!(rig.lines("call").pop().unwrap()["outcome"], "not_found", "gone, not offline");
 
     let mut workers = default_workers();
     workers[1].sources = vec!["example.beta.*".into()];
@@ -706,7 +708,10 @@ async fn a_stopped_worker_past_its_not_after_is_listed_no_more() {
     rig.write_fetched(rig.clock.unix());
     let polled = rig.poll();
     assert!(matches!(polled[0], ("workers", Poll::Unchanged)), "workers.json untouched");
-    assert_eq!(names(&list(&mut client, &rig.token("g-all")).await.unwrap()), vec![("example.beta".to_string(), false)]);
+    // The rig's agent token has ended by then.
+    let claims = agent_claims(&["*/*"]);
+    let today = sign_agent(&test_mldsa_key(AGENT_KEY_N), &ai_env_worker::agent_jwt::AgentClaims { iat: rig.clock.unix(), exp: rig.clock.unix() + claims.ttl, ..claims });
+    assert_eq!(names(&list_as(&mut client, &rig.token("g-all"), &[today]).await.unwrap()), vec![("example.beta".to_string(), false)]);
     let s = rig.app.snapshot();
     assert_eq!((s.tunnels, s.sources_live, s.sources_offline), (0, 0, 1));
 }
@@ -1017,56 +1022,73 @@ async fn the_caps_reach_the_worker_and_bind_the_caller() {
     assert_eq!((line["bytes"].as_u64(), line["truncated"].as_bool(), line["code"].as_i64()), (Some(204_800), Some(true), Some(0)));
 }
 
-/// Relay 18.
+/// Relay 18, with R-48 and R-49 as the agent token has them: a scope is the reach, and a grant opens nothing. Whatever its
+/// session's grant, a chat lists and calls what its agent token names, held to the key's rules, and everything else is 7
+/// `not granted`, a source that does not exist among it. The grants file matters to a restricted source alone.
 #[tokio::test]
-async fn grants_default_deny() {
+async fn a_scope_is_the_reach_and_a_grant_opens_nothing() {
     let rig = Rig::start().await;
-    let _a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
+    let a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
     let b = TestWorker::connect(&rig, "worker-b", 2, catalog_b()).await.serve(Script::echo("worker-b"));
     let mut client = rig.client().await;
-    let denied = |r: Result<tonic::Streaming<CallChunk>, tonic::Status>| {
-        let s = r.expect_err("refused");
-        (s.code(), s.message().to_string())
-    };
-    let none = rig.token("g-none");
-    assert!(list(&mut client, &none).await.unwrap().sources.is_empty());
-    assert_eq!(denied(call(&mut client, &none, "example.alpha", "get", b"{}").await), (Code::PermissionDenied, "not granted".into()));
-
-    let get = rig.token("g-alpha-get");
-    let (chunks, _) = drain(call(&mut client, &get, "example.alpha", "get", b"{}").await.expect("granted")).await;
-    assert_eq!(chunks.len(), 1);
-    for (source, op) in [("example.alpha", "list"), ("example.beta", "get"), ("example.zzz", "get")] {
-        assert_eq!(denied(call(&mut client, &get, source, op, b"{}").await), (Code::PermissionDenied, "not granted".into()), "{source}/{op}");
+    let denied = (Code::PermissionDenied, "not granted".to_string());
+    let get = agent_for(&["example.alpha/get"]);
+    for grant in ["g-none", "g-alpha-get", "g-all"] {
+        let token = rig.token(grant);
+        assert_eq!(listed_ops(&list_as(&mut client, &token, std::slice::from_ref(&get)).await.unwrap()), [ops_row("example.alpha", &["get"])], "{grant}");
+        answered(call_as(&mut client, &token, &get, "example.alpha", "get").await).await;
+        for (source, op) in [("example.alpha", "list"), ("example.alpha.logs", "get"), ("example.beta", "get"), ("example.zzz", "get")] {
+            assert_eq!(refusal(call_as(&mut client, &token, &get, source, op).await), denied, "{grant}: {source}/{op}");
+        }
     }
+    assert_eq!((a.invokes().len(), b.invokes().len()), (3, 0));
 
+    // A scope that names every source: one that does not exist is `not granted` too, so a glob is no way to ask; an op
+    // of a source it may read is told apart.
     let all = rig.token("g-example");
-    assert_eq!(denied(call(&mut client, &all, "example.zzz", "get", b"{}").await), (Code::NotFound, "no such source".into()));
-    assert_eq!(denied(call(&mut client, &all, "example.alpha", "zzz", b"{}").await), (Code::NotFound, "no such op".into()));
+    assert_eq!(refusal(call(&mut client, &all, "example.zzz", "get", b"{}").await), denied);
+    assert_eq!(rig.lines("call").pop().unwrap()["outcome"], "not_found", "the owner's log tells them apart");
+    assert_eq!(refusal(call(&mut client, &all, "example.alpha", "zzz", b"{}").await), (Code::NotFound, "no such op".into()));
     b.link.as_ref().unwrap().cut();
     rig.until(Duration::from_secs(10), "B offline", |r| r.app.snapshot().sources_offline == 1).await;
-    assert_eq!(denied(call(&mut client, &all, "example.beta", "get", b"{}").await), (Code::Unavailable, "source offline".into()));
+    assert_eq!(refusal(call(&mut client, &all, "example.beta", "get", b"{}").await), (Code::Unavailable, "source offline".into()));
     // R-31's order: the op before `Offline` (an offline source keeps its descriptor, R-26).
-    assert_eq!(denied(call(&mut client, &all, "example.beta", "zzz", b"{}").await), (Code::NotFound, "no such op".into()));
+    assert_eq!(refusal(call(&mut client, &all, "example.beta", "zzz", b"{}").await), (Code::NotFound, "no such op".into()));
 
-    // Loaded but not fresh (R-16, R-17): new grants read while `fetched` holds no time. The token signers, still
-    // fresh, pass first (R-31), and the grants step refuses as for no grants file.
-    rig.write(FETCHED_FILE, b"x\n");
+    // The key's rules hold a wider token.
+    rig.write_agent_key(&[agent_entry(&["example.alpha/list"], &[])]);
+    rig.poll();
+    assert_eq!(listed_ops(&list(&mut client, &all).await.unwrap()), [ops_row("example.alpha", &["list"])]);
+    assert_eq!(refusal(call(&mut client, &all, "example.alpha", "get", b"{}").await), denied);
+    answered(call(&mut client, &all, "example.alpha", "list", b"{}").await).await;
+
+    // The grants file, needed by a restricted source: read while `fetched` holds no time (R-16, R-17), then gone. The
+    // open source goes on, and a list leaves the restricted one out.
+    rig.write_agent_key(&[agent_entry(&["*/*"], &["example.alpha/*"])]);
+    rig.write_access(&[access_entry(CHAT, &["g-example"])]);
+    rig.poll();
+    let chat = rig.chat_token("g-none", CHAT);
+    answered(call(&mut client, &chat, "example.alpha", "get", b"{}").await).await;
+    let open = [ops_row("example.alpha.logs", &["get", "list"]), ops_row("example.beta", &["get", "list"])];
+    let good = rig.read(GRANTS_FILE);
     let mut more = default_grants();
     more.push(ai_env_relay::lists::Grant { grant_id: "g-more".into(), allow: vec!["example.alpha/get".into()] });
-    rig.write_grants(&more);
-    rig.poll();
-    assert_eq!(denied(call(&mut client, &all, "example.alpha", "get", b"{}").await), (Code::Unavailable, "grants not loaded".into()));
-    let s = list(&mut client, &all).await.expect_err("grants not fresh");
-    assert_eq!((s.code(), s.message()), (Code::Unavailable, "grants not loaded"));
-    rig.write_fetched(rig.clock.unix());
-    rig.poll();
-    list(&mut client, &all).await.expect("fresh again");
-
-    rig.remove(GRANTS_FILE);
-    rig.poll();
-    assert_eq!(denied(call(&mut client, &all, "example.alpha", "get", b"{}").await), (Code::Unavailable, "grants not loaded".into()));
-    let s = list(&mut client, &all).await.expect_err("no grants");
-    assert_eq!((s.code(), s.message()), (Code::Unavailable, "grants not loaded"));
+    for gone in [false, true] {
+        if gone {
+            rig.remove(GRANTS_FILE);
+        } else {
+            rig.write(FETCHED_FILE, b"x\n");
+            rig.write_grants(&more);
+        }
+        rig.poll();
+        assert_eq!(refusal(call(&mut client, &chat, "example.alpha", "get", b"{}").await), (Code::Unavailable, "grants not loaded".into()), "gone: {gone}");
+        answered(call(&mut client, &chat, "example.alpha.logs", "get", b"{}").await).await;
+        assert_eq!(listed_ops(&list(&mut client, &chat).await.unwrap()), open, "gone: {gone}");
+        rig.write(GRANTS_FILE, &good);
+        rig.write_fetched(rig.clock.unix());
+        rig.poll();
+        answered(call(&mut client, &chat, "example.alpha", "get", b"{}").await).await;
+    }
 }
 
 /// Relay 19 (amended: its many refused tokens on one connection are R-53's subject, not R-105's, so the connection's
@@ -1094,7 +1116,7 @@ async fn session_tokens_gate_the_private_face_alike() {
         assert_refused(call(&mut client, token, "example.alpha", "get", b"{}").await.expect_err("call refused"));
     }
     // No header, and two.
-    assert_refused(client.list_sources(tonic::Request::new(ai_env_relay_proto::v1::ListSourcesRequest {})).await.expect_err("no header"));
+    assert_refused(client.list_sources(tonic::Request::new(ai_env_relay_proto::v1::ListSourcesRequest::default())).await.expect_err("no header"));
     let valid = rig.token("g-all");
     let mut twice = with_token(request("example.alpha", "get", b"{}"), &valid);
     twice.metadata_mut().append(ai_env_relay::session::SESSION_HEADER, valid.parse().unwrap());
@@ -1126,31 +1148,6 @@ async fn session_tokens_gate_the_private_face_alike() {
     assert_refused(list(&mut client, &valid).await.expect_err("mac removed"));
     assert_refused(call(&mut client, &valid, "example.alpha", "get", b"{}").await.expect_err("mac removed"));
     assert_eq!(a.invokes().len(), 1);
-}
-
-const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn b64url_encode(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for c in bytes.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..=c.len() {
-            out.push(B64URL[(n >> (18 - 6 * i)) as usize & 63] as char);
-        }
-    }
-    out
-}
-
-fn b64url_decode(s: &str) -> Vec<u8> {
-    let vals: Vec<u32> = s.bytes().map(|b| B64URL.iter().position(|x| *x == b).unwrap() as u32).collect();
-    let mut out = Vec::new();
-    for c in vals.chunks(4) {
-        let n = c.iter().enumerate().fold(0u32, |acc, (i, v)| acc | (v << (18 - 6 * i)));
-        for i in 0..c.len() - 1 {
-            out.push((n >> (16 - 8 * i)) as u8);
-        }
-    }
-    out
 }
 
 /// A token of these exact claims, signed by a seed's key: what W/M's `session::mint` would refuse to make.
@@ -1188,7 +1185,8 @@ async fn the_caller_is_the_tokens_never_the_requests() {
         ("mac", claims.session_id.as_str(), "g-all", VM_ID)
     );
     let printed = format!("{inv:?}");
-    assert!(!printed.contains(&token) && !printed.contains(token.split('.').nth(2).unwrap()), "no Invoke field holds the token");
+    assert!(!printed.contains(&token) && !printed.contains(token.split('.').nth(2).unwrap()), "no Invoke field holds the session token");
+    assert_eq!(inv.agent_token, agent(), "the agent token goes to the worker, which verifies it itself");
 }
 
 /// Relay 21 (paused: a session's bucket gets a token back each half second, which twenty slow lists would take).
@@ -1399,8 +1397,9 @@ async fn params_are_bounded_json_objects() {
 async fn the_request_log_carries_ids_and_hashes_only() {
     let l = Limits { calls_per_session: 3, calls_per_tunnel: 2, session_burst: 20, ..limits() };
     let rig = Rig::start_with(l).await;
-    // R-146: an access list loaded; the tokens of the outcomes below that go through it are `token`'s, of its chat.
-    rig.write_access(&[access_entry(CHAT, &["g-example"])]);
+    // R-146: an access list loaded, and `example.alpha` restricted; `token` is of the list's chat.
+    rig.write_access(&[access_entry(CHAT, &["g-all"])]);
+    rig.write_agent_key(&[agent_entry(&["*/*"], &["example.alpha/list"])]);
     rig.poll();
     // A answers by its params: echo, an error, a cut, a slow stream or a gap; B and C stay silent.
     let a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::with(|inv, out| {
@@ -1503,10 +1502,10 @@ async fn the_request_log_carries_ids_and_hashes_only() {
     // unauthenticated, denied, not_found, invalid.
     let refused = client.call(tonic::Request::new(req("example.alpha", "echo"))).await.expect_err("no token");
     driven.push((request_id(refused.metadata()), "unauthenticated", 16));
-    let refused = call(&mut client, &rig.token("g-none"), "example.alpha", "get", b"{}").await.expect_err("denied");
+    let refused = call_as(&mut client, &token, &agent_for(&["example.beta/*"]), "example.alpha", "get").await.expect_err("denied");
     driven.push((request_id(refused.metadata()), "denied", 7));
     let refused = call(&mut client, &token, "example.zzz", "get", b"{}").await.expect_err("not found");
-    driven.push((request_id(refused.metadata()), "not_found", 5));
+    driven.push((request_id(refused.metadata()), "not_found", 7));
     let refused = call(&mut client, &token, "Bad Name", "get", b"{}").await.expect_err("invalid");
     driven.push((request_id(refused.metadata()), "invalid", 3));
     // worker_gone, then offline: B's transport dropped under a pending call.
@@ -1520,12 +1519,12 @@ async fn the_request_log_carries_ids_and_hashes_only() {
     let refused = call(&mut client, &gone, "example.beta", "get", b"{}").await.expect_err("offline");
     driven.push((request_id(refused.metadata()), "offline", 14));
     // not_ready.
-    let good_grants = rig.read(GRANTS_FILE);
-    rig.remove(GRANTS_FILE);
+    let revoked = rig.read(AGENT_REVOKED_FILE);
+    rig.remove(AGENT_REVOKED_FILE);
     rig.poll();
     let refused = call(&mut client, &gone, "example.alpha", "get", b"{}").await.expect_err("not ready");
     driven.push((request_id(refused.metadata()), "not_ready", 14));
-    rig.write(GRANTS_FILE, &good_grants);
+    rig.write(AGENT_REVOKED_FILE, &revoked);
     rig.write_fetched(rig.clock.unix());
     rig.poll();
     // shutdown, last.
@@ -1553,6 +1552,7 @@ async fn the_request_log_carries_ids_and_hashes_only() {
     for line in rig.sink.lines() {
         assert!(!line.contains("ZZ-SENTINEL"), "{line}");
         assert!(!line.contains(&token) && !line.contains(&token[3..40]), "a token in {line}");
+        assert!(agent().split('.').all(|part| !line.contains(&part[..40])), "an agent token in {line}");
         assert!(key_texts.iter().all(|k| !line.contains(k.as_str())), "a key in {line}");
         assert!(!line.contains('*'), "a glob in {line}");
         assert!(PEER_NETS.iter().all(|net| !line.contains(net)), "a peers network in {line}");
@@ -1564,6 +1564,8 @@ async fn the_request_log_carries_ids_and_hashes_only() {
     assert_eq!(keys_of(&status), sorted(&STATUS_KEYS[2..]));
     assert_eq!(status["peers_version"], format!("{:016x}", content_version(&rig.read(ai_env_relay::lists::PEERS_FILE))));
     assert_eq!(status["access_version"], format!("{:016x}", content_version(&rig.read(ACCESS_FILE))));
+    assert_eq!(status["agent_keys_version"], format!("{:016x}", content_version(&rig.read(AGENT_KEY_FILE))));
+    assert_eq!(status["revoked_version"], format!("{:016x}", content_version(&rig.read(AGENT_REVOKED_FILE))));
 }
 
 /// Relay 26 (paused).
@@ -1847,7 +1849,7 @@ async fn the_private_header_list_fits_a_token_and_no_more() {
     let rig = Rig::start().await;
     let mut client = rig.client().await;
     let with = |value_len: usize, pad: usize| {
-        let mut r = tonic::Request::new(ai_env_relay_proto::v1::ListSourcesRequest {});
+        let mut r = tonic::Request::new(ai_env_relay_proto::v1::ListSourcesRequest::default());
         r.metadata_mut().insert(ai_env_relay::session::SESSION_HEADER, "t".repeat(value_len).parse().unwrap());
         if pad > 0 {
             r.metadata_mut().insert("x-pad", "p".repeat(pad).parse().unwrap());
@@ -1960,33 +1962,17 @@ async fn the_status_line_counts_and_names_nothing_secret() {
     // R-146: the access file's version and age, never a chat or a grant of it.
     assert_eq!(line["access_version"], format!("{:016x}", content_version(&rig.read(ACCESS_FILE))));
     assert_eq!(line["access_age_s"].as_u64(), Some(50), "fetched at T0 - 8, the wall clock at T0 + 42");
+    // The two agent lists' versions and ages, never a key, a rule or a token's id.
+    assert_eq!(line["agent_keys_version"], format!("{:016x}", content_version(&rig.read(AGENT_KEY_FILE))));
+    assert_eq!(line["revoked_version"], format!("{:016x}", content_version(&rig.read(AGENT_REVOKED_FILE))));
+    assert_eq!((line["agent_keys_age_s"].as_u64(), line["revoked_age_s"].as_u64()), (Some(42), Some(42)));
     let text = line.to_string();
     assert!(!text.contains(CHAT) && !text.contains("g-example"), "an access entry in {text}");
+    assert!(!text.contains(&agent_entry(&[], &[]).kid), "an agent key in {text}");
     assert!(PEER_NETS.iter().all(|net| !text.contains(net)) && !text.contains("test-net-2"), "a peers entry in {text}");
     assert!(!text.contains('*') && !text.contains("ZZ-SENTINEL") && !text.contains(&token[3..40]));
     let key = test_key(1).public_key().b64();
     assert!(!text.contains(&key));
-}
-
-/// relay.log's lines, as `reqlog::log_subscriber`'s formatter wrote them.
-#[derive(Clone, Default)]
-struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Written {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Written {
-    fn lines(&self) -> Vec<String> {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap().lines().map(str::to_string).collect()
-    }
 }
 
 /// Relay 36 (F23): a thousand PING frames with the ACK flag that answer no ping of the relay's, on a public connection
@@ -2146,7 +2132,7 @@ async fn eight_refused_tokens_cut_their_connection() {
     for _ in 0..3 {
         list(&mut client, &refused).await.expect_err("refused");
     }
-    let s = client.list_sources(tonic::Request::new(ai_env_relay_proto::v1::ListSourcesRequest {})).await.expect_err("no token");
+    let s = client.list_sources(tonic::Request::new(ai_env_relay_proto::v1::ListSourcesRequest::default())).await.expect_err("no token");
     assert_eq!(s.code(), Code::Unauthenticated);
     let eighth = Instant::now();
     list(&mut client, &valid).await.expect_err("the one with no header was the eighth");
@@ -3187,7 +3173,7 @@ async fn a_certificate_serves_its_own_worker_only() {
 }
 
 /// Relay 49 (R-49): an answer over `list_max_bytes` is refused 8 `catalog too large`, with its list line, and the bound
-/// is the encoded answer's after the grant's filter: a grant narrowed to one op is served the same source.
+/// is the encoded answer's after the scope's filter: a token for one op is served the same source.
 #[tokio::test]
 async fn a_list_over_its_cap_is_refused() {
     assert_eq!(Limits::default().list_max_bytes, 507_904, "LD-R50's share of a stream, 496 KiB");
@@ -3201,7 +3187,7 @@ async fn a_list_over_its_cap_is_refused() {
     assert_eq!((s.code(), s.message()), (Code::ResourceExhausted, "catalog too large"));
     let line = rig.lines("list").pop().unwrap();
     assert_eq!((line["outcome"].as_str(), line["code"].as_i64()), (Some("too_large"), Some(8)));
-    let listed = list(&mut client, &rig.token("g-alpha-get")).await.expect("its one op fits");
+    let listed = list_as(&mut client, &rig.token("g-all"), &[agent_for(&["example.alpha/get"])]).await.expect("its one op fits");
     assert_eq!(names(&listed), vec![("example.alpha".to_string(), true)]);
 }
 
@@ -3247,57 +3233,30 @@ async fn a_stop_beats_a_cut_due_at_the_same_instant() {
     drop(idle);
 }
 
-/// The relay with the access tests' limits (a session's rate never in the way) and everything it logs through relay.log's
+/// The relay with the access tests' limits (a session's rate never in the way), these sources restricted and everything it logs through relay.log's
 /// own subscriber, at every level of the relay's targets, for the rest of the test's thread.
-async fn access_rig() -> (Rig, Written, tracing::subscriber::DefaultGuard) {
+async fn access_rig(restricted: &[&str]) -> (Rig, Written, tracing::subscriber::DefaultGuard) {
     let written = Written::default();
     let w = written.clone();
     let guard = tracing::subscriber::set_default(ai_env_relay::reqlog::log_subscriber(Some("trace"), 60_000, move || w.clone()));
     hear_the_relay();
     let rig = Rig::start_with(Limits { session_burst: 10_000, session_per_min: 60_000, ..limits() }).await;
+    rig.write_agent_key(&[agent_entry(&["*/*"], restricted)]);
+    rig.poll();
     (rig, written, guard)
 }
 
-/// Every log callsite hit so far speaks to this thread's subscriber. Tests run side by side, and with one subscriber
-/// registered `tracing` caches a callsite off when its first hit comes on a thread with none: a line of that callsite
-/// would then not be seen here until the cache is rebuilt, its absence proving nothing.
-fn hear_the_relay() {
-    tracing::callsite::rebuild_interest_cache();
-}
-
-/// A source's name and its ops, as `ListSources` shows them.
-fn listed_ops(r: &ai_env_relay_proto::v1::ListSourcesResponse) -> Vec<(String, Vec<String>)> {
-    r.sources.iter().map(|s| s.descriptor.as_ref().unwrap()).map(|d| (d.name.clone(), d.ops.iter().map(|o| o.name.clone()).collect())).collect()
-}
-
-/// One row of `listed_ops`.
-fn ops_row(name: &str, ops: &[&str]) -> (String, Vec<String>) {
-    (name.to_string(), ops.iter().map(|o| o.to_string()).collect())
-}
-
-/// A refused call's (code, message).
-fn refusal(r: Result<tonic::Streaming<CallChunk>, tonic::Status>) -> (Code, String) {
-    let s = r.expect_err("refused");
-    (s.code(), s.message().to_string())
-}
-
-/// The call answered: its chunks' one final and no error. `Script::echo`'s answer, or a held call's.
-async fn answered(r: Result<tonic::Streaming<CallChunk>, tonic::Status>) {
-    let (chunks, end) = drain(r.expect("granted")).await;
-    assert!(end.is_ok(), "{end:?}");
-    assert!(chunks.last().is_some_and(|c| c.r#final && c.error.is_none()), "{chunks:?}");
-}
-
-/// Relay 52 (R-145): a running token, minted once with a grant in no list. No entry: an empty catalog and 7 `not
-/// granted`. An entry for its chat, polled: the same token lists that grant's ops and its calls reach the worker, and
-/// the worker's `Caller.grant_id` and the call line's `grant` name the grant that allowed the call, while the list line and
-/// a denied call's line keep the token's. Two grants: `ListSources` unions them, a call goes through the first that
-/// allows it, a token's own grant before any of the entry's. Its removal, polled: the same token is back to nothing,
+/// Relay 52 (R-145): every source restricted, an agent token that names them all, and a running session token, minted once
+/// with a grant in no list. No entry: an empty catalog and 7 `not granted`. An entry for its chat, polled: the same tokens
+/// list that grant's ops and their calls reach the worker, and the worker's `Caller.grant_id` and the call line's `grant`
+/// name the grant that approved the call, while the list line and a denied call's line keep the session token's. Two grants:
+/// `ListSources` unions them, a call goes through the first that allows it, in the entry's order whatever the token's own
+/// grant. Its removal, polled: the same token is back to nothing,
 /// with no tunnel closed, while a call in flight finishes (its line naming its grant). No line of the request log or
 /// relay.log holds the chat's id, and no `Invoke` carries it.
 #[tokio::test]
 async fn an_access_entry_opens_a_running_token_and_its_removal_closes_it() {
-    let (rig, written, _guard) = access_rig().await;
+    let (rig, written, _guard) = access_rig(&["*/*"]).await;
     let a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
     let b = TestWorker::connect(&rig, "worker-b", 2, catalog_b()).await.serve(Script::echo("worker-b"));
     let c = TestWorker::connect(&rig, "worker-c", 5, catalog_c()).await.serve(Script::silent());
@@ -3343,7 +3302,7 @@ async fn an_access_entry_opens_a_running_token_and_its_removal_closes_it() {
     assert_eq!(refusal(call(&mut client, &token, "other.x", "get", b"{}").await), denied, "neither grant allows it");
     let own = rig.chat_token("g-example", CHAT);
     answered(call(&mut client, &own, "example.alpha", "get", b"{}").await).await;
-    assert_eq!(a.invoke(3).await.caller.unwrap().grant_id, "g-example", "a token's own grant first");
+    assert_eq!(a.invoke(3).await.caller.unwrap().grant_id, "g-alpha-get", "the entry's order, not the token's own grant");
 
     // A call in flight through the entry; the entry removed, the other chat's staying: the token is back to nothing at
     // its next request, the call finishes, and no tunnel hears of it.
@@ -3383,8 +3342,8 @@ async fn an_access_entry_opens_a_running_token_and_its_removal_closes_it() {
     }
 }
 
-/// Relay 53's two tokens of one chat, one with a grant in no list and one with `g-alpha-get`, on one live tunnel and one
-/// client, and what every other file's status keys said before any step.
+/// Relay 53's two session tokens of one chat, one with a grant in no list and one with `g-alpha-get`, both with the agent
+/// token for every source, `example.alpha` restricted and `example.alpha.logs` open, on one live tunnel and one client, and what every other file's status keys said before any step.
 struct OneChat<'a> {
     rig: &'a Rig,
     worker: Served,
@@ -3410,36 +3369,37 @@ impl OneChat<'_> {
         assert_eq!(s.sessions, 2, "{what}: no session");
     }
 
-    /// The entry adds nothing, and the token with a grant of its own keeps it.
+    /// The entry approves nothing, a token's own grant no more than it; the open source goes on.
     async fn closed(&mut self, what: &str) {
         let denied = (Code::PermissionDenied, "not granted".to_string());
-        assert!(list(&mut self.client, &self.bare).await.unwrap().sources.is_empty(), "{what}: the entry adds nothing to a list");
-        assert_eq!(refusal(call(&mut self.client, &self.bare, "example.alpha", "get", b"{}").await), denied, "{what}: nor to a call");
-        assert_eq!(listed_ops(&list(&mut self.client, &self.own).await.unwrap()), [ops_row("example.alpha", &["get"])], "{what}: the token's own grant stands");
-        answered(call(&mut self.client, &self.own, "example.alpha", "get", b"{}").await).await;
-        assert_eq!(refusal(call(&mut self.client, &self.own, "example.alpha", "list", b"{}").await), denied, "{what}: and nothing more");
+        for token in [self.bare.clone(), self.own.clone()] {
+            assert_eq!(listed_ops(&list(&mut self.client, &token).await.unwrap()), [ops_row("example.alpha.logs", &["get", "list"])], "{what}: the open source alone");
+            assert_eq!(refusal(call(&mut self.client, &token, "example.alpha", "get", b"{}").await), denied, "{what}: the restricted one");
+            answered(call(&mut self.client, &token, "example.alpha.logs", "get", b"{}").await).await;
+        }
         self.alone(what);
     }
 
-    /// The entry adds its grant, to either token.
+    /// The entry approves the restricted source, for either token.
     async fn open(&mut self, what: &str) {
         let every = [ops_row("example.alpha", &["get", "list"]), ops_row("example.alpha.logs", &["get", "list"])];
         assert_eq!(listed_ops(&list(&mut self.client, &self.bare).await.unwrap()), every, "{what}: the entry adds to a list");
         answered(call(&mut self.client, &self.bare, "example.alpha", "list", b"{}").await).await;
-        assert_eq!(listed_ops(&list(&mut self.client, &self.own).await.unwrap()), every, "{what}: the union with the token's own");
+        assert_eq!(listed_ops(&list(&mut self.client, &self.own).await.unwrap()), every, "{what}: for either token");
         answered(call(&mut self.client, &self.own, "example.alpha", "list", b"{}").await).await;
         self.alone(what);
     }
 }
 
 /// Relay 53 (R-144, R-145): the list fails closed, and alone. Never written (`missing`, once), refused by the shared parser
-/// or as bytes, removed, its entry lapsed, or loaded from a fetch 901 s old while every other list is fresh: the entry adds
-/// nothing, and a token keeps its own grant (`OneChat::closed`). Each time no tunnel is closed, no client's connection and
+/// or as bytes, removed, its entry lapsed, or loaded from a fetch 901 s old while every other list is fresh: the restricted
+/// source is closed to every token of the chat, one whose own grant allows it among them, and the open one goes on
+/// (`OneChat::closed`). Each time no tunnel is closed, no client's connection and
 /// no session is lost, every other file stays loaded at its own version (`OneChat::alone`), and a good list applies again
 /// at once (`OneChat::open`).
 #[tokio::test]
 async fn the_access_list_fails_closed_and_alone() {
-    let (rig, written, _guard) = access_rig().await;
+    let (rig, written, _guard) = access_rig(&["example.alpha/*"]).await;
     let worker = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
     let (channel, link) = rig.private_channel().await;
     let client = ai_env_relay_proto::v1::relay_client::RelayClient::new(channel);
@@ -3522,7 +3482,7 @@ async fn the_access_list_fails_closed_and_alone() {
     rig.write_fetched(T0 + 99);
     rig.write_access(&[access_entry(CHAT, &["g-example"])]);
     let polled = rig.poll();
-    assert!(polled[..5].iter().all(|(_, p)| *p == Poll::Unchanged) && matches!(polled[5], ("access", Poll::Loaded { .. })), "{polled:?}");
+    assert!(polled.iter().all(|(file, p)| *file == "access" || *p == Poll::Unchanged) && matches!(polled[5], ("access", Poll::Loaded { .. })), "{polled:?}");
     assert_eq!(rig.app.snapshot().access_age_s, 901);
     chat.closed("stale").await;
     assert_eq!(rig.poll()[5], ("access", Poll::Unchanged));
@@ -3542,25 +3502,24 @@ async fn the_access_list_fails_closed_and_alone() {
     assert!(reload_lines.iter().map(ToString::to_string).chain(log).all(|l| !l.contains("g-example")), "a grant of the list in {reload_lines:?}");
 }
 
-/// Relay 54 (R-145): the list's key is the token's `chat_id` and nothing else. A token with no `chat_id` whose
-/// `session_id` is the entry's chat matches no entry, nor does one naming another chat with that `session_id`; each lists
-/// and calls under its own grant alone. A token of that chat, with any session, matches.
+/// Relay 54 (R-145), every source restricted: the list's key is the session token's `chat_id` and nothing else. A token with
+/// no `chat_id` whose `session_id` is the entry's chat matches no entry, nor does one naming another chat with that
+/// `session_id`, whatever its own grant: neither lists or calls anything. A token of that chat, with any session, matches.
 #[tokio::test]
 async fn a_token_without_a_chat_matches_no_entry() {
     let rig = Rig::start().await;
     let a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
     let mut client = rig.client().await;
+    rig.write_agent_key(&[agent_entry(&["*/*"], &["*/*"])]);
     rig.write_access(&[access_entry(CHAT, &["g-all"])]);
     assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
     let denied = (Code::PermissionDenied, "not granted".to_string());
     let with = |chat: Option<&str>, grant: &str| mint(7, &SessionClaims { session_id: CHAT.into(), chat_id: chat.map(str::to_string), ..rig.claims(grant) });
-    for (token, what) in [(with(None, "no-grant"), "no chat"), (with(Some(OTHER_CHAT), "no-grant"), "another chat")] {
-        assert!(list(&mut client, &token).await.unwrap().sources.is_empty(), "{what}");
-        assert_eq!(refusal(call(&mut client, &token, "example.alpha", "get", b"{}").await), denied, "{what}");
-    }
-    for (token, what) in [(with(None, "g-alpha-get"), "no chat"), (with(Some(OTHER_CHAT), "g-alpha-get"), "another chat")] {
-        assert_eq!(listed_ops(&list(&mut client, &token).await.unwrap()), [ops_row("example.alpha", &["get"])], "{what}: its own grant alone");
-        assert_eq!(refusal(call(&mut client, &token, "example.alpha", "list", b"{}").await), denied, "{what}");
+    for grant in ["no-grant", "g-alpha-get"] {
+        for (token, what) in [(with(None, grant), "no chat"), (with(Some(OTHER_CHAT), grant), "another chat")] {
+            assert!(list(&mut client, &token).await.unwrap().sources.is_empty(), "{what}, {grant}");
+            assert_eq!(refusal(call(&mut client, &token, "example.alpha", "get", b"{}").await), denied, "{what}, {grant}");
+        }
     }
     assert_eq!(a.invokes().len(), 0, "nothing reached the worker");
     let chat = rig.chat_token("no-grant", CHAT);
@@ -3586,7 +3545,7 @@ fn claims_of(rig: &Rig, id: &str, grant_id: &str) -> SessionClaims {
 /// Relay 46 (R-135, R-145): `kid` `mac-a` for a grant only `mac-b` holds: `ListSources` and `Call` 7 `not granted` (outcome
 /// `denied`), its line naming the caller, no session made and nothing at a worker; its own grant passes, on both, by the
 /// one glob of its set that matches, neither the first nor the last; a signer without `grants` reaches every grant.
-/// An access entry takes a signer no further than its set, on both calls alike: a set matching a token's `no-grant` and
+/// With every source restricted, an access entry takes a signer no further than its set, on both calls alike: a set matching a token's `no-grant` and
 /// one grant of the entry's two lists that grant's ops and calls through it, the worker's `Caller.grant_id` and the call
 /// line's `grant` naming it, while the other, which the entry sorts first, reaches nothing; a set matching only the
 /// token's own grant gets nothing from the entry; a set matching the entry but not the token's own grant is refused
@@ -3617,12 +3576,11 @@ async fn a_signer_mints_for_its_own_grants_only() {
 
     // Its own grant, by its glob, on both.
     let own = mint(7, &claims_of(&rig, "mac-a", "g-alpha-get"));
-    assert_eq!(names(&list(&mut client, &own).await.expect("its own grant")), [("example.alpha".to_string(), true)]);
+    let both = [("example.alpha".to_string(), true), ("example.alpha.logs".to_string(), true)];
+    assert_eq!(names(&list(&mut client, &own).await.expect("its own grant")), both, "what it reads is the agent token's matter");
     let (chunks, _) = drain(call(&mut client, &own, "example.alpha", "get", b"{}").await.expect("its own grant")).await;
     assert_eq!(chunks.len(), 1);
     assert_eq!(rig.app.snapshot().sessions, 1, "its session");
-    // The grant's own rules still bind what the signer may name.
-    denied(call(&mut client, &own, "example.alpha", "list", b"{}").await.expect_err("g-alpha-get holds no list"));
     // mac-b holds the grant mac-a could not name; its token for mac-a's grant is refused the same.
     let theirs = mint(8, &claims_of(&rig, "mac-b", "g-example"));
     list(&mut client, &theirs).await.expect("mac-b's own grant");
@@ -3645,6 +3603,7 @@ async fn a_signer_mints_for_its_own_grants_only() {
         signer_of("mac-f", 12, Some(&["no-grant"])),
     ]);
     rig.write_access(&[access_entry(CHAT, &["g-alpha-get", "g-all"])]);
+    rig.write_agent_key(&[agent_entry(&["*/*"], &["*/*"])]);
     rig.poll();
     let chat_of = |seed: u8, id: &str, grant: &str| mint(seed, &SessionClaims { chat_id: Some(CHAT.into()), ..claims_of(&rig, id, grant) });
     let every = [ops_row("example.alpha", &["get", "list"]), ops_row("example.alpha.logs", &["get", "list"])];
@@ -3766,58 +3725,59 @@ async fn a_relay_refuses_a_token_minted_for_another() {
     assert_eq!(a.invokes().len(), 1);
 }
 
-/// Relay 55 (R-155, with R-135 and R-145; M-R186): a restricted grant reaches a chat only through the sole signer, and the
-/// relay needs no change. The two signers as `relay allow` binds them: `mac` (key 7) to `no-grant` and the open grant
-/// (`g-alpha-get` here), `mac-sole` (key 8) to those and the restricted one (`g-example`). One chat's entry holds both
-/// grants. Two tokens of that chat with the same own grant, one of each signer: `mac`'s lists and calls the open grant's
-/// op alone, and is refused 7 `not granted` on the rest, nothing reaching the restricted grant's worker; `mac-sole`'s lists
-/// both grants' ops and its call reaches that worker, whose `Caller` names `mac-sole` and the restricted grant. A `mac` token
-/// whose own grant is the restricted one is refused whole, no session made; another chat's `mac-sole` token gets nothing
-/// from this chat's entry.
+/// Relay 55 (R-155, with R-135 and R-145; M-R186): a restricted source reaches a chat only through the sole signer. The
+/// two signers as `relay allow` binds them: `mac` (key 7) to `no-grant` and the open grant (`g-alpha-get` here), `mac-sole`
+/// (key 8) to those and the restricted one (`g-beta`, whose one rule the agent key's entry restricts). One chat's entry
+/// holds both grants, and one agent token names every source. With `mac`'s session token it lists and calls the open
+/// sources, and is refused 7 `not granted` on the restricted one, nothing reaching its worker; with `mac-sole`'s it lists
+/// and calls that one too, the worker's `Caller` naming `mac-sole` and the restricted grant. A `mac` token whose own grant is
+/// the restricted one is refused whole, no session made; another chat's `mac-sole` token gets nothing from this chat's
+/// entry.
 #[tokio::test]
-async fn a_restricted_grant_reaches_a_chat_only_through_the_sole_signer() {
+async fn a_restricted_source_reaches_a_chat_only_through_the_sole_signer() {
     let rig = Rig::start().await;
     let a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
     let b = TestWorker::connect(&rig, "worker-b", 2, catalog_b()).await.serve(Script::echo("worker-b"));
     let mut client = rig.client().await;
-    rig.write_signers(&[signer_of("mac", 7, Some(&["no-grant", "g-alpha-get"])), signer_of("mac-sole", 8, Some(&["g-alpha-get", "g-example", "no-grant"]))]);
-    rig.write_access(&[access_entry(CHAT, &["g-alpha-get", "g-example"])]);
+    let mut grants = default_grants();
+    grants.push(ai_env_relay::lists::Grant { grant_id: "g-beta".into(), allow: vec!["example.beta/*".into()] });
+    rig.write_grants(&grants);
+    rig.write_agent_key(&[agent_entry(&["*/*"], &["example.beta/*"])]);
+    rig.write_signers(&[signer_of("mac", 7, Some(&["no-grant", "g-alpha-get"])), signer_of("mac-sole", 8, Some(&["g-alpha-get", "g-beta", "no-grant"]))]);
+    rig.write_access(&[access_entry(CHAT, &["g-alpha-get", "g-beta"])]);
     rig.poll();
     let chat_of = |seed: u8, id: &str, chat: &str, grant: &str| mint(seed, &SessionClaims { chat_id: Some(chat.into()), ..claims_of(&rig, id, grant) });
     let (shared, sole) = (chat_of(7, "mac", CHAT, "no-grant"), chat_of(8, "mac-sole", CHAT, "no-grant"));
     let denied = (Code::PermissionDenied, "not granted".to_string());
+    let open = [ops_row("example.alpha", &["get", "list"]), ops_row("example.alpha.logs", &["get", "list"])];
 
-    // `mac`: the open grant alone, whatever the entry holds.
-    assert_eq!(listed_ops(&list(&mut client, &shared).await.expect("its own grant")), [ops_row("example.alpha", &["get"])], "the open grant's one op");
+    // `mac`: the open sources alone, whatever the entry holds.
+    assert_eq!(listed_ops(&list(&mut client, &shared).await.expect("its own grant")), open);
     answered(call(&mut client, &shared, "example.alpha", "get", b"{}").await).await;
     let caller = a.invoke(0).await.caller.unwrap();
-    assert_eq!((caller.caller_id.as_str(), caller.grant_id.as_str()), ("mac", "g-alpha-get"));
-    for (source, op) in [("example.alpha", "list"), ("example.alpha.logs", "get"), ("example.beta", "get")] {
-        assert_eq!(refusal(call(&mut client, &shared, source, op, b"{}").await), denied, "{source}/{op}: the restricted grant alone allows it");
-    }
-    assert!(b.invokes().is_empty(), "nothing reached the restricted grant's worker");
+    assert_eq!((caller.caller_id.as_str(), caller.grant_id.as_str()), ("mac", "no-grant"), "an open source needs no approval: the session's own grant");
+    assert_eq!(refusal(call(&mut client, &shared, "example.beta", "get", b"{}").await), denied, "the restricted source");
+    assert!(b.invokes().is_empty(), "nothing reached the restricted source's worker");
 
-    // `mac-sole`: both grants, each call through the first that allows it.
-    let every = [ops_row("example.alpha", &["get", "list"]), ops_row("example.alpha.logs", &["get", "list"]), ops_row("example.beta", &["get", "list"])];
+    // `mac-sole`: all of them.
+    let every = [open.as_slice(), &[ops_row("example.beta", &["get", "list"])]].concat();
     assert_eq!(listed_ops(&list(&mut client, &sole).await.expect("its own grant")), every);
     answered(call(&mut client, &sole, "example.beta", "get", b"{}").await).await;
     let caller = b.invoke(0).await.caller.unwrap();
-    assert_eq!((caller.caller_id.as_str(), caller.grant_id.as_str()), ("mac-sole", "g-example"), "the restricted grant, through the sole signer");
-    answered(call(&mut client, &sole, "example.alpha", "list", b"{}").await).await;
-    assert_eq!(a.invoke(1).await.caller.unwrap().grant_id, "g-example");
-    answered(call(&mut client, &sole, "example.alpha", "get", b"{}").await).await;
-    assert_eq!(a.invoke(2).await.caller.unwrap().grant_id, "g-alpha-get", "the open grant first");
+    assert_eq!((caller.caller_id.as_str(), caller.grant_id.as_str()), ("mac-sole", "g-beta"), "the restricted grant, through the sole signer");
+    // The approval alone opens nothing: an agent token that does not name the source.
+    assert_eq!(refusal(call_as(&mut client, &sole, &agent_for(&["example.alpha/*"]), "example.beta", "get").await), denied);
 
     // `mac` naming the restricted grant as its own: refused whole (R-135), no session made.
     let sessions = rig.app.snapshot().sessions;
-    let own = chat_of(7, "mac", CHAT, "g-example");
+    let own = chat_of(7, "mac", CHAT, "g-beta");
     let s = list(&mut client, &own).await.expect_err("the restricted grant as its own");
     assert_eq!((s.code(), s.message()), (Code::PermissionDenied, "not granted"));
     assert_eq!(refusal(call(&mut client, &own, "example.beta", "get", b"{}").await), denied);
     assert_eq!(rig.app.snapshot().sessions, sessions, "no session made");
     // Another chat's sole token: nothing from this chat's entry.
     let theirs = chat_of(8, "mac-sole", OTHER_CHAT, "no-grant");
-    assert!(list(&mut client, &theirs).await.expect("its own grant").sources.is_empty(), "another chat's entry");
+    assert_eq!(listed_ops(&list(&mut client, &theirs).await.expect("its own grant")), open, "another chat's entry");
     assert_eq!(refusal(call(&mut client, &theirs, "example.beta", "get", b"{}").await), denied);
-    assert_eq!((a.invokes().len(), b.invokes().len()), (3, 1), "the three calls above and the one");
+    assert_eq!((a.invokes().len(), b.invokes().len()), (1, 1), "the two calls above");
 }
