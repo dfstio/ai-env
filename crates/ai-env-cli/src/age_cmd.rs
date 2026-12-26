@@ -537,11 +537,11 @@ impl AgeTool {
         // `# public key: age1pq1…`, then the identity, each once and nothing else.
         let mut recipients = text.lines().filter_map(|l| l.strip_prefix(crate::store::PUBLIC_KEY));
         let mut secrets = text.lines().filter(|l| l.starts_with("AGE-SECRET-KEY-"));
-        let start = "AGE-SECRET-KEY-PQ-1";
+        const START: &str = crate::wire::redact::start("AGE-SECRET-KEY-PQ-1 ");
         match (recipients.next(), recipients.next(), secrets.next(), secrets.next()) {
             (Some(recipient), None, Some(secret), None)
                 if matches!(decode_recipient(recipient), Ok(Recipient::Pq(_)))
-                    && secret.starts_with(start) =>
+                    && secret.starts_with(START) =>
             {
                 Ok((Zeroizing::new(secret.to_string()), recipient.to_string()))
             }
@@ -571,7 +571,7 @@ impl AgeTool {
         let out = child.wait_with_output()?;
         if !out.status.success() {
             return Err(CliError::Msg(
-                "that does not look like a valid AGE-SECRET-KEY identity".into(),
+                "that is not a valid AGE-SECRET-KEY line".into(),
             ));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -847,7 +847,8 @@ fn seal_notes(recipients_file: &Path, stderr: &[u8]) -> Vec<String> {
         .map(|line| match key_at(recipients_file) {
             Some(name) if line.contains("future quantum computer") => format!(
                 "warning: key {name:?} is classic: a future quantum computer could open the \
-                 files sealed to it — ai-env keys rotate {name} replaces it"
+                 files sealed to it — {}",
+                crate::rotate::way_out(name, recipients_file)
             ),
             _ => line.to_string(),
         })
@@ -1243,7 +1244,7 @@ mod tests {
         let key = Path::new("/k/keys/main/recipients.txt");
         assert_eq!(
             seal_notes(key, format!("{quantum}\n\n{other}\n").as_bytes()),
-            ["warning: key \"main\" is classic: a future quantum computer could open the files sealed to it — ai-env keys rotate main replaces it", other]
+            ["warning: key \"main\" is classic: a future quantum computer could open the files sealed to it — ai-env keys rotate main --rekey DIR replaces it", other]
         );
         assert_eq!(seal_notes(Path::new("/tmp/x/recipients.txt"), quantum.as_bytes()), [quantum]);
         assert!(seal_notes(key, b"").is_empty());

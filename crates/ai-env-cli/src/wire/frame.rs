@@ -717,7 +717,7 @@ pub enum Frame {
     /// Mac → VM (S10): unpark. A `stdin`, `stdin_eof`, `signal`, `ack` or
     /// `detach` for the spawn, and a `hello` resuming it, unpark it too. No
     /// answer: the Mac sends a `ping` beside it and takes the `pong`, or a
-    /// `stdin_ack`, as the socket's proof.
+    /// `stdin_ack` or the spawn's `exit`, as the socket's proof.
     Unpark { spawn_id: SpawnId },
 }
 

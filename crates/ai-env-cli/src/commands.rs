@@ -5,10 +5,12 @@ use crate::container;
 use crate::errors::{CliError, Result};
 use crate::git;
 use crate::select;
-use crate::store::{check_clobber, shown, write_atomic, KeyKind, Keystore};
+use crate::store::{check_clobber, shown, write_atomic, write_atomic_as, KeyKind, Keystore};
 use ai_env_age::{parse, Recipient, StanzaKind};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -126,7 +128,12 @@ pub struct DecryptOpts {
     pub force: bool,
 }
 
-fn load_container(file: &Path) -> Result<container::Container> {
+pub(crate) fn load_container(file: &Path) -> Result<container::Container> {
+    load_text(file).map(|(_, cont)| cont)
+}
+
+/// [`load_container`], with the file's whole text.
+fn load_text(file: &Path) -> Result<(String, container::Container)> {
     let text = read_file_string(file)?;
     if !container::has_marker(&text) {
         return Err(CliError::Corrupt(format!(
@@ -134,7 +141,8 @@ fn load_container(file: &Path) -> Result<container::Container> {
             file.display()
         )));
     }
-    container::read(&text)
+    let cont = container::read(&text)?;
+    Ok((text, cont))
 }
 
 /// The single decrypt pipeline: container pre-flight (exit 6), tag-based key
@@ -419,22 +427,58 @@ pub fn keys_forget(store: &Keystore, name: &str, yes: bool) -> Result<()> {
     if !store.key_exists(name) {
         return Err(CliError::NoKey(format!("key {name:?} does not exist")));
     }
+    let _rotation = crate::rotate::may_forget(store, name)?;
+    // Read before the key goes: what its files open with afterwards.
+    let recovery = store.recovery_recipient_of(name).ok().flatten().is_some();
+    let known = recovery || store.load_meta(name).is_some();
+    let again = match crate::rotate::replaced_by(store, name) {
+        Some(key) => format!("ai-env keys restore {key} --rekey DIR"),
+        None => format!("ai-env keys restore {name} --rekey DIR"),
+    };
     if !yes {
+        let after = if recovery {
+            "files encrypted to it become openable ONLY via their recovery identity"
+        } else if known {
+            "it has NO recovery identity: NOTHING will open the files encrypted to it (decrypt \
+             them first: ai-env decrypt)"
+        } else {
+            "its meta.toml does not tell whether it has a recovery identity: without one NOTHING \
+             will open the files encrypted to it"
+        };
         bail!(
             "`keys forget` deletes the local handle for {name:?}. The enclave key itself \
              cannot be deleted (CryptoKit SE keys are unenumerable) — it is orphaned \
-             forever, and files encrypted to it become openable ONLY via their recovery \
-             identity. Re-run with --yes to confirm"
+             forever, and {after}. Re-run with --yes to confirm"
         );
     }
-    fs::remove_dir_all(store.key_dir(name))?;
+    // Renamed first: a run stopped while it deletes leaves no half of a key.
+    let gone = store.key_dir(".forgotten");
+    let delete = || {
+        fs::remove_dir_all(&gone)
+            .map_err(|e| CliError::Msg(format!("cannot delete {}: {e}", gone.display())))
+    };
+    if gone.exists() {
+        delete()?;
+    }
+    fs::create_dir(&gone)?;
+    fs::rename(store.key_dir(name), gone.join(name))?;
+    delete()?;
     if store.default_key().as_deref() == Some(name) {
         let _ = fs::remove_file(store.root().join("default"));
     }
-    outln!(
-        "forgot key {name:?} (recovery identity in Strongbox still opens its files; \
-         recreate a working key later with: ai-env keys restore {name})"
-    );
+    if recovery {
+        outln!(
+            "forgot key {name:?} (recovery identity in Strongbox still opens its files; \
+             make them open with Touch ID again later with: {again})"
+        );
+    } else if known {
+        outln!("forgot key {name:?} (it had no recovery identity: nothing opens its files now)");
+    } else {
+        outln!(
+            "forgot key {name:?} (its files open only with its recovery identity, if it had one: \
+             {again})"
+        );
+    }
     Ok(())
 }
 
@@ -454,7 +498,35 @@ fn too_large(store: &Keystore, key: &str, cont: &container::Container) -> Result
     }))
 }
 
+/// `path`, still with the text `listed`, gets `ciphertext` as its payload; its
+/// notes, comments and permissions stay. `false`, and nothing is written, when
+/// it was changed since: sealing takes a moment (a Touch ID more), in which an
+/// editor may save.
+fn replace_payload(path: &Path, listed: &str, ciphertext: &[u8]) -> Result<bool> {
+    let text = container::with_ciphertext(listed, ciphertext)?;
+    if !unchanged(path, listed) {
+        return Ok(false);
+    }
+    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+    write_atomic_as(path, text.as_bytes(), mode)?;
+    Ok(true)
+}
+
+fn unchanged(path: &Path, listed: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|now| now == listed)
+}
+
+const CHANGED: &str = "it was changed since it was listed, so it is left as it is";
+
+fn is_folder(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        bail!("{}: not a readable directory", dir.display());
+    }
+    Ok(())
+}
+
 pub fn rekey(store: &Keystore, age: &AgeTool, dir: &Path, dry_run: bool, yes: bool) -> Result<()> {
+    is_folder(dir)?;
     rekey_filtered(store, age, dir, dry_run, yes, None)
 }
 
@@ -468,8 +540,10 @@ fn rekey_filtered(
     yes: bool,
     key_filter: Option<&str>,
 ) -> Result<()> {
-    let mut discovered: Vec<PathBuf> = Vec::new();
-    discover_containers(dir, 0, &mut discovered)?;
+    let (discovered, unseen) = containers_under(&[dir.to_path_buf()]);
+    if let Some(line) = unseen_line(&unseen) {
+        eprintln!("{line}");
+    }
     if discovered.is_empty() {
         outln!("no ai-env containers found under {}", dir.display());
         return Ok(());
@@ -478,16 +552,21 @@ fn rekey_filtered(
     // listing, the dry-run, and the >10 --yes gate all describe EXACTLY the
     // files that will be touched — never foreign-key files that would only
     // be skipped anyway.
-    let mut targets: Vec<(PathBuf, container::Container, String)> = Vec::new();
+    let mut targets: Vec<(PathBuf, String, container::Container, String)> = Vec::new();
     let mut skipped = 0usize;
     // Files of a key nothing may be sealed with: they stay, the others go on.
     let mut unsealable = 0usize;
-    for path in discovered {
+    for Place { path, real } in discovered {
+        if let Some(why) = a_link(&path, &real) {
+            eprintln!("skipping {} — {why}", path.display());
+            skipped += 1;
+            continue;
+        }
         // A container none of our keys can open (someone else's file, a
         // forgotten key, a corrupt payload) is skipped with a warning — not
         // a reason to abort the rest of the sweep.
-        let cont = match load_container(&path) {
-            Ok(c) => c,
+        let (text, cont) = match load_text(&path) {
+            Ok(read) => read,
             Err(e) => {
                 eprintln!("skipping {} — {e}", path.display());
                 skipped += 1;
@@ -525,7 +604,7 @@ fn rekey_filtered(
             skipped += 1;
             continue;
         }
-        targets.push((path, cont, key));
+        targets.push((path, text, cont, key));
     }
     let left = || match unsealable {
         0 => Ok(()),
@@ -541,7 +620,7 @@ fn rekey_filtered(
         );
         return left();
     }
-    for (path, _, key) in &targets {
+    for (path, _, _, key) in &targets {
         outln!("{}  (key {key:?})", path.display());
     }
     if dry_run {
@@ -560,51 +639,153 @@ fn rekey_filtered(
         );
     }
     let total = targets.len();
-    for (done, (path, cont, key)) in targets.iter().enumerate() {
-        let result = (|| -> Result<()> {
+    let (mut done, mut changed) = (0usize, 0usize);
+    for (path, text, cont, key) in &targets {
+        let result = (|| -> Result<bool> {
+            if !unchanged(path, text) {
+                return Ok(false); // before a Touch ID is spent on it
+            }
             let plaintext = age.decrypt_to_bytes(&store.identity_path(key), &cont.data)?;
             let ciphertext = age.encrypt(&store.recipients_path(key), &plaintext)?;
-            write_atomic(path, container::write_checked(&ciphertext)?.as_bytes())
+            replace_payload(path, text, &ciphertext)
         })();
-        if let Err(e) = result {
-            // Partial completion must be visible: everything re-encrypted so
-            // far is fine; re-running the same command finishes the rest.
-            eprintln!(
-                "aborted after {done} of {total} file(s) — re-run the same command to \
-                 finish the remainder"
-            );
-            return Err(e);
+        match result {
+            Ok(true) => {
+                eprintln!("re-encrypted {} with key {key:?}", path.display());
+                done += 1;
+            }
+            Ok(false) => {
+                eprintln!("FAILED {} — {CHANGED}", path.display());
+                changed += 1;
+            }
+            Err(e) => {
+                // Partial completion must be visible: everything re-encrypted so
+                // far is fine; re-running the same command finishes the rest.
+                eprintln!(
+                    "aborted after {done} of {total} file(s) — re-run the same command to \
+                     finish the remainder"
+                );
+                return Err(e);
+            }
         }
-        eprintln!("re-encrypted {} with key {key:?}", path.display());
     }
     if skipped > 0 {
         eprintln!("({skipped} file(s) skipped)");
     }
-    left()
+    left()?;
+    if changed > 0 {
+        bail!(
+            "{changed} file(s) were changed while this ran and are left as they are — run the same \
+             command again"
+        );
+    }
+    Ok(())
 }
 
-fn discover_containers(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
-    if depth > 8 {
-        return Ok(());
+/// Why a sweep leaves a file it came upon by a link of its own. The file itself
+/// is in no folder it was given, or it would have come upon that first.
+fn a_link(path: &Path, real: &Path) -> Option<String> {
+    let folder = real.parent().unwrap_or(real).display();
+    path.is_symlink().then(|| {
+        format!(
+            "a link to {}, outside the folder given: to re-encrypt it, give {folder}",
+            real.display()
+        )
+    })
+}
+
+/// What a walk came upon.
+pub(crate) struct Place {
+    pub path: PathBuf,
+    /// The file itself, when `path` leads to it through a link.
+    pub real: PathBuf,
+}
+
+/// Every container under `dirs`, however deep and each file once, and the
+/// folders and files that are missing, damaged or not readable.
+pub(crate) fn containers_under(dirs: &[PathBuf]) -> (Vec<Place>, Vec<Place>) {
+    let (mut found, mut unseen) = (Vec::new(), Vec::new());
+    let mut todo: Vec<Place> = Vec::new();
+    for dir in dirs.iter().rev() {
+        match dir.canonicalize() {
+            Ok(real) if real.is_dir() => todo.push(Place { path: dir.clone(), real }),
+            _ => unseen.push(Place { path: dir.clone(), real: dir.clone() }),
+        }
     }
-    let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            if !matches!(name.as_str(), ".git" | "target" | "node_modules" | ".svelte-kit") {
-                discover_containers(&path, depth + 1, out)?;
-            }
-        } else if path.is_file() && entry.metadata().map(|m| m.len() < 256 * 1024).unwrap_or(false)
-        {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if container::detect(&text) {
-                    out.push(path);
+    // Followed last: a place itself is seen before a link to it.
+    let mut links: VecDeque<PathBuf> = VecDeque::new();
+    // Links can lead to one place twice, and in a circle.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    loop {
+        let place = match todo.pop() {
+            Some(place) => place,
+            None => {
+                let Some(path) = links.pop_front() else { break };
+                match path.canonicalize() {
+                    Ok(real) => Place { path, real },
+                    // It leads nowhere.
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        let real = fs::read_link(&path).unwrap_or_default();
+                        unseen.push(Place { path, real });
+                        continue;
+                    }
                 }
+            }
+        };
+        if !seen.insert(place.real.clone()) {
+            continue;
+        }
+        let kind = match fs::metadata(&place.real) {
+            Ok(kind) => kind,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue, // gone meanwhile
+            Err(_) => {
+                unseen.push(place);
+                continue;
+            }
+        };
+        if kind.is_dir() {
+            let entries: std::io::Result<Vec<_>> =
+                fs::read_dir(&place.path).and_then(Iterator::collect);
+            let Ok(entries) = entries else {
+                unseen.push(place);
+                continue;
+            };
+            for entry in entries {
+                let (name, path) = (entry.file_name(), entry.path());
+                let left_out = [".git", "target", "node_modules", ".svelte-kit"];
+                if left_out.iter().any(|n| name.to_str() == Some(*n)) && path.is_dir() {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    links.push_back(path);
+                } else {
+                    todo.push(Place { path, real: place.real.join(name) });
+                }
+            }
+        } else if kind.is_file() && kind.len() < 256 * 1024 {
+            match fs::read_to_string(&place.real) {
+                Ok(text) if container::detect(&text) => found.push(place),
+                Ok(text) if container::damaged(&text) => unseen.push(place),
+                Ok(_) => {}
+                // Not a text, or gone meanwhile.
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) => {}
+                Err(_) => unseen.push(place),
             }
         }
     }
-    Ok(())
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    unseen.sort_by(|a, b| a.path.cmp(&b.path));
+    (found, unseen)
+}
+
+pub(crate) fn unseen_line(unseen: &[Place]) -> Option<String> {
+    let first = unseen.first()?;
+    Some(format!(
+        "not looked at: {} place(s) that are missing, damaged or not readable, the first: {}",
+        unseen.len(),
+        first.path.display()
+    ))
 }
 
 /// `keys add-recipient`: add a public recipient (server key, teammate) to a
@@ -621,6 +802,9 @@ pub fn keys_add_recipient(
 ) -> Result<()> {
     if !store.key_exists(name) {
         return Err(CliError::NoKey(format!("key {name:?} does not exist (ai-env keys list)")));
+    }
+    if let Some(dir) = rekey_dir {
+        is_folder(dir)?;
     }
     // The label is interpolated into a recipients.txt comment — a newline in
     // it would inject arbitrary (live) recipient lines.
@@ -658,8 +842,9 @@ pub fn keys_add_recipient(
         ),
         (Some(KeyKind::Classic), KeyKind::PostQuantum) => bail!(
             "that is a post-quantum recipient, and key {name:?} is classic: age seals no file to \
-             both kinds. Make the key post-quantum first (ai-env keys rotate {name}), or ask for \
-             a classic recipient (age1tag1…, age1se1… or age1…) — key {name:?} is unchanged"
+             both kinds. Make the key post-quantum first (ai-env keys rotate {name} --rekey DIR), \
+             or ask for a classic recipient (age1tag1…, age1se1… or age1…) — key {name:?} is \
+             unchanged"
         ),
         _ => {}
     }
@@ -736,55 +921,55 @@ pub fn keys_add_recipient(
 /// Files too large for the key are named first and left as they are. Files the
 /// identity cannot open are skipped with the REAL error (an infrastructure
 /// failure must not masquerade as "someone else's file"); per-file
-/// encrypt/write failures do not abort the rest of the sweep. With
-/// `leave_other_keys` a file that another key here opens is that key's, and is
-/// skipped.
+/// encrypt/write failures do not abort the rest of the sweep. A file that
+/// another key here opens is that key's, whatever the identity opens, and is
+/// skipped; only one of the key that `key_name` replaces is taken over.
+///
+/// `only`: the files that were shown and confirmed ([`opened_by`]). Another one
+/// that the identity opens by now stays as it is.
 pub fn restore_rekey_sweep(
     store: &Keystore,
     age: &AgeTool,
     dir: &Path,
     identity: &Zeroizing<String>,
     key_name: &str,
-    leave_other_keys: bool,
+    only: Option<&[PathBuf]>,
 ) -> Result<Sweep> {
-    let mut found: Vec<PathBuf> = Vec::new();
-    discover_containers(dir, 0, &mut found)?;
     let recipients = store.recipients_path(key_name);
     let mut sweep = Sweep::default();
-    let mut targets: Vec<(PathBuf, container::Container)> = Vec::new();
-    for path in found {
-        match load_container(&path) {
-            Ok(cont) => {
-                let owner = select::resolve_for_decrypt(store, None, &cont)
-                    .ok()
-                    .filter(|owner| leave_other_keys && owner != key_name);
-                if let Some(owner) = owner {
-                    eprintln!("skipping {} — belongs to key {owner:?}, not {key_name:?}", path.display());
-                    sweep.skipped += 1;
-                } else if let Some(why) = too_large(store, key_name, &cont)? {
-                    eprintln!("skipping {} — {why}", path.display());
-                    sweep.too_large += 1;
-                } else {
-                    targets.push((path, cont));
-                }
-            }
-            Err(e) => {
-                eprintln!("skipping {} — {e}", path.display());
-                sweep.skipped += 1;
-            }
-        }
+    let (found, unseen) = containers_under(&[dir.to_path_buf()]);
+    if let Some(line) = unseen_line(&unseen) {
+        eprintln!("{line}");
     }
-    for (path, cont) in &targets {
+    let targets = sweepable(store, found, key_name, |path, why, left| {
+        eprintln!("skipping {} — {why}", path.display());
+        *match left {
+            Left::ALink => &mut sweep.links,
+            Left::TooLarge => &mut sweep.too_large,
+            Left::NotForIt => &mut sweep.skipped,
+        } += 1;
+    })?;
+    for (path, text, cont) in &targets {
         match age.decrypt_with_identity_string(identity, &cont.data) {
+            Ok(_) if only.is_some_and(|files| !files.contains(path)) => {
+                eprintln!(
+                    "FAILED {} — the pasted identity opens it, and it was not among the files listed",
+                    path.display()
+                );
+                sweep.failed += 1;
+            }
             Ok(plaintext) => {
                 let written = age
                     .encrypt(&recipients, &plaintext)
-                    .and_then(|ct| container::write_checked(&ct))
-                    .and_then(|text| write_atomic(path, text.as_bytes()));
+                    .and_then(|ciphertext| replace_payload(path, text, &ciphertext));
                 match written {
-                    Ok(()) => {
+                    Ok(true) => {
                         eprintln!("re-encrypted {} to key {key_name:?}", path.display());
                         sweep.done += 1;
+                    }
+                    Ok(false) => {
+                        eprintln!("FAILED {} — {CHANGED}", path.display());
+                        sweep.failed += 1;
                     }
                     Err(e) => {
                         eprintln!("FAILED {} — {e}", path.display());
@@ -804,6 +989,75 @@ pub fn restore_rekey_sweep(
     Ok(sweep)
 }
 
+/// Those `found` that may become key `key_name`'s, with their text: no key here
+/// opens them, but for that one and the key it replaced, and they fit it (when
+/// it is there already). `left` is given each other one and why.
+fn sweepable(
+    store: &Keystore,
+    found: Vec<Place>,
+    key_name: &str,
+    mut left: impl FnMut(&Path, String, Left),
+) -> Result<Vec<(PathBuf, String, container::Container)>> {
+    let before = crate::rotate::predecessor(store, key_name);
+    let mut targets = Vec::new();
+    for Place { path, real } in found {
+        if let Some(why) = a_link(&path, &real) {
+            left(&path, why, Left::ALink);
+            continue;
+        }
+        let read = load_text(&path)
+            .and_then(|(text, cont)| Ok((select::keys_of_file(store, &cont)?, text, cont)));
+        let (mut owners, text, cont) = match read {
+            Ok(read) => read,
+            Err(e) => {
+                left(&path, e.to_string(), Left::NotForIt);
+                continue;
+            }
+        };
+        owners.retain(|key| key != key_name && Some(key) != before.as_ref());
+        let large =
+            if store.key_exists(key_name) { too_large(store, key_name, &cont)? } else { None };
+        if !owners.is_empty() {
+            let owners: Vec<String> = owners.iter().map(|k| format!("{k:?}")).collect();
+            left(
+                &path,
+                format!("belongs to key {}, not {key_name:?}", owners.join(" and ")),
+                Left::NotForIt,
+            );
+        } else if let Some(why) = large {
+            left(&path, why, Left::TooLarge);
+        } else {
+            targets.push((path, text, cont));
+        }
+    }
+    Ok(targets)
+}
+
+/// The files under `dir` that [`restore_rekey_sweep`] would take for `key_name`
+/// with `identity`. The key need not be there yet.
+pub fn opened_by(
+    store: &Keystore,
+    age: &AgeTool,
+    dir: &Path,
+    identity: &Zeroizing<String>,
+    key_name: &str,
+) -> Result<Vec<PathBuf>> {
+    let (found, _) = containers_under(&[dir.to_path_buf()]);
+    let targets = sweepable(store, found, key_name, |_, _, _| ())?;
+    Ok(targets
+        .into_iter()
+        .filter(|(_, _, cont)| age.decrypt_with_identity_string(identity, &cont.data).is_ok())
+        .map(|(path, _, _)| path)
+        .collect())
+}
+
+/// Why a sweep left a container.
+enum Left {
+    ALink,
+    TooLarge,
+    NotForIt,
+}
+
 /// What [`restore_rekey_sweep`] did with the containers it found; the caller
 /// reports it.
 #[derive(Debug, Default)]
@@ -811,6 +1065,7 @@ pub struct Sweep {
     pub done: usize,
     pub skipped: usize,
     pub too_large: usize,
+    pub links: usize,
     pub failed: usize,
 }
 
@@ -913,7 +1168,7 @@ impl DoctorLine {
 /// text is byte-identical to the historical `ai-env doctor` output, plus the
 /// stanza-types row ([`stanza_types_row`]) and what stands in the way of
 /// post-quantum keys: an age or a plugin too old for them, this macOS, a
-/// classic key; the bridge feature appends its own rows.
+/// classic key, a rotation not finished; the bridge feature appends its own rows.
 pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
     let mut lines = Vec::new();
     match AgeTool::probe() {
@@ -982,14 +1237,8 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
             "ok"
         };
         lines.push(DoctorLine::row(Tag::Ok, format!("key {name:<20} {recovery}")));
-        if store.kind_of(name) == Some(KeyKind::Classic) {
-            lines.push(DoctorLine::row(
-                Tag::Warn,
-                format!(
-                    "key {name} is classic: a future quantum computer could open its files  <- \
-                     ai-env keys rotate {name}"
-                ),
-            ));
+        if let Some(note) = crate::rotate::doctor_note(store, name) {
+            lines.push(DoctorLine::row(Tag::Warn, note));
         }
     }
 

@@ -151,6 +151,24 @@ pub fn forget_secret(value: &str) -> bool {
 /// Minimum length of an `eyJ…` token before it is treated as a JWE/JWT.
 pub const JWE_MIN_LEN: usize = 200;
 
+/// How a secret of some kind starts, for code that compares with it: `spaced` without the space at its end.
+///
+/// The compiler packs short texts into the program side by side (those of 4 bytes in a place of their own), so a start of its
+/// own there is followed by whatever text comes next. Sixteen capitals or digits after an `AKIA`, and the program trips
+/// `ai-env infra scan` (plan D7): by chance, in some builds only. The space stays behind the start, and no tripwire goes on
+/// over one. For comparisons (`starts_with`, `==`), not as a pattern of a `match`: for that the compiler writes the text anew.
+#[must_use]
+pub const fn start(spaced: &'static str) -> &'static str {
+    let (start, end) = spaced.split_at(spaced.len() - 1);
+    assert!(end.as_bytes()[0] == b' ', "a start is written with a space at its end");
+    start
+}
+
+/// How a long-term AWS access key id (an IAM user's) starts; `ASIA…` ids are temporary STS credentials.
+pub const KEY_ID_START: &str = start("AKIA ");
+/// How a JWE or a JWT starts.
+pub const JWT_START: &str = start("eyJ ");
+
 const KEY_NAMES: [&str; 7] =
     ["x-aws-proxy-auth", "authorization", "accesstoken", "git_config_value_", "oauth", "token", "secret"];
 
@@ -200,7 +218,7 @@ pub fn scrub(text: &str) -> Cow<'_, str> {
         }
         // AWS access key ids (`AKIA…` long-term, `ASIA…` session): 4 + 16 of
         // `[A-Z0-9]`, not glued to a longer identifier on either side.
-        if (rest.starts_with("AKIA") || rest.starts_with("ASIA")) && (i == 0 || !s.as_bytes()[i - 1].is_ascii_alphanumeric()) {
+        if (rest.starts_with(KEY_ID_START) || rest.starts_with("ASIA")) && (i == 0 || !s.as_bytes()[i - 1].is_ascii_alphanumeric()) {
             let b = rest.as_bytes();
             let body_ok = b.len() >= 20 && b[4..20].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
             if body_ok && b.get(20).is_none_or(|c| !c.is_ascii_alphanumeric()) {
@@ -211,7 +229,7 @@ pub fn scrub(text: &str) -> Cow<'_, str> {
                 continue;
             }
         }
-        if rest.starts_with("eyJ") {
+        if rest.starts_with(JWT_START) {
             let n: usize = rest.chars().take_while(|c| is_token_char(*c)).map(char::len_utf8).sum();
             if n >= JWE_MIN_LEN {
                 out.push_str(&format!("eyJ[redacted:jwe:len={n}]"));

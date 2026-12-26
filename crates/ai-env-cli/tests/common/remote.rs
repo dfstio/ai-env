@@ -45,9 +45,8 @@
 //! them alike on both links. It reports the workspace's VM path as its cwd
 //! (`FAKE_CWD`; the fs_root prefixes the real one) and the Mac's config dir
 //! in its mirror frames (`FAKE_CONFIG_DIR`). Every fake here is a hard link
-//! of a cached master, never a fresh file (macOS assesses each new
-//! executable's first exec, ≈0.3 s, serialised system-wide), so none is
-//! ever written over in place.
+//! of a cached copy (`tests/common/program.rs`), so none is ever written over
+//! in place.
 //!
 //! The remote session itself (the link, the pipeline, the data plane) is S8
 //! wave 1's (W1 to W4), merged by the lead's integration: the wrapper in
@@ -89,7 +88,7 @@
 use super::fake_endpoint::{FakeEndpoint, VmFactory, VmRoutes};
 use super::green_world::{self, Green};
 use super::fake_s3::FakeS3;
-use super::{curl_calls, fake_master, git_calls, install_fake_curl, install_fake_git, link_fake, write_knobs, CurlCall, GitCall, FAKE_V2, REMOVED_ENV, SESSION_ARGV};
+use super::{curl_calls, git_calls, install_fake_curl, install_fake_git, program, write_knobs, CurlCall, GitCall, FAKE_V2, REMOVED_ENV, SESSION_ARGV};
 use ai_env_cli::bridge::api::{Call, FakeState};
 use ai_env_cli::bridge::vm::fake_file::FileFakeMicrovmApi;
 use ai_env_cli::shim::health::{BoundPorts, ProbeSpec, ShimOpts, ShimState};
@@ -314,7 +313,7 @@ impl RemoteRig {
         let fake = root.join("fake.json");
         // S10: the platform's wall, asked for (`FakeState::enforce_wall`), and its end waiting for the VM's shim (`terminate_after_hook`).
         std::fs::write(&fake, serde_json::to_string_pretty(&FakeState { auto_advance: true, enforce_wall: true, terminate_after_hook: true, ..FakeState::new() }).expect("the fake's state")).expect("write fake.json");
-        link_fake(fake_master(), FAKE_V2, &root.join("vm-claude"));
+        program::install_fake(FAKE_V2, &root.join("vm-claude"));
         install_fake_git(&root.join("bin").join("git"), &root.join("git-mac.log"), &[]);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("the rig's runtime");
         // The first VM's shim, made now (probed below, once the knobs are

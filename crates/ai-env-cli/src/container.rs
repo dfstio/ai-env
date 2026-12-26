@@ -165,6 +165,15 @@ pub fn detect(text: &str) -> bool {
     read(text).is_ok()
 }
 
+/// A container whose payload does not read, unlike a text about them: a whole one
+/// has a header, longer than any example.
+#[must_use]
+pub fn damaged(text: &str) -> bool {
+    has_marker(text)
+        && find_var(text, "AI_ENV_DATA").is_some_and(|value| value.len() > 256)
+        && read(text).is_err()
+}
+
 /// [`write`], refused when docker could not read the `AI_ENV_DATA=` line: what
 /// every command that saves a file writes with. [`max_plaintext`] keeps a file
 /// from getting here for all the recipients ai-env knows.
@@ -177,6 +186,30 @@ pub fn write_checked(ciphertext: &[u8]) -> Result<String> {
         )));
     }
     Ok(write(ciphertext))
+}
+
+/// The container `text` with `ciphertext` as its payload and every other line,
+/// comments and notes included, byte for byte as it was. Refused like
+/// [`write_checked`] when docker could not read the line.
+pub fn with_ciphertext(text: &str, ciphertext: &[u8]) -> Result<String> {
+    write_checked(ciphertext)?; // its limit is the line's, whatever is around it
+    let mut out = String::with_capacity(text.len() + ciphertext.len() * 2);
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        // The first such line is the payload, as `read` takes it.
+        if replaced || !line.starts_with(DATA_PREFIX) {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(DATA_PREFIX);
+        out.push_str(&B64.encode(ciphertext));
+        out.push_str(&line[line.trim_end_matches(['\r', '\n']).len()..]);
+        replaced = true;
+    }
+    if read(&out)?.data != ciphertext {
+        return Err(CliError::Corrupt("AI_ENV_DATA could not be replaced (nothing was written)".into()));
+    }
+    Ok(out)
 }
 
 /// Render a container around a binary age ciphertext.

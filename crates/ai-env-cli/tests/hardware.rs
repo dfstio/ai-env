@@ -1,5 +1,5 @@
-//! Real-binary Secure Enclave tests: a new key, `keys restore` and `keys
-//! add-recipient`. Ignored by default:
+//! Real-binary Secure Enclave tests: a new key, `keys restore`, `keys rotate`
+//! and `keys add-recipient`. Ignored by default:
 //!
 //! ```sh
 //! AI_ENV_SE_TESTS=1 cargo test -p ai-env-cli -- --ignored
@@ -159,6 +159,64 @@ fn a_classic_recovery_identity_restores_a_classic_key() {
     let recovery = work.path().join("recovery.txt");
     fs::write(&recovery, format!("{identity}\n")).unwrap();
     assert_eq!(run(&["show", "mine.env", "-i", recovery.to_str().unwrap()]), plain, "opened with the recovery identity");
+}
+
+/// `keys rotate` with nothing faked: a classic key's files open in the enclave
+/// with the new post-quantum pair, and no longer with the old key. One that
+/// turns up later is taken over by the old enclave key (`rekey --to`), after
+/// which the old key can go.
+#[test]
+#[ignore = "needs a physical Secure Enclave + age binaries; set AI_ENV_SE_TESTS=1"]
+fn a_classic_key_is_rotated_to_a_post_quantum_one() {
+    if !enabled() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    let (old, _) = age_keygen("-pq=false");
+    let restore = ["keys", "restore", "mine", "--access-control=none"];
+    assert_ok(&ai_env(&keystore, work.path(), &restore, Some(&format!("{old}\n"))), "keys restore");
+    // `keys forget` and `keys rotate` look at the bridge's credentials: not at the owner's.
+    let bridge = work.path().join("bridge");
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(work.path()).env("AI_ENV_DIR", &keystore).env("AI_ENV_BRIDGE_DIR", &bridge).args(args);
+        let out = cmd.stdin(Stdio::null()).output().unwrap();
+        assert_ok(&out, &args.join(" "));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let files = ["a.env", "b.env", "late.env"];
+    for name in files {
+        fs::write(work.path().join(name), format!("NAME={name}\n")).unwrap();
+        run(&["encrypt", name, "-k", "mine"]);
+    }
+    let late = work.path().join("late.env");
+    let late_text = fs::read(&late).unwrap();
+    fs::remove_file(&late).unwrap();
+
+    let mut rotate = Command::new(bin());
+    rotate.current_dir(work.path()).env("AI_ENV_DIR", &keystore).env("AI_ENV_BRIDGE_DIR", &bridge);
+    rotate.args(["keys", "rotate", "mine", "--rekey", "."]);
+    let mut term = Pty::start(rotate);
+    term.paste("has now (attempt 1/3): ", &old);
+    let (new, shown) = term.ceremony();
+    assert!(shown.contains("key \"mine\" is post-quantum now"), "its enclave key opened a file");
+    fs::write(&late, late_text).unwrap();
+    assert_eq!(run(&["which", "late.env"]).trim(), "mine-classic");
+    assert_eq!(run(&["show", "late.env"]), "NAME=late.env\n", "opened by the old enclave key");
+    run(&["rekey", ".", "--to", "mine"]);
+    let recovery = work.path().join("recovery.txt");
+    fs::write(&recovery, format!("{new}\n")).unwrap();
+    for name in files {
+        let plain = format!("NAME={name}\n");
+        assert_eq!(run(&["which", name]).trim(), "mine");
+        assert_eq!(run(&["show", name]), plain, "opened in the enclave");
+        assert_eq!(run(&["show", name, "-i", recovery.to_str().unwrap()]), plain, "opened with the new recovery identity");
+        let out = ai_env(&keystore, work.path(), &["show", name, "-k", "mine-classic"], None);
+        assert!(!out.status.success(), "{name} still opens with the old key");
+    }
+    run(&["keys", "forget", "mine-classic", "--yes"]);
+    assert!(!keystore.join("keys/mine-classic").exists());
 }
 
 #[test]

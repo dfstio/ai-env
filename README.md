@@ -49,8 +49,9 @@ Tools that `source` it or load it via dotenv get only harmless `AI_ENV*` metadat
   that breaks the elliptic curve does not open a copy someone kept. A key made before ai-env had
   these is *classic*, the elliptic curve alone, and keeps working with age-plugin-se 0.3.0: its
   files open, are sealed again and are restored as before, and a command that seals with it warns
-  once that a future quantum computer could open them. `ai-env keys list` shows each key's kind, and `ai-env doctor`
-  names an age, an age-plugin-se or a macOS too old for new keys.
+  once that a future quantum computer could open them. `ai-env keys rotate` replaces it by a
+  post-quantum pair ([below](#replacing-a-classic-key-keys-rotate)). `ai-env keys list` shows each
+  key's kind, and `ai-env doctor` names an age, an age-plugin-se or a macOS too old for new keys.
 - **Named keys per project/network** (`myapp-mainnet`, `myapp-devnet`, …). Files carry a
   cryptographic *tag* (in the stanza age writes for the enclave key), so `ai-env` knows which
   key opens which file — automatically, offline, with **zero** wrong-key Touch ID prompts.
@@ -93,34 +94,122 @@ for good — but the recovery identity brings the *workflow* back:
 ai-env keys restore mykey --rekey .
 ```
 
+If the keystore came along to the new Mac, its keys are listed there and open nothing: run `ai-env
+keys forget mykey --yes` first, with the recovery identity at hand. Otherwise the command finds the
+key, makes no new one, and the files are sealed to the dead one again.
+
 One paste from your vault → a **new** Secure Enclave key → every file under `.` that the
 recovery identity opens is re-encrypted to it (software-only — zero Touch ID prompts; files
 belonging to other keys are skipped untouched). The Strongbox entry stays valid: the pasted
 identity remains the key's recovery recipient. The new enclave key is of that identity's kind,
 since age seals no file to a post-quantum and a classic recipient together: a classic identity
-brings a classic key back.
+brings a classic key back. If another key here has that recovery identity too, or had it before a
+rotation or a `--new-recovery`, you are asked first: two keys can share one, but it may be the wrong
+entry. A key made with `--no-recovery` has nothing to come back from: `keys forget` says so, and
+nothing opens its files afterwards.
 
 `--new-recovery` runs a fresh ceremony instead, for suspected-compromise restores: both halves
 are new, and post-quantum whatever the old key was. With `--rekey` it first asks for the OLD
-identity, used only to re-encrypt the existing files. Keep the old Strongbox entry as long as
-anything is sealed to it alone (a file that was skipped, a backup, git history): the new
-identity does not open that. Such a file moves to the new pair at any time later, with
-`ai-env keys restore mykey --rekey DIR` and the OLD identity pasted. The entry name that ai-env
+identity, used only to re-encrypt the existing files, and names the files that one opens: nothing is
+made before you have typed `yes`, as afterwards they no longer open with it. (After a rotation ai-env
+knows the OLD identity, and does not ask.) Keep the old Strongbox entry as long as anything is sealed
+to it alone (a file that was skipped, a backup, git history): the new identity does not open that.
+Such a file moves to the new pair at any time later, with `ai-env keys restore mykey --rekey DIR` and
+the OLD identity pasted. The entry name that ai-env
 suggests for a post-quantum identity ends in the last characters of its recipient, so that saving
 a new identity does not replace an older one.
 
 If the key **already exists**, the same command runs in **sweep-only mode**: no key is made and
 only the re-encryption sweep runs — the working remedy when old files still exit 4 after a restore
 without `--rekey`. The key's own recovery identity counts as verified, as in the drill. An older
-one, from before a `--new-recovery`, is taken too and re-encrypts what it opens; the recovery
-identity of another key in the keystore is refused. A sweep that re-encrypts **zero** files warns
-loudly: that means the pasted identity opened nothing and is probably a different key's recovery.
+one, from before a `--new-recovery` or a `keys rotate`, is taken too and re-encrypts what it opens.
+An identity that ai-env does not know as this key's (an older one from before a restore without
+`--rekey`, or that of a key which is not on this Mac), or that another key here has too, moves
+nothing before you have seen the files it opens and typed `yes`: afterwards they open with this key,
+and no longer with that identity.
+
+A sweep takes no file that another key here opens (but for `mykey-classic`, the key that a rotation
+of `mykey` replaced: its files are `mykey`'s), writes a file only if nobody saved it meanwhile
+(such a file is named, and the command ends with exit 1), and leaves its comments, notes and
+permissions as they are; so does `ai-env rekey`.
 
 Each key's `recipients.txt` lists the key's own two recipients, the enclave key's and the recovery
 identity's, before any you add. ai-env seals nothing with a key that has lost one of them, since
 the file would lose that way in: the message says which line to put back, and where it is recorded.
 A `keygen` that was interrupted leaves a key without that file: `ai-env doctor` names it with the
 command that removes it, and the other keys' files open as before.
+
+### Replacing a classic key (`keys rotate`)
+
+`ai-env doctor` names each classic key. This replaces one by a post-quantum pair of the same name,
+so that what names the key (`.ai-env.toml`, the bridge's `[creds].key`, the default key) stays as it
+is, and re-encrypts its files under the folders given (`--rekey`, once for each folder):
+
+```sh
+ai-env keys rotate myproject --rekey ~/code/myproject
+```
+
+Have the key's recovery identity at hand. The command goes through these steps:
+
+1. **Nothing is asked for yet.** It lists every encrypted file under the folders with its key (like
+   `rekey` it does not look into folders named `.git`, `target`, `node_modules` or `.svelte-kit`), and
+   names the files too large for a post-quantum key (they are skipped), the files of this key it
+   knows of outside the folders, and the recipients the new key cannot have (classic ones, added with
+   `keys add-recipient`). It makes a throwaway key, seals to it and opens the result, so a Mac that
+   cannot do this (it needs macOS 26, as `keygen` does) stops here.
+2. **The recovery identity the key has now**, pasted. It opens the files, so there is no Touch ID for
+   each.
+3. **The new pair**, with the ceremony of `keygen`: the new recovery identity is shown once, gets a
+   Strongbox entry of its own (`ai-env: myproject recovery (…XXXXXXXX)`, with the last 8 characters
+   of its recipient) and is pasted back. It is a second entry: the old one stays.
+4. **The files.** Each is replaced only after the new recovery identity has opened its successor to
+   the same bytes; its permissions, comments and notes stay. A file that fails stays as it was and is
+   named at the end (exit 1), and the others go on.
+5. **One Touch ID.** The old key is now `myproject-classic`, the new pair has the name, and its
+   enclave key opens a file to prove itself.
+
+`--recipient-file PATH` puts more recipients on the new key: a file of `age1pq1…` or `age1tagpq1…`
+lines (a server's, a teammate's), with `--label TEXT` as their note.
+
+**Keep the old recovery identity.** The new one does not open a file that was not re-encrypted, only
+the old one does: a file that was skipped or failed, one in a folder the command was not given, a
+copy in git history or in a backup. So keep the old Strongbox entry as long as one of them matters.
+`keys rotate` says so, with the name of the entry, before it shows the new identity, when it ends
+with an error, and in its report. `ai-env keys restore myproject --rekey DIR` takes such files over
+with the old identity, also when `myproject-classic` is gone or was never on this Mac, and also a
+file sealed to an enclave key that `myproject` had even before (the report counts the files that no
+key of this Mac opens).
+
+**When it stops** (Ctrl-C, a closed terminal, a full disk, no power), every file still opens, with the
+old key or with the new one, and the same command goes on from there; `ai-env doctor` prints it. While
+files are left it asks for both recovery identities. If the new one is lost before the old key was
+renamed, `ai-env rekey DIR --to myproject` seals the files to the old key again (a Touch ID for
+each), and `ai-env keys forget myproject-next --yes` drops the new pair.
+
+**When the new pair does not work.** If its enclave key never opens a file, the message has the two
+commands that make another enclave key for the new recovery identity. If you lose the new identity
+after the rotation, the enclave key still opens everything: never `keys forget` the key then, but
+decrypt its files (`ai-env decrypt --force`) and encrypt them with a new key.
+
+**What it leaves.** `myproject-classic` opens every file that was not re-encrypted. The report at the
+end lists those under the folders given, under the folder of the `.ai-env.toml` that applies (unless
+that is your home folder) and among the bridge's credentials. The same command shows the list again
+and takes over what it can; `ai-env rekey DIR --to myproject` takes files over with a Touch ID for
+each instead of the recovery identities. `ai-env keys forget myproject-classic` refuses while a file
+on that list needs the key, and while a folder the rotation was given cannot be looked at (an
+ejected disk): connect it, or take it out of the record the message names. For `myproject-next`, the
+new pair before the names change, one place anywhere below those folders that cannot be read is
+enough, a damaged encrypted file too. A record that after such an edit does not parse, or names
+another key, stops these commands until it is mended. A folder ai-env was never given is not on the
+list. Copies in git history and in backups keep the old ciphertext, which a future quantum computer
+could open: replace a secret that must stay secret beyond that at its source.
+
+The bridge opens its credentials with the key its config names, so a rotation of that key is refused
+until `--rekey` names their folder too (the message has the whole command). They go over last, and
+all of them or none: if one fails, the old key keeps its name, the bridge works on with it, and the
+same command goes on once the cause is gone. To the bridge they are newly sealed files then: `ai-env
+creds status` calls `combined.env` out of date, which means two Touch IDs until `ai-env creds
+setup-token` rebuilds it.
 
 ### Sharing with a server or teammate (`keys add-recipient`)
 
@@ -160,7 +249,10 @@ ai-env info    [FILE] [--json]                            # header details, no p
 ai-env keys    list | show NAME | default NAME | forget NAME [--yes]
 ai-env keys    add-recipient NAME RECIPIENT [--label TEXT] [--rekey DIR] [--yes]
 ai-env keys    restore NAME [--rekey DIR] [--new-recovery]   # recreate from Strongbox identity
-ai-env rekey   [DIR] [--dry-run] [--yes]                  # re-encrypt containers under DIR
+ai-env keys    rotate NAME --rekey DIR… [--recipient-file PATH]… [--label TEXT]   # a post-quantum pair for a classic key,
+                                                          #   its files re-encrypted; run again it goes on where it stopped
+ai-env rekey   [DIR] [--to NAME] [--dry-run] [--yes]      # re-encrypt containers under DIR (--to: only those of the key
+                                                          #   that `keys rotate NAME` replaced, to NAME)
 ai-env verify-recovery NAME                               # the quarterly drill
 ai-env doctor [--json]                                    # environment + repo health check (exit 1 on any [NO ] row);
                                                           #   its AWS rows only under ai-env as: ai-env as ops -- ai-env doctor
@@ -3633,14 +3725,14 @@ the diffs annoy you.
   `ai-env run -- CMD` as the supported path, or guard on `AI_ENV` being set.
 - Plaintext is capped by docker's 64 KiB env-file line limit: at 45,870 bytes for a post-quantum
   key and at 46 KiB (47,104 bytes) for a classic one; each further post-quantum recipient lowers
-  the cap by about 1.6 KB. `encrypt` warns at 32 KiB. `rekey` and the sweep of `keys restore
-  --rekey` name a file that is too large for its key and leave it sealed as it was.
+  the cap by about 1.6 KB. `encrypt` warns at 32 KiB. `rekey`, `keys rotate` and the sweep of `keys
+  restore --rekey` name a file that is too large for its key and leave it sealed as it was.
 - macOS on Apple Silicon for keygen/decrypt. An enclave key with ML-KEM needs macOS 26, so
-  `keygen` and a restore from a post-quantum recovery identity do too. On an older macOS a classic
-  key works with age-plugin-se 0.3.0, which Homebrew has for macOS 26 and newer only. With an older
-  plugin Touch ID opens nothing that age 1.4.0 seals, so `rekey`, `edit` and the recovery sweep
-  refuse and `encrypt` warns. Encrypting to existing recipients works on any OS with `age` 1.4.0 or
-  newer.
+  `keygen`, `keys rotate` and a restore from a post-quantum recovery identity do too. On an older
+  macOS a classic key works with age-plugin-se 0.3.0, which Homebrew has for macOS 26 and newer
+  only. With an older plugin Touch ID opens nothing that age 1.4.0 seals, so `rekey`, `edit` and the
+  recovery sweep refuse and `encrypt` warns. Encrypting to existing recipients works on any OS with
+  `age` 1.4.0 or newer.
 - `keys forget` removes local files only — Secure Enclave keys cannot be enumerated or
   deleted; the enclave slot is orphaned. Files remain recoverable via their recovery identity.
 - A post-quantum key protects what is sealed to it, from then on. A copy of a file that was sealed

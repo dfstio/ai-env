@@ -40,6 +40,10 @@ name = "container"
 path = "tests/container.rs"
 
 [[test]]
+name = "rotate"
+path = "tests/rotate.rs"
+
+[[test]]
 name = "hardware"
 path = "tests/hardware.rs"
 

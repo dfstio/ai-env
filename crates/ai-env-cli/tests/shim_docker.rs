@@ -87,6 +87,8 @@
 //! `PYTHONDONTWRITEBYTECODE=1`).
 #[path = "common/curl.rs"]
 mod curl;
+#[path = "common/program.rs"]
+mod program;
 
 use ai_env_cli::wire::chunk::{decode, Chunker};
 use ai_env_cli::wire::frame::{ClientInfo, CredentialErrCode, Deliver, EventKind, ExitInfo, Frame, Health, HealthDetail, HealthStatus, RunHookPayload, Scope, Sig, SpawnErrCode, SpawnId};

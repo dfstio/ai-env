@@ -57,6 +57,24 @@ pub fn resolve_for_decrypt(
     }
 }
 
+/// Every key of the keystore whose enclave key opens this container, by its
+/// tags alone: no prompt and no age process.
+pub fn keys_of_file(store: &Keystore, container: &Container) -> Result<Vec<String>> {
+    let header = parse(&container.data)?;
+    let (names, recipients): (Vec<String>, Vec<Recipient>) = store
+        .keys()
+        .into_iter()
+        .filter_map(|(name, _)| Some((store.tag_recipient_of(&name).ok()??, name)))
+        .map(|(recipient, name)| (name, recipient))
+        .unzip();
+    let matched = match match_recipients(&header, &recipients) {
+        MatchResult::One(i) => vec![i],
+        MatchResult::None => vec![],
+        MatchResult::Ambiguous(indices) => indices,
+    };
+    Ok(matched.into_iter().map(|i| names[i].clone()).collect())
+}
+
 /// Exit 4's advice for a header no key matched. A file with an enclave stanza,
 /// classic or post-quantum, gets the recovery advice, and so does one whose
 /// stanzas are all untagged (`X25519`, `mlkem768x25519`, `scrypt`). Otherwise
@@ -89,9 +107,10 @@ fn no_key_advice(header: &Header) -> String {
     let unknown = named(|k| k == StanzaKind::Other);
     if enclave || (ssh.is_empty() && unknown.is_empty()) {
         return "no key in your keystore can open this file — if you have the recovery \
-                identity it was sealed with (Strongbox; for a key made with --new-recovery \
-                that is the OLD one), run: ai-env keys restore NAME --rekey . (re-encrypts \
-                the files to the key, creating it only if missing), or decrypt directly: \
+                identity it was sealed with (Strongbox; for a file from before a \
+                --new-recovery or a rotation of the key that is the OLD one), run: ai-env keys \
+                restore NAME --rekey . (re-encrypts the files to the key, creating it only if \
+                missing), or decrypt directly: \
                 ai-env decrypt -i IDENTITY_FILE (or the stock recovery one-liner in the \
                 file header)"
             .into();

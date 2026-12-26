@@ -4,7 +4,7 @@
 
 use crate::errors::Result;
 use crate::store::Keystore;
-use crate::{age_cmd, ceremony, commands, edit};
+use crate::{age_cmd, ceremony, commands, edit, rotate};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -149,6 +149,10 @@ pub enum Cmd {
         /// Proceed even for more than 10 files (one Touch ID prompt each)
         #[arg(long)]
         yes: bool,
+        /// Take over the files still sealed to the key that `ai-env keys
+        /// rotate NAME` replaced, and no others
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
     },
     /// Quarterly drill: prove the Strongbox recovery identity still works
     VerifyRecovery {
@@ -1790,6 +1794,25 @@ pub enum KeysCmd {
         #[arg(long)]
         new_recovery: bool,
     },
+    /// Replace a classic key by a post-quantum pair of the same name, and
+    /// re-encrypt its files under each DIR to it. Asks for the key's recovery
+    /// identity, for the new one to be saved and pasted back, and for one Touch
+    /// ID; the old key stays as NAME-classic. A rotation that was stopped goes
+    /// on when the same command is run again
+    Rotate {
+        /// Key name
+        name: String,
+        /// Folder whose files of this key are re-encrypted (repeat it for more)
+        #[arg(long, value_name = "DIR", required = true)]
+        rekey: Vec<PathBuf>,
+        /// File with further post-quantum recipients, one a line (age1pq1… or
+        /// age1tagpq1…), for everything sealed to the new key
+        #[arg(long, value_name = "PATH")]
+        recipient_file: Vec<PathBuf>,
+        /// Note stored beside those recipients in recipients.txt
+        #[arg(long, value_name = "TEXT", requires = "recipient_file")]
+        label: Option<String>,
+    },
     /// Remove a key's LOCAL files (the enclave key is orphaned forever)
     Forget {
         name: String,
@@ -1878,11 +1901,22 @@ pub fn run(cli: Cli) -> Result<()> {
                     &ceremony::RestoreOpts { name, access_control, strongbox_entry, rekey, new_recovery },
                 )
             }
+            KeysCmd::Rotate { name, rekey, recipient_file, label } => {
+                let age = age_cmd::AgeTool::probe()?;
+                rotate::rotate(
+                    &store,
+                    &age,
+                    &rotate::RotateOpts { name, dirs: rekey, recipient_files: recipient_file, label },
+                )
+            }
             KeysCmd::Forget { name, yes } => commands::keys_forget(&store, &name, yes),
         },
-        Cmd::Rekey { dir, dry_run, yes } => {
+        Cmd::Rekey { dir, dry_run, yes, to } => {
             let age = age_cmd::AgeTool::probe()?;
-            commands::rekey(&store, &age, &dir, dry_run, yes)
+            match to {
+                Some(to) => rotate::rekey_to(&store, &age, &dir, &to, dry_run, yes),
+                None => commands::rekey(&store, &age, &dir, dry_run, yes),
+            }
         }
         Cmd::VerifyRecovery { name } => {
             let age = age_cmd::AgeTool::probe()?;

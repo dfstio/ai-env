@@ -155,8 +155,9 @@ pub fn lacks_own(recipients_file: &Path) -> Option<String> {
         let begun = !recipients_file.with_file_name("meta.toml").exists();
         return Some(if begun {
             format!(
-                "key {name:?} has no {file}: its making was interrupted, so no file is sealed to \
-                 it. Remove it: ai-env keys forget {name} --yes"
+                "key {name:?} has no {file} and no meta.toml, so nothing is sealed with it. If its \
+                 making was interrupted, no file needs it: ai-env keys forget {name} --yes. If its \
+                 folder was copied here in part, copy the rest"
             )
         } else {
             format!(
@@ -413,6 +414,11 @@ pub fn validate_identity_file(path: &Path) -> Result<String> {
 /// directory, fsync, rename over the target, fsync the directory.
 /// (Carried verbatim from menv v1.)
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic_as(path, data, 0o600)
+}
+
+/// [`write_atomic`] for a file that has the permissions `mode`.
+pub fn write_atomic_as(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     // Refuse symlinked targets: rename() would replace the LINK, not the
     // target — for `encrypt .env` that silently leaves the plaintext intact
     // at wherever the link pointed while the link itself becomes ciphertext.
@@ -449,6 +455,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     })?;
     let result = (|| -> Result<()> {
         file.write_all(data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
@@ -586,7 +597,7 @@ mod tests {
         let (hybrid, point) = stand_in_hybrid();
         let recovery = crate::age_material::pq_recipient();
         for (meta, says, not) in [
-            (None, "its making was interrupted, so no file is sealed to it. Remove it: ai-env keys forget k --yes", "Write that file again"),
+            (None, "If its making was interrupted, no file needs it: ai-env keys forget k --yes. If its folder was copied here in part, copy the rest", "Write that file again"),
             (Some(recovery.as_str()), "Its files still open. Write that file again", "keys forget"),
         ] {
             let store = key(d.path(), &hybrid_identity(&hybrid, &point), None, meta);

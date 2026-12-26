@@ -6,9 +6,11 @@
 //! and the WebSocket client is tokio-tungstenite over a plain TcpStream. No
 //! test runs the real `claude` (a fake answers `--version`), steps the clock
 //! or needs root.
-// S9: the fake curl (`tests/common/curl.rs`, self-contained: `mod common` needs the bridge) and G5's transfers.
+// S9: the fake curl (`tests/common/curl.rs`, with program.rs alone: `mod common` needs the bridge) and G5's transfers.
 #[path = "common/curl.rs"]
 mod curl;
+#[path = "common/program.rs"]
+mod program;
 #[path = "common/temp_values.rs"]
 mod temp_values;
 #[path = "shim_local/transcript_s3.rs"]
@@ -51,36 +53,12 @@ const WAIT: Duration = Duration::from_secs(120);
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/claude-version.sh");
 
-/// One 0755 copy of the fake under CARGO_TARGET_TMPDIR, hard-linked into
-/// every test directory (macOS assesses the first exec of every NEW file,
-/// ≈200 ms each, serialised; a hard link shares the inode).
-fn fake_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| {
-        use sha2::Digest;
-        use std::os::unix::fs::PermissionsExt;
-        let bytes = std::fs::read(FAKE).unwrap();
-        let digest = hex::encode(sha2::Sha256::digest(&bytes));
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-claude-version");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("claude-{}", &digest[..16]));
-        if !path.exists() {
-            let tmp = dir.join(format!(".claude-{}.{}.tmp", &digest[..16], std::process::id()));
-            std::fs::write(&tmp, &bytes).unwrap();
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::rename(&tmp, &path).unwrap();
-        }
-        path
-    })
-}
-
-/// `<dir>/claude` (the fake) with its knobs in `<dir>/claude-version.conf`.
+/// `<dir>/claude` (the fake; one that is there is kept) with its knobs in
+/// `<dir>/claude-version.conf`.
 fn fake_claude(dir: &Path, conf: &str) -> PathBuf {
     let dest = dir.join("claude");
-    if std::fs::hard_link(fake_master(), &dest).is_err() {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::copy(FAKE, &dest).unwrap();
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if std::fs::symlink_metadata(&dest).is_err() {
+        program::install_fake(FAKE, &dest);
     }
     std::fs::write(dir.join("claude-version.conf"), conf).unwrap();
     dest
@@ -2484,28 +2462,10 @@ fn write_file(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
 }
 
-/// tests/fakes/git.sh as `dest` (a hard link of one cached 0755 master: macOS
-/// assesses every new executable's first exec) with its knobs file beside it:
-/// the real git, and its log.
+/// tests/fakes/git.sh as `dest` with its knobs file beside it: the real git,
+/// and its log.
 fn fake_git(dest: &Path, log: &Path) {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    let master = MASTER.get_or_init(|| {
-        use sha2::Digest;
-        use std::os::unix::fs::PermissionsExt;
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/git.sh")).unwrap();
-        let digest = hex::encode(sha2::Sha256::digest(&bytes));
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-git");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("git-{}", &digest[..16]));
-        if !path.exists() {
-            let tmp = dir.join(format!(".git-{}.{}.tmp", &digest[..16], std::process::id()));
-            std::fs::write(&tmp, &bytes).unwrap();
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::rename(&tmp, &path).unwrap();
-        }
-        path
-    });
-    std::fs::hard_link(master, dest).unwrap();
+    program::install_fake(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/git.sh"), dest);
     let knobs = format!("export GIT_REAL='{}'\nexport GIT_ARGV_LOG='{}'\n", git_real().display(), log.display());
     std::fs::write(format!("{}.knobs", dest.display()), knobs).unwrap();
 }

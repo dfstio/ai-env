@@ -24,6 +24,7 @@ pub mod dotenv;
 pub mod edit;
 pub mod errors;
 pub mod git;
+pub mod rotate;
 pub mod select;
 pub mod store;
 

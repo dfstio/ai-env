@@ -3,7 +3,7 @@
 # root shim runs curl as `-q -K /dev/fd/3`, its whole configuration (the
 # presigned URL among it) on descriptor 3 and nothing secret in its argv or
 # environment (plans/s9-contracts.md §3.4). POSIX sh; runs under macOS
-# /bin/sh (bash 3.2 in sh mode). Hard-linked from a cached master
+# /bin/sh (bash 3.2 in sh mode). Hard-linked from a cached copy
 # (tests/common/curl.rs, `install_fake_curl`) as the shim's `--curl`; never
 # written over in place. It reaches no network itself unless S3CURL_REAL
 # names a real curl (then the tests' loopback fake S3 is behind it).

@@ -705,14 +705,15 @@ fn restore_bad_paste_leaves_keystore_clean() {
     );
 }
 
-/// `keys restore --rekey DIR` re-encrypts containers the identity opens.
+/// `keys restore --rekey DIR` re-encrypts containers the identity opens: the
+/// payload alone, whatever else is in the file.
 #[test]
 fn restore_rekey_sweep_rewrites_containers() {
     let shim = Shim::new();
     let work = tempfile::tempdir().unwrap();
     let keystore = work.path().join("ks");
     fs::create_dir_all(&keystore).unwrap();
-    let before = sealed_to(&shim.se_point);
+    let before = format!("# our staging values\n{}# the end", sealed_to(&shim.se_point));
     fs::write(work.path().join(".env"), &before).unwrap();
 
     let out = run_ai_env_stdin(
@@ -730,15 +731,9 @@ fn restore_rekey_sweep_rewrites_containers() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("re-encrypted"), "sweep reported: {stderr}");
     let after = fs::read_to_string(work.path().join(".env")).unwrap();
-    assert!(after.contains("AI_ENV=1"), "still a container");
-    // Shim round-trips bytes (decrypt=cat, encrypt=cat), so the PAYLOAD is
-    // unchanged — but the file is rewritten as the full canonical container
-    // (header comment + metadata vars).
-    let payload = |t: &str| {
-        t.lines().find(|l| l.starts_with("AI_ENV_DATA=")).map(str::to_owned).unwrap()
-    };
-    assert_eq!(payload(&after), payload(&before));
-    assert!(after.contains("AI_ENV_README"), "canonical container written");
+    // Shim round-trips bytes (decrypt=cat, encrypt=cat), so the payload is
+    // unchanged too.
+    assert_eq!(after, before);
 }
 
 /// `keys add-recipient`: append, label, idempotency, and the private-identity
@@ -826,7 +821,7 @@ fn keys_add_recipient_takes_the_keys_own_kind_alone() {
     let to_classic = "that is a post-quantum recipient, and key \"testkey\" is classic: age seals no file to both kinds";
     let to_hybrid = "that is a classic recipient, and key \"pqkey\" is post-quantum: age seals no file to both kinds";
     for (key, recipient, why, instead) in [
-        ("testkey", tagpq_recipient(), to_classic, "(ai-env keys rotate testkey)"),
+        ("testkey", tagpq_recipient(), to_classic, "(ai-env keys rotate testkey --rekey DIR)"),
         ("testkey", pq_recipient(), to_classic, "a classic recipient (age1tag1…, age1se1… or age1…)"),
         ("pqkey", x25519_recipient(), to_hybrid, "Ask the other person for a post-quantum one: age1pq1…"),
         ("pqkey", tag_recipient(&stand_in_point()), to_hybrid, "age1tagpq1… (ai-env keys show NAME)"),
@@ -1187,7 +1182,7 @@ fn keys_restore_makes_a_pair_of_its_recovery_identitys_kind() {
         let (code, said, err) = restore("old", &shim.x_identity);
         assert_eq!(code, Some(0), "macOS {macos}: {err}");
         assert_pair(&keystore, "old", [&shim.se_rec, &shim.x_rec]);
-        assert!(said.contains("The pair is classic, as its recovery identity is") && said.contains("ai-env keys rotate old\n"), "{said}");
+        assert!(said.contains("The pair is classic, as its recovery identity is") && said.contains("ai-env keys rotate old --rekey DIR\n"), "{said}");
         let made = makings(&shim);
         assert!(made.len() == 1 && !made[0].contains("--pq"), "a classic enclave key: {made:?}");
 
@@ -1322,11 +1317,11 @@ fn restore_sweep_only_on_existing_key() {
     assert!(meta.contains("recovery_verified"), "{meta}");
 }
 
-/// F5 guard: in sweep-only mode the recovery identity of ANOTHER key here is
-/// refused, with that key's name, without touching anything. One that no key
-/// here has may be the key's own from before a `--new-recovery`: it is taken,
-/// is never called wrong, counts as no drill of the key's own, and takes no
-/// file that another key here opens.
+/// F5 guard: in sweep-only mode an identity that is not the key's may be its own
+/// from before a `--new-recovery`, or that of a key on another Mac: the files it
+/// opens are listed, and only a `yes` moves them. It is never called wrong,
+/// counts as no drill of the key's own, and takes no file that another key here
+/// opens. A post-quantum one, here another key's, moves nothing to a classic key.
 #[test]
 fn restore_sweep_only_takes_an_older_identity_and_no_other_keys() {
     let shim = Shim::new();
@@ -1342,25 +1337,30 @@ fn restore_sweep_only_takes_an_older_identity_and_no_other_keys() {
     let read = || [&old, &others].map(|path| fs::read_to_string(path).unwrap());
     let before = read();
     let sweep = |identity: &str| {
-        let out = run_ai_env_stdin(&shim, &keystore, work.path(), &["keys", "restore", "testkey", "--rekey", "."], &format!("{identity}\n"));
+        let out = run_ai_env_stdin(&shim, &keystore, work.path(), &["keys", "restore", "testkey", "--rekey", "."], identity);
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (out.status.code(), text(&out.stdout), text(&out.stderr))
     };
 
-    let (code, _, err) = sweep(&shim.pq_identity);
+    let (code, _, err) = sweep(&format!("{}\n", shim.pq_identity));
     assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains("that is the recovery identity of key \"other\", not of \"testkey\" — WRONG RECOVERY KEY for \"testkey\" (nothing was changed)"), "{err}");
-    assert!(err.contains("ai-env keys restore other --rekey DIR"), "{err}");
+    assert!(err.contains("that identity is post-quantum, and key \"testkey\" is classic") && err.contains("(nothing was changed)"), "{err}");
+    assert!(err.contains("Key \"other\" here has this recovery identity. For its files: ai-env keys restore other --rekey DIR") && !err.contains("forget"), "{err}");
     assert_eq!(read(), before, "nothing touched");
 
-    let (code, said, err) = sweep(&shim.x_identity);
+    for answer in ["", "no", "y"] {
+        let (code, said, err) = sweep(&format!("{}\n{answer}\n", shim.x_identity));
+        assert_eq!(code, Some(1), "{answer:?}: {err}");
+        assert!(said.contains("this is not the recovery identity key \"testkey\" has now") && said.contains("ai-env does not know it as an earlier one"), "{said}");
+        assert!(err.contains("It opens:\n  ./old.env\nRe-encrypted, they open with key \"testkey\"") && err.contains("NO LONGER with the identity you pasted"), "{err}");
+        assert!(err.contains("Re-encrypt these 1 file(s)? Type yes: ") && err.contains("nothing was changed") && !err.contains("re-encrypted ./"), "{err}");
+        assert!(!said.contains("WRONG") && !err.contains("WRONG"), "{said}{err}");
+    }
+    let (code, said, err) = sweep(&format!("{}\nyes\n", shim.x_identity));
     assert_eq!(code, Some(0), "{err}");
-    assert!(said.contains("this is not the recovery identity key \"testkey\" has now") && said.contains("If the key had it before, that is the one to use here"), "{said}");
-    assert!(!said.contains("WRONG") && !err.contains("WRONG"), "{said}{err}");
-    assert!(said.contains("re-encrypted 1 file(s) to key \"testkey\" (1 skipped, 0 failed)"), "{said}");
+    assert!(said.contains("re-encrypted 1 file(s) to key \"testkey\" (1 skipped, 0 failed)") && err.contains("re-encrypted ./old.env to key \"testkey\""), "{said}{err}");
     assert!(err.contains("skipping ./others.env — belongs to key \"other\", not \"testkey\""), "{err}");
-    let after = read();
-    assert!(after[0] != before[0] && after[1] == before[1], "the old pair's file alone");
+    assert_eq!(read()[1], before[1], "the other key's file as it was");
     let meta = fs::read_to_string(keystore.join("keys/testkey/meta.toml")).unwrap();
     assert!(!meta.contains("recovery_verified"), "no drill of the key's own: {meta}");
 }
@@ -1377,14 +1377,15 @@ fn restore_new_recovery_with_rekey_sweeps() {
     fs::create_dir_all(&keystore).unwrap();
     fs::write(work.path().join(".env"), sealed_to(&shim.se_point)).unwrap();
 
-    // Line 1: the OLD identity (sweep). Line 2: the ceremony paste-back of
-    // the NEW identity the shim's age-keygen "generated".
+    // Line 1: the OLD identity (sweep). Line 2: the answer for the files it
+    // opens. Line 3: the ceremony paste-back of the NEW identity the shim's
+    // age-keygen "generated".
     let out = run_ai_env_stdin(
         &shim,
         &keystore,
         work.path(),
         &["keys", "restore", "rkey", "--new-recovery", "--rekey", "."],
-        &format!("{}\n{}\n", shim.x_identity, shim.pq_identity),
+        &format!("{}\nyes\n{}\n", shim.x_identity, shim.pq_identity),
     );
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "stderr: {}\nstdout: {said}", String::from_utf8_lossy(&out.stderr));
@@ -1433,7 +1434,8 @@ fn restore_rekey_warns_when_identity_opens_nothing() {
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("WARNING"), "loud when nothing was re-encrypted: {stdout}");
+    assert!(stdout.contains("WARNING: the pasted identity opened NONE of the 1 container(s) under ."), "loud when nothing was re-encrypted: {stdout}");
+    assert!(stdout.contains("sealed to an earlier or later recovery identity of\n\"rkey\". Keep this one. If it is not \"rkey\"'s, make the key again from the right one:\nai-env keys forget rkey --yes, then ai-env keys restore rkey --rekey DIR."), "{stdout}");
     assert!(stdout.contains("re-encrypted 0 file(s)"), "{stdout}");
 
     // Typo'd directory: refused up front, before any paste or key creation.
@@ -1578,7 +1580,7 @@ fn doctor_names_what_stands_in_the_way_of_post_quantum_keys() {
     let path = keystore.join("keys/mine/recipients.txt");
     fs::write(&path, fs::read_to_string(&path).unwrap() + &stray + "\n").unwrap();
     let out = doctor(&[]);
-    assert_eq!(doctor_rows(&out, "key testkey is"), [row("warn", "key testkey is classic: a future quantum computer could open its files  <- ai-env keys rotate testkey")]);
+    assert_eq!(doctor_rows(&out, "key testkey is"), [row("warn", "key testkey is classic: a future quantum computer could open its files  <- ai-env keys rotate testkey --rekey DIR")]);
     let mixed = format!(
         "key mine: this key is post-quantum, but {} lists a classic recipient ({stray}): age seals no file to both kinds, so nothing is sealed with it until that line is taken out",
         path.display()
@@ -1634,7 +1636,7 @@ fn ceremony_tools_never_inherit_a_credential() {
         &keystore,
         work.path(),
         &["keys", "restore", "rkey", "--new-recovery", "--rekey", "."],
-        &format!("{}\n{}\n", shim.x_identity, shim.pq_identity),
+        &format!("{}\nyes\n{}\n", shim.x_identity, shim.pq_identity),
         &envs,
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -1698,7 +1700,7 @@ fn a_sweep_leaves_files_too_large_for_their_key_as_they_are() {
         let at = |text: &str| err.find(text).unwrap_or_else(|| panic!("{args:?}: no {text:?}: {err}"));
         assert!(at(skipped) < at("re-encrypted ./fits.env"), "{args:?}: named first: {err}");
         assert_eq!(fs::read_to_string(&large).unwrap(), before[0], "{args:?}: as it was");
-        assert_ne!(fs::read_to_string(&fits).unwrap(), before[1], "{args:?}: sealed again");
+        assert_eq!(fs::read_to_string(&fits).unwrap(), before[1], "{args:?}: the fake age's bytes are the same");
         // The recovery identity opens a probe first: the drill.
         let opened = if args[0] == "keys" { 2 } else { 1 };
         assert_eq!(shim.argv_log().lines().filter(|l| l.starts_with("age -d")).count(), opened, "{args:?}: opened once");
@@ -1763,7 +1765,7 @@ fn a_classic_keys_files_earn_one_warning_per_command() {
     let point = fake_keystore(&keystore);
     give_recovery(&keystore, &point, &x25519_recipient());
     let key = add_pq_key(&keystore, "mine", &pq_recipient());
-    let warning = "warning: key \"testkey\" is classic: a future quantum computer could open the files sealed to it — ai-env keys rotate testkey replaces it\n";
+    let warning = "warning: key \"testkey\" is classic: a future quantum computer could open the files sealed to it — ai-env keys rotate testkey --rekey DIR replaces it\n";
     let run = |args: &[&str], dir: &Path| {
         let out = run_ai_env_env(&shim, &keystore, dir, args, &[("AGE_PQC_REQUIRED", "ALLOW_ONLY_DECRYPT")]);
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1808,7 +1810,7 @@ fn a_key_that_lost_a_recipient_of_its_own_seals_nothing() {
         let [sealed, others, plain] = ["sealed.env", "others.env", ".env"].map(|name| work.path().join(name));
         fs::write(&sealed, pq_sealed_to(&mine, 32)).unwrap();
         fs::write(&others, pq_sealed_to(&other, 32)).unwrap();
-        let before = [&sealed, &others].map(|path| fs::read_to_string(path).unwrap());
+        let before = fs::read_to_string(&sealed).unwrap();
         let run = |args: &[&str]| {
             let out = run_ai_env_stdin(&shim, &keystore, work.path(), args, &format!("{}\n", shim.pq_identity));
             (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
@@ -1821,15 +1823,14 @@ fn a_key_that_lost_a_recipient_of_its_own_seals_nothing() {
             assert!(err.contains(why) && !err.contains("Paste the"), "{args:?}: {err}");
         }
         assert_eq!(fs::read_to_string(&plain).unwrap(), "SECRET=x\n", "still there");
-        assert_eq!(fs::read_to_string(&sealed).unwrap(), before[0], "no sweep");
+        assert_eq!(fs::read_to_string(&sealed).unwrap(), before, "no sweep");
         assert!(!fs::read_to_string(keystore.join("keys/mine/meta.toml")).unwrap().contains("recovery_verified"), "no drill");
 
         let (code, err) = run(&["rekey", "."]);
         assert_eq!(code, Some(1), "{err}");
         assert!(err.contains("skipping ./sealed.env — ") && err.contains(why), "{err}");
         assert!(err.contains("re-encrypted ./others.env with key \"other\"") && err.contains("1 file(s) stay as they were: put their key right"), "{err}");
-        assert_eq!(fs::read_to_string(&sealed).unwrap(), before[0], "it keeps both ways in");
-        assert_ne!(fs::read_to_string(&others).unwrap(), before[1], "sealed again");
+        assert_eq!(fs::read_to_string(&sealed).unwrap(), before, "it keeps both ways in");
         #[cfg(not(feature = "bridge"))]
         {
             let rows = doctor_rows(&run_ai_env(&shim, &keystore, work.path(), &["doctor", "--json"]), "key mine");
@@ -1927,7 +1928,8 @@ fn a_pasted_recovery_identity_arrives_whole_through_a_terminal() {
     assert!(identity == shim.pq_identity, "what age-keygen made");
     assert_pair(&keystore, "k1", [&shim.se_pq_rec, &shim.pq_rec]);
 
-    // The same line at the prompt of `keys restore`.
+    // The same line at the prompt of `keys restore`, on another Mac.
+    let keystore = work.path().join("ks2");
     let mut term = at_a_terminal(&shim, &keystore, work.path(), &["keys", "restore", "k2"], &[]);
     term.paste("from Strongbox (attempt 1/3): ", &identity);
     let (status, shown) = term.finish();
@@ -1985,7 +1987,7 @@ fn an_interrupted_ceremony_stops_no_other_key() {
     };
     assert_eq!(run(&["which"]), (Some(0), "testkey\n".to_string(), String::new()), "the others are found");
     assert_eq!(run(&["show"]).0, Some(0));
-    let why = "its making was interrupted, so no file is sealed to it. Remove it: ai-env keys forget half --yes";
+    let why = "If its making was interrupted, no file needs it: ai-env keys forget half --yes. If its folder was copied here in part, copy the rest";
     fs::write(work.path().join("new.env"), "A=1\n").unwrap();
     for args in [&["keygen", "half"][..], &["keys", "restore", "half"], &["keys", "restore", "half", "--rekey", "."], &["encrypt", "-k", "half", "new.env"]] {
         let (code, _, err) = run(args);
@@ -2039,7 +2041,7 @@ fn edit_saves_a_file_of_either_kind_of_key() {
     let opened = work.path().join("opened");
     fs::write(&opened, "A=1\nB=two\n").unwrap();
     let envs = [("AI_ENV_SHIM_OPENS", opened.to_str().unwrap())];
-    let warning = "warning: key \"testkey\" is classic: a future quantum computer could open the files sealed to it — ai-env keys rotate testkey replaces it";
+    let warning = "warning: key \"testkey\" is classic: a future quantum computer could open the files sealed to it — ai-env keys rotate testkey --rekey DIR replaces it";
     for (name, sealed, note) in [("mine", pq_sealed_to(&key, 32), ""), ("testkey", sealed_to(&point), warning)] {
         fs::write(work.path().join(".env"), sealed).unwrap();
         assert_eq!(edit_at_a_terminal(&shim, &keystore, work.path(), &envs), note, "{name}");
@@ -2049,14 +2051,19 @@ fn edit_saves_a_file_of_either_kind_of_key() {
     }
 
     let path = keystore.join("keys/mine/recipients.txt");
-    fs::write(&path, fs::read_to_string(&path).unwrap() + &x25519_recipient() + "\n").unwrap();
+    let whole = fs::read_to_string(&path).unwrap();
+    let stray = format!("{whole}{}\n", x25519_recipient());
+    let lost: String = whole.lines().take(1).map(|l| format!("{l}\n")).collect();
     fs::write(work.path().join(".env"), pq_sealed_to(&key, 32)).unwrap();
     let opens = |shim: &Shim| shim.argv_log().lines().filter(|l| l.starts_with("age -d")).count();
     let before = opens(&shim);
-    let (status, shown) = at_a_terminal(&shim, &keystore, work.path(), &["edit"], &envs).finish();
-    assert_eq!(status.code(), Some(1), "{shown}");
-    assert!(shown.contains("this key is post-quantum, but ") && !shown.contains("\x1b[?1049h"), "{shown:?}");
-    assert_eq!(opens(&shim), before, "no Touch ID");
+    for (recipients, why) in [(stray, "this key is post-quantum, but "), (lost, "does not list the recipient of key \"mine\"'s own recovery identity")] {
+        fs::write(&path, recipients).unwrap();
+        let (status, shown) = at_a_terminal(&shim, &keystore, work.path(), &["edit"], &envs).finish();
+        assert_eq!(status.code(), Some(1), "{shown}");
+        assert!(shown.contains(why) && !shown.contains("\x1b[?1049h"), "{shown:?}");
+        assert_eq!(opens(&shim), before, "no Touch ID");
+    }
 }
 
 // ---- with the real age ------------------------------------------------------
@@ -2156,10 +2163,13 @@ fn a_classic_key_works_and_moves_to_a_post_quantum_one_with_the_real_age() {
     let (said, err) = run(&["show", "b.env"]);
     assert_eq!((said.as_str(), err.as_str()), ("NAME=b.env\n", ""));
 
-    // The move: the OLD identity opens the files, the new pair seals them.
+    // The move, as on a new Mac: the OLD identity opens the files, the new pair
+    // seals them. While the classic key is here its files are its own.
     let args = ["keys", "restore", "new", "--new-recovery", "--rekey", "."];
+    run(&["keys", "forget", "old", "--yes"]);
     let mut term = at_a_terminal(&shim, &keystore, work.path(), &args, &[]);
     term.paste("from Strongbox (attempt 1/3): ", &shim.x_identity);
+    say_yes(&mut term, 2);
     let (identity, shown) = term.ceremony();
     assert!(shown.contains("re-encrypted 2 file(s) to key \"new\" (0 skipped, 0 failed)") && !shown.contains("future quantum"), "both moved");
     open_without_the_enclave(&keystore, "new", &identity);
@@ -2167,78 +2177,302 @@ fn a_classic_key_works_and_moves_to_a_post_quantum_one_with_the_real_age() {
         assert_eq!(run(&["which", name]).0, "new\n");
         assert_eq!(run(&["show", name]).0, format!("NAME={name}\n"));
     }
-    let out = run_ai_env(&shim, &keystore, work.path(), &["show", "a.env", "-k", "old"]);
-    assert!(!out.status.success(), "the old key opens nothing that moved");
+    let saved = work.path().join("identity");
+    fs::write(&saved, format!("{}\n", shim.x_identity)).unwrap();
+    let out = run_ai_env(&shim, &keystore, work.path(), &["decrypt", "a.env", "-o", "-", "-i", saved.to_str().unwrap()]);
+    assert!(!out.status.success(), "the old identity opens nothing that moved");
 }
 
-/// What a `--new-recovery` leaves behind opens again with the OLD identity, by
-/// the command its messages give, and nothing on the way says that identity is
-/// wrong. Two cases with the real age: a sweep in which one file could not be
-/// written (the old pair is still a key here), and a restore without a sweep,
-/// after which another file was sealed to the new pair.
-#[test]
-fn files_a_new_recovery_left_behind_open_again_with_the_old_identity() {
-    let real = || Shim::real("files_a_new_recovery_left_behind_open_again_with_the_old_identity");
-    let Some(shim) = real() else { return };
-    // Each new pair has an enclave key of its own: a shim's plugin makes one.
-    let [second, third] = [real(), real()].map(Option::unwrap);
-    let work = tempfile::tempdir().unwrap();
-    let keystore = work.path().join("ks");
-    let run = |args: &[&str], paste: &str| {
-        let out = run_ai_env_stdin(&shim, &keystore, work.path(), args, &format!("{paste}\n"));
+/// Answers the question about `files` files.
+fn say_yes(term: &mut Pty, files: usize) {
+    let question = format!("Re-encrypt these {files} file(s)? Type yes: ");
+    term.wait_for(&question, |t| t.shown().contains(&question) && t.echoes());
+    term.type_text("yes\r");
+}
+
+/// A keystore and its files with the real age, for what a `--new-recovery`
+/// leaves behind.
+struct Left {
+    shim: Shim,
+    work: tempfile::TempDir,
+}
+
+impl Left {
+    /// With `old`, a classic key made from `shim.x_identity`.
+    fn new(test: &str) -> Option<Self> {
+        let left = Self { shim: Shim::real(test)?, work: tempfile::tempdir().unwrap() };
+        assert_eq!(left.run(&["keys", "restore", "old"], &[&left.shim.x_identity]).0, Some(0));
+        Some(left)
+    }
+
+    fn keystore(&self) -> PathBuf {
+        self.work.path().join("ks")
+    }
+
+    /// `ai-env ARGS`, a line of `lines` for each prompt: exit code, stdout, stderr.
+    fn run(&self, args: &[&str], lines: &[&str]) -> (Option<i32>, String, String) {
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let out = run_ai_env_stdin(&self.shim, &self.keystore(), self.work.path(), args, &input);
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (out.status.code(), text(&out.stdout), text(&out.stderr))
-    };
-    let seal = |name: &str, key: &str| {
-        fs::write(work.path().join(name), format!("NAME={name}\n")).unwrap();
-        let (code, _, err) = run(&["encrypt", "-k", key, name], "");
-        assert_eq!(code, Some(0), "{name}: {err}");
-    };
-    // The file opens with `identity` alone, by age itself.
-    let opens = |name: &str, identity: &str| {
-        let path = work.path().join("identity");
-        fs::write(&path, format!("{identity}\n")).unwrap();
-        let (code, said, _) = run(&["decrypt", name, "-o", "-", "-i", path.to_str().unwrap()], "");
-        code == Some(0) && said == format!("NAME={name}\n")
-    };
-    let old = &shim.x_identity;
-    assert_eq!(run(&["keys", "restore", "old"], old).0, Some(0));
-
-    // One file in the way of its own replacement: the temp file a killed sweep leaves.
-    for name in ["a.env", "b.env"] {
-        seal(name, "old");
     }
-    let in_the_way = work.path().join(".b.env.tmp");
+
+    fn seal(&self, name: &str, key: &str) {
+        fs::write(self.work.path().join(name), format!("NAME={name}\n")).unwrap();
+        let (code, _, err) = self.run(&["encrypt", "-k", key, name], &[]);
+        assert_eq!(code, Some(0), "{name}: {err}");
+    }
+
+    /// Does the file open with `identity` alone, by age itself?
+    fn opens(&self, name: &str, identity: &str) -> bool {
+        let path = self.work.path().join("identity");
+        fs::write(&path, format!("{identity}\n")).unwrap();
+        let (code, said, _) = self.run(&["decrypt", name, "-o", "-", "-i", path.to_str().unwrap()], &[]);
+        code == Some(0) && said == format!("NAME={name}\n")
+    }
+}
+
+/// What a `--new-recovery` sweep leaves behind opens again with the OLD
+/// identity, by the command its messages give, and nothing on the way says that
+/// identity is wrong: here one file could not be written.
+#[test]
+fn files_a_new_recovery_left_behind_open_again_with_the_old_identity() {
+    let test = "files_a_new_recovery_left_behind_open_again_with_the_old_identity";
+    let Some(left) = Left::new(test) else { return };
+    let old = &left.shim.x_identity;
+    for name in ["a.env", "b.env"] {
+        left.seal(name, "old");
+    }
+    assert_eq!(left.run(&["keys", "forget", "old", "--yes"], &[]).0, Some(0));
+    // One file in the way of its own replacement: the temp file a killed sweep leaves.
+    let in_the_way = left.work.path().join(".b.env.tmp");
     fs::write(&in_the_way, "").unwrap();
-    let mut term = at_a_terminal(&second, &keystore, work.path(), &["keys", "restore", "new", "--new-recovery", "--rekey", "."], &[]);
+    // Each new pair has an enclave key of its own: a shim's plugin makes one.
+    let second = Shim::real(test).unwrap();
+    let mut term = at_a_terminal(&second, &left.keystore(), left.work.path(), &["keys", "restore", "new", "--new-recovery", "--rekey", "."], &[]);
     term.paste("from Strongbox (attempt 1/3): ", old);
+    say_yes(&mut term, 2);
     let new = term.paste_back();
     let (status, shown) = term.finish();
     assert_eq!(status.code(), Some(1), "{}", shown.replace(&new, "IDENTITY"));
     let again = "1 file(s) could not be re-encrypted — fix the cause above and re-run: ai-env keys restore new --rekey ., and paste the same OLD identity again";
     assert!(shown.contains(again), "{}", shown.replace(&new, "IDENTITY"));
-    assert!(opens("a.env", &new) && !opens("a.env", old) && opens("b.env", old), "one moved, one left");
+    assert!(left.opens("a.env", &new) && !left.opens("a.env", old) && left.opens("b.env", old), "one moved, one left");
     fs::remove_file(&in_the_way).unwrap();
+    let sweep = |identity: &str| left.run(&["keys", "restore", "new", "--rekey", "."], &[identity]);
     // The new pair's own identity opens none of what is left, and the sweep says so.
-    let (code, said, _) = run(&["keys", "restore", "new", "--rekey", "."], &new);
-    assert!(code == Some(0) && said.contains("(1 skipped, 0 failed)") && !opens("b.env", &new), "{said}");
-    let (code, said, err) = run(&["keys", "restore", "new", "--rekey", "."], old);
+    let (code, said, _) = sweep(&new);
+    assert!(code == Some(0) && said.contains("(1 skipped, 0 failed)") && !left.opens("b.env", &new), "{said}");
+    let (code, said, err) = sweep(old);
     assert_eq!(code, Some(0), "{err}");
+    assert!(said.contains("this is the OLD recovery identity of key \"new\"") && !err.contains("Type yes"), "known, so not asked about: {said}{err}");
     assert!(said.contains("re-encrypted 1 file(s) to key \"new\" (1 skipped, 0 failed)") && !err.contains("WRONG"), "{said}{err}");
-    assert!(opens("a.env", &new) && opens("b.env", &new) && !opens("b.env", old), "both moved");
+    assert!(left.opens("a.env", &new) && left.opens("b.env", &new) && !left.opens("b.env", old), "both moved");
 
-    // No sweep at first, and a file sealed to the new pair since. The old pair is a key here no more.
-    seal("c.env", "old");
-    assert_eq!(run(&["keys", "forget", "old", "--yes"], "").0, Some(0));
-    let (two, shown) = at_a_terminal(&third, &keystore, work.path(), &["keys", "restore", "old", "--new-recovery"], &[]).ceremony();
+    // Nothing is left for either: neither is called wrong, and the old one is still to be kept.
+    for name in ["a.env", "b.env"] {
+        fs::remove_file(left.work.path().join(name)).unwrap();
+    }
+    fs::write(left.work.path().join("foreign.env"), sealed_to(&stand_in_point())).unwrap();
+    for (identity, line) in [(old, "needs this OLD recovery identity. KEEP it all the same"), (&new, "was for this identity: each is another key's, or was sealed to an EARLIER")] {
+        let (code, said, err) = sweep(identity);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(said.contains(line) && !said.contains("WARNING") && !said.contains("DIFFERENT"), "{said}");
+    }
+}
+
+/// The same after a restore without a sweep, which has no old identity to
+/// remember: the files it opens are listed, and a `yes` moves them, but none
+/// that was sealed to the new pair since.
+#[test]
+fn files_from_before_a_restore_without_a_sweep_open_again() {
+    let test = "files_from_before_a_restore_without_a_sweep_open_again";
+    let Some(left) = Left::new(test) else { return };
+    let old = &left.shim.x_identity;
+    left.seal("c.env", "old");
+    assert_eq!(left.run(&["keys", "forget", "old", "--yes"], &[]).0, Some(0));
+    let second = Shim::real(test).unwrap();
+    let (two, shown) = at_a_terminal(&second, &left.keystore(), left.work.path(), &["keys", "restore", "old", "--new-recovery"], &[]).ceremony();
     assert!(shown.contains("run ai-env keys restore old --rekey DIR and paste the OLD identity"), "{}", shown.replace(&two, "IDENTITY"));
-    seal("since.env", "old");
-    let (code, _, err) = run(&["show", "c.env"], "");
-    assert!(code == Some(4) && err.contains("for a key made with --new-recovery that is the OLD one") && err.contains("ai-env keys restore NAME --rekey ."), "{err}");
-    let (code, said, err) = run(&["keys", "restore", "old", "--rekey", "."], old);
-    assert_eq!(code, Some(0), "{err}");
-    assert!(said.contains("re-encrypted 1 file(s) to key \"old\" (3 skipped, 0 failed)"), "{said}{err}");
-    assert!(opens("c.env", &two) && opens("since.env", &two) && opens("a.env", &new), "nothing is lost");
+    left.seal("since.env", "old");
+    let (code, _, err) = left.run(&["show", "c.env"], &[]);
+    assert!(code == Some(4) && err.contains("for a file from before a --new-recovery or a rotation of the key that is the OLD one") && err.contains("ai-env keys restore NAME --rekey ."), "{err}");
+
+    // The question is shown as it is answered; the paste before it is not.
+    let mut term = at_a_terminal(&left.shim, &left.keystore(), left.work.path(), &["keys", "restore", "old", "--rekey", "."], &[]);
+    term.paste("from Strongbox (attempt 1/3): ", old);
+    say_yes(&mut term, 1);
+    let (status, shown) = term.finish();
+    assert!(status.success() && !shown.contains(old), "{status}");
+    assert!(shown.contains("It opens:\r\n  ./c.env\r\nRe-encrypted") && shown.contains("Type yes: yes\r\n"), "{shown}");
+    assert!(shown.contains("re-encrypted 1 file(s) to key \"old\" (1 skipped, 0 failed)"), "{shown}");
+    assert!(left.opens("c.env", &two) && !left.opens("c.env", old) && left.opens("since.env", &two), "nothing is lost");
+}
+
+/// A key is made from a recovery identity that another key here has, or had, only
+/// after a `yes`: two keys can share one, and it may be the wrong entry. What the
+/// other key opens stays its own either way.
+#[test]
+fn another_keys_recovery_identity_is_asked_about() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    let theirs = add_pq_key(&keystore, "work", &shim.pq_rec);
+    let meta = keystore.join("keys/work/meta.toml");
+    fs::write(&meta, format!("{}replaced_recovery = \"{}\"\n", fs::read_to_string(&meta).unwrap(), shim.x_rec)).unwrap();
+    let file = work.path().join("w.env");
+    fs::write(&file, pq_sealed_to(&theirs, 32)).unwrap();
+    let before = fs::read_to_string(&file).unwrap();
+    let run = |args: &[&str], lines: &str| {
+        let out = run_ai_env_stdin(&shim, &keystore, work.path(), args, lines);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let shop = keystore.join("keys/shop");
+    let sweep = ["keys", "restore", "shop", "--rekey", "."];
+    for (identity, told) in [(&shim.pq_identity, "Key \"work\" here has this recovery identity.\n"), (&shim.x_identity, "Key \"work\" here had this recovery identity before the one it has now.\n")] {
+        for args in [&sweep[..], &sweep[..3]] {
+            for answer in ["", "no", "y"] {
+                let (code, _, err) = run(args, &format!("{identity}\n{answer}\n"));
+                assert!(code == Some(1) && err.contains(told) && err.contains("nothing was created"), "{args:?} {answer:?}: {err}");
+                assert!(err.contains("ai-env keys restore work --rekey DIR") && err.contains("by mistake, answer no, then ai-env keys forget work --yes") == told.contains("here has") && err.contains("Make key \"shop\" from it? Type yes: "), "{err}");
+                assert!(!err.contains("WRONG") && !shop.exists() && fs::read_to_string(&file).unwrap() == before, "{args:?} {answer:?}");
+            }
+        }
+    }
+    assert!(!shim.argv_log().contains("keygen --access-control"), "no enclave key was made: {}", shim.argv_log());
+
+    for identity in [&shim.pq_identity, &shim.x_identity] {
+        let (code, said, err) = run(&sweep, &format!("{identity}\nyes\n"));
+        assert!(code == Some(0) && said.contains("re-encrypted 0 file(s) to key \"shop\" (1 skipped, 0 failed)"), "{said}{err}");
+        assert!(err.contains("skipping ./w.env — belongs to key \"work\", not \"shop\""), "{err}");
+        // The key is here now, with that identity: nothing to ask about.
+        let (code, _, err) = run(&sweep, &format!("{identity}\n"));
+        assert!(code == Some(0) && !err.contains("Type yes"), "{err}");
+        fs::remove_dir_all(&shop).unwrap();
+    }
+    // As the OLD one of a `--new-recovery` it opens nothing that could move, and
+    // is not remembered as this key's.
+    let (code, said, err) = run(&["keys", "restore", "shop", "--new-recovery", "--rekey", "."], &format!("{}\n{}\n", shim.x_identity, shim.pq_identity));
+    assert!(code == Some(0) && !err.contains("Type yes") && said.contains("opened NONE of the 1 container(s)"), "{said}{err}");
+    assert!(!fs::read_to_string(shop.join("meta.toml")).unwrap().contains("replaced_recovery"));
+    let (code, _, err) = run(&sweep, &format!("{}\nyes\n", shim.x_identity));
+    assert!(code == Some(1) && err.contains("Key \"work\" here had this recovery identity before the one it has now. It opens no file under . that needs it — nothing was changed. Paste the identity of \"shop\", or for the files of \"work\": ai-env keys restore work --rekey DIR"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+}
+
+/// Two keys made from one recovery identity, as an older ai-env allowed, both
+/// come back after both are gone, each with its files.
+#[test]
+fn two_keys_of_one_recovery_identity_both_come_back() {
+    let test = "two_keys_of_one_recovery_identity_both_come_back";
+    let Some(mut left) = Left::new(test) else { return };
+    let shared = left.shim.x_identity.clone();
+    let restore = |left: &mut Left, args: &[&str], lines: &[&str]| {
+        // Each has an enclave key of its own: a shim's plugin makes one.
+        let mut other = Shim::real(test).unwrap();
+        std::mem::swap(&mut left.shim, &mut other);
+        let (code, said, err) = left.run(&[&["keys", "restore"], args].concat(), lines);
+        assert_eq!(code, Some(0), "{args:?}: {said}{err}");
+        err
+    };
+    restore(&mut left, &["twin"], &[&shared, "yes"]);
+    for (name, key) in [("one/a.env", "old"), ("two/b.env", "twin")] {
+        fs::create_dir(left.work.path().join(&name[..3])).unwrap();
+        left.seal(name, key);
+    }
+    for key in ["old", "twin"] {
+        assert_eq!(left.run(&["keys", "forget", key, "--yes"], &[]).0, Some(0));
+    }
+    let err = restore(&mut left, &["twin", "--rekey", "two"], &[&shared]);
+    assert!(!err.contains("Type yes"), "no key here has it: {err}");
+    restore(&mut left, &["old", "--rekey", "one"], &[&shared, "yes"]);
+    for (name, key) in [("one/a.env", "old\n"), ("two/b.env", "twin\n")] {
+        assert_eq!(left.run(&["which", name], &[]).1, key, "{name}");
+        assert!(left.opens(name, &shared), "{name}");
+    }
+}
+
+/// `--new-recovery --rekey` with an identity ai-env does not know as the key's,
+/// here that of a key which is not on this Mac: the files are named before
+/// anything is made, and only a `yes` takes them and remembers the identity.
+#[test]
+fn a_new_recovery_names_the_files_before_it_takes_them() {
+    let Some(left) = Left::new("a_new_recovery_names_the_files_before_it_takes_them") else { return };
+    let theirs = &left.shim.x_identity;
+    left.seal("w.env", "old");
+    assert_eq!(left.run(&["keys", "forget", "old", "--yes"], &[]).0, Some(0));
+    let args = ["keys", "restore", "shop", "--new-recovery", "--rekey", "."];
+    for answer in ["no", ""] {
+        let (code, _, err) = left.run(&args, &[theirs, answer]);
+        assert!(code == Some(1) && err.contains("It opens:\n  ./w.env\nRe-encrypted, they open with key \"shop\" (Touch ID, or the recovery identity it gets now)"), "{err}");
+        assert!(err.contains("answer no and make that key: ai-env keys restore OTHER --rekey DIR") && err.contains("nothing was created"), "{err}");
+        assert!(!left.keystore().join("keys/shop").exists() && left.opens("w.env", theirs), "{answer:?}");
+    }
+
+    // With nothing to take there is nothing to confirm, and later it is asked about.
+    fs::create_dir(left.work.path().join("empty")).unwrap();
+    let mut term = at_a_terminal(&left.shim, &left.keystore(), left.work.path(), &["keys", "restore", "shop", "--new-recovery", "--rekey", "empty"], &[]);
+    term.paste("from Strongbox (attempt 1/3): ", theirs);
+    let (_, shown) = term.ceremony();
+    assert!(!shown.contains("Type yes"));
+    let sweep = |answer: &str| left.run(&["keys", "restore", "shop", "--rekey", "."], &[theirs, answer]);
+    let (code, _, err) = sweep("no");
+    assert!(code == Some(1) && err.contains("It opens:\n  ./w.env\n") && err.contains("nothing was changed") && left.opens("w.env", theirs), "{err}");
+
+    // The key it is of comes back, and the files are its own again.
+    let (code, said, err) = left.run(&["keys", "forget", "shop", "--yes"], &[]);
+    assert!(code == Some(0), "{said}{err}");
+    let (code, _, err) = left.run(&["keys", "restore", "old", "--rekey", "."], &[theirs]);
+    assert!(code == Some(0) && !err.contains("Type yes") && left.run(&["which", "w.env"], &[]).1 == "old\n", "{err}");
+}
+
+/// A post-quantum identity sweeps nothing into a classic key: the files would
+/// lose that protection, and the identity that protects them.
+#[test]
+fn a_post_quantum_identity_moves_no_file_to_a_classic_key() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    let point = fake_keystore(&keystore);
+    give_recovery(&keystore, &point, &x25519_recipient());
+    let file = work.path().join(".env");
+    fs::write(&file, pq_sealed_to(&stand_in_hybrid().0, 32)).unwrap();
+    let before = fs::read_to_string(&file).unwrap();
+    let out = run_ai_env_stdin(&shim, &keystore, work.path(), &["keys", "restore", "testkey", "--rekey", "."], &format!("{}\nyes\n", shim.pq_identity));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("that identity is post-quantum, and key \"testkey\" is classic") && err.contains("ai-env keys forget testkey --yes, then ai-env keys restore testkey --rekey DIR"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+}
+
+/// `keys forget` says what will open the key's files: its recovery identity,
+/// nothing at all, or that its meta.toml does not tell.
+#[test]
+fn forgetting_a_key_tells_what_opens_its_files() {
+    let shim = Shim::new();
+    let work = tempfile::tempdir().unwrap();
+    let keystore = work.path().join("ks");
+    for (case, asked, done) in [
+        ("recovery", "openable ONLY via their recovery identity", "recovery identity in Strongbox still opens its files; make them open with Touch ID again later with: ai-env keys restore testkey --rekey DIR)"),
+        ("none", "it has NO recovery identity: NOTHING will open the files encrypted to it", "it had no recovery identity: nothing opens its files now"),
+        ("unknown", "its meta.toml does not tell whether it has a recovery identity: without one NOTHING will open the files encrypted to it", "its files open only with its recovery identity, if it had one: ai-env keys restore testkey --rekey DIR)"),
+    ] {
+        let point = fake_keystore(&keystore);
+        match case {
+            "recovery" => give_recovery(&keystore, &point, &x25519_recipient()),
+            "unknown" => fs::write(keystore.join("keys/testkey/meta.toml"), "damaged").unwrap(),
+            _ => {}
+        }
+        let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "forget", "testkey"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && err.contains(asked) && err.contains("Re-run with --yes"), "{case}: {err}");
+        assert!(case == "recovery" || !err.contains("ONLY via"), "{case}: {err}");
+        let out = run_ai_env(&shim, &keystore, work.path(), &["keys", "forget", "testkey", "--yes"]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains(done), "{case}: {said}");
+        assert!(case == "recovery" || !said.contains("still opens"), "{case}: {said}");
+        assert!(!keystore.join("keys/testkey").exists());
+    }
 }
 
 /// Both ways ai-env has a file sealed (`encrypt`'s, and the editor's streaming

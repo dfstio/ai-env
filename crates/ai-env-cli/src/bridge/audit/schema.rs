@@ -436,6 +436,40 @@ pub fn golden() -> serde_json::Value {
     })
 }
 
+/// The file without its test modules. A file interleaves them with its writers, so each is cut on
+/// its own: a `#[cfg(test)]` (or `#[cfg(all(test, …))]`) line, its further attributes, then
+/// `mod name {` at the same indent, through the `}` that closes it at that indent.
+#[cfg(test)]
+pub(crate) fn without_test_modules(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim_start();
+        let indent = &line[..line.len() - t.len()];
+        if t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test") {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim_start().starts_with("#[") {
+                j += 1;
+            }
+            let item = lines.get(j).and_then(|l| l.strip_prefix(indent)).unwrap_or_default();
+            if (item.starts_with("mod ") || item.starts_with("pub(crate) mod ")) && item.ends_with('{') {
+                let close = format!("{indent}}}");
+                let mut k = j + 1;
+                while k < lines.len() && lines[k] != close {
+                    k += 1;
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        out.push(line);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,38 +538,6 @@ mod tests {
     /// Each registered name, or its constant, appears at a writer outside the constant modules.
     #[test]
     fn every_registered_event_has_a_writer() {
-        // The file without its test modules. A file interleaves them with its writers, so each is cut on
-        // its own: a `#[cfg(test)]` (or `#[cfg(all(test, …))]`) line, its further attributes, then
-        // `mod name {` at the same indent, through the `}` that closes it at that indent.
-        fn without_test_modules(text: &str) -> Vec<&str> {
-            let lines: Vec<&str> = text.lines().collect();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < lines.len() {
-                let line = lines[i];
-                let t = line.trim_start();
-                let indent = &line[..line.len() - t.len()];
-                if t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test") {
-                    let mut j = i + 1;
-                    while j < lines.len() && lines[j].trim_start().starts_with("#[") {
-                        j += 1;
-                    }
-                    let item = lines.get(j).and_then(|l| l.strip_prefix(indent)).unwrap_or_default();
-                    if (item.starts_with("mod ") || item.starts_with("pub(crate) mod ")) && item.ends_with('{') {
-                        let close = format!("{indent}}}");
-                        let mut k = j + 1;
-                        while k < lines.len() && lines[k] != close {
-                            k += 1;
-                        }
-                        i = k + 1;
-                        continue;
-                    }
-                }
-                out.push(line);
-                i += 1;
-            }
-            out
-        }
         // `use a::b::{X, Y};` also reads as `::X ::Y`: an imported constant is written bare.
         fn with_imports(line: &str) -> String {
             let t = line.trim_start();

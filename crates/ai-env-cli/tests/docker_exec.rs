@@ -68,6 +68,8 @@
 //! (`claude_under_test`): `ai-env claude admit`'s Docker step.
 #[path = "common/curl.rs"]
 mod curl;
+#[path = "common/program.rs"]
+mod program;
 #[path = "common/docker_tunnel.rs"]
 mod docker_tunnel;
 #[path = "common/fake_endpoint.rs"]

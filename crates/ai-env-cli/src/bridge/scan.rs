@@ -1547,7 +1547,7 @@ pub fn cmd_scan(dir: &Path, profile: Profile, tripwires: Option<&Path>, settings
             let fix = if f.rule.starts_with("tripwire:") {
                 "narrow that line of the tripwires file"
             } else {
-                "refine the built-in pattern in bridge::scan::DEFAULT_RULES (plan D7); never exempt the binary"
+                "refine the built-in pattern in bridge::scan::DEFAULT_RULES, or write the start in the code with wire::redact::start (plan D7); never exempt the binary"
             };
             eprintln!("scan: hint: {} is the staged shim binary and trips {} by itself: {fix}", f.file, f.rule);
         }
@@ -1849,6 +1849,34 @@ mod tests {
         for (id, positive) in positives() {
             assert_eq!(hits(&positive), vec![id.to_string()], "{id}");
         }
+    }
+
+    /// A start that is a text of its own in the program is followed there by whatever the compiler packs behind it. Where
+    /// letters and digits alone go on to a match, our own program trips the scan in some builds (`AKIA`, 26 Dec 2026, on
+    /// GitHub's Mac): the code writes such a start with [`crate::wire::redact::start`].
+    #[test]
+    fn no_start_of_a_built_in_is_a_text_of_its_own() {
+        // Each rule that letters and digits alone complete, and the length of its start in a sample. The other four want certain
+        // characters behind theirs, which packed words hardly ever have.
+        let kinds = [("aws-access-key-id", 4), ("age-identity", 16), ("github-pat", 4), ("slack-token", 5), ("jwt", 3), ("age-identity-pq", 19)];
+        assert!(kinds.iter().all(|(kind, _)| DEFAULT_RULES.iter().any(|(id, _)| id == kind)));
+        let start = |(id, sample): &(&str, String)| kinds.iter().find(|(kind, _)| kind == id).map(|(_, len)| format!("{}\"", &sample[..*len]));
+        let starts: Vec<String> = positives().iter().filter_map(start).collect();
+        fn walk(dir: &Path, starts: &[String], alone: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, starts, alone);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = crate::bridge::audit::schema::without_test_modules(&text).into_iter().filter(|l| !l.trim_start().starts_with("//"));
+                    alone.extend(code.filter(|l| starts.iter().any(|s| l.contains(s.as_str()))).map(|l| format!("{}: {}", path.display(), l.trim())));
+                }
+            }
+        }
+        let mut alone = Vec::new();
+        walk(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &starts, &mut alone);
+        assert!(alone.is_empty(), "write these with wire::redact::start:\n{}", alone.join("\n"));
     }
 
     #[test]

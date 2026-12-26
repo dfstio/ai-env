@@ -44,6 +44,31 @@ fn tolerates_crlf_and_hand_quoting() {
     assert_eq!(container::read(&quoted).unwrap().data, blob);
 }
 
+/// A new payload takes the old one's place alone: comments, notes, line ends,
+/// a line that only repeats the name and a missing last newline stay. What
+/// docker could not read is refused.
+#[test]
+fn a_new_payload_leaves_the_rest_of_the_text() {
+    let (old, new) = (fake_age_blob(), age_file(&[mlkem768x25519_stanza()]));
+    let (was, is) = (B64.encode(&old), B64.encode(&new));
+    let annotated = container::write_annotated(&old, &[("kind", "test")]).unwrap();
+    for (before, value) in [
+        (annotated.clone(), was.clone()),
+        (format!("# mine\n{annotated}\n# end"), was.clone()),
+        (annotated.replace('\n', "\r\n"), was.clone()),
+        (format!("AI_ENV=1\nAI_ENV_DATA=\"{was}\"\nX=1\nAI_ENV_DATA=second\n"), format!("\"{was}\"")),
+        (format!("AI_ENV=1\nAI_ENV_DATA={was}"), was.clone()),
+    ] {
+        let after = container::with_ciphertext(&before, &new).unwrap();
+        assert_eq!(after, before.replacen(&value, &is, 1));
+        assert_eq!(container::read(&after).unwrap().data, new);
+    }
+    let long = [new, random_bytes(container::LINE_LIMIT / 4 * 3)].concat();
+    let refused = container::with_ciphertext(&annotated, &long).unwrap_err().to_string();
+    assert!(refused.contains("docker reads at most 65536"), "{refused}");
+    assert!(container::with_ciphertext("A=1\n", &old).is_err(), "no container");
+}
+
 #[test]
 fn rejects_broken_containers() {
     // Marker but no data.

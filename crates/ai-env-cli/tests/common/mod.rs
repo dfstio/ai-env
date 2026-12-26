@@ -1,12 +1,12 @@
 //! Shared harness of the S2 pump tests (`tests/hoststate.rs`, `tests/mirror.rs`,
-//! `tests/race.rs`) and of the fake cache `tests/wrapper.rs` uses; not a
+//! `tests/race.rs`) and of the fakes `tests/wrapper.rs` uses; not a
 //! test target of its own. std only: the wrapper is spawned with
 //! `std::process::Command` and piped stdio, two reader threads feed one
 //! channel of stdout/stderr lines, and every file the run leaves (census,
 //! audit, registry, the fake's logs) lives under one tempdir.
 //!
 //! The child is always `tests/fakes/claude-v2.sh`, hard-linked into the
-//! tempdir as `claude` (see [`fake_master`]) and passed as argv[1]: the
+//! tempdir as `claude` (see [`program`]) and passed as argv[1]: the
 //! developer's real `claude` is never run.
 //! The tempdir is canonicalized up front (`/var` → `/private/var` on macOS),
 //! so `HOME`, the projects root and every `filePath` agree lexically — as they
@@ -33,7 +33,9 @@ pub mod green_world;
 /// The remote link's rig (S8).
 #[cfg(feature = "shim")]
 pub mod remote;
-/// S9's fake curl: its master, its install and its log (`common::FAKE_CURL`
+/// Executables put into a test's folder: fakes, scripts, built programs.
+pub mod program;
+/// S9's fake curl: its install and its log (`common::FAKE_CURL`
 /// and the rest; a binary that uses none of them leaves the glob unused).
 pub mod curl;
 #[allow(unused_imports)]
@@ -450,62 +452,9 @@ impl Default for Prepared {
     }
 }
 
-/// One 0755 copy of `src` per content under `CARGO_TARGET_TMPDIR/<cache>`
-/// (named `<stem>-<digest>`), which every harness hard-links (as `<tmp>/claude`,
-/// and S8's fake git where it is installed).
-/// macOS assesses the FIRST exec of every new file (≈200 ms each, serialised
-/// system-wide: 30 fresh copies exec'd at once took 6 s), which made a
-/// parallel test run's children start seconds late; a hard link shares the
-/// inode, so only the master pays (and so no link is ever written over in
-/// place).
-fn cached_executable(src: &str, cache: &str, stem: &str) -> PathBuf {
-    use sha2::Digest;
-    use std::os::unix::fs::PermissionsExt;
-    let bytes = std::fs::read(src).unwrap_or_else(|e| panic!("read {src}: {e}"));
-    let digest = hex::encode(sha2::Sha256::digest(&bytes));
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(cache);
-    std::fs::create_dir_all(&dir).expect("mkdir the fake's cache dir");
-    let path = dir.join(format!("{stem}-{}", &digest[..16]));
-    if !path.exists() {
-        let tmp = dir.join(format!(".{stem}-{}.{}.tmp", &digest[..16], std::process::id()));
-        std::fs::write(&tmp, &bytes).expect("write the fake");
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).expect("chmod the fake");
-        std::fs::rename(&tmp, &path).expect("install the fake");
-    }
-    path
-}
-
-/// The cached master of fake v2 ([`FAKE_V2`]).
-fn fake_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| cached_executable(FAKE_V2, "fake-claude-v2", "claude"))
-}
-
-/// The cached master of the S1 fake ([`FAKE_V1`]).
-fn fake_v1_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| cached_executable(FAKE_V1, "fake-claude-v1", "claude"))
-}
-
-/// The cached master of the fake git ([`FAKE_GIT`]).
-fn fake_git_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| cached_executable(FAKE_GIT, "fake-git", "git"))
-}
-
-/// Hard-link `master` at `dest`; on another filesystem, copy `src` there (0755;
-/// its first exec is then assessed).
-fn link_fake(master: &Path, src: &str, dest: &Path) {
-    if std::fs::hard_link(master, dest).is_err() {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::copy(src, dest).unwrap_or_else(|e| panic!("copy {src}: {e}"));
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).expect("chmod fake");
-    }
-}
-
-/// Put the S1 fake (`tests/fakes/claude.sh`) at `dest`, 0755, from the cache.
+/// Put the S1 fake (`tests/fakes/claude.sh`) at `dest`, 0755.
 pub fn install_fake_v1(dest: &Path) {
-    link_fake(fake_v1_master(), FAKE_V1, dest);
+    program::install_fake(FAKE_V1, dest);
 }
 
 /// Write `vars` to `path` as the knob file a fake sources first (`<the path
@@ -542,17 +491,17 @@ pub fn git_real() -> &'static Path {
     })
 }
 
-/// Install the fake git at `dest` (S8): a hard link of its cached master (a
-/// copy on another filesystem; an existing `dest` is kept, never written
-/// over) and beside it `<dest>.knobs`: `GIT_REAL` ([`git_real`]),
-/// `GIT_ARGV_LOG` at `log`, then `knobs` (`FAKE_GIT_FAIL`,
-/// `FAKE_GIT_KEEP_PACK`), which reach it whatever environment `GitRun`
-/// gives it (every `GIT_*` stripped on the Mac, none in the VM). Put `dest`
-/// first on a `PATH` as `git`, or hand it to `GitRun::with_program` or the
-/// shim's `--git`; read the calls back with [`git_calls`].
+/// Install the fake git at `dest` (S8; [`program::install_fake`]; an
+/// existing `dest` is kept, never written over) and beside it
+/// `<dest>.knobs`: `GIT_REAL` ([`git_real`]), `GIT_ARGV_LOG` at `log`,
+/// then `knobs` (`FAKE_GIT_FAIL`, `FAKE_GIT_KEEP_PACK`), which reach it
+/// whatever environment `GitRun` gives it (every `GIT_*` stripped on the
+/// Mac, none in the VM). Put `dest` first on a `PATH` as `git`, or hand it
+/// to `GitRun::with_program` or the shim's `--git`; read the calls back with
+/// [`git_calls`].
 pub fn install_fake_git(dest: &Path, log: &Path, knobs: &[(&str, &str)]) {
     if std::fs::symlink_metadata(dest).is_err() {
-        link_fake(fake_git_master(), FAKE_GIT, dest);
+        program::install_fake(FAKE_GIT, dest);
     }
     let (real, log) = (git_real().display().to_string(), log.display().to_string());
     let mut vars = vec![("GIT_REAL", real.as_str()), ("GIT_ARGV_LOG", log.as_str())];
@@ -653,7 +602,7 @@ impl Prepared {
     pub fn new() -> Prepared {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
-        link_fake(fake_master(), FAKE_V2, &root.join("claude"));
+        program::install_fake(FAKE_V2, &root.join("claude"));
         std::fs::create_dir(root.join("work")).expect("mkdir work");
         Prepared {
             #[cfg(feature = "shim")]
