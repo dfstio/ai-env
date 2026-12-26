@@ -12,8 +12,7 @@ age-encrypted to a key in your Mac's **Secure Enclave**. Using them requires **T
 brew install age age-plugin-se
 cargo install --path crates/ai-env-cli --locked   # installs ai-env + ai-env-claude; no Xcode needed
 
-ai-env keygen myproject                    # one-time: enclave key + recovery ceremony
-                                           #   (refused with age 1.4.0+ until ai-env has post-quantum keys: see Recovery)
+ai-env keygen myproject                    # one-time: enclave key + recovery ceremony (needs macOS 26)
 ai-env encrypt                             # .env becomes ciphertext, in place — no prompt
 ai-env run -- npm run dev                  # Touch ID → runs with the real env
 ai-env show                                # Touch ID → prints the plaintext
@@ -37,17 +36,25 @@ Tools that `source` it or load it via dotenv get only harmless `AI_ENV*` metadat
 
 ## How it works
 
-- **Standard [age](https://age-encryption.org) encryption**, driven through the `age` binary.
-  The payload is a whole-file age ciphertext (variable *names* leak nothing), base64 on a
-  single unquoted line — validated against `source` (zsh/bash), python-dotenv, node dotenv,
-  `node --env-file`, direnv, docker compose, and `docker run --env-file`.
+- **Standard [age](https://age-encryption.org) encryption**, driven through the `age` binary
+  (1.4.0 or newer). The payload is a whole-file age ciphertext (variable *names* leak nothing),
+  base64 on a single unquoted line — validated against `source` (zsh/bash), python-dotenv, node
+  dotenv, `node --env-file`, direnv, docker compose, and `docker run --env-file`.
 - **The Secure Enclave key** comes from [`age-plugin-se`](https://github.com/remko/age-plugin-se)
-  (CryptoKit; no entitlements, no Apple Developer account). The private key never leaves the
-  enclave; what's on disk is a device-bound handle, useless on any other machine.
+  (0.3.0 or newer; CryptoKit; no entitlements, no Apple Developer account). The private key never
+  leaves the enclave; what's on disk is a device-bound handle, useless on any other machine.
+- **New keys are post-quantum.** Both halves of a key, the enclave key and the recovery identity,
+  are hybrids: ML-KEM-768 together with an elliptic curve (P-256 in the enclave, X25519 in the
+  recovery identity). Opening a file without the key takes breaking both, so a quantum computer
+  that breaks the elliptic curve does not open a copy someone kept. A key made before ai-env had
+  these is *classic*, the elliptic curve alone, and keeps working with age-plugin-se 0.3.0: its
+  files open, are sealed again and are restored as before, and a command that seals with it warns
+  once that a future quantum computer could open them. `ai-env keys list` shows each key's kind, and `ai-env doctor`
+  names an age, an age-plugin-se or a macOS too old for new keys.
 - **Named keys per project/network** (`myapp-mainnet`, `myapp-devnet`, …). Files carry a
-  cryptographic *tag* (the `p256tag` stanza, `p256tagv2` as age 1.4.0 writes it), so `ai-env`
-  knows which key opens which file — automatically, offline, with **zero** wrong-key Touch ID
-  prompts. `ai-env which .env` tells you without decrypting anything.
+  cryptographic *tag* (in the stanza age writes for the enclave key), so `ai-env` knows which
+  key opens which file — automatically, offline, with **zero** wrong-key Touch ID prompts.
+  `ai-env which .env` tells you without decrypting anything.
 - **Encryption never prompts** (public-key only; works over SSH, in CI, anywhere). Decryption
   is exactly **one** Touch ID prompt.
 
@@ -58,17 +65,8 @@ The enclave key dies with the Mac (theft, logic-board repair, erase-and-install)
 shows it **once**, and makes you paste it back (proving you saved it — e.g. into Strongbox or
 any password manager that syncs off this machine) before the key is committed. Every encrypted
 file is addressed to both the enclave key *and* the recovery identity. The recovery secret is
-**never written to disk** by ai-env.
-
-**With age 1.4.0 or later**, `age-keygen` makes post-quantum identities
-(`AGE-SECRET-KEY-PQ-1…`), which this ai-env cannot use as recovery identities yet: `ai-env
-keygen` (with `--no-recovery` too) and `keys restore --new-recovery` refuse before anything is
-created (no enclave key, no key directory) until ai-env has post-quantum keys, and `keys
-restore` refuses a pasted post-quantum identity just as early. Existing keys keep working, and
-so do `keys restore NAME` with an existing recovery identity, `verify-recovery` and the
-one-liner below. No fresh recovery identity can be made until ai-env has post-quantum keys,
-though: restoring with an identity you suspect seals every file to it again, so whoever holds
-it can keep reading them until it is replaced.
+**never written to disk** by ai-env. It is one line of 77 characters, `AGE-SECRET-KEY-PQ-1…`
+(a classic key's has 74, `AGE-SECRET-KEY-1…`).
 
 **On a brand-new Mac** — no ai-env, no plugin, no Xcode, no keystore, no backup of this machine:
 
@@ -79,7 +77,8 @@ grep -m1 '^AI_ENV_DATA=' .env | cut -d= -f2- | base64 -d | age -d -i /tmp/recove
 rm /tmp/recovery.txt
 ```
 
-That one-liner is also printed in every encrypted file's header. Drill it quarterly:
+That one-liner is also printed in every encrypted file's header. It needs nothing but `age`:
+1.3.0 or newer for a post-quantum identity, which older releases do not know. Drill it quarterly:
 
 ```sh
 ai-env verify-recovery myproject     # paste from the vault; proves it still decrypts
@@ -96,18 +95,32 @@ ai-env keys restore mykey --rekey .
 
 One paste from your vault → a **new** Secure Enclave key → every file under `.` that the
 recovery identity opens is re-encrypted to it (software-only — zero Touch ID prompts; files
-belonging to other keys are skipped untouched). The Strongbox entry stays valid: by default the
-pasted identity remains the key's recovery recipient (`--new-recovery` runs a fresh ceremony
-instead, for suspected-compromise restores — with `--rekey` it first asks for the OLD identity,
-used only to re-encrypt the existing files; it is refused with age 1.4.0 or newer for now, and
-restoring with the suspect identity seals every file to it again, so whoever holds it can keep
-reading them until it is replaced).
+belonging to other keys are skipped untouched). The Strongbox entry stays valid: the pasted
+identity remains the key's recovery recipient. The new enclave key is of that identity's kind,
+since age seals no file to a post-quantum and a classic recipient together: a classic identity
+brings a classic key back.
 
-If the key **already exists**, the same command runs in **sweep-only mode**: the paste is
-verified against the key's stored recovery recipient (wrong key → refused) and only the
-re-encryption sweep runs — the working remedy when old files still exit 4 after a restore
-without `--rekey`. A sweep that re-encrypts **zero** files warns loudly: that means the pasted
-identity opened nothing and is probably a different key's recovery.
+`--new-recovery` runs a fresh ceremony instead, for suspected-compromise restores: both halves
+are new, and post-quantum whatever the old key was. With `--rekey` it first asks for the OLD
+identity, used only to re-encrypt the existing files. Keep the old Strongbox entry as long as
+anything is sealed to it alone (a file that was skipped, a backup, git history): the new
+identity does not open that. Such a file moves to the new pair at any time later, with
+`ai-env keys restore mykey --rekey DIR` and the OLD identity pasted. The entry name that ai-env
+suggests for a post-quantum identity ends in the last characters of its recipient, so that saving
+a new identity does not replace an older one.
+
+If the key **already exists**, the same command runs in **sweep-only mode**: no key is made and
+only the re-encryption sweep runs — the working remedy when old files still exit 4 after a restore
+without `--rekey`. The key's own recovery identity counts as verified, as in the drill. An older
+one, from before a `--new-recovery`, is taken too and re-encrypts what it opens; the recovery
+identity of another key in the keystore is refused. A sweep that re-encrypts **zero** files warns
+loudly: that means the pasted identity opened nothing and is probably a different key's recovery.
+
+Each key's `recipients.txt` lists the key's own two recipients, the enclave key's and the recovery
+identity's, before any you add. ai-env seals nothing with a key that has lost one of them, since
+the file would lose that way in: the message says which line to put back, and where it is recorded.
+A `keygen` that was interrupted leaves a key without that file: `ai-env doctor` names it with the
+command that removes it, and the other keys' files open as before.
 
 ### Sharing with a server or teammate (`keys add-recipient`)
 
@@ -115,14 +128,18 @@ To let another party decrypt — a deploy target's age key (e.g. the per-stack s
 in AWS SSM), or a colleague — add their **public** recipient to your key:
 
 ```sh
-ai-env keys add-recipient example-mainnet age1xyz… --label "server-mainnet (SSM)" --rekey .
+ai-env keys add-recipient example-mainnet age1pq1… --label "server-mainnet (SSM)" --rekey .
 ```
 
-The recipient must be the public `age1…` half (from `age-keygen -y`); pasting an
-`AGE-SECRET-KEY` private identity is refused before anything is written, input is normalized
-to lowercase (bech32 is single-case; age rejects uppercase lines), the label must be a single
-line, and after every append ai-env probe-encrypts against the updated file and **rolls back**
-if age rejects it — recipients.txt can never be left in a state that breaks encryption.
+The recipient must be the public `age1…` half (from `age-keygen -y`) and of the key's own kind:
+`age1pq1…` or `age1tagpq1…` for a post-quantum key, `age1…`, `age1tag1…` or `age1se1…` for a
+classic one. age seals no file to both kinds, as breaking the classic recipient would open it, so
+ai-env refuses the other kind and says what to ask the other party for (`age-keygen` of age 1.4.0
+makes a post-quantum identity). Pasting an `AGE-SECRET-KEY` private identity is refused before
+anything is written, input is normalized to lowercase (bech32 is single-case; age rejects
+uppercase lines), the label must be a single line, and after every append ai-env probe-encrypts
+against the updated file and **rolls back** if age rejects it — recipients.txt can never be left
+in a state that breaks encryption.
 Adding is idempotent and only affects **new** encryptions — pass `--rekey DIR` to re-encrypt
 the key's existing containers too (one Touch ID prompt per file; the count, listing, and >10
 confirmation cover only this key's files, and re-running with `--rekey` still sweeps even when
@@ -132,7 +149,7 @@ the recipient is already present).
 
 ```
 ai-env keygen NAME [--access-control POLICY] [--strongbox-entry TEXT] [--no-recovery]
-                                                          # refused with age 1.4.0+ until ai-env has post-quantum keys (see Recovery)
+                                                          # a post-quantum key; needs macOS 26
 ai-env encrypt [FILE] [-k NAME] [--stdout] [--force]      # in place; no prompt
 ai-env show    [FILE] [-k NAME] [-i IDENTITY]             # print plaintext (Touch ID)
 ai-env decrypt [FILE] [-o OUT | --force]                  # restore plaintext (Touch ID)
@@ -3553,19 +3570,18 @@ The Touch ID prompt fires once per decrypt operation; the enclave never caches b
 
 ### Key selection
 
-Decrypt side needs no configuration: the file's `p256tag` stanza (`p256tagv2` as age 1.4.0
-writes it) carries a per-file tag computable from each key's public recipient — `ai-env`
-matches it before any prompt. Post-quantum stanzas (`mlkem768p256tag`, `mlkem768p256tagv2`,
-`mlkem768x25519`) are recognized and named by `ai-env info`, but no key of this ai-env matches
-them yet. A stanza type that a newer age or age-plugin-se brings is not matched at all:
-`ai-env doctor` warns when it can tell that either is newer than the releases ai-env was
-checked against (it reads age-plugin-se's version from a Homebrew install only), and `-k NAME`
-names the key by hand. A file no key matches exits 4 with the restore advice (`keys restore
-NAME --rekey .`) when it holds a classic enclave stanza (`p256tag`, `p256tagv2`, `piv-p256`) or
-only `X25519` and `scrypt` ones. Otherwise the message names the stanza types no key matches
-instead: post-quantum ones, age's SSH ones (`ssh-ed25519`, `ssh-rsa`: the file opens with `-i`
-and that SSH private key) and unknown ones (with the `-k NAME` hint). Encrypt side (new
-files): `-k NAME` → nearest `.ai-env.toml` → the default key.
+Decrypt side needs no configuration: the file's enclave stanza (`mlkem768p256tagv2` for a
+post-quantum key, `p256tagv2` for a classic one; `mlkem768p256tag` and `p256tag` as age 1.3 wrote
+them) carries a per-file tag computable from each key's public recipient — `ai-env`
+matches it before any prompt. A stanza type that a newer age or age-plugin-se brings is not
+matched at all: `ai-env doctor` warns when it can tell that either is newer than the releases
+ai-env was checked against, and `-k NAME` names the key by hand. A file no key matches exits 4
+with the restore advice (`keys restore NAME --rekey .`) when it holds an enclave stanza (one of
+those four, or `piv-p256`) or only untagged ones (`mlkem768x25519`, `X25519`, `scrypt`).
+Otherwise the message names the stanza types no key matches instead: age's SSH ones
+(`ssh-ed25519`, `ssh-rsa`: the file opens with `-i` and that SSH private key) and unknown ones
+(with the `-k NAME` hint). Encrypt side (new files): `-k NAME` → nearest `.ai-env.toml` → the
+default key.
 
 ```toml
 # .ai-env.toml — key names only, no secrets. Gitignore it or commit it, your call.
@@ -3615,17 +3631,26 @@ the diffs annoy you.
 - An app that loads the encrypted `.env` directly gets `AI_ENV*` metadata instead of its
   config — by design it *fails*, but only as loudly as the app checks its config. Use
   `ai-env run -- CMD` as the supported path, or guard on `AI_ENV` being set.
-- Plaintext is capped at 46 KiB (docker's 64 KiB env-file line limit; `encrypt` warns at 32).
-- macOS on Apple Silicon for keygen/decrypt (age-plugin-se's Homebrew bottle currently
-  requires macOS 26 Tahoe). Encrypting to existing recipients works on any OS with `age`.
+- Plaintext is capped by docker's 64 KiB env-file line limit: at 45,870 bytes for a post-quantum
+  key and at 46 KiB (47,104 bytes) for a classic one; each further post-quantum recipient lowers
+  the cap by about 1.6 KB. `encrypt` warns at 32 KiB. `rekey` and the sweep of `keys restore
+  --rekey` name a file that is too large for its key and leave it sealed as it was.
+- macOS on Apple Silicon for keygen/decrypt. An enclave key with ML-KEM needs macOS 26, so
+  `keygen` and a restore from a post-quantum recovery identity do too. On an older macOS a classic
+  key works with age-plugin-se 0.3.0, which Homebrew has for macOS 26 and newer only. With an older
+  plugin Touch ID opens nothing that age 1.4.0 seals, so `rekey`, `edit` and the recovery sweep
+  refuse and `encrypt` warns. Encrypting to existing recipients works on any OS with `age` 1.4.0 or
+  newer.
 - `keys forget` removes local files only — Secure Enclave keys cannot be enumerated or
   deleted; the enclave slot is orphaned. Files remain recoverable via their recovery identity.
-- No post-quantum keys yet. With age 1.4.0 or later, `keygen` (with or without `--no-recovery`)
-  and `keys restore --new-recovery` refuse (age-keygen's identities are post-quantum), and files
-  sealed to post-quantum recipients are recognized but never matched to a key. Stanza types were
-  last checked against age 1.4.0 and age-plugin-se 0.3.0; with a newer one, `ai-env doctor` warns
-  (for age-plugin-se, when Homebrew installed it) and `-k NAME` names the key by hand (the file
-  then opens only if the installed age-plugin-se knows its stanza type).
+- A post-quantum key protects what is sealed to it, from then on. A copy of a file that was sealed
+  to a classic key (a backup, git history) stays open to a future quantum computer after the file
+  is sealed again: a secret that must stay secret that long has to be replaced at its source. It
+  does not change who can use the key on this Mac, and it does not show who sealed a file: age
+  files are not signed, so anyone with the public recipients can make one.
+- Stanza types were last checked against age 1.4.0 and age-plugin-se 0.3.0; with a newer one,
+  `ai-env doctor` warns and `-k NAME` names the key by hand (the file then opens only if the
+  installed age-plugin-se knows its stanza type).
 - A Claude account's usage, as ai-env knows it, is only as fresh as ai-env's last turn on that
   account: claude.ai, the desktop app and Claude Code sessions outside ai-env use the same limits
   unseen. `ai-env creds account check` measures (one turn and one Touch ID per account).
@@ -3652,6 +3677,9 @@ the diffs annoy you.
   ai-env never writes recovery secrets to disk, period.
 - Wrong-key (`4`) and corrupt (`6`) exits are decided by ai-env's own parser *before* age is
   spawned — no prompt is ever shown for a file your keys can't open.
+- A post-quantum key's files are sealed to post-quantum recipients or not at all: ai-env has age
+  refuse (`AGE_PQC_REQUIRED`) when a classic line got into the key's `recipients.txt`, and no
+  such setting of the shell reaches age.
 - Secrets never appear in argv; decrypted bytes for `run` live in a zeroized buffer and reach
   the child only through its environment.
 - A MicroVM whose egress echo is not exactly what its egress requires is terminated and never

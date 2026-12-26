@@ -60,7 +60,7 @@ fn world() -> World {
     let (se_rec, x_rec) = age_material::keystore_recipients();
     std::fs::write(key.join("identity.txt"), age_material::keystore_identity(se_rec)).unwrap();
     std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-    std::fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+    std::fs::write(key.join("meta.toml"), age_material::keystore_meta(Some(x_rec))).unwrap();
     // The ops key, by the real command, run as `ai-env as ops` would leave it.
     let mut seal = w.cmd(&["creds", "aws-set", "--user", "ai-env-ops"]);
     for (k, v) in fakes(&w) {

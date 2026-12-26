@@ -8,7 +8,7 @@
 //! Every token, key and password is made at run time: none is committed.
 use super::aws_keys::{identity_env, key_id, secret, OPS_TAIL};
 use super::common::*;
-use super::common::age_material::{keystore_identity, keystore_recipients};
+use super::common::age_material::{keystore_identity, keystore_meta, keystore_recipients};
 use super::temp_values::{self, db_url, echoes, random_alnum, random_word, random_words};
 use std::collections::BTreeMap;
 use std::fs;
@@ -83,7 +83,7 @@ impl World {
         let (se_rec, x_rec) = keystore_recipients();
         fs::write(key.join("identity.txt"), keystore_identity(se_rec)).unwrap();
         fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-        fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+        fs::write(key.join("meta.toml"), keystore_meta(Some(x_rec))).unwrap();
         fs::write(w.bridge().join("bridge.toml"), format!("[aws]\negress_connector_arn = \"{CONNECTOR}\"\n")).unwrap();
         w.infra(&format!(
             "worker_trust_anchor_arn = \"{ANCHOR}\"\nworker_profile_arn = \"{PROFILE}\"\nworker_parameter_prefix = \"/ai-env/workers\"\n\n[worker_role_arns]\nworker-a = \"{ROLE_A}\"\n"

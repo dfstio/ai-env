@@ -5,8 +5,8 @@ use crate::container;
 use crate::errors::{CliError, Result};
 use crate::git;
 use crate::select;
-use crate::store::{check_clobber, write_atomic, Keystore};
-use ai_env_age::{parse, StanzaKind};
+use crate::store::{check_clobber, shown, write_atomic, KeyKind, Keystore};
+use ai_env_age::{parse, Recipient, StanzaKind};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,25 +72,26 @@ pub fn encrypt(store: &Keystore, age: &AgeTool, opts: &EncryptOpts) -> Result<()
         );
     }
     let plaintext = Zeroizing::new(text.into_bytes());
-    if plaintext.len() > container::MAX_PLAINTEXT {
+    let key = select::resolve_for_encrypt(store, opts.key.as_deref(), &opts.file, None)?;
+    if let Some(why) = age.plugin_se_too_old() {
+        eprintln!("warning: {why}. Until then this file opens with its recovery identity only");
+    }
+    let limit = container::max_plaintext(&store.recipients_of(&key)?);
+    if plaintext.len() > limit {
         bail!(
-            "{} is {} bytes; the container format caps plaintext at {} KiB (docker's \
+            "{} is {} bytes; a file sealed to key {key:?} holds at most {limit} (docker's \
              64 KiB env-file line limit) — split the file",
             opts.file.display(),
             plaintext.len(),
-            container::MAX_PLAINTEXT / 1024
         );
     }
     if plaintext.len() > container::WARN_PLAINTEXT {
         eprintln!(
-            "warning: {} is {} KiB — approaching the {} KiB container cap",
+            "warning: {} is {} bytes — approaching the {limit} a file sealed to key {key:?} holds",
             opts.file.display(),
-            plaintext.len() / 1024,
-            container::MAX_PLAINTEXT / 1024
+            plaintext.len(),
         );
     }
-
-    let key = select::resolve_for_encrypt(store, opts.key.as_deref(), &opts.file, None)?;
 
     // Fail closed on unrecoverable keys: in-place encryption is about to
     // REPLACE the only plaintext copy.
@@ -103,7 +104,7 @@ pub fn encrypt(store: &Keystore, age: &AgeTool, opts: &EncryptOpts) -> Result<()
     }
 
     let ciphertext = age.encrypt(&store.recipients_path(&key), &plaintext)?;
-    let out_text = container::write(&ciphertext);
+    let out_text = container::write_checked(&ciphertext)?;
 
     if opts.stdout {
         write_stdout(out_text.as_bytes())?;
@@ -316,7 +317,7 @@ pub fn info(store: &Keystore, file: &Path, json: bool) -> Result<()> {
     outln!("{}", file.display());
     outln!("  format    : ai-env v{} (age container, {} bytes ciphertext)", cont.version, cont.data.len());
     outln!("  recipients: {}", header.stanzas.len());
-    // The resolved key's recovery entry: what an X25519 stanza presumably is.
+    // The resolved key's recovery entry: what an untagged stanza presumably is.
     let recovery_entry = meta
         .as_ref()
         .filter(|m| m.recovery_recipient.is_some())
@@ -342,16 +343,15 @@ fn stanza_annotation(
             Some(k) => format!("  <- your key {k:?} (Secure Enclave, Touch ID)"),
             None => "  (Secure Enclave — no matching key in this keystore)".into(),
         },
-        StanzaKind::MlKem768P256Tag | StanzaKind::MlKem768P256TagV2 => {
-            "  (post-quantum Secure Enclave — not supported by this ai-env yet)".into()
-        }
-        StanzaKind::X25519 => match recovery_entry {
-            Some(entry) => format!("  <- presumed recovery key (Strongbox: {entry})"),
-            None => "  (X25519 — unlabeled by design)".into(),
+        StanzaKind::MlKem768P256Tag | StanzaKind::MlKem768P256TagV2 => match your_key {
+            Some(k) => format!("  <- your key {k:?} (post-quantum, Secure Enclave, Touch ID)"),
+            None => "  (post-quantum, Secure Enclave — no matching key in this keystore)".into(),
         },
-        StanzaKind::MlKem768X25519 => {
-            "  (post-quantum — unlabeled by design; not supported by this ai-env yet)".into()
-        }
+        StanzaKind::X25519 | StanzaKind::MlKem768X25519 => match recovery_entry {
+            Some(entry) => format!("  <- presumed recovery key (Strongbox: {entry})"),
+            None if kind == StanzaKind::X25519 => "  (X25519 — unlabeled by design)".into(),
+            None => "  (post-quantum — unlabeled by design)".into(),
+        },
         StanzaKind::Scrypt => "  (passphrase)".into(),
         StanzaKind::SshEd25519 | StanzaKind::SshRsa => "  (SSH key)".into(),
         StanzaKind::Other => String::new(),
@@ -381,7 +381,8 @@ pub fn keys_list(store: &Keystore) -> Result<()> {
             }
             (Some(_), None) => "recovery never verified".to_string(),
         };
-        outln!("{mark} {name:<24} {:<28} {recovery}", meta.access_control);
+        let kind = store.kind_of(&name).map_or("unknown".into(), |k| k.to_string());
+        outln!("{mark} {name:<24} {kind:<13} {:<28} {recovery}", meta.access_control);
     }
     Ok(())
 }
@@ -393,6 +394,7 @@ pub fn keys_show(store: &Keystore, name: &str) -> Result<()> {
     outln!("key      : {name}");
     outln!("created  : {}", meta.created);
     outln!("policy   : {}", meta.access_control);
+    outln!("kind     : {}", store.kind_of(name).map_or("unknown".into(), |k| k.to_string()));
     for line in store.recipients_of(name)? {
         outln!("recipient: {line}");
     }
@@ -438,6 +440,20 @@ pub fn keys_forget(store: &Keystore, name: &str, yes: bool) -> Result<()> {
 
 // ---- rekey ------------------------------------------------------------------
 
+/// Why a sweep leaves `cont` as it is, `None` when it fits: its plaintext,
+/// measured without opening it, is more than a file sealed to `key` holds
+/// (the key is post-quantum now, or has more recipients).
+fn too_large(store: &Keystore, key: &str, cont: &container::Container) -> Result<Option<String>> {
+    let limit = container::max_plaintext(&store.recipients_of(key)?);
+    let bytes = container::plaintext_len(&cont.data).filter(|n| *n > limit);
+    Ok(bytes.map(|n| {
+        format!(
+            "it holds {n} bytes, and a file sealed to key {key:?} holds at most {limit}: it \
+             stays sealed as it is until you split it"
+        )
+    }))
+}
+
 pub fn rekey(store: &Keystore, age: &AgeTool, dir: &Path, dry_run: bool, yes: bool) -> Result<()> {
     rekey_filtered(store, age, dir, dry_run, yes, None)
 }
@@ -464,6 +480,8 @@ fn rekey_filtered(
     // be skipped anyway.
     let mut targets: Vec<(PathBuf, container::Container, String)> = Vec::new();
     let mut skipped = 0usize;
+    // Files of a key nothing may be sealed with: they stay, the others go on.
+    let mut unsealable = 0usize;
     for path in discovered {
         // A container none of our keys can open (someone else's file, a
         // forgotten key, a corrupt payload) is skipped with a warning — not
@@ -494,21 +512,44 @@ fn rekey_filtered(
                 continue;
             }
         }
+        // Neither a key age seals nothing to nor a file too large for its key
+        // is worth a Touch ID.
+        if let Err(e) = store.check_own_recipients(&key) {
+            eprintln!("skipping {} — {e}", path.display());
+            skipped += 1;
+            unsealable += 1;
+            continue;
+        }
+        if let Some(why) = too_large(store, &key, &cont)? {
+            eprintln!("skipping {} — {why}", path.display());
+            skipped += 1;
+            continue;
+        }
         targets.push((path, cont, key));
     }
+    let left = || match unsealable {
+        0 => Ok(()),
+        n => Err(CliError::Msg(format!(
+            "{n} file(s) stay as they were: put their key right (see above), then run the same \
+             command again"
+        ))),
+    };
     if targets.is_empty() {
         outln!(
             "nothing to re-encrypt under {} ({skipped} file(s) skipped)",
             dir.display()
         );
-        return Ok(());
+        return left();
     }
     for (path, _, key) in &targets {
         outln!("{}  (key {key:?})", path.display());
     }
     if dry_run {
         outln!("(dry run: {} file(s) would be re-encrypted)", targets.len());
-        return Ok(());
+        return left();
+    }
+    if let Some(why) = age.plugin_se_too_old() {
+        bail!("{why} (nothing was changed)");
     }
     if targets.len() > 10 && !yes {
         bail!(
@@ -523,7 +564,7 @@ fn rekey_filtered(
         let result = (|| -> Result<()> {
             let plaintext = age.decrypt_to_bytes(&store.identity_path(key), &cont.data)?;
             let ciphertext = age.encrypt(&store.recipients_path(key), &plaintext)?;
-            write_atomic(path, container::write(&ciphertext).as_bytes())
+            write_atomic(path, container::write_checked(&ciphertext)?.as_bytes())
         })();
         if let Err(e) = result {
             // Partial completion must be visible: everything re-encrypted so
@@ -539,7 +580,7 @@ fn rekey_filtered(
     if skipped > 0 {
         eprintln!("({skipped} file(s) skipped)");
     }
-    Ok(())
+    left()
 }
 
 fn discover_containers(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -606,20 +647,28 @@ pub fn keys_add_recipient(
     let decoded = ai_env_age::decode_recipient(&recipient)
         .map_err(|e| CliError::Msg(format!("not a valid age recipient: {e}")))?;
     // Refused before anything is written: age seals no file to a classic and
-    // a post-quantum recipient together, and every key here is a classic one.
-    if matches!(decoded, ai_env_age::Recipient::TagPq(_) | ai_env_age::Recipient::Pq(_)) {
-        bail!(
-            "that is a post-quantum recipient, and no key of this ai-env is post-quantum yet: \
-             age seals no file to both kinds — ask for a classic recipient (age1tag1…, age1se1… \
-             or age1…); key {name:?} is unchanged"
-        );
+    // a post-quantum recipient together.
+    match (store.kind_of(name), KeyKind::of(&decoded)) {
+        (Some(KeyKind::PostQuantum), KeyKind::Classic) => bail!(
+            "that is a classic recipient, and key {name:?} is post-quantum: age seals no file to \
+             both kinds, as breaking the classic one would open it. Ask the other person for a \
+             post-quantum one: age1pq1… (age 1.4.0's age-keygen makes such an identity, \
+             age-keygen -y prints its recipient) or, from their ai-env, age1tagpq1… (ai-env keys \
+             show NAME) — key {name:?} is unchanged"
+        ),
+        (Some(KeyKind::Classic), KeyKind::PostQuantum) => bail!(
+            "that is a post-quantum recipient, and key {name:?} is classic: age seals no file to \
+             both kinds. Make the key post-quantum first (ai-env keys rotate {name}), or ask for \
+             a classic recipient (age1tag1…, age1se1… or age1…) — key {name:?} is unchanged"
+        ),
+        _ => {}
     }
 
     let path = store.recipients_path(name);
     let existing = fs::read_to_string(&path)
         .map_err(|e| CliError::Msg(format!("cannot read {}: {e}", path.display())))?;
     if existing.lines().any(|l| l.trim().to_ascii_lowercase() == recipient) {
-        outln!("{recipient} is already a recipient of key {name:?} — nothing to do");
+        outln!("{} is already a recipient of key {name:?} — nothing to do", shown(&recipient));
     } else {
         let mut updated = existing.clone();
         if !updated.ends_with('\n') {
@@ -638,7 +687,7 @@ pub fn keys_add_recipient(
             let _ = write_atomic(&path, existing.as_bytes());
             bail!("age rejected the updated recipients file ({e}) — change rolled back");
         }
-        outln!("added recipient to key {name:?}: {recipient}");
+        outln!("added recipient to key {name:?}: {}", shown(&recipient));
 
         // A tag recipient that IS another local key's enclave key changes
         // resolution for new files (Ambiguous → -k required); warn precisely.
@@ -659,7 +708,7 @@ pub fn keys_add_recipient(
                  with {name:?} from now on will match BOTH keys, and show/decrypt will need \
                  -k to disambiguate"
             );
-        } else if matches!(decoded, ai_env_age::Recipient::Tag(_) | ai_env_age::Recipient::Se(_)) {
+        } else if matches!(decoded, Recipient::Tag(_) | Recipient::Se(_) | Recipient::TagPq(_)) {
             outln!(
                 "note: a tagged (Secure Enclave) recipient — it decrypts on the OTHER party's \
                  hardware and does not affect this keystore's key resolution"
@@ -683,44 +732,63 @@ pub fn keys_add_recipient(
 
 /// `keys restore --rekey DIR`: re-encrypt every container the pasted recovery
 /// identity opens to `key_name`'s current recipients. Software-only decrypt —
-/// ZERO Touch ID prompts; the identity travels via the FIFO path, never disk.
-/// Files the identity cannot open are skipped with the REAL error (an
-/// infrastructure failure must not masquerade as "someone else's file");
-/// per-file encrypt/write failures do not abort the rest of the sweep.
-/// Returns (re-encrypted, skipped, failed) — the caller reports them.
+/// ZERO Touch ID prompts; the identity travels through a pipe, never disk.
+/// Files too large for the key are named first and left as they are. Files the
+/// identity cannot open are skipped with the REAL error (an infrastructure
+/// failure must not masquerade as "someone else's file"); per-file
+/// encrypt/write failures do not abort the rest of the sweep. With
+/// `leave_other_keys` a file that another key here opens is that key's, and is
+/// skipped.
 pub fn restore_rekey_sweep(
     store: &Keystore,
     age: &AgeTool,
     dir: &Path,
     identity: &Zeroizing<String>,
     key_name: &str,
-) -> Result<(usize, usize, usize)> {
-    let mut targets: Vec<PathBuf> = Vec::new();
-    discover_containers(dir, 0, &mut targets)?;
+    leave_other_keys: bool,
+) -> Result<Sweep> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    discover_containers(dir, 0, &mut found)?;
     let recipients = store.recipients_path(key_name);
-    let (mut done, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for path in &targets {
-        let cont = match load_container(path) {
-            Ok(c) => c,
+    let mut sweep = Sweep::default();
+    let mut targets: Vec<(PathBuf, container::Container)> = Vec::new();
+    for path in found {
+        match load_container(&path) {
+            Ok(cont) => {
+                let owner = select::resolve_for_decrypt(store, None, &cont)
+                    .ok()
+                    .filter(|owner| leave_other_keys && owner != key_name);
+                if let Some(owner) = owner {
+                    eprintln!("skipping {} — belongs to key {owner:?}, not {key_name:?}", path.display());
+                    sweep.skipped += 1;
+                } else if let Some(why) = too_large(store, key_name, &cont)? {
+                    eprintln!("skipping {} — {why}", path.display());
+                    sweep.too_large += 1;
+                } else {
+                    targets.push((path, cont));
+                }
+            }
             Err(e) => {
                 eprintln!("skipping {} — {e}", path.display());
-                skipped += 1;
-                continue;
+                sweep.skipped += 1;
             }
-        };
+        }
+    }
+    for (path, cont) in &targets {
         match age.decrypt_with_identity_string(identity, &cont.data) {
             Ok(plaintext) => {
                 let written = age
                     .encrypt(&recipients, &plaintext)
-                    .and_then(|ct| write_atomic(path, container::write(&ct).as_bytes()));
+                    .and_then(|ct| container::write_checked(&ct))
+                    .and_then(|text| write_atomic(path, text.as_bytes()));
                 match written {
                     Ok(()) => {
                         eprintln!("re-encrypted {} to key {key_name:?}", path.display());
-                        done += 1;
+                        sweep.done += 1;
                     }
                     Err(e) => {
                         eprintln!("FAILED {} — {e}", path.display());
-                        failed += 1;
+                        sweep.failed += 1;
                     }
                 }
             }
@@ -729,11 +797,21 @@ pub fn restore_rekey_sweep(
                     "skipping {} — cannot decrypt with the pasted identity ({e})",
                     path.display()
                 );
-                skipped += 1;
+                sweep.skipped += 1;
             }
         }
     }
-    Ok((done, skipped, failed))
+    Ok(sweep)
+}
+
+/// What [`restore_rekey_sweep`] did with the containers it found; the caller
+/// reports it.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    pub done: usize,
+    pub skipped: usize,
+    pub too_large: usize,
+    pub failed: usize,
 }
 
 // ---- verify-recovery --------------------------------------------------------
@@ -745,6 +823,7 @@ pub fn verify_recovery(store: &Keystore, age: &AgeTool, name: &str) -> Result<()
     let expected = meta.recovery_recipient.clone().ok_or_else(|| {
         CliError::Msg(format!("key {name:?} was created with --no-recovery — nothing to verify"))
     })?;
+    store.check_own_recipients(name)?;
 
     let mut pasted = crate::ceremony::read_secret_from_tty(&format!(
         "Paste the recovery identity for {name:?} from Strongbox (or the paper sheet): "
@@ -753,8 +832,11 @@ pub fn verify_recovery(store: &Keystore, age: &AgeTool, name: &str) -> Result<()
     let derived = age.identity_to_recipient(&pasted)?;
     if derived != expected {
         bail!(
-            "that identity derives recipient {derived}, but key {name:?} expects {expected} \
-             — WRONG RECOVERY KEY. Fix your Strongbox entry NOW, while the enclave still works"
+            "that identity derives recipient {}, but key {name:?} expects {} \
+             — WRONG RECOVERY KEY. Find the right Strongbox entry NOW, while the enclave still \
+             works, and keep this one: files sealed to an earlier pair of the key open only with it",
+            shown(&derived),
+            shown(&expected)
         );
     }
     // Full round trip: encrypt a probe to the key's recipients, decrypt with
@@ -829,30 +911,38 @@ impl DoctorLine {
 /// The classic checks (age, the plugin, the stanza types they write, the GUI
 /// session, the keystore and the current directory's `.env`) as rows. Row
 /// text is byte-identical to the historical `ai-env doctor` output, plus the
-/// stanza-types row ([`stanza_types_row`]), except that with age 1.4.0 or
-/// newer the no-keys row says keygen waits for post-quantum keys; the bridge
-/// feature appends its own rows.
+/// stanza-types row ([`stanza_types_row`]) and what stands in the way of
+/// post-quantum keys: an age or a plugin too old for them, this macOS, a
+/// classic key; the bridge feature appends its own rows.
 pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
     let mut lines = Vec::new();
-    let probe = AgeTool::probe();
-    // age 1.4.0 or later: keygen makes no new key yet (C1).
-    let keygen_waits = probe.as_ref().is_ok_and(AgeTool::keygen_makes_pq);
-    match probe {
+    match AgeTool::probe() {
         Ok(age) => {
             let (a, b, c) = age.version;
-            let hint = if (a, b, c) < (1, 3, 2) { "  (1.3.2+ recommended)" } else { "" };
-            lines.push(DoctorLine::row(Tag::Ok, format!("age v{a}.{b}.{c}{hint}")));
+            lines.push(DoctorLine::row(Tag::Ok, format!("age v{a}.{b}.{c}")));
             let plugin = age.plugin_se_available();
-            lines.push(DoctorLine::row(
-                if plugin { Tag::Ok } else { Tag::No },
-                format!(
-                    "age-plugin-se{}",
-                    if plugin { "" } else { "  <- brew install age-plugin-se (needed for keygen/decrypt)" }
-                ),
-            ));
+            lines.push(if !plugin {
+                DoctorLine::row(
+                    Tag::No,
+                    "age-plugin-se  <- brew install age-plugin-se (needed for keygen/decrypt)",
+                )
+            } else if let Some(why) = age.plugin_se_fault() {
+                DoctorLine::row(Tag::No, format!("age-plugin-se  <- {why}"))
+            } else {
+                DoctorLine::row(Tag::Ok, "age-plugin-se")
+            });
             lines.push(stanza_types_row(age.version, plugin, age.plugin_se_version()));
         }
         Err(e) => lines.push(DoctorLine::row(Tag::No, format!("age: {e}"))),
+    }
+    if let Some(why) = crate::age_cmd::macos_fault() {
+        lines.push(DoctorLine::row(
+            Tag::Warn,
+            format!(
+                "{why}  <- ai-env keygen waits for it; the keys you have keep working with \
+                 age-plugin-se 0.3.0 or newer"
+            ),
+        ));
     }
     let gui = Path::new("/dev/tty").exists()
         && std::process::Command::new("launchctl")
@@ -870,17 +960,14 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
     lines.push(DoctorLine::plain(format!("keystore: {}", store.root().display())));
     let keys = store.keys();
     if keys.is_empty() {
-        lines.push(DoctorLine::row(
-            Tag::No,
-            if keygen_waits {
-                "no keys — ai-env keygen waits for post-quantum keys with age 1.4.0 or newer; \
-                 an existing key or ai-env keys restore NAME still works"
-            } else {
-                "no keys — run: ai-env keygen NAME"
-            },
-        ));
+        lines.push(DoctorLine::row(Tag::No, "no keys — run: ai-env keygen NAME"));
     }
     for (name, meta) in &keys {
+        // Not `ok`, whatever its recovery says.
+        if let Err(e) = store.check_own_recipients(name) {
+            lines.push(DoctorLine::row(Tag::No, format!("key {name}: {e}")));
+            continue;
+        }
         let recovery = if meta.recovery_recipient.is_none() {
             "NO RECOVERY"
         } else if meta
@@ -895,6 +982,15 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
             "ok"
         };
         lines.push(DoctorLine::row(Tag::Ok, format!("key {name:<20} {recovery}")));
+        if store.kind_of(name) == Some(KeyKind::Classic) {
+            lines.push(DoctorLine::row(
+                Tag::Warn,
+                format!(
+                    "key {name} is classic: a future quantum computer could open its files  <- \
+                     ai-env keys rotate {name}"
+                ),
+            ));
+        }
     }
 
     // File-level checks.
@@ -977,8 +1073,8 @@ pub fn doctor_lines(store: &Keystore, file: &Path) -> Result<Vec<DoctorLine>> {
 /// newer one may write a stanza type this ai-env does not know, for which key
 /// selection finds no key: a warning naming the `-k NAME` way round it, never
 /// a failure. An installed plugin whose version is unknown (`plugin_version`
-/// `None`: not a Homebrew keg) is said not to be compared; a missing one has
-/// its own `[NO ]` row.
+/// `None`: its `--version` names none) is said not to be compared; a missing
+/// one has its own `[NO ]` row.
 #[must_use]
 pub fn stanza_types_row(
     age: (u32, u32, u32),
@@ -1419,9 +1515,8 @@ mod tests {
     // ---- C1: stanza types ---------------------------------------------------
 
     /// `info`'s annotations: age 1.4.0's `p256tagv2` reads as `p256tag` does,
-    /// the post-quantum kinds say what this ai-env can tell about them
-    /// (never a key: none is post-quantum yet), and age's SSH kinds are SSH
-    /// keys, never one of the keystore's.
+    /// the post-quantum kinds as the classic ones and say what they are, and
+    /// age's SSH kinds are SSH keys, never one of the keystore's.
     #[test]
     fn stanza_annotations_per_kind() {
         for kind in [StanzaKind::P256Tag, StanzaKind::P256TagV2, StanzaKind::PivP256] {
@@ -1429,14 +1524,12 @@ mod tests {
             assert_eq!(stanza_annotation(kind, None, Some("e")), "  (Secure Enclave — no matching key in this keystore)");
         }
         for kind in [StanzaKind::MlKem768P256Tag, StanzaKind::MlKem768P256TagV2] {
-            for key in [None, Some("k1")] {
-                assert_eq!(stanza_annotation(kind, key, Some("e")), "  (post-quantum Secure Enclave — not supported by this ai-env yet)");
-            }
+            assert_eq!(stanza_annotation(kind, Some("k1"), None), "  <- your key \"k1\" (post-quantum, Secure Enclave, Touch ID)");
+            assert_eq!(stanza_annotation(kind, None, Some("e")), "  (post-quantum, Secure Enclave — no matching key in this keystore)");
         }
-        assert_eq!(stanza_annotation(StanzaKind::X25519, None, Some("ai-env: k1 recovery")), "  <- presumed recovery key (Strongbox: ai-env: k1 recovery)");
-        assert_eq!(stanza_annotation(StanzaKind::X25519, Some("k1"), None), "  (X25519 — unlabeled by design)");
-        for entry in [None, Some("e")] {
-            assert_eq!(stanza_annotation(StanzaKind::MlKem768X25519, None, entry), "  (post-quantum — unlabeled by design; not supported by this ai-env yet)");
+        for (kind, unlabeled) in [(StanzaKind::X25519, "  (X25519 — unlabeled by design)"), (StanzaKind::MlKem768X25519, "  (post-quantum — unlabeled by design)")] {
+            assert_eq!(stanza_annotation(kind, None, Some("ai-env: k1 recovery")), "  <- presumed recovery key (Strongbox: ai-env: k1 recovery)");
+            assert_eq!(stanza_annotation(kind, Some("k1"), None), unlabeled);
         }
         assert_eq!(stanza_annotation(StanzaKind::Scrypt, None, None), "  (passphrase)");
         for kind in [StanzaKind::SshEd25519, StanzaKind::SshRsa] {

@@ -3,7 +3,7 @@
 //! `make image-zip` zips it; S8 (seed) and S9 (`box review`) reuse
 //! [`scan_dir`], [`Rules`] and [`Pattern`].
 //!
-//! Tripwires: the nine built-in patterns of [`DEFAULT_RULES`] (plan §10)
+//! Tripwires: the ten built-in patterns of [`DEFAULT_RULES`] (plan §10)
 //! ALWAYS apply; `--tripwires FILE` (else `[review].tripwires` when that file
 //! exists) only adds, one pattern per non-blank, non-`#` line (surrounding
 //! whitespace trimmed; write `[ ]` for a significant edge space), rule id
@@ -87,7 +87,7 @@ pub const MAX_COUNT: usize = 1000;
 /// deviates from the §10 text (`{20}` before the dot): a fixed count there only
 /// matched a header of exactly 20 characters after `eyJ`, and the standard
 /// HS256 header has 33, so `{20,}` is what catches real tokens.
-pub const DEFAULT_RULES: [(&str, &str); 9] = [
+pub const DEFAULT_RULES: [(&str, &str); 10] = [
     ("anthropic-key", "sk-ant-[a-z]{2,8}[0-9]{2}-[A-Za-z0-9_-]{20}"),
     ("aws-access-key-id", "AKIA[0-9A-Z]{16}"),
     ("private-key-block", "-----BEGIN .*PRIVATE\\ KEY"),
@@ -109,6 +109,8 @@ pub const DEFAULT_RULES: [(&str, &str); 9] = [
     // `"`, `<`, `>`, `\`, `` ` ``, `/`, `?` or `#`, no longer matches; percent-encoded userinfo, the valid URL form,
     // still does.
     ("url-credentials","\\:\\/\\/[A-Za-z0-9._~%!$&'()*+,;=-]+:[A-Za-z0-9._~%!$&'()*+,;=:^{|}\\[\\]-]+@"),
+    // age 1.4.0's post-quantum identities, `age-identity`'s charset. Last: the order is part of `Rules::digest`.
+    ("age-identity-pq", "AGE-SECRET-KEY-PQ-1[02-9AC-HJ-NP-Z]{20}"),
 ];
 
 // ---- pattern ----------------------------------------------------------------
@@ -1774,12 +1776,14 @@ mod tests {
     #[test]
     fn built_ins_are_the_plan_table_and_all_have_a_literal_prefix() {
         let ids: Vec<&str> = DEFAULT_RULES.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, ["anthropic-key", "aws-access-key-id", "private-key-block", "age-identity", "mysql-pwd", "github-pat", "slack-token", "jwt", "url-credentials"]);
+        assert_eq!(ids, ["anthropic-key", "aws-access-key-id", "private-key-block", "age-identity", "mysql-pwd", "github-pat", "slack-token", "jwt", "url-credentials", "age-identity-pq"]);
         assert_eq!(DEFAULT_RULES[0].1, "sk-ant-[a-z]{2,8}[0-9]{2}-[A-Za-z0-9_-]{20}");
         assert_eq!(DEFAULT_RULES[2].1, "-----BEGIN .*PRIVATE\\ KEY", "§10 text with an escaped space");
         assert_eq!(DEFAULT_RULES[4].1, "MYSQL_PWD\\=", "§10 text with an escaped '='");
         assert_eq!(DEFAULT_RULES[7].1, "eyJ[A-Za-z0-9_-]{20,}\\.[A-Za-z0-9_-]{20}", "deviation from §10: see DEFAULT_RULES");
         assert_eq!(DEFAULT_RULES[8].1, "\\:\\/\\/[A-Za-z0-9._~%!$&'()*+,;=-]+:[A-Za-z0-9._~%!$&'()*+,;=:^{|}\\[\\]-]+@", "\u{a7}10 text restricted to one URL token's userinfo, with the scheme separator escaped: see DEFAULT_RULES");
+        let charset = |at: usize| DEFAULT_RULES[at].1.split_once("-1[").map(|(_, tail)| tail);
+        assert_eq!((DEFAULT_RULES[9].1, charset(9)), ("AGE-SECRET-KEY-PQ-1[02-9AC-HJ-NP-Z]{20}", charset(3)), "age-identity's tail");
         for (id, src) in DEFAULT_RULES {
             assert!(!p(src).prefix.is_empty(), "{id} needs a literal prefix for the fast path");
         }
@@ -1815,6 +1819,7 @@ mod tests {
             ("url-credentials", db_url("postgres", "user", &a, "db")),
             // Punctuation-heavy userinfo still matches (the classes are RFC 3986's: unreserved, `%`, the sub-delims).
             ("url-credentials", db_url("https", "a.b-c_1", &format!("{b}+{c}%21$="), "host.test")),
+            ("age-identity-pq", crate::age_material::stand_in_identity("AGE-SECRET-KEY-PQ-1")),
         ]
     }
 
@@ -1910,12 +1915,30 @@ mod tests {
         }
     }
 
+    /// A post-quantum identity has a rule of its own, as strict as the classic
+    /// one's: 20 of age's characters after its prefix and no fewer, none that
+    /// age's alphabet leaves out. Neither rule takes the other's identity.
+    #[test]
+    fn a_post_quantum_identity_is_found_by_its_own_rule() {
+        use crate::age_material::stand_in_identity;
+        let key = stand_in_identity("AGE-SECRET-KEY-PQ-1");
+        let end = "AGE-SECRET-KEY-PQ-1".len() + 20;
+        assert_eq!((hits(&key), hits(&key[..end])), (vec!["age-identity-pq".to_string()], vec!["age-identity-pq".to_string()]));
+        assert!(hits(&key[..end - 1]).is_empty(), "one character short");
+        assert_eq!(hits(&stand_in_identity("AGE-SECRET-KEY-1")), ["age-identity"]);
+        for outside in ["1", "B", "I", "O", "q"] {
+            let mut other = key.clone();
+            other.replace_range(end - 10..end - 9, outside);
+            assert!(hits(&other).is_empty(), "{outside} is not in age's alphabet");
+        }
+    }
+
     #[test]
     fn extras_add_rules_named_by_line_and_errors_name_file_and_line() {
         let r = Rules::with_extras("# comment\n\n  INTERNAL-[0-9]{4}  \nplain\n", "/x/t.txt").unwrap();
         let ids: Vec<&str> = r.ids().collect();
-        assert_eq!(ids.len(), 11);
-        assert_eq!(&ids[9..], ["tripwire:3", "tripwire:4"]);
+        assert_eq!(ids.len(), 12);
+        assert_eq!(&ids[10..], ["tripwire:3", "tripwire:4"]);
         assert_eq!(r.scan_bytes(b"a\nINTERNAL-1234\nplain"), vec![(2, "tripwire:3".to_string()), (3, "tripwire:4".to_string())]);
         let e = Rules::with_extras("ok\n\n(canaryword\n", "/x/t.txt").unwrap_err();
         assert!(e.starts_with("/x/t.txt:3: unsupported '(' at column 1"), "{e}");
@@ -1994,7 +2017,7 @@ mod tests {
         let cases = positives();
         for (k, (_, positive)) in cases.iter().enumerate() {
             let line = format!("\n{positive}\n");
-            let at = 100_000 + k * 300_000;
+            let at = 100_000 + k * 280_000;
             buf[at..at + line.len()].copy_from_slice(line.as_bytes());
         }
         let rules = Rules::defaults();

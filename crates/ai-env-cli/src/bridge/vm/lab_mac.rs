@@ -36,7 +36,7 @@
 //!   2.1.302, S10 part B on 2.1.305; `authwatch::AUTH_TIMERS_REVIEWED`
 //!   adds S11 part B's 2.1.310): a new claude
 //!   version is measured again here before the timers are trusted for it.
-use crate::age_cmd::{effective_path, AgeTool};
+use crate::age_cmd::AgeTool;
 use crate::bridge::config::{BridgeConfig, Paths};
 use crate::errors::{CliError, Result};
 use crate::store::{validate_key_name, Keystore};
@@ -159,17 +159,14 @@ fn detached_unseal(age: &AgeTool, identity: &Path, ciphertext: &[u8], want: &[u8
 }
 
 /// The detached `age -d -i identity -o output input` of [`detached_unseal`]:
-/// its own session (`setsid`), no terminal on stdin or stdout, PATH as every
-/// age call has it, and, as `age_cmd` starts every age and age-keygen, none
-/// of `CHILD_ENV_REMOVED`: a `lab run` started with a token or a key in its
-/// environment never hands it to age, its plugin or the dialog it shows.
+/// its own session (`setsid`), no terminal on stdin or stdout, and otherwise
+/// started as every age call is (`age_cmd::tool_cmd`): a `lab run` started
+/// with a token or a key in its environment never hands it to age, its plugin
+/// or the dialog it shows.
 fn detached_cmd(age: &Path, identity: &Path, output: &Path, input: &Path) -> Command {
     use std::os::unix::process::CommandExt as _;
-    let mut cmd = Command::new(age);
-    cmd.arg("-d").arg("-i").arg(identity).arg("-o").arg(output).arg(input).env("PATH", effective_path()).stdin(Stdio::null()).stdout(Stdio::null());
-    for name in crate::age_cmd::CHILD_ENV_REMOVED {
-        cmd.env_remove(name);
-    }
+    let mut cmd = crate::age_cmd::tool_cmd(age);
+    cmd.arg("-d").arg("-i").arg(identity).arg("-o").arg(output).arg(input).stdin(Stdio::null()).stdout(Stdio::null());
     // SAFETY: setsid() is async-signal-safe and touches no memory of the parent.
     unsafe {
         cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -494,18 +491,19 @@ mod tests {
 
     /// M10: touchid-gui's detached decrypt never inherits a credential from
     /// `lab run`'s environment, as no age call does (`age_cmd`): every name
-    /// of `CHILD_ENV_REMOVED` is removed, PATH is set, nothing else changes,
-    /// and it asks for exactly the decrypt.
+    /// of `CHILD_ENV_REMOVED` and age's post-quantum settings are removed,
+    /// PATH is set, nothing else changes, and it asks for exactly the decrypt.
     #[test]
     fn the_detached_unseal_never_inherits_a_credential() {
         let p = Path::new;
         let cmd = detached_cmd(p("/opt/age"), p("/k/identity.txt"), p("/t/out"), p("/t/in.age"));
         let envs: Vec<(String, Option<String>)> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
-        for name in crate::age_cmd::CHILD_ENV_REMOVED {
+        let removed: Vec<&str> = crate::age_cmd::CHILD_ENV_REMOVED.into_iter().chain(["AGE_PQC_REQUIRED", "AGE_PQC_WARNINGS"]).collect();
+        for name in &removed {
             assert!(envs.iter().any(|(k, v)| k == name && v.is_none()), "the detached age would inherit {name}");
         }
         assert!(envs.iter().any(|(k, v)| k == "PATH" && v.is_some()), "PATH is set");
-        assert_eq!(envs.len(), crate::age_cmd::CHILD_ENV_REMOVED.len() + 1, "nothing else is changed");
+        assert_eq!(envs.len(), removed.len() + 1, "nothing else is changed");
         assert!(cmd.get_args().eq(["-d", "-i", "/k/identity.txt", "-o", "/t/out", "/t/in.age"]), "the decrypt alone");
     }
 

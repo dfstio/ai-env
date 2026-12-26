@@ -1070,13 +1070,15 @@ fn readme_doc_test_blocks_run_in_their_dry_forms() {
         for call in calls.iter().skip(calls_at).filter(|c| !form.api.allows(c)) {
             problems.push(format!("{}: `{ran}`: the fake API recorded {call:?} (the row allows {:?})", line.at, form.api));
         }
-        // Its Touch IDs, exactly: the fake age's decrypts; nothing sealed, nothing else run but version probes.
+        // Its Touch IDs, exactly: the fake age's decrypts; nothing sealed, nothing else run but version probes and,
+        // by the doctor, the plugin's `keygen --help` (does it name --pq?), which makes no key.
         let age: Vec<String> = log_lines(&w.age_log()).into_iter().skip(age_at).collect();
         let decrypts = age.iter().filter(|l| l.starts_with("age -d ")).count();
         if decrypts != usize::from(form.unseals) {
             problems.push(format!("{}: `{ran}` asked for {decrypts} Touch ID(s), the fake age's decrypts (the row says {})", line.at, form.unseals));
         }
-        for other in age.iter().filter(|l| !l.starts_with("age -d ") && !l.ends_with(" --version")) {
+        let asks_the_plugin = |l: &str| form.tools && l == "age-plugin-se keygen --help";
+        for other in age.iter().filter(|l| !l.starts_with("age -d ") && !l.ends_with(" --version") && !asks_the_plugin(l)) {
             problems.push(format!("{}: `{ran}`: the fake age ran `{other}`: neither an unseal nor a version probe", line.at));
         }
         // The refused tools: the doctor's probes only.

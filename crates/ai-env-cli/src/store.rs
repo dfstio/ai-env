@@ -5,9 +5,12 @@
 //! ├── default                       # name of the default key
 //! └── keys/<name>/                  (0700)
 //!     ├── identity.txt              (0600)  AGE-PLUGIN-SE-1…  (device-bound)
-//!     ├── recipients.txt            (0644)  age1tag1… + recovery age1… (public)
+//!     ├── recipients.txt            (0644)  age1tagpq1… + recovery age1pq1… (public)
 //!     └── meta.toml
 //! ```
+//!
+//! A key made before post-quantum keys is classic, `age1tag1…` + recovery
+//! `age1…` ([`KeyKind`]), and works as it did; every new key is post-quantum.
 //!
 //! There is deliberately NO code path that serialises a recovery PRIVATE key:
 //! recovery identities exist only in Strongbox and on paper.
@@ -30,6 +33,182 @@ pub struct KeyMeta {
     pub strongbox_entry: Option<String>,
     #[serde(default)]
     pub recovery_verified: Option<String>,
+    /// The recovery recipient of the pair this one replaced (`keys restore
+    /// --new-recovery --rekey`): its identity still opens every file that was
+    /// not re-encrypted, and a later sweep takes it for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_recovery: Option<String>,
+}
+
+/// What a key's files are sealed with. age seals no file to both kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    /// ML-KEM-768 beside the elliptic curve (`age1tagpq1…`, `age1pq1…`):
+    /// every new key.
+    PostQuantum,
+    /// The elliptic curve alone (`age1tag1…`, `age1se1…`, `age1…`).
+    Classic,
+}
+
+impl KeyKind {
+    #[must_use]
+    pub fn of(recipient: &Recipient) -> Self {
+        match recipient {
+            Recipient::TagPq(_) | Recipient::Pq(_) => KeyKind::PostQuantum,
+            Recipient::Tag(_) | Recipient::Se(_) | Recipient::X25519(_) => KeyKind::Classic,
+        }
+    }
+}
+
+impl std::fmt::Display for KeyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            KeyKind::PostQuantum => "post-quantum",
+            KeyKind::Classic => "classic",
+        })
+    }
+}
+
+/// How age-plugin-se writes an enclave key's recipients into its identity
+/// file: the classic one always, the second line for a post-quantum key only.
+pub const PUBLIC_KEY: &str = "# public key: ";
+pub const PQ_PUBLIC_KEY: &str = "# public key (post-quantum): ";
+
+fn is_enclave(recipient: &Recipient) -> bool {
+    matches!(recipient, Recipient::Tag(_) | Recipient::Se(_) | Recipient::TagPq(_))
+}
+
+/// The recipient lines of a recipients.txt's text (comments stripped).
+fn recipient_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// The identity.txt beside this recipients.txt; empty without one.
+fn identity_at(recipients_file: &Path) -> String {
+    fs::read_to_string(recipients_file.with_file_name("identity.txt")).unwrap_or_default()
+}
+
+/// The key's enclave recipient, as age-plugin-se recorded it in this
+/// identity.txt's text: the post-quantum one of a post-quantum key. `None` when
+/// it names none.
+fn enclave_recipient_in(identity: &str) -> Option<Recipient> {
+    let named = |prefix: &str| identity.lines().find_map(|l| l.strip_prefix(prefix));
+    decode_recipient(named(PQ_PUBLIC_KEY).or_else(|| named(PUBLIC_KEY))?.trim()).ok()
+}
+
+/// The kind of the key this recipients.txt belongs to, `None` when nothing
+/// tells. Its enclave key decides, as the identity.txt beside it records it
+/// (a line lost from or added to recipients.txt changes no key's kind), else
+/// the file's first enclave recipient, else its first one.
+#[must_use]
+pub fn kind_at(recipients_file: &Path) -> Option<KeyKind> {
+    let identity = identity_at(recipients_file);
+    if identity.lines().any(|l| l.starts_with(PQ_PUBLIC_KEY)) {
+        return Some(KeyKind::PostQuantum);
+    }
+    if let Some(recipient) = enclave_recipient_in(&identity) {
+        return Some(KeyKind::of(&recipient));
+    }
+    let text = fs::read_to_string(recipients_file).unwrap_or_default();
+    let recipients: Vec<Recipient> =
+        recipient_lines(&text).filter_map(|l| decode_recipient(l).ok()).collect();
+    recipients.iter().find(|r| is_enclave(r)).or(recipients.first()).map(KeyKind::of)
+}
+
+/// The key a keystore's `keys/NAME/recipients.txt` belongs to.
+#[must_use]
+pub fn key_at(recipients_file: &Path) -> Option<&str> {
+    let dir = recipients_file.parent()?;
+    let keys = dir.parent()?.file_name()?;
+    dir.file_name()?.to_str().filter(|_| keys == "keys")
+}
+
+/// Why age seals nothing to this recipients.txt: it lists a recipient of the
+/// other kind than its key. `None` when it does not. Asked before a Touch ID
+/// is spent on a file that could not be sealed again, and when age refuses.
+#[must_use]
+pub fn mixed_kinds(recipients_file: &Path) -> Option<String> {
+    let kind = kind_at(recipients_file)?;
+    let text = fs::read_to_string(recipients_file).ok()?;
+    let (other, stray) = recipient_lines(&text)
+        .filter_map(|l| Some((KeyKind::of(&decode_recipient(l).ok()?), l)))
+        .find(|(other, _)| *other != kind)?;
+    Some(format!(
+        "this key is {kind}, but {} lists a {other} recipient ({}): age seals no file to both \
+         kinds, so nothing is sealed with it until that line is taken out",
+        recipients_file.display(),
+        shown(stray)
+    ))
+}
+
+/// Why ai-env seals nothing to this recipients.txt of a keystore's key: one of
+/// the key's own two recipients is not in it (its enclave key's, which
+/// identity.txt records, or its recovery identity's, which meta.toml does), so
+/// Touch ID or the recovery identity would open nothing sealed now, and a
+/// sweep would take that way in from the files that have it. `None` when both
+/// are there, when those files name none, and for any other recipients file.
+#[must_use]
+pub fn lacks_own(recipients_file: &Path) -> Option<String> {
+    let name = key_at(recipients_file)?;
+    let file = recipients_file.display();
+    let Ok(text) = fs::read_to_string(recipients_file) else {
+        let begun = !recipients_file.with_file_name("meta.toml").exists();
+        return Some(if begun {
+            format!(
+                "key {name:?} has no {file}: its making was interrupted, so no file is sealed to \
+                 it. Remove it: ai-env keys forget {name} --yes"
+            )
+        } else {
+            format!(
+                "key {name:?} has no {file}, so nothing is sealed with it. Its files still open. \
+                 Write that file again, one recipient a line: the last `# public key` of \
+                 identity.txt and the recovery_recipient of meta.toml, both beside it"
+            )
+        });
+    };
+    let listed: Vec<Recipient> =
+        recipient_lines(&text).filter_map(|l| decode_recipient(l).ok()).collect();
+    let lost = |whose: &str, opener: &str, from: &str| {
+        Some(format!(
+            "{file} does not list the recipient of key {name:?}'s own {whose}, so {opener} would \
+             open nothing sealed with it: nothing is, until that line is back (it is {from} beside \
+             that file)"
+        ))
+    };
+    if let Some(enclave) = enclave_recipient_in(&identity_at(recipients_file)) {
+        // A classic one has two spellings: `age1tag1…` and `age1se1…`.
+        let classic = |r: &Recipient| KeyKind::of(r) == KeyKind::Classic && r.p256_point().is_some();
+        let own = |r: &Recipient| {
+            *r == enclave
+                || (classic(r) && classic(&enclave) && r.p256_point() == enclave.p256_point())
+        };
+        if !listed.iter().any(own) {
+            return lost("Secure Enclave key", "Touch ID", "the last `# public key` in identity.txt");
+        }
+    }
+    let recovery = meta_at(&recipients_file.with_file_name("meta.toml"))?.recovery_recipient?;
+    let recovery = decode_recipient(recovery.trim()).ok()?;
+    if listed.contains(&recovery) {
+        return None;
+    }
+    lost("recovery identity", "that identity", "recovery_recipient in meta.toml")
+}
+
+fn meta_at(path: &Path) -> Option<KeyMeta> {
+    toml::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// A recipient as messages show it: a post-quantum one has about 2,000
+/// characters, so only its two ends (`ai-env keys show` prints it whole).
+#[must_use]
+pub fn shown(recipient: &str) -> String {
+    let n = recipient.chars().count();
+    if n <= 100 {
+        return recipient.to_string();
+    }
+    let start: String = recipient.chars().take(24).collect();
+    let end: String = recipient.chars().skip(n - 8).collect();
+    format!("{start}…{end}")
 }
 
 pub struct Keystore {
@@ -103,6 +282,7 @@ impl Keystore {
                 recovery_recipient: None,
                 strongbox_entry: None,
                 recovery_verified: None,
+                replaced_recovery: None,
             });
             out.push((name, meta));
         }
@@ -111,8 +291,7 @@ impl Keystore {
     }
 
     pub fn load_meta(&self, name: &str) -> Option<KeyMeta> {
-        let text = fs::read_to_string(self.meta_path(name)).ok()?;
-        toml::from_str(&text).ok()
+        meta_at(&self.meta_path(name))
     }
 
     pub fn save_meta(&self, name: &str, meta: &KeyMeta) -> Result<()> {
@@ -123,38 +302,58 @@ impl Keystore {
 
     /// Public recipient lines from recipients.txt (comments stripped).
     pub fn recipients_of(&self, name: &str) -> Result<Vec<String>> {
-        let text = fs::read_to_string(self.recipients_path(name)).map_err(|_| {
-            CliError::NoKey(format!(
-                "key {name:?} has no recipients.txt — keystore is damaged"
-            ))
+        let path = self.recipients_path(name);
+        let text = fs::read_to_string(&path).map_err(|_| {
+            CliError::NoKey(lacks_own(&path).unwrap_or_else(|| {
+                format!("key {name:?} has no recipients.txt — keystore is damaged")
+            }))
         })?;
-        Ok(text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(str::to_owned)
-            .collect())
+        Ok(recipient_lines(&text).map(str::to_owned).collect())
     }
 
-    /// The key's tagged (SE) recipient — what the decrypt-side tag matcher
-    /// works on. A classic one: no key of this ai-env is post-quantum yet.
+    /// The key's tagged (enclave) recipient, classic or post-quantum: what the
+    /// decrypt-side tag matcher works on. The one its identity file records,
+    /// whatever became of recipients.txt, else the first one listed there.
     pub fn tag_recipient_of(&self, name: &str) -> Result<Option<Recipient>> {
-        for line in self.recipients_of(name)? {
-            if let Ok(recipient @ (Recipient::Tag(_) | Recipient::Se(_))) = decode_recipient(&line) {
-                return Ok(Some(recipient));
-            }
+        let identity = identity_at(&self.recipients_path(name));
+        let recorded = enclave_recipient_in(&identity).filter(is_enclave);
+        if recorded.is_some() {
+            return Ok(recorded);
         }
-        Ok(None)
+        let lines = self.recipients_of(name)?;
+        Ok(lines.iter().filter_map(|l| decode_recipient(l).ok()).find(is_enclave))
     }
 
-    /// The key's recovery (X25519) recipient string, if any.
+    /// The key's own recovery recipient (`age1pq1…`, a classic key's `age1…`),
+    /// if any: the one its meta names, not a server's or a teammate's that was
+    /// added. Without a readable meta, the first of that form listed.
     pub fn recovery_recipient_of(&self, name: &str) -> Result<Option<String>> {
-        for line in self.recipients_of(name)? {
-            if matches!(decode_recipient(&line), Ok(Recipient::X25519(_))) {
-                return Ok(Some(line));
-            }
+        if let Some(meta) = self.load_meta(name) {
+            return Ok(meta.recovery_recipient);
         }
-        Ok(None)
+        let lines = self.recipients_of(name)?;
+        Ok(lines
+            .into_iter()
+            .find(|l| matches!(decode_recipient(l), Ok(Recipient::Pq(_) | Recipient::X25519(_)))))
+    }
+
+    /// The key's kind, `None` when its files do not tell ([`kind_at`]).
+    #[must_use]
+    pub fn kind_of(&self, name: &str) -> Option<KeyKind> {
+        kind_at(&self.recipients_path(name))
+    }
+
+    /// Refuses a key age seals nothing to ([`mixed_kinds`]).
+    pub fn check_one_kind(&self, name: &str) -> Result<()> {
+        mixed_kinds(&self.recipients_path(name)).map_or(Ok(()), |why| Err(CliError::Msg(why)))
+    }
+
+    /// Refuses a key nothing may be sealed with, before a paste or a Touch ID
+    /// is spent on it: one of [`Self::check_one_kind`], and one whose own
+    /// recipients are not both listed ([`lacks_own`]).
+    pub fn check_own_recipients(&self, name: &str) -> Result<()> {
+        self.check_one_kind(name)?;
+        lacks_own(&self.recipients_path(name)).map_or(Ok(()), |why| Err(CliError::Msg(why)))
     }
 
     pub fn default_key(&self) -> Option<String> {
@@ -199,7 +398,8 @@ pub fn validate_identity_file(path: &Path) -> Result<String> {
             se_lines.len()
         );
     }
-    if text.lines().any(|l| l.trim().starts_with("AGE-SECRET-KEY-1")) {
+    // Classic (`AGE-SECRET-KEY-1…`) or post-quantum (`AGE-SECRET-KEY-PQ-1…`).
+    if text.lines().any(|l| l.trim().starts_with("AGE-SECRET-KEY-")) {
         bail!(
             "{} contains a software AGE-SECRET-KEY — refusing: it would silently bypass \
              Touch ID (age tries native identities first)",
@@ -270,4 +470,151 @@ pub fn check_clobber(path: &Path, force: bool) -> Result<()> {
         bail!("{} already exists (use --force to overwrite)", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::age_material::{
+        hybrid_identity, keystore_identity, stand_in_hybrid, stand_in_identity, tag_recipient,
+    };
+
+    /// An identity.txt holds one enclave identity and no software one, which
+    /// age would try first, without Touch ID: classic or post-quantum, before
+    /// or after the enclave's, it is refused, and no message holds it.
+    #[test]
+    fn an_identity_file_holds_one_enclave_identity_and_no_software_one() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("identity.txt");
+        let check = |text: &str| {
+            fs::write(&path, text).unwrap();
+            validate_identity_file(&path).map_err(|e| e.to_string())
+        };
+        let (key, point) = stand_in_hybrid();
+        for text in [keystore_identity(&tag_recipient(&point)), hybrid_identity(&key, &point)] {
+            let enclave = text.lines().last().unwrap();
+            assert_eq!(check(&text).as_deref(), Ok(enclave));
+            for (kind, software) in [("classic", stand_in_identity("AGE-SECRET-KEY-1")), ("post-quantum", stand_in_identity("AGE-SECRET-KEY-PQ-1"))] {
+                for both in [format!("{text}{software}\n"), format!("  {software}\n{text}")] {
+                    let why = check(&both).unwrap_err();
+                    assert!(why.contains("contains a software AGE-SECRET-KEY — refusing"), "{kind}: {why}");
+                    assert!(!why.contains(&software), "{kind}: the message holds the identity");
+                }
+            }
+            let two = check(&format!("{text}{enclave}\n")).unwrap_err();
+            assert!(two.contains("exactly one AGE-PLUGIN-SE identity (found 2)"), "{two}");
+        }
+        let none = check("# no identity\n").unwrap_err();
+        assert!(none.contains("exactly one AGE-PLUGIN-SE identity (found 0)"), "{none}");
+    }
+
+    /// Key `k` in the keystore `root`: the identity file, recipients.txt of
+    /// `lines` (`None`: none) and a meta with `recovery` (`None`: no meta).
+    fn key(root: &Path, identity: &str, lines: Option<&[&str]>, recovery: Option<&str>) -> Keystore {
+        let store = Keystore::resolve(Some(root.to_path_buf())).unwrap();
+        let _ = fs::remove_dir_all(store.key_dir("k"));
+        fs::create_dir_all(store.key_dir("k")).unwrap();
+        fs::write(store.identity_path("k"), identity).unwrap();
+        if let Some(lines) = lines {
+            fs::write(store.recipients_path("k"), format!("# key k\n{}\n", lines.join("\n"))).unwrap();
+        }
+        if let Some(recovery) = recovery {
+            let named = if recovery.is_empty() { String::new() } else { format!("recovery_recipient = \"{recovery}\"\n") };
+            fs::write(store.meta_path("k"), format!("created = \"\"\naccess_control = \"none\"\n{named}")).unwrap();
+        }
+        store
+    }
+
+    /// Nothing is sealed with a key whose recipients.txt lost one of the key's
+    /// own two: the message names which, and where it is recorded. Others may
+    /// be listed beside them, and the enclave's in either classic spelling.
+    #[test]
+    fn a_key_whose_own_recipient_is_not_listed_is_refused() {
+        use crate::age_material::{
+            bech32, hybrid_recipient, pq_recipient, stand_in_point, tagpq_recipient, x25519_recipient,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let (hybrid, point) = stand_in_hybrid();
+        let (tag, se, tagpq) = (tag_recipient(&point), bech32("age1se", &point), hybrid_recipient(&hybrid));
+        let (x, pq, server) = (x25519_recipient(), pq_recipient(), pq_recipient());
+        let (new, old) = (hybrid_identity(&hybrid, &point), keystore_identity(&tag));
+        let mut other = hybrid.clone();
+        other[0] ^= 1; // the same P-256 half: Touch ID opens nothing sealed to it
+        let (other, elsewhere) = (hybrid_recipient(&other), tag_recipient(&stand_in_point()));
+        let (enclave, recovery) = ("own Secure Enclave key, so Touch ID", "own recovery identity, so that identity");
+        for (identity, lines, meta, lost) in [
+            (&new, vec![&tagpq, &pq], Some(pq.as_str()), None),
+            (&new, vec![&server, &tagpq, &pq], Some(&pq), None),
+            (&new, vec![&tagpq], Some(""), None), // --no-recovery
+            (&new, vec![&tagpq], None, None),     // its meta is lost: nothing tells
+            (&old, vec![&tag, &x], Some(&x), None),
+            (&old, vec![&se, &x], Some(&x), None),
+            (&new, vec![&tagpq], Some(&pq), Some(recovery)),
+            (&new, vec![&tagpq, &server], Some(&pq), Some(recovery)),
+            (&new, vec![&pq], Some(&pq), Some(enclave)),
+            (&new, vec![&other, &pq], Some(&pq), Some(enclave)),
+            (&new, vec![&tagpq, &pq], Some(&tagpq_recipient()), Some(recovery)),
+            (&old, vec![&elsewhere, &x], Some(&x), Some(enclave)),
+            (&old, vec![&tag], Some(&x), Some(recovery)),
+            (&old, vec![], Some(&x), Some(enclave)),
+        ] {
+            let lines: Vec<&str> = lines.into_iter().map(String::as_str).collect();
+            let store = key(d.path(), identity, Some(&lines), meta);
+            let said = store.check_own_recipients("k").map_err(|e| e.to_string());
+            match lost {
+                None => assert_eq!(said, Ok(()), "{} lines", lines.len()),
+                Some(lost) => {
+                    let why = said.expect_err(lost);
+                    assert!(why.contains(lost) && why.contains("nothing is, until that line is back"), "{why}");
+                    assert!(why.len() < 600, "no whole post-quantum recipient: {why}");
+                }
+            }
+        }
+        // Not a key's: a file of recipients somewhere else is taken as it is.
+        let path = d.path().join("recipients.txt");
+        fs::write(d.path().join("identity.txt"), &new).unwrap();
+        fs::write(&path, format!("{server}\n")).unwrap();
+        assert_eq!(lacks_own(&path), None);
+    }
+
+    /// A key without a recipients.txt seals nothing. One that was never
+    /// finished may go; one that lost the file must not: its enclave key still
+    /// opens its files, which ai-env finds by the identity file.
+    #[test]
+    fn a_key_without_recipients_is_named_with_its_remedy() {
+        let d = tempfile::tempdir().unwrap();
+        let (hybrid, point) = stand_in_hybrid();
+        let recovery = crate::age_material::pq_recipient();
+        for (meta, says, not) in [
+            (None, "its making was interrupted, so no file is sealed to it. Remove it: ai-env keys forget k --yes", "Write that file again"),
+            (Some(recovery.as_str()), "Its files still open. Write that file again", "keys forget"),
+        ] {
+            let store = key(d.path(), &hybrid_identity(&hybrid, &point), None, meta);
+            for said in [store.check_own_recipients("k").unwrap_err(), store.recipients_of("k").unwrap_err()] {
+                let said = said.to_string();
+                assert!(said.contains(says) && !said.contains(not), "{said}");
+            }
+            let found = store.tag_recipient_of("k").unwrap().and_then(|r| r.p256_point());
+            assert_eq!(found, Some(point), "its files are found all the same");
+        }
+    }
+
+    /// The recovery recipient is the one the key's meta names: a server's or a
+    /// teammate's beside it is no way back for its owner.
+    #[test]
+    fn an_added_recipient_is_no_recovery_identity() {
+        use crate::age_material::{hybrid_recipient, pq_recipient};
+        let d = tempfile::tempdir().unwrap();
+        let (hybrid, point) = stand_in_hybrid();
+        let (own, server, tagpq) = (pq_recipient(), pq_recipient(), hybrid_recipient(&hybrid));
+        for (lines, meta, want) in [
+            (vec![&tagpq, &server], Some(""), None),
+            (vec![&tagpq, &server, &own], Some(own.as_str()), Some(&own)),
+            (vec![&tagpq, &own], None, Some(&own)), // nothing else tells
+        ] {
+            let lines: Vec<&str> = lines.into_iter().map(String::as_str).collect();
+            let store = key(d.path(), &hybrid_identity(&hybrid, &point), Some(&lines), meta);
+            assert_eq!(store.recovery_recipient_of("k").unwrap().as_ref(), want);
+        }
+    }
 }

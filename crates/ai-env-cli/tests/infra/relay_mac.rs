@@ -9,7 +9,7 @@
 //! keys come from the runs themselves or are made at run time.
 use super::aws_keys::{identity_env, DEPLOYER_TAIL, OPS_TAIL};
 use super::common::*;
-use super::common::age_material::{keystore_identity, keystore_recipients};
+use super::common::age_material::{keystore_identity, keystore_meta, keystore_recipients};
 use ai_env_worker::keys::{PublicKey, SigningKey};
 use ai_env_worker::policy;
 use std::collections::BTreeMap;
@@ -72,7 +72,7 @@ impl World {
         let (se_rec, x_rec) = keystore_recipients();
         fs::write(key.join("identity.txt"), keystore_identity(se_rec)).unwrap();
         fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-        fs::write(key.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+        fs::write(key.join("meta.toml"), keystore_meta(Some(x_rec))).unwrap();
         w.config("");
         w.infra(true);
         w
@@ -2999,7 +2999,13 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
     assert!(stderr(&o).contains("credentials/relay-worker.env was sealed for worker mac, but [relay].worker_id is mac-b: ai-env relay keygen --force --sole makes all three keys for mac-b"), "{}", stderr(&o));
     assert_eq!(other.age_calls("-d"), 0, "no Touch ID");
     other.config("");
-    fs::write(other.root().join("keys").join("keys").join(KEY).join("recipients.txt"), format!("{}\n", keystore_recipients().0)).unwrap();
+    // The key's files with the recovery recipient gone from one of them, then from both.
+    let key = other.root().join("keys").join("keys").join(KEY);
+    fs::write(key.join("recipients.txt"), format!("{}\n", keystore_recipients().0)).unwrap();
+    let o = other.run(&["keygen", "--sole"], Who::Nobody);
+    assert_eq!(code(&o), 9, "{}", stderr(&o));
+    assert!(stderr(&o).contains("own recovery identity, so that identity would open nothing sealed with it"), "{}", stderr(&o));
+    fs::write(key.join("meta.toml"), keystore_meta(None)).unwrap();
     let o = other.run(&["keygen", "--sole"], Who::Nobody);
     assert_eq!(code(&o), 9, "{}", stderr(&o));
     assert!(stderr(&o).contains("has no recovery recipient"), "{}", stderr(&o));

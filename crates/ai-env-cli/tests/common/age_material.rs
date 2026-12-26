@@ -2,7 +2,7 @@
 //! identity or age file is committed. tests/cli.rs includes this file, so do
 //! the tests that seed a keystore key with the fake age (through
 //! common/green_world.rs, tests/infra/common.rs or a `#[path]` of their own),
-//! and src/lib.rs for the unit tests (src/ceremony.rs, src/age_cmd.rs).
+//! and src/lib.rs for the unit tests.
 //!
 //! Nothing here is a real key. ai-env decodes a recipient without any curve
 //! arithmetic and the shimmed age (tests/cli.rs) checks nothing, so random
@@ -99,11 +99,30 @@ pub fn pq_recipient() -> String {
     bech32("age1pq", &random_bytes(1216))
 }
 
-/// A stand-in tagged post-quantum recipient (`age1tagpq1…`, 1249 bytes: an
-/// ML-KEM-768 key's size of random bytes, then an uncompressed point's, as
-/// age-plugin-se's `--pq` keys have it).
+/// A stand-in `--pq` enclave key ([`hybrid_key`]).
+pub fn stand_in_hybrid() -> (Vec<u8>, [u8; 33]) {
+    hybrid_key(&random_bytes(1184), &stand_in_share())
+}
+
+/// An age-plugin-se `--pq` key of an ML-KEM-768 key (1184 bytes) and an
+/// uncompressed P-256 point (65): the 1249 bytes its `age1tagpq1…` recipient
+/// encodes, and the compressed point its `age1tag1…` one does.
+pub fn hybrid_key(ml_kem: &[u8], uncompressed: &[u8]) -> (Vec<u8>, [u8; 33]) {
+    assert_eq!((ml_kem.len(), uncompressed.len()), (1184, 65), "the halves' sizes");
+    let mut point = [0u8; 33];
+    point[0] = 0x02 | (uncompressed[64] & 1);
+    point[1..].copy_from_slice(&uncompressed[1..33]);
+    ([ml_kem, uncompressed].concat(), point)
+}
+
+/// The `age1tagpq1…` recipient of a [`hybrid_key`]'s 1249 bytes.
+pub fn hybrid_recipient(key: &[u8]) -> String {
+    bech32("age1tagpq", key)
+}
+
+/// A stand-in tagged post-quantum recipient.
 pub fn tagpq_recipient() -> String {
-    bech32("age1tagpq", &[random_bytes(1184), stand_in_share()].concat())
+    hybrid_recipient(&stand_in_hybrid().0)
 }
 
 /// A stand-in identity line: `prefix` (`AGE-SECRET-KEY-1`,
@@ -125,11 +144,27 @@ pub fn keystore_recipients() -> (&'static str, &'static str) {
     (tag.as_str(), x25519.as_str())
 }
 
+/// What age-plugin-se 0.3.0 writes for the [`hybrid_key`] `key` and `point`:
+/// both public keys, then a stand-in `AGE-PLUGIN-SE-1…` identity.
+pub fn hybrid_identity(key: &[u8], point: &[u8; 33]) -> String {
+    let (classic, hybrid) = (tag_recipient(point), hybrid_recipient(key));
+    let identity = stand_in_identity("AGE-PLUGIN-SE-1");
+    format!("# public key: {classic}\n# public key (post-quantum): {hybrid}\n{identity}\n")
+}
+
 /// A seeded keystore key's identity.txt for `recipient`: its `# public key:`
 /// line, then a stand-in `AGE-PLUGIN-SE-1…` identity (ai-env checks it is the
 /// file's one such line; the fake age only opens the file).
 pub fn keystore_identity(recipient: &str) -> String {
     format!("# public key: {recipient}\n{}\n", stand_in_identity("AGE-PLUGIN-SE-1"))
+}
+
+/// A seeded keystore key's meta.toml, as `ai-env keygen` writes it: with
+/// `recovery` as the key's recovery recipient, or without one
+/// (`--no-recovery`).
+pub fn keystore_meta(recovery: Option<&str>) -> String {
+    let recovery = recovery.map_or_else(String::new, |r| format!("recovery_recipient = \"{r}\"\n"));
+    format!("created = \"2026-09-29\"\naccess_control = \"none\"\n{recovery}")
 }
 
 // ---- stanzas and age files --------------------------------------------------
@@ -194,11 +229,13 @@ pub fn p256tagv2_stanza(point: &[u8; 33]) -> (String, [u8; 4]) {
     (stanza("p256tagv2", &[&tag, &enc], 32), tag)
 }
 
-/// An `mlkem768p256tagv2` stanza (an `age1tagpq1…` recipient, age 1.4.0): a
-/// tag and a 1153-byte enc, an ML-KEM-768 ciphertext's size then a share.
-pub fn mlkem768p256tagv2_stanza() -> String {
+/// An `mlkem768p256tagv2` stanza for the [`hybrid_key`] `key`, as age 1.4.0
+/// writes it: the tag, over `enc ‖ SHA-256(key)`, and a 1153-byte enc, an
+/// ML-KEM-768 ciphertext's size then a share.
+pub fn mlkem768p256tagv2_stanza(key: &[u8]) -> String {
     let enc = [random_bytes(1088), stand_in_share()].concat();
-    stanza("mlkem768p256tagv2", &[&random_bytes(4), &enc], 32)
+    let ikm = [&enc, &Sha256::digest(key)[..]].concat();
+    stanza("mlkem768p256tagv2", &[&extract4(b"age-encryption.org/mlkem768p256tagv2", &ikm), &enc], 32)
 }
 
 /// An `mlkem768x25519` stanza (an `age1pq1…` recipient, age 1.4.0): one

@@ -8,7 +8,7 @@
 //! tree covers every file the run could write.
 //! Every access key is made at run time (`temp_values`, `aws_keys`).
 use super::common::*;
-use super::common::age_material::{keystore_identity, keystore_recipients};
+use super::common::age_material::{keystore_identity, keystore_meta, keystore_recipients};
 use super::temp_values::{aws_key, temp_secret, AwsKey};
 use std::fs;
 use std::io::Write as _;
@@ -67,7 +67,7 @@ impl Env {
         fs::write(dir.join("identity.txt"), keystore_identity(se_rec)).unwrap();
         let recipients = if recovery { format!("{se_rec}\n{x_rec}\n") } else { format!("{se_rec}\n") };
         fs::write(dir.join("recipients.txt"), recipients).unwrap();
-        fs::write(dir.join("meta.toml"), "created = \"2026-09-29\"\naccess_control = \"none\"\n").unwrap();
+        fs::write(dir.join("meta.toml"), keystore_meta(recovery.then_some(x_rec))).unwrap();
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -266,7 +266,7 @@ fn creds_check_passes_with_the_fakes_and_never_reads_stdin() {
     let rows: Vec<&str> = text.lines().collect();
     assert_eq!(rows.len(), 5, "{text}");
     assert!(rows.iter().all(|r| r.starts_with("[ok ] ")), "{text}");
-    for want in ["keystore key ai-env-bridge", "has a recovery recipient", "age v1.3.2", "aws.env (new; ", "has 1 access key(s)"] {
+    for want in ["keystore key ai-env-bridge", "has a recovery recipient", "age v1.4.0", "aws.env (new; ", "has 1 access key(s)"] {
         assert!(text.contains(want), "{want:?} missing from {text}");
     }
     let aws = fs::read_to_string(env.aws_log()).unwrap();

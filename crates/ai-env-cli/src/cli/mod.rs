@@ -34,7 +34,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Cmd {
-    /// Create a named key: Secure Enclave identity + recovery identity ceremony
+    /// Create a named post-quantum key: Secure Enclave identity + recovery
+    /// identity ceremony (needs macOS 26)
     Keygen {
         /// Key name, e.g. myproject-devnet (lowercase, digits, dashes)
         name: String,
@@ -1741,7 +1742,7 @@ mod d_tests {
 
 #[derive(Subcommand)]
 pub enum KeysCmd {
-    /// List keys with policy and recovery status
+    /// List keys with kind, policy and recovery status
     List,
     /// Show one key's details and public recipients
     Show { name: String },
@@ -1752,7 +1753,8 @@ pub enum KeysCmd {
         /// Key name
         name: String,
         /// The PUBLIC recipient (age1…, from `age-keygen -y`) — never the
-        /// AGE-SECRET-KEY private half
+        /// AGE-SECRET-KEY private half. A post-quantum key takes age1pq1… and
+        /// age1tagpq1… recipients, a classic one the others
         recipient: String,
         /// Note stored beside the recipient in recipients.txt
         #[arg(long, value_name = "TEXT")]
@@ -1765,8 +1767,8 @@ pub enum KeysCmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Recreate a key from its Strongbox recovery identity (new SE key;
-    /// optionally re-encrypt existing files to it)
+    /// Recreate a key from its Strongbox recovery identity (new SE key of that
+    /// identity's kind; optionally re-encrypt existing files to it)
     Restore {
         /// Key name (may reuse a forgotten key's name)
         name: String,
@@ -1778,12 +1780,13 @@ pub enum KeysCmd {
         strongbox_entry: Option<String>,
         /// After restoring, re-encrypt every container under DIR that the
         /// pasted identity opens (no Touch ID prompts). If the key already
-        /// exists, only this sweep runs — no new key is created
+        /// exists, only this sweep runs — no new key is created — and the
+        /// identity may be one the key had before --new-recovery
         #[arg(long, value_name = "DIR")]
         rekey: Option<PathBuf>,
         /// Generate a FRESH recovery identity (full ceremony) instead of
-        /// keeping the pasted one — for suspected-compromise restores
-        /// (refused with age 1.4.0 or newer for now)
+        /// keeping the pasted one — for suspected-compromise restores. The
+        /// new key is post-quantum, whatever the old one was
         #[arg(long)]
         new_recovery: bool,
     },

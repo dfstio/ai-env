@@ -184,7 +184,10 @@ impl FakeClaude {
     }
 
     fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
-        self.command(&self.bin(), args, envs).output().expect("spawn wrapper")
+        let out = self.command(&self.bin(), args, envs).output().expect("spawn wrapper");
+        // Its Display names the signal, which `code()` hides.
+        assert!(out.status.code().is_some(), "the wrapper did not exit by itself: {}; {}", out.status, text(&out.stderr));
+        out
     }
 
     /// `run` with the child's cwd set (the route reads it against the roots).
@@ -1297,7 +1300,7 @@ mod s7 {
             let (se_rec, x_rec) = crate::age_material::keystore_recipients();
             std::fs::write(key.join("identity.txt"), crate::age_material::keystore_identity(se_rec)).unwrap();
             std::fs::write(key.join("recipients.txt"), format!("{se_rec}\n{x_rec}\n")).unwrap();
-            std::fs::write(key.join("meta.toml"), "created = \"2026-10-08\"\naccess_control = \"none\"\n").unwrap();
+            std::fs::write(key.join("meta.toml"), crate::age_material::keystore_meta(Some(x_rec))).unwrap();
             World { root }
         }
 

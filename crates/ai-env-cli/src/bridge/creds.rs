@@ -368,6 +368,8 @@ fn check_recovery(store: &Keystore, name: &str, force: bool) -> Check {
     if validate_key_name(name).is_err() || !store.key_exists(name) {
         return Err(CliError::AuthUnavailable(format!("recovery recipient of key {name:?}: not checked (no such key)")));
     }
+    // Said before anything is asked for: a key that lost a recipient of its own seals nothing.
+    store.check_own_recipients(name).map_err(|e| CliError::Policy(e.to_string()))?;
     match store.recovery_recipient_of(name)? {
         Some(_) => Ok(format!("key {name} has a recovery recipient")),
         None if force => Ok(format!("key {name} has NO recovery recipient (accepted by --force)")),
