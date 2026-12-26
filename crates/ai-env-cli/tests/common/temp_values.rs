@@ -214,6 +214,11 @@ pub fn key_seed(n: u8) -> [u8; 32] {
     seed
 }
 
+/// This process's ML-DSA-65 key number `n`, made of [`key_seed`]`(n)`.
+pub fn test_mldsa_key(n: u8) -> ai_env_worker::mldsa::MlDsa65Key {
+    ai_env_worker::mldsa::MlDsa65Key::from_seed(&key_seed(n)).expect("a seed makes a key")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,13 +4,11 @@
 //! `serde_json::to_vec(&SessionClaims)` wrote, and the verifier parses the very bytes that were signed, so no
 //! canonical JSON is needed.
 
-use std::sync::OnceLock;
-
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
 use crate::globs::{valid_id, valid_uuid, valid_vm_id};
-use crate::keys::{PublicKey, SigningKey, SIGNATURE_LEN};
+use crate::keys::{self, Alg, PublicKey, SIGNATURE_LEN};
 
 /// The signing input's domain.
 pub const SESSION_DOMAIN: &[u8] = b"ai-env/relay/session/v1";
@@ -103,16 +101,6 @@ pub fn mint_for(key: &crate::keys::SigningKey, claims: &SessionClaims, aud: &str
     Ok(token)
 }
 
-/// The throw-away key's seed (F17): a constant, so its private half is public knowledge and a signature it
-/// verifies admits nobody: `verify` checks against it only on its way to a fault.
-const THROWAWAY_SEED: [u8; 32] = *b"ai-env session: a key of no Mac.";
-
-/// The throw-away key, made once.
-fn throwaway_key() -> PublicKey {
-    static KEY: OnceLock<PublicKey> = OnceLock::new();
-    *KEY.get_or_init(|| SigningKey::from_seed(&THROWAWAY_SEED).expect("a constant 32-byte seed is an Ed25519 key").public_key())
-}
-
 /// The one Ed25519 verify of a token (F17); the unit tests count the calls.
 fn verify_once(key: &PublicKey, input: &[u8], signature: &[u8]) -> bool {
     #[cfg(test)]
@@ -121,7 +109,7 @@ fn verify_once(key: &PublicKey, input: &[u8], signature: &[u8]) -> bool {
 }
 
 /// WM-R6's checks, in order. Every token that parses runs exactly one verify (F17): the signer's key while it is in
-/// force, else the throw-away key, with `UnknownSigner` or `SignerExpired` returned after it; so the time of a
+/// force, else a decoy (`keys::decoy`), with `UnknownSigner` or `SignerExpired` returned after it; so the time of a
 /// refusal says nothing about which `kid`s are signers.
 pub fn verify(token: &str, now: u64, signer: &dyn Fn(&str) -> Option<SignerKey>) -> Result<VerifiedSession, SessionError> {
     verify_for(token, SESSION_AUD, now, signer)
@@ -137,10 +125,10 @@ pub fn verify_for(token: &str, aud: &str, now: u64, signer: &dyn Fn(&str) -> Opt
         Some(_) => None,
     };
     let checked = match (&fault, &key) {
-        (None, Some(k)) => k.public_key,
-        _ => throwaway_key(),
+        (None, Some(k)) => &k.public_key,
+        _ => keys::decoy(Alg::Ed25519),
     };
-    let verified = verify_once(&checked, &signing_input(&shape.json), &shape.signature);
+    let verified = verify_once(checked, &signing_input(&shape.json), &shape.signature);
     if let Some(fault) = fault {
         return Err(fault);
     }
@@ -254,6 +242,7 @@ pub enum SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::SigningKey;
     use crate::test_keys::test_key;
     use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 
@@ -287,7 +276,7 @@ mod tests {
     /// Key 7, in force until `not_after`, as the only signer `mac`.
     fn signers(not_after: u64) -> impl Fn(&str) -> Option<SignerKey> {
         let public_key = seven().public_key();
-        move |kid: &str| (kid == "mac").then_some(SignerKey { public_key, not_after, grants: None })
+        move |kid: &str| (kid == "mac").then_some(SignerKey { public_key: public_key.clone(), not_after, grants: None })
     }
 
     /// A token of these exact claim bytes, signed by `key`: what `mint` would refuse to make.
@@ -409,7 +398,7 @@ mod tests {
     }
 
     /// F17: every token that parses runs exactly one verify, refused or not (an unknown or lapsed signer as a good
-    /// one); one that does not parse runs none. A token the throw-away key signs (its seed is in the source) is refused
+    /// one); one that does not parse runs none. The decoy key is no signer's, and a token it signs is refused
     /// whatever its `kid`.
     #[test]
     fn every_parsed_token_verifies_once() {
@@ -443,12 +432,14 @@ mod tests {
             assert_eq!(VERIFIES.with(std::cell::Cell::get), n, "{what}");
         }
 
-        let decoy = SigningKey::from_seed(&THROWAWAY_SEED).expect("seed");
-        assert_eq!(throwaway_key(), decoy.public_key());
+        let decoy = keys::decoy_key();
+        assert_eq!(*keys::decoy(Alg::Ed25519), decoy.public_key());
+        let test_keys: Vec<PublicKey> = [1u8, 2, 5, 7].iter().map(|n| test_key(*n).public_key()).collect();
+        assert!(!test_keys.contains(keys::decoy(Alg::Ed25519)), "no test key");
         let by_decoy = |kid: &str| {
             let mut v: serde_json::Value = serde_json::from_slice(&json).expect("json");
             v["kid"] = kid.into();
-            token_of(&decoy, &serde_json::to_vec(&v).expect("json"))
+            token_of(decoy, &serde_json::to_vec(&v).expect("json"))
         };
         assert_eq!(verify(&by_decoy("other"), NOW, &signers(u64::MAX)), Err(SessionError::UnknownSigner));
         assert_eq!(verify(&by_decoy("mac"), NOW, &signers(u64::MAX)), Err(SessionError::BadSignature));
@@ -483,7 +474,7 @@ mod tests {
         assert_eq!(mint(&key, &none, NOW), Err(SessionError::BadClaim("caller_id")));
         // Under another signer's name: the caller has to follow the `kid`, not stay this Mac's.
         let public_key = key.public_key();
-        let lookup = move |kid: &str| (kid == "mac-b").then_some(SignerKey { public_key, not_after: u64::MAX, grants: None });
+        let lookup = |kid: &str| (kid == "mac-b").then_some(SignerKey { public_key: public_key.clone(), not_after: u64::MAX, grants: None });
         let moved = SessionClaims { kid: "mac-b".into(), ..claims() };
         assert_eq!(mint(&key, &moved, NOW), Err(SessionError::BadClaim("caller_id")));
         assert_eq!(verify(&token_of(&key, &serde_json::to_vec(&moved).expect("json")), NOW, &lookup), Err(SessionError::BadClaim("caller_id")));
@@ -493,7 +484,7 @@ mod tests {
         // WM-T6's bytes hold both as `mac`: `claims()`, with no grants on its signer. A signer's grants come back as given.
         let good = mint(&key, &claims(), NOW).expect("minted");
         assert_eq!(verify(&good, NOW, &signers(u64::MAX)).expect("verifies"), VerifiedSession { claims: claims(), signer_grants: None });
-        let bound = move |_: &str| Some(SignerKey { public_key, not_after: u64::MAX, grants: Some(vec!["g-*".to_string()]) });
+        let bound = |_: &str| Some(SignerKey { public_key: public_key.clone(), not_after: u64::MAX, grants: Some(vec!["g-*".to_string()]) });
         assert_eq!(verify(&good, NOW, &bound).expect("verifies").signer_grants, Some(vec!["g-*".to_string()]));
     }
 

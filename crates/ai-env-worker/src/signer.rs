@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::agent::{self, AgentError, Request, Response, SignRequest};
 use crate::globs::valid_relay_id;
-use crate::keys::{Alg, KeyFileError, PublicKey, SigningKey};
+use crate::keys::{Alg, KeyFileError, PublicKey, WorkerKey};
 
 /// One signature through the agent: one connection, within this budget (WM-R8).
 const SIGN_BUDGET: Duration = Duration::from_secs(3);
@@ -36,30 +36,31 @@ pub trait Signer: Send + Sync + 'static {
     fn bound_worker_id(&self) -> Option<&str> {
         None
     }
-    /// The signature of the transcript of `c`, its own `alg` and public key.
+    /// The signature of the transcript of `c`, its own `alg` and public key. One that is not as long as its `alg`'s
+    /// signatures (`Alg::signature_len`) ends the tunnel, unsent.
     /// The form `#[async_trait]` expands to (LD-P2, Q-WM19), so an impl may be written either way.
-    fn sign_worker_auth<'s, 'c, 'f>(&'s self, c: &'c AuthChallenge) -> crate::BoxFuture<'f, Result<[u8; 64], SignError>>
+    fn sign_worker_auth<'s, 'c, 'f>(&'s self, c: &'c AuthChallenge) -> crate::BoxFuture<'f, Result<Vec<u8>, SignError>>
     where
         's: 'f,
         'c: 'f,
         Self: 'f;
 }
 
-/// §P's transcript (P-R25) of `c` under `alg` and `public_key`, after WM-R8's checks of the challenge: a
+/// §P's transcript (P-R25) of `c` under `key` and its algorithm, after WM-R8's checks of the challenge: a
 /// 32-byte nonce and a relay id that is a name. Every signer signs these bytes and no others.
-pub(crate) fn transcript(c: &AuthChallenge, alg: Alg, public_key: &PublicKey) -> Result<Vec<u8>, SignError> {
+pub(crate) fn transcript(c: &AuthChallenge, key: &PublicKey) -> Result<Vec<u8>, SignError> {
     if c.nonce.len() != ai_env_source::wire::NONCE_LEN {
         return Err(SignError::new(format!("the challenge's nonce is {} bytes, not {}", c.nonce.len(), ai_env_source::wire::NONCE_LEN)));
     }
     if !valid_relay_id(&c.relay_id) {
         return Err(SignError::new(format!("the challenge's relay id is not a name ({})", ai_env_source::names::NAME_RULE)));
     }
-    Ok(ai_env_source::wire::transcript(&c.relay_id, &c.nonce, &c.worker_id, alg.wire() as i32 as u32, public_key.bytes(), c.protocol))
+    Ok(ai_env_source::wire::transcript(&c.relay_id, &c.nonce, &c.worker_id, key.alg().wire() as i32 as u32, key.bytes(), c.protocol))
 }
 
 /// A signer over a 0600 key file (servers).
 pub struct FileSigner {
-    key: SigningKey,
+    key: WorkerKey,
 }
 
 impl FileSigner {
@@ -69,27 +70,27 @@ impl FileSigner {
     }
 
     /// A signer of this key.
-    pub fn from_key(key: SigningKey) -> FileSigner {
-        FileSigner { key }
+    pub fn from_key(key: impl Into<WorkerKey>) -> FileSigner {
+        FileSigner { key: key.into() }
     }
 }
 
 impl Signer for FileSigner {
     fn alg(&self) -> Alg {
-        Alg::Ed25519
+        self.key.alg()
     }
 
     fn public_key(&self) -> PublicKey {
         self.key.public_key()
     }
 
-    fn sign_worker_auth<'s, 'c, 'f>(&'s self, c: &'c AuthChallenge) -> crate::BoxFuture<'f, Result<[u8; 64], SignError>>
+    fn sign_worker_auth<'s, 'c, 'f>(&'s self, c: &'c AuthChallenge) -> crate::BoxFuture<'f, Result<Vec<u8>, SignError>>
     where
         's: 'f,
         'c: 'f,
         Self: 'f,
     {
-        let signed = transcript(c, Alg::Ed25519, &self.key.public_key()).map(|t| self.key.sign(&t));
+        let signed = transcript(c, &self.key.public_key()).and_then(|t| self.key.sign(&t).map_err(|e| SignError::new(e.to_string())));
         Box::pin(std::future::ready(signed))
     }
 }
@@ -117,18 +118,18 @@ impl AgentSigner {
 
 impl Signer for AgentSigner {
     fn alg(&self) -> Alg {
-        Alg::Ed25519
+        self.worker_key.alg()
     }
 
     fn public_key(&self) -> PublicKey {
-        self.worker_key
+        self.worker_key.clone()
     }
 
     fn bound_worker_id(&self) -> Option<&str> {
         Some(&self.worker_id)
     }
 
-    fn sign_worker_auth<'s, 'c, 'f>(&'s self, c: &'c AuthChallenge) -> crate::BoxFuture<'f, Result<[u8; 64], SignError>>
+    fn sign_worker_auth<'s, 'c, 'f>(&'s self, c: &'c AuthChallenge) -> crate::BoxFuture<'f, Result<Vec<u8>, SignError>>
     where
         's: 'f,
         'c: 'f,
@@ -137,13 +138,12 @@ impl Signer for AgentSigner {
         Box::pin(async move {
             let shown = self.socket.display();
             // Checked here too, so a bad challenge never reaches the agent; the agent builds its own copy.
-            let expected = transcript(c, Alg::Ed25519, &self.worker_key).map_err(|e| SignError::new(format!("relay agent at {shown}: {e}")))?;
+            let expected = transcript(c, &self.worker_key).map_err(|e| SignError::new(format!("relay agent at {shown}: {e}")))?;
             let req = Request::SignWorkerAuth(SignRequest {
                 worker_id: c.worker_id.clone(),
                 relay_id: c.relay_id.clone(),
                 nonce: c.nonce.clone(),
-                alg: Alg::Ed25519,
-                public_key: self.worker_key,
+                key: self.worker_key.key_ref(),
                 protocol: c.protocol,
             });
             match agent::request(&self.socket, &req, SIGN_BUDGET).await {
@@ -190,15 +190,18 @@ impl SignError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_keys::test_key;
+    use crate::keys::SigningKey;
+    use crate::test_keys::{test_key, test_mldsa_key};
     use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// The transcript for relay `relay-test`, nonce 00 to 1f, `worker-a`, algorithm 1 and protocol 1: every byte frozen
     /// but the key's. ai-env-worker's `signer.rs` (WM-T10), ai-env-relay's `handshake.rs` (unit 7) and ai-env-cli's
     /// `bridge/relay/agent.rs` (WM-T37) hold the same bytes, so all three sign one message.
-    fn golden_transcript(public_key: &[u8; 32]) -> Vec<u8> {
+    fn golden_transcript(public_key: &[u8]) -> Vec<u8> {
         let head = "0000001b61692d656e762f72656c61792f776f726b65722d617574682f76310000000a72656c61792d7465737400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000008776f726b65722d610000000400000001";
         let mut out: Vec<u8> = (0..head.len()).step_by(2).map(|i| u8::from_str_radix(&head[i..i + 2], 16).expect("hex")).collect();
         out.extend([0, 0, 0, 32]);
@@ -231,9 +234,9 @@ mod tests {
             self.bound.as_deref()
         }
 
-        async fn sign_worker_auth(&self, c: &AuthChallenge) -> Result<[u8; 64], SignError> {
+        async fn sign_worker_auth(&self, c: &AuthChallenge) -> Result<Vec<u8>, SignError> {
             tokio::task::yield_now().await;
-            transcript(c, Alg::Ed25519, &self.key.public_key()).map(|t| self.key.sign(&t))
+            transcript(c, &self.key.public_key()).map(|t| self.key.sign(&t).to_vec())
         }
     }
 
@@ -242,7 +245,7 @@ mod tests {
     async fn file_signer_signs_the_transcript_vector() {
         let signer = FileSigner::from_key(test_key(1));
         let c = challenge();
-        let t = transcript(&c, Alg::Ed25519, &signer.public_key()).expect("a transcript");
+        let t = transcript(&c, &signer.public_key()).expect("a transcript");
         assert_eq!(t.len(), 145);
         let public = signer.public_key();
         let mut golden = golden_transcript(public.bytes());
@@ -270,8 +273,35 @@ mod tests {
         assert_eq!(spawned.await.expect("joined").expect("signed"), sig);
     }
 
+    /// The same challenge under an ML-DSA-65 key: the golden bytes up to the algorithm, then its number and longer key.
+    #[tokio::test]
+    async fn file_signer_signs_with_an_ml_dsa_key() {
+        let key = test_mldsa_key(1);
+        let public = PublicKey::MlDsa65(key.public_key().clone());
+        let signer = FileSigner::from_key(key);
+        assert_eq!((signer.alg(), signer.public_key(), signer.bound_worker_id()), (Alg::MlDsa65, public.clone(), None));
+        let c = challenge();
+        let t = transcript(&c, &public).expect("a transcript");
+        assert_eq!(t.len(), 2065);
+        let mut golden = golden_transcript(&[0; 32])[..93].to_vec();
+        golden.extend([0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0x07, 0xa0]);
+        golden.extend(public.bytes());
+        golden.extend([0, 0, 0, 4, 0, 0, 0, 1]);
+        assert_eq!(t, golden);
+        let sig = signer.sign_worker_auth(&c).await.expect("signed");
+        assert_eq!(sig.len(), 3309);
+        assert!(public.verify(&golden, &sig), "the golden bytes are signed");
+        golden[0] ^= 1;
+        assert!(!public.verify(&golden, &sig), "a changed byte");
+
+        let short = AuthChallenge { nonce: vec![0; 31], ..challenge() };
+        let e = signer.sign_worker_auth(&short).await.expect_err("31 bytes");
+        assert!(e.to_string().contains("31 bytes") && !e.is_refusal(), "{e}");
+    }
+
     /// The agent's half of `AgentSigner`: a socket that answers `status`, then signs or refuses as scripted.
-    async fn fake_agent(path: &Path, key: SigningKey, answers: Vec<&'static str>) -> tokio::task::JoinHandle<Vec<Request>> {
+    async fn fake_agent(path: &Path, key: impl Into<WorkerKey>, answers: Vec<&'static str>) -> tokio::task::JoinHandle<Vec<Request>> {
+        let key: WorkerKey = key.into();
         let listener = tokio::net::UnixListener::bind(path).expect("bind");
         tokio::spawn(async move {
             let mut seen = Vec::new();
@@ -280,25 +310,26 @@ mod tests {
                 let mut reader = BufReader::new(stream);
                 let mut line = Vec::new();
                 reader.read_until(b'\n', &mut line).await.expect("a line");
-                let req = agent::decode_request(&line).expect("a request");
+                let (v, req) = agent::decode_request(&line).expect("a request");
                 let response = match (answer, &req) {
                     ("status", _) => Response::Status(agent::AgentStatus {
                         pid: 1,
                         until: u64::MAX,
                         worker_id: "worker-a".into(),
                         worker_key: key.public_key(),
-                        session_key: key.public_key(),
+                        session_key: test_key(7).public_key(),
                         signed: 0,
                         minted: 0,
                     }),
                     ("sign", Request::SignWorkerAuth(s)) => {
                         let c = AuthChallenge { relay_id: s.relay_id.clone(), nonce: s.nonce.clone(), worker_id: s.worker_id.clone(), protocol: s.protocol };
-                        Response::Signed { signature: key.sign(&transcript(&c, s.alg, &s.public_key).expect("a transcript")) }
+                        assert_eq!(s.key, key.public_key().key_ref());
+                        Response::Signed { signature: key.sign(&transcript(&c, &key.public_key()).expect("a transcript")).expect("signed") }
                     }
-                    ("garbage", _) => Response::Signed { signature: [0u8; 64] },
+                    ("garbage", _) => Response::Signed { signature: vec![0u8; key.alg().signature_len()] },
                     (code, _) => Response::Refused { error: code.into(), message: "scripted".into() },
                 };
-                reader.get_mut().write_all(&agent::encode_response(&response)).await.expect("answer");
+                reader.get_mut().write_all(&agent::encode_response(v, &response)).await.expect("answer");
                 seen.push(req);
             }
             seen
@@ -313,11 +344,11 @@ mod tests {
         let public = key.public_key();
         let agent = fake_agent(&path, key, vec!["sign", "wrong_worker", "busy", "garbage"]).await;
         let signer = AgentSigner::connect(Some(path.clone())).await.expect("connected");
-        assert_eq!((signer.bound_worker_id(), signer.public_key()), (Some("worker-a"), public));
+        assert_eq!((signer.bound_worker_id(), signer.public_key()), (Some("worker-a"), public.clone()));
 
         let c = challenge();
         let sig = signer.sign_worker_auth(&c).await.expect("signed");
-        assert!(public.verify(&transcript(&c, Alg::Ed25519, &public).expect("a transcript"), &sig));
+        assert!(public.verify(&transcript(&c, &public).expect("a transcript"), &sig));
         let refused = signer.sign_worker_auth(&c).await.expect_err("refused");
         assert!(refused.is_refusal(), "{refused}");
         let busy = signer.sign_worker_auth(&c).await.expect_err("refused");
@@ -332,11 +363,96 @@ mod tests {
         assert_eq!(seen.len(), 5, "one status, then one connection per signature");
         assert_eq!(seen[0], Request::Status);
         match &seen[1] {
-            Request::SignWorkerAuth(s) => assert_eq!((s.worker_id.as_str(), s.relay_id.as_str(), s.nonce.len(), s.public_key), ("worker-a", "relay-test", 32, public)),
+            Request::SignWorkerAuth(s) => assert_eq!((s.worker_id.as_str(), s.relay_id.as_str(), s.nonce.len(), s.key), ("worker-a", "relay-test", 32, public.key_ref())),
             other => panic!("{other:?}"),
         }
         let gone = signer.sign_worker_auth(&c).await.expect_err("no agent");
         assert!(!gone.is_refusal() && gone.to_string().contains(&path.display().to_string()), "{gone}");
         assert!(AgentSigner::connect(Some(dir.path().join("none.sock"))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_signer_signs_with_the_agents_ml_dsa_key() {
+        let dir = tempfile::Builder::new().prefix("aew").tempdir_in("/tmp").expect("a temp dir");
+        let path = dir.path().join("agent.sock");
+        let public = PublicKey::MlDsa65(test_mldsa_key(1).public_key().clone());
+        let agent = fake_agent(&path, test_mldsa_key(1), vec!["sign", "garbage", "unsupported", "failed"]).await;
+        let signer = AgentSigner::connect(Some(path)).await.expect("connected");
+        assert_eq!((signer.alg(), signer.public_key(), signer.bound_worker_id()), (Alg::MlDsa65, public.clone(), Some("worker-a")));
+
+        let c = challenge();
+        let sig = signer.sign_worker_auth(&c).await.expect("signed");
+        assert_eq!(sig.len(), 3309);
+        assert!(public.verify(&transcript(&c, &public).expect("a transcript"), &sig));
+        let garbage = signer.sign_worker_auth(&c).await.expect_err("a bad signature");
+        assert!(garbage.to_string().contains("does not verify"), "{garbage}");
+        for (word, refusal) in [("unsupported", true), ("failed", false)] {
+            let e = signer.sign_worker_auth(&c).await.expect_err("refused");
+            assert_eq!(e.is_refusal(), refusal, "{e}");
+            assert!(e.to_string().contains(&format!("refused: {word}: scripted")), "{e}");
+        }
+        let seen = agent.await.expect("the agent ran");
+        assert_eq!(seen.len(), 5, "one status, then one connection per signature");
+        match &seen[1] {
+            Request::SignWorkerAuth(s) => assert_eq!(s.key, public.key_ref()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An agent of these answers, one connection each, then gone; the lines it was sent.
+    fn scripted(path: &Path, answers: Vec<String>) -> tokio::task::JoinHandle<Vec<String>> {
+        let listener = tokio::net::UnixListener::bind(path).expect("bind");
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for answer in answers {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("a line");
+                reader.get_mut().write_all(format!("{answer}\n").as_bytes()).await.expect("answer");
+                seen.push(line);
+            }
+            seen
+        })
+    }
+
+    /// An agent that knows version 1 alone, by its own lines: the status is asked twice, the signature once, in version
+    /// 1. No other refusal and no other request is asked again.
+    #[tokio::test]
+    async fn agent_signer_asks_an_older_agent_in_its_version() {
+        let dir = tempfile::Builder::new().prefix("aew").tempdir_in("/tmp").expect("a temp dir");
+        let refusal = |code: &str| format!(r#"{{"v":1,"ok":false,"error":"{code}","message":"scripted"}}"#);
+        let (v1, v2) = ("{\"v\":1,\"op\":\"status\"}\n", "{\"v\":2,\"op\":\"status\"}\n");
+        let (key, c) = (test_key(1), challenge());
+        let public = key.public_key();
+        let status = format!(
+            r#"{{"v":1,"ok":true,"pid":1,"until":2,"worker_id":"worker-a","worker_key":"{}","session_key":"{}","signed":0,"minted":0}}"#,
+            public.text(),
+            test_key(7).public_key().text()
+        );
+        let signature = key.sign(&transcript(&c, &public).expect("a transcript"));
+        let signed = format!(r#"{{"v":1,"ok":true,"signature":"{}"}}"#, STANDARD.encode(signature));
+
+        let path = dir.path().join("older.sock");
+        let agent = scripted(&path, vec![refusal("bad_request"), status, signed, refusal("bad_request")]);
+        let signer = AgentSigner::connect(Some(path)).await.expect("connected");
+        assert_eq!((signer.alg(), signer.public_key()), (Alg::Ed25519, public.clone()));
+        assert_eq!(signer.sign_worker_auth(&c).await, Ok(signature.to_vec()));
+        let e = signer.sign_worker_auth(&c).await.expect_err("refused");
+        assert!(!e.is_refusal() && e.to_string().ends_with("refused: bad_request: scripted"), "{e}");
+        let sign = format!(
+            r#"{{"v":1,"op":"sign_worker_auth","worker_id":"worker-a","relay_id":"relay-test","nonce":"{}","alg":"ed25519","public_key":"{}","protocol":1}}"#,
+            STANDARD.encode(&c.nonce),
+            public.b64()
+        ) + "\n";
+        assert_eq!(agent.await.expect("the agent ran"), [v2, v1, &sign, &sign]);
+
+        for (name, codes, lines) in [("expired.sock", vec!["expired"], vec![v2]), ("neither.sock", vec!["bad_request", "bad_request"], vec![v2, v1])] {
+            let path = dir.path().join(name);
+            let agent = scripted(&path, codes.iter().map(|code| refusal(code)).collect());
+            let e = AgentSigner::connect(Some(path)).await.err().expect("refused").to_string();
+            assert!(e.ends_with(&format!("refused status: {}", codes[0])), "{e}");
+            assert_eq!(agent.await.expect("the agent ran"), lines);
+        }
     }
 }

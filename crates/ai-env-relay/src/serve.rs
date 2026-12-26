@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 
 use ai_env_relay_proto::v1::relay_server::RelayServer;
 use ai_env_relay_proto::v1::worker_tunnel_server::WorkerTunnelServer;
+use ai_env_worker::keys::{self, Alg};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -175,8 +176,10 @@ impl RelayApp {
     /// A relay of `cfg` and `deps`; it serves nothing yet.
     pub fn new(cfg: Config, deps: Deps) -> Result<RelayApp, RelayError> {
         cfg.validate().map_err(RelayError::Config)?;
-        // F5: the throw-away key made now, so the first refused handshake pays no more than the next.
-        let _ = crate::handshake::throwaway_key();
+        // F5: the decoys made now, so the first refused handshake pays no more than the next.
+        for alg in [Alg::Ed25519, Alg::MlDsa65] {
+            let _ = keys::decoy(alg);
+        }
         let l = &cfg.limits;
         let state = RelayState {
             log: Arc::new(RequestLog::new(deps.sink, deps.params_key, l.log_refusals_per_min)),

@@ -12,6 +12,9 @@
 //!   `[relay].relay_id` names (R-137); signed with the session key, or with the sole key for the chat a VM was
 //!   placed for alone while `[relay].restricted` names a grant (R-155).
 //!
+//! It answers in the request's version. Version 1 has no form for an ML-DSA-65 worker key: an agent that holds one
+//! refuses its `status` and `sign_worker_auth`, and mints as any other.
+//!
 //! It answers only its own uid (the peer's credentials), at most 16 connections at once, one request within
 //! 5 s each. Its life is measured on the wall clock (Darwin's `Instant` stops while the Mac sleeps): 1 to 24 h,
 //! checked every 30 s and at each request; at its end, or at SIGINT, SIGTERM or SIGHUP, it stops accepting,
@@ -59,6 +62,9 @@ const EXPIRY_CHECK: Duration = Duration::from_secs(30);
 const SOCKET_PATH_MAX: usize = 103;
 /// The least a minted token lives (WM-R39): a shorter `exp` asked is `bad_request`.
 const MINT_MIN_S: u64 = 60;
+/// The protocol's version 1: also what an answer is written in while its request's is not known, since every client
+/// reads it.
+const V1: u32 = 1;
 
 /// The wall clock the agent's life and its tokens are measured on (the tests' seam).
 pub(crate) trait Clock {
@@ -393,7 +399,7 @@ fn cmd_detach(store: &Keystore, hours: Option<u32>) -> Result<()> {
     let waited = rt.block_on(async {
         loop {
             if let Some(s) = answer_of(&socket).await.filter(|s| s.pid == pid) {
-                break Waited::Ready(s);
+                break Waited::Ready(Box::new(s));
             }
             if !alive(pid) {
                 break Waited::Gone;
@@ -437,7 +443,7 @@ fn cmd_detach(store: &Keystore, hours: Option<u32>) -> Result<()> {
 /// How `--detach`'s wait for its agent ended.
 enum Waited {
     /// Its `status` answer, naming its pid.
-    Ready(AgentStatus),
+    Ready(Box<AgentStatus>),
     /// Its pid ended first.
     Gone,
     /// No answer within the unseal's budget and [`DETACH_SLACK`].
@@ -661,8 +667,12 @@ impl Shared {
         Response::Refused { error: code.to_string(), message: message.into() }
     }
 
-    fn answer(&self, req: Request) -> Response {
+    /// The answer to `req`, which came in version `v`.
+    fn answer(&self, v: u32, req: Request) -> Response {
         match req {
+            Request::Status if v == V1 && self.keys.worker.alg() == Alg::MlDsa65 => {
+                Shared::refuse("status", "unsupported", "this agent's worker key is ml-dsa-65: this ai-env is too old for it")
+            }
             Request::Status => Response::Status(AgentStatus {
                 pid: std::process::id(),
                 until: self.until,
@@ -683,8 +693,12 @@ impl Shared {
         if s.worker_id != self.keys.worker_id {
             return Shared::refuse(OP, "wrong_worker", format!("this agent signs for worker {} only", self.keys.worker_id));
         }
-        if s.alg != Alg::Ed25519 || s.public_key != self.keys.worker.public_key() {
-            return Shared::refuse(OP, "wrong_key", format!("this agent holds the worker key fp {} only", self.keys.worker.public_key().fingerprint()));
+        let key = self.keys.worker.public_key();
+        if s.key.alg() != key.alg() {
+            return Shared::refuse(OP, "unsupported", format!("this agent's worker key is {}, not {}", key.alg().as_str(), s.key.alg().as_str()));
+        }
+        if s.key != key.key_ref() {
+            return Shared::refuse(OP, "wrong_key", format!("this agent holds the worker key fp {} only", key.fingerprint()));
         }
         if s.protocol < 1 {
             return Shared::refuse(OP, "unsupported", format!("protocol {} is not one this agent signs", s.protocol));
@@ -692,9 +706,10 @@ impl Shared {
         if s.nonce.len() != ai_env_worker::ai_env_source::wire::NONCE_LEN || !valid_relay_id(&s.relay_id) {
             return Shared::refuse(OP, "bad_request", "a nonce of 32 bytes and a relay id are needed");
         }
-        let key = self.keys.worker.public_key();
-        let transcript = ai_env_worker::ai_env_source::wire::transcript(&s.relay_id, &s.nonce, &s.worker_id, s.alg.wire() as u32, key.bytes(), s.protocol);
-        let signature = self.keys.worker.sign(&transcript);
+        let transcript = ai_env_worker::ai_env_source::wire::transcript(&s.relay_id, &s.nonce, &s.worker_id, key.alg().wire() as u32, key.bytes(), s.protocol);
+        let Ok(signature) = self.keys.worker.sign(&transcript) else {
+            return Shared::refuse(OP, "failed", "the worker key could not sign");
+        };
         self.signed.fetch_add(1, Ordering::SeqCst);
         signals::say(&format!("relay agent: signed the handshake of worker {} for relay {}", s.worker_id, s.relay_id));
         Response::Signed { signature }
@@ -768,18 +783,18 @@ impl Shared {
             Ok(Ok(n)) if n > 0 => {}
             _ => return,
         }
-        let response = if self.expired() {
+        let (v, response) = if self.expired() {
             let _ = expire.send(true);
-            Shared::refuse("request", "expired", format!("this agent ended at {}", rfc3339_utc(self.until)))
+            (V1, Shared::refuse("request", "expired", format!("this agent ended at {}", rfc3339_utc(self.until))))
         } else if !line.ends_with(b"\n") {
-            Shared::refuse("request", "bad_request", format!("a request is one line of at most {REQUEST_MAX} bytes"))
+            (V1, Shared::refuse("request", "bad_request", format!("a request is one line of at most {REQUEST_MAX} bytes")))
         } else {
             match decode_request(&line) {
-                Ok(req) => self.answer(req),
-                Err(e) => Shared::refuse("request", "bad_request", e.to_string()),
+                Ok((v, req)) => (v, self.answer(v, req)),
+                Err(e) => (V1, Shared::refuse("request", "bad_request", e.to_string())),
             }
         };
-        let _ = tokio::time::timeout(IO_TIMEOUT, write.write_all(&encode_response(&response))).await;
+        let _ = tokio::time::timeout(IO_TIMEOUT, write.write_all(&encode_response(v, &response))).await;
         let _ = write.shutdown().await;
     }
 
@@ -787,7 +802,7 @@ impl Shared {
     async fn busy(&self, mut stream: tokio::net::UnixStream) {
         if stream.peer_cred().is_ok_and(|c| peer_ok(c.uid(), self.euid)) {
             let busy = Shared::refuse("request", "busy", format!("this agent serves {MAX_CONNECTIONS} connections at once"));
-            let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&encode_response(&busy))).await;
+            let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&encode_response(V1, &busy))).await;
             let _ = stream.shutdown().await;
         }
     }
@@ -851,9 +866,9 @@ mod tests {
     use super::*;
     use crate::bridge::vm::registry::{write_row, VmRow};
     use crate::bridge::MUST_HAPPEN;
-    use crate::temp_values::key_seed;
-    use ai_env_worker::agent::request;
-    use ai_env_worker::keys::{PublicKey, SigningKey};
+    use crate::temp_values::{key_seed, test_mldsa_key};
+    use ai_env_worker::agent::{encode_request, request};
+    use ai_env_worker::keys::{KeyRef, PublicKey, SigningKey, WorkerKey};
     use ai_env_worker::session::{SignerKey, SESSION_AUD};
     use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
     use std::sync::atomic::AtomicU64;
@@ -884,7 +899,7 @@ mod tests {
     /// The transcript for relay `relay-test`, nonce 00 to 1f, `worker-a`, algorithm 1 and protocol 1: every byte frozen
     /// but the key's. ai-env-worker's `signer.rs` (WM-T10), ai-env-relay's `handshake.rs` (unit 7) and ai-env-cli's
     /// `bridge/relay/agent.rs` (WM-T37) hold the same bytes, so all three sign one message.
-    fn golden_transcript(public_key: &[u8; 32]) -> Vec<u8> {
+    fn golden_transcript(public_key: &[u8]) -> Vec<u8> {
         let head = "0000001b61692d656e762f72656c61792f776f726b65722d617574682f76310000000a72656c61792d7465737400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000008776f726b65722d610000000400000001";
         let mut out: Vec<u8> = (0..head.len()).step_by(2).map(|i| u8::from_str_radix(&head[i..i + 2], 16).expect("hex")).collect();
         out.extend([0, 0, 0, 32]);
@@ -907,7 +922,7 @@ mod tests {
     }
 
     fn keys() -> MacKeys {
-        MacKeys { worker_id: "worker-a".into(), worker: SigningKey::from_seed(&key_seed(1)).unwrap(), session: SigningKey::from_seed(&key_seed(7)).unwrap(), sole: None }
+        MacKeys { worker_id: "worker-a".into(), worker: SigningKey::from_seed(&key_seed(1)).unwrap().into(), session: SigningKey::from_seed(&key_seed(7)).unwrap(), sole: None }
     }
 
     /// The agent on `paths`' socket, its clock at `now`, its end `until`, answering this process's uid: the task,
@@ -983,12 +998,12 @@ mod tests {
         assert!(key.verify(&golden, &sig).is_ok(), "the golden bytes are signed");
         golden[0] ^= 1;
         assert!(key.verify(&golden, &sig).is_err(), "a changed byte");
-        let sign = |worker_id: &str, key: PublicKey| Request::SignWorkerAuth(SignRequest { worker_id: worker_id.into(), relay_id: "relay-test".into(), nonce: vec![9; 32], alg: Alg::Ed25519, public_key: key, protocol: 1 });
-        assert_eq!(refused(&ask(&socket, sign("other", worker_key)).await), "wrong_worker");
+        let sign = |worker_id: &str, key: PublicKey| Request::SignWorkerAuth(SignRequest { worker_id: worker_id.into(), relay_id: "relay-test".into(), nonce: vec![9; 32], key: key.key_ref(), protocol: 1 });
+        assert_eq!(refused(&ask(&socket, sign("other", worker_key.clone())).await), "wrong_worker");
         assert_eq!(refused(&ask(&socket, sign("worker-a", SigningKey::from_seed(&key_seed(2)).unwrap().public_key())).await), "wrong_key");
         // A token for the gated VM, verified with the session key.
         let session_key = SigningKey::from_seed(&key_seed(7)).unwrap().public_key();
-        let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key, not_after: now + 86_400, grants: None });
+        let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key.clone(), not_after: now + 86_400, grants: None });
         let Response::Minted { token, exp } = ask(&socket, mint_req(VM, "default", now + 3600)).await else { panic!("no token") };
         assert_eq!(exp, now + 3600, "the request's exp");
         let v = session::verify(&token, now, &lookup).unwrap();
@@ -1019,6 +1034,101 @@ mod tests {
         assert!(!socket.exists(), "the socket goes with the agent");
     }
 
+    /// The agent's answer to `line`, both as they stand on the socket.
+    async fn answer_to(socket: &Path, line: &[u8]) -> String {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        stream.write_all(line).await.unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(60), stream.read_to_string(&mut answer)).await.expect("the agent answers and closes").unwrap();
+        answer
+    }
+
+    /// A refusal's line.
+    fn refusal(v: u32, error: &str, message: &str) -> String {
+        format!("{{\"v\":{v},\"ok\":false,\"error\":\"{error}\",\"message\":\"{message}\"}}\n")
+    }
+
+    /// An agent with an ML-DSA-65 worker key signs a worker's handshake in version 2: the transcript names algorithm 2 and
+    /// holds the whole key. A refusal names the first fault of a request that has all the later ones too. Version 1, which
+    /// an older ai-env or worker writes, gets `unsupported` for the status and a signature, and a token as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_with_an_ml_dsa_key_signs_in_version_2_and_mints_as_before() {
+        use ai_env_worker::signer::{AgentSigner, AuthChallenge, Signer as _};
+        let (_t, paths) = root();
+        let now = unix_now();
+        write_row(&paths, &row(VM, "vpc", GATE_PASSED, RowStatus::Running, Some(now + 36_000))).unwrap();
+        let held = MacKeys { worker: test_mldsa_key(1).into(), ..keys() };
+        let worker_key = held.worker.public_key();
+        let (task, _clock, socket, stop) = start_with(&paths, now, now + 3600, euid(), held).await;
+
+        let signer = AgentSigner::connect(Some(socket.clone())).await.unwrap();
+        assert_eq!((signer.alg(), signer.public_key()), (Alg::MlDsa65, worker_key.clone()));
+        let challenge = AuthChallenge { relay_id: "relay-test".into(), nonce: (0..32).collect(), worker_id: "worker-a".into(), protocol: 1 };
+        let signature = signer.sign_worker_auth(&challenge).await.unwrap();
+        let mut transcript = ai_env_worker::ai_env_source::wire::transcript("relay-test", &challenge.nonce, "worker-a", 2, worker_key.bytes(), 1);
+        assert_eq!((transcript.len(), signature.len()), (2065, 3309));
+        assert!(worker_key.verify(&transcript, &signature));
+        transcript[0] ^= 1;
+        assert!(!worker_key.verify(&transcript, &signature), "a changed byte");
+
+        let sign = |worker_id: &str, key: KeyRef, protocol: u32, relay_id: &str| Request::SignWorkerAuth(SignRequest { worker_id: worker_id.into(), relay_id: relay_id.into(), nonce: vec![9; 32], key, protocol });
+        let (own, another) = (worker_key.key_ref(), WorkerKey::from(test_mldsa_key(2)).public_key().key_ref());
+        let ed25519 = SigningKey::from_seed(&key_seed(1)).unwrap().public_key().key_ref();
+        let holds = format!("this agent holds the worker key fp {} only", worker_key.fingerprint());
+        for (request, v, error, message) in [
+            (sign("other", ed25519, 0, "Relay B"), 1, "wrong_worker", "this agent signs for worker worker-a only"),
+            (sign("worker-a", ed25519, 0, "Relay B"), 1, "unsupported", "this agent's worker key is ml-dsa-65, not ed25519"),
+            (sign("worker-a", another, 0, "Relay B"), 2, "wrong_key", holds.as_str()),
+            (sign("worker-a", own, 0, "Relay B"), 2, "unsupported", "protocol 0 is not one this agent signs"),
+            (sign("worker-a", own, 1, "Relay B"), 2, "bad_request", "a nonce of 32 bytes and a relay id are needed"),
+        ] {
+            assert_eq!(answer_to(&socket, &encode_request(&request)).await, refusal(v, error, message));
+        }
+
+        assert_eq!(answer_to(&socket, b"{\"v\":1,\"op\":\"status\"}\n").await, refusal(1, "unsupported", "this agent's worker key is ml-dsa-65: this ai-env is too old for it"));
+        assert!(encode_request(&mint_req(VM, "default", now + 3600)).starts_with(b"{\"v\":1,"), "a mint is version 1's");
+        let Response::Minted { token, exp } = ask(&socket, mint_req(VM, "default", now + 3600)).await else { panic!("no token") };
+        let session_key = SigningKey::from_seed(&key_seed(7)).unwrap().public_key();
+        let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key.clone(), not_after: now + 86_400, grants: None });
+        assert_eq!((session::verify(&token, now, &lookup).expect("the session key signed it").claims.exp, exp), (now + 3600, now + 3600));
+        let Response::Status(st) = ask(&socket, Request::Status).await else { panic!("no status") };
+        assert_eq!((st.worker_key, st.session_key, st.signed, st.minted), (worker_key, session_key, 1, 1));
+        stop.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Outcome { end: End::Stopped, signed: 1, minted: 1 });
+    }
+
+    /// An agent with an Ed25519 worker key answers version 1 byte for byte as before there was another version. Version 2
+    /// gets its own form of the status, and no signature: it asks for an ML-DSA-65 key's. An answer to a request whose
+    /// version was not read is version 1's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_with_an_ed25519_key_answers_version_1_as_before() {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let (_t, paths) = root();
+        let now = unix_now();
+        let (task, clock, socket, _stop) = start(&paths, now, now + 3600).await;
+        let key = |seed: u8| SigningKey::from_seed(&key_seed(seed)).unwrap();
+        let (worker, session) = (key(1).public_key(), key(7).public_key());
+
+        let nonce: Vec<u8> = (0..32).collect();
+        let request = format!("{{\"v\":1,\"op\":\"sign_worker_auth\",\"worker_id\":\"worker-a\",\"relay_id\":\"relay-test\",\"nonce\":\"{}\",\"alg\":\"ed25519\",\"public_key\":\"{}\",\"protocol\":1}}\n", b64(&nonce), worker.b64());
+        let signature = b64(&key(1).sign(&golden_transcript(worker.bytes())));
+        assert_eq!(answer_to(&socket, request.as_bytes()).await, format!("{{\"v\":1,\"ok\":true,\"signature\":\"{signature}\"}}\n"));
+
+        let both = format!("\"ok\":true,\"pid\":{},\"until\":{},\"worker_id\":\"worker-a\",\"worker_key\":\"{}\",\"session_key\":\"{}\",\"signed\":1,\"minted\":0", std::process::id(), now + 3600, worker.text(), session.text());
+        for (v, more) in [(1, String::new()), (2, format!(",\"worker_public_key\":\"{}\"", worker.b64()))] {
+            assert_eq!(answer_to(&socket, format!("{{\"v\":{v},\"op\":\"status\"}}\n").as_bytes()).await, format!("{{\"v\":{v},{both}{more}}}\n"));
+        }
+        let of_the_other = SignRequest { worker_id: "worker-a".into(), relay_id: "relay-test".into(), nonce, key: WorkerKey::from(test_mldsa_key(1)).public_key().key_ref(), protocol: 1 };
+        assert_eq!(answer_to(&socket, &encode_request(&Request::SignWorkerAuth(of_the_other))).await, refusal(2, "unsupported", "this agent's worker key is ed25519, not ml-dsa-65"));
+
+        assert_eq!(answer_to(&socket, b"{\"v\":3,\"op\":\"status\"}\n").await, refusal(1, "bad_request", "a request is not version 1 or 2"));
+        clock.now.store(now + 3601, Ordering::SeqCst);
+        assert_eq!(answer_to(&socket, b"{\"v\":2,\"op\":\"status\"}\n").await, refusal(1, "expired", &format!("this agent ended at {}", rfc3339_utc(now + 3600))));
+        let out = tokio::time::timeout(Duration::from_secs(60), task).await.expect("serve ends").unwrap();
+        assert_eq!(out, Outcome { end: End::Expired, signed: 1, minted: 0 });
+    }
+
     /// R-137: a token's `aud` is `[relay].relay_id`, read at each mint, and its `kid` and `caller_id` this agent's worker
     /// (R-133): by default the relay's own default; with another relay named, a token that relay alone takes; with a name
     /// that is no id, no token.
@@ -1029,7 +1139,7 @@ mod tests {
         write_row(&paths, &row(VM, "vpc", GATE_PASSED, RowStatus::Running, Some(now + 36_000))).unwrap();
         let (task, _clock, socket, stop) = start(&paths, now, now + 3600).await;
         let session_key = SigningKey::from_seed(&key_seed(7)).unwrap().public_key();
-        let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key, not_after: now + 86_400, grants: None });
+        let lookup = |kid: &str| (kid == "worker-a").then_some(SignerKey { public_key: session_key.clone(), not_after: now + 86_400, grants: None });
         let Response::Minted { token, .. } = ask(&socket, mint_req(VM, "default", now + 3600)).await else { panic!("no token") };
         let claims = session::verify(&token, now, &lookup).expect("the default relay's token").claims;
         assert_eq!((claims.aud.as_str(), claims.kid.as_str(), claims.caller_id.as_str()), (SESSION_AUD, "worker-a", "worker-a"));
@@ -1225,6 +1335,7 @@ mod tests {
             let _ = tokio::time::timeout(MUST_HAPPEN, theirs.read_to_end(&mut answer)).await.expect("closed");
             if answered {
                 assert_eq!(refused(&ai_env_worker::agent::decode_response(&answer).unwrap()), "busy");
+                assert!(answer.starts_with(b"{\"v\":1,"), "every client reads version 1");
             } else {
                 assert!(answer.is_empty(), "busy answers another uid nothing: {}", String::from_utf8_lossy(&answer));
             }
@@ -1253,6 +1364,7 @@ mod tests {
         let mut answer = Vec::new();
         let _ = tokio::time::timeout(MUST_HAPPEN, long.read_to_end(&mut answer)).await.expect("closed");
         assert_eq!(refused(&ai_env_worker::agent::decode_response(&answer).unwrap()), "bad_request");
+        assert!(answer.starts_with(b"{\"v\":1,"), "every client reads version 1");
         stop.send(()).unwrap();
         task.await.unwrap();
         drop(held);

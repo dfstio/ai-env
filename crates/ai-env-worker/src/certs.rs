@@ -177,7 +177,7 @@ impl fmt::Debug for ClientPoint {
 }
 
 /// A fresh P-256 key pair for a worker's client certificate (R-117, design D1: the worker's own TLS key, never
-/// its Ed25519 worker key): PKCS#8 v1 DER, zeroized when dropped.
+/// its worker key): PKCS#8 v1 DER, zeroized when dropped.
 pub fn client_key() -> Result<Zeroizing<Vec<u8>>, CertError> {
     let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).map_err(|_| CertError::Key)?;
     let key = pair.to_pkcs8v1().map_err(|_| CertError::Key)?;

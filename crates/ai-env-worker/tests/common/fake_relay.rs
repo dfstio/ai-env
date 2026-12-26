@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ai_env_worker::ai_env_source::wire;
-use ai_env_worker::keys::PublicKey;
+use ai_env_worker::keys::{Alg, PublicKey};
 use ai_env_worker::{Dial, Io};
 use ai_env_relay_proto::v1::worker_tunnel_server::{WorkerTunnel, WorkerTunnelServer};
 use ai_env_relay_proto::v1::{relay_frame, worker_frame, AuthOk, Catalog, Challenge, Chunk, Hello, Invoke, Limits, RelayFrame, WorkerFrame};
@@ -60,6 +60,7 @@ struct Log {
 
 struct Shared {
     connections: AtomicUsize,
+    proofs: AtomicUsize,
     log: Mutex<Log>,
     script: Mutex<VecDeque<Script>>,
     tunnels: mpsc::UnboundedSender<Tunnel>,
@@ -164,7 +165,7 @@ impl FakeRelay {
 
     fn start_with(pair: &Pair, _tcp: bool) -> FakeRelay {
         let (tunnels_tx, tunnels) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared { connections: AtomicUsize::new(0), log: Mutex::default(), script: Mutex::default(), tunnels: tunnels_tx });
+        let shared = Arc::new(Shared { connections: AtomicUsize::new(0), proofs: AtomicUsize::new(0), log: Mutex::default(), script: Mutex::default(), tunnels: tunnels_tx });
         let (conns, mut accepted) = mpsc::unbounded_channel::<DuplexStream>();
         let (to_server, incoming) = mpsc::unbounded_channel::<Result<Conn<DuplexStream>, std::io::Error>>();
         let tls = tokio_rustls::TlsAcceptor::from(server_config(pair));
@@ -212,6 +213,11 @@ impl FakeRelay {
     /// TLS connections accepted so far.
     pub fn connections(&self) -> usize {
         self.shared.connections.load(Ordering::SeqCst)
+    }
+
+    /// `AuthProof` frames read so far.
+    pub fn proofs(&self) -> usize {
+        self.shared.proofs.load(Ordering::SeqCst)
     }
 
     /// Each dial's time.
@@ -314,8 +320,10 @@ async fn handshake(shared: Arc<Shared>, script: Script, mut inbound: Streaming<W
         shared.ended();
         return;
     };
+    shared.proofs.fetch_add(1, Ordering::SeqCst);
     let transcript = wire::transcript(RELAY_ID, &nonce, &hello.worker_id, hello.alg as u32, &hello.public_key, hello.protocol);
-    let proof_ok = PublicKey::from_bytes(&hello.public_key).is_ok_and(|k| k.verify(&transcript, &proof.signature));
+    let key = Alg::of_wire(hello.alg).and_then(|alg| PublicKey::from_raw(alg, &hello.public_key).ok());
+    let proof_ok = key.is_some_and(|k| k.verify(&transcript, &proof.signature));
     if script == Script::RefuseProof || !proof_ok {
         let _ = tx.send(Err(Status::unauthenticated("authentication failed"))).await;
         shared.ended();

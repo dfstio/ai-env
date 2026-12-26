@@ -1,16 +1,21 @@
-//! Ed25519 keys through aws-lc-rs, and key files (WM-R3, WM-R4). Nothing here prints a private key: every
-//! `Debug` and error shows a 16-hex fingerprint at most.
+//! Keys of both signature algorithms, Ed25519 through aws-lc-rs and ML-DSA-65 through [`mldsa`], and key files
+//! (WM-R3, WM-R4). Nothing here prints a private key: every `Debug` and error shows a 16-hex fingerprint at most.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::OnceLock;
 
+use ai_env_relay_proto::v1::SigAlg;
+use ai_env_source::wire::{ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN};
 use aws_lc_rs::signature::{self, Ed25519KeyPair, KeyPair};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use zeroize::Zeroizing;
+
+use crate::mldsa::{self, MlDsa65Key, MlDsa65Public, MlDsaError};
 
 /// The largest key file read.
 pub const KEY_FILE_MAX: u64 = 4096;
@@ -19,7 +24,7 @@ pub const PUBLIC_KEY_LEN: usize = 32;
 /// An Ed25519 signature's length.
 pub const SIGNATURE_LEN: usize = 64;
 
-/// A public key's text prefix (WM-R3).
+/// An Ed25519 public key's text prefix (WM-R3).
 const TEXT_PREFIX: &str = "ed25519:";
 /// The one PEM label a key file holds.
 const KEY_LABEL: &str = "PRIVATE KEY";
@@ -29,75 +34,143 @@ const KEY_LABEL: &str = "PRIVATE KEY";
 pub enum Alg {
     /// Ed25519.
     Ed25519,
+    /// ML-DSA-65.
+    MlDsa65,
 }
 
 impl Alg {
-    /// `ed25519`.
+    /// `ed25519` or `ml-dsa-65`.
     pub fn as_str(self) -> &'static str {
         match self {
             Alg::Ed25519 => "ed25519",
+            Alg::MlDsa65 => "ml-dsa-65",
         }
     }
 
     /// The proto's `SigAlg`.
-    pub fn wire(self) -> ai_env_relay_proto::v1::SigAlg {
+    pub fn wire(self) -> SigAlg {
         match self {
-            Alg::Ed25519 => ai_env_relay_proto::v1::SigAlg::Ed25519,
+            Alg::Ed25519 => SigAlg::Ed25519,
+            Alg::MlDsa65 => SigAlg::MlDsa65,
+        }
+    }
+
+    /// The algorithm of the proto's number; none for 0 and for a number it does not have.
+    pub fn of_wire(n: i32) -> Option<Alg> {
+        match SigAlg::try_from(n).ok()? {
+            SigAlg::Unspecified => None,
+            SigAlg::Ed25519 => Some(Alg::Ed25519),
+            SigAlg::MlDsa65 => Some(Alg::MlDsa65),
         }
     }
 
     /// The algorithm of its text form.
     pub fn parse(s: &str) -> Option<Alg> {
-        (s == Alg::Ed25519.as_str()).then_some(Alg::Ed25519)
+        [Alg::Ed25519, Alg::MlDsa65].into_iter().find(|alg| alg.as_str() == s)
+    }
+
+    /// A raw public key's length.
+    pub fn public_key_len(self) -> usize {
+        match self {
+            Alg::Ed25519 => PUBLIC_KEY_LEN,
+            Alg::MlDsa65 => ML_DSA_65_PUBLIC_KEY_LEN,
+        }
+    }
+
+    /// A signature's length.
+    pub fn signature_len(self) -> usize {
+        match self {
+            Alg::Ed25519 => SIGNATURE_LEN,
+            Alg::MlDsa65 => ML_DSA_65_SIGNATURE_LEN,
+        }
     }
 }
 
-/// An Ed25519 public key.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PublicKey([u8; 32]);
+/// A public key of either algorithm.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PublicKey {
+    /// An Ed25519 key's 32 bytes.
+    Ed25519([u8; 32]),
+    /// An ML-DSA-65 key.
+    MlDsa65(MlDsa65Public),
+}
 
 impl PublicKey {
-    /// A key of these 32 bytes.
-    pub fn from_bytes(b: &[u8]) -> Result<PublicKey, KeyError> {
-        <[u8; PUBLIC_KEY_LEN]>::try_from(b).map(PublicKey).map_err(|_| KeyError(format!("a public key is {PUBLIC_KEY_LEN} bytes, not {}", b.len())))
+    /// A key of its raw bytes: 32 or 1952, as `alg` has them.
+    pub fn from_raw(alg: Alg, raw: &[u8]) -> Result<PublicKey, KeyError> {
+        match alg {
+            Alg::Ed25519 => PublicKey::from_bytes(raw),
+            Alg::MlDsa65 if raw.len() != ML_DSA_65_PUBLIC_KEY_LEN => {
+                Err(KeyError(format!("an ML-DSA-65 public key is {ML_DSA_65_PUBLIC_KEY_LEN} bytes, not {}", raw.len())))
+            }
+            Alg::MlDsa65 => Ok(PublicKey::MlDsa65(MlDsa65Public::from_raw(raw)?)),
+        }
     }
 
-    /// `ed25519:<b64 of 32 bytes>`.
+    /// An Ed25519 key of these 32 bytes.
+    pub fn from_bytes(b: &[u8]) -> Result<PublicKey, KeyError> {
+        <[u8; PUBLIC_KEY_LEN]>::try_from(b).map(PublicKey::Ed25519).map_err(|_| KeyError(format!("a public key is {PUBLIC_KEY_LEN} bytes, not {}", b.len())))
+    }
+
+    /// `ed25519:<b64 of 32 bytes>`. An ML-DSA-65 key's text names it alone: [`KeyRef::parse_text`].
     pub fn parse_text(s: &str) -> Result<PublicKey, KeyError> {
         let b64 = s.strip_prefix(TEXT_PREFIX).ok_or_else(|| KeyError(format!("a public key's text is {TEXT_PREFIX}<base64 of 32 bytes>")))?;
         PublicKey::parse_b64(b64)
     }
 
-    /// The relay lists' form: the `b64` alone (standard base64 with its padding, 44 characters).
+    /// The relay lists' form of an Ed25519 key: the `b64` alone (standard base64 with its padding, 44 characters).
     pub fn parse_b64(s: &str) -> Result<PublicKey, KeyError> {
         let bad = || KeyError(format!("a public key is the standard base64 (with padding) of {PUBLIC_KEY_LEN} bytes"));
         let bytes = STANDARD.decode(s).map_err(|_| bad())?;
         PublicKey::from_bytes(&bytes).map_err(|_| bad())
     }
 
-    /// The 32 bytes.
-    pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
+    /// Its algorithm.
+    pub fn alg(&self) -> Alg {
+        match self {
+            PublicKey::Ed25519(_) => Alg::Ed25519,
+            PublicKey::MlDsa65(_) => Alg::MlDsa65,
+        }
     }
 
-    /// `ed25519:<b64>`, 52 characters.
+    /// What names it in a list, a note and a sign request.
+    pub fn key_ref(&self) -> KeyRef {
+        match self {
+            PublicKey::Ed25519(bytes) => KeyRef::Ed25519(*bytes),
+            PublicKey::MlDsa65(key) => KeyRef::MlDsa65(*key.digest()),
+        }
+    }
+
+    /// The raw bytes, 32 or 1952.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            PublicKey::Ed25519(bytes) => bytes,
+            PublicKey::MlDsa65(key) => key.raw(),
+        }
+    }
+
+    /// Its [`KeyRef`]'s text: `ed25519:<b64>`, 52 characters, or `mldsa65:<64 lowercase hex>`, 72.
     pub fn text(&self) -> String {
-        format!("{TEXT_PREFIX}{}", self.b64())
+        self.key_ref().text()
     }
 
-    /// The `b64` of the 32 bytes.
+    /// The `b64` of the raw bytes.
     pub fn b64(&self) -> String {
-        STANDARD.encode(self.0)
+        STANDARD.encode(self.bytes())
     }
 
-    /// The first 16 lowercase hex characters of SHA-256 of the 32 bytes.
+    /// The first 16 lowercase hex characters of SHA-256 of the raw bytes.
     pub fn fingerprint(&self) -> String {
-        sha256_hex16(&self.0)
+        self.key_ref().fingerprint()
     }
 
     /// Whether `sig` is this key's signature of `msg`.
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
-        sig.len() == SIGNATURE_LEN && signature::UnparsedPublicKey::new(&signature::ED25519, &self.0).verify(msg, sig).is_ok()
+        sig.len() == self.alg().signature_len()
+            && match self {
+                PublicKey::Ed25519(bytes) => signature::UnparsedPublicKey::new(&signature::ED25519, bytes).verify(msg, sig).is_ok(),
+                PublicKey::MlDsa65(key) => key.verify(msg, sig),
+            }
     }
 }
 
@@ -105,6 +178,94 @@ impl fmt::Debug for PublicKey {
     /// `PublicKey(fp <fp>)`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PublicKey(fp {})", self.fingerprint())
+    }
+}
+
+/// What names a public key: an Ed25519 key is its own name, an ML-DSA-65 key goes by its [`mldsa::key_digest`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyRef {
+    /// The key's 32 bytes.
+    Ed25519([u8; 32]),
+    /// The key's digest.
+    MlDsa65([u8; 32]),
+}
+
+impl KeyRef {
+    /// `ed25519:<b64 of 32 bytes>` or `mldsa65:<64 lowercase hex>`.
+    pub fn parse_text(s: &str) -> Result<KeyRef, KeyError> {
+        if let Some(b64) = s.strip_prefix(TEXT_PREFIX) {
+            PublicKey::parse_b64(b64).map(|key| key.key_ref())
+        } else if let Some(fp) = s.strip_prefix(mldsa::TEXT_PREFIX) {
+            KeyRef::of_key_fp(fp)
+        } else {
+            Err(KeyError(format!("a public key's text is {TEXT_PREFIX}<base64 of 32 bytes> or {}<64 lowercase hex>", mldsa::TEXT_PREFIX)))
+        }
+    }
+
+    /// An ML-DSA-65 key by its `key_fp`, the 64 lowercase hex characters of its digest.
+    pub fn of_key_fp(fp: &str) -> Result<KeyRef, KeyError> {
+        let bad = || KeyError("a key_fp is 64 lowercase hex characters".to_string());
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let mut digest = [0u8; 32];
+        if fp.len() != 2 * digest.len() {
+            return Err(bad());
+        }
+        for (byte, &[high, low]) in digest.iter_mut().zip(fp.as_bytes().as_chunks::<2>().0) {
+            let (high, low) = digit(high).zip(digit(low)).ok_or_else(bad)?;
+            *byte = high << 4 | low;
+        }
+        Ok(KeyRef::MlDsa65(digest))
+    }
+
+    /// The key's algorithm.
+    pub fn alg(&self) -> Alg {
+        match self {
+            KeyRef::Ed25519(_) => Alg::Ed25519,
+            KeyRef::MlDsa65(_) => Alg::MlDsa65,
+        }
+    }
+
+    /// `ed25519:<b64>`, 52 characters, or `mldsa65:<64 lowercase hex>`, 72.
+    pub fn text(&self) -> String {
+        match self {
+            KeyRef::Ed25519(bytes) => format!("{TEXT_PREFIX}{}", STANDARD.encode(bytes)),
+            KeyRef::MlDsa65(digest) => format!("{}{}", mldsa::TEXT_PREFIX, mldsa::hex(digest)),
+        }
+    }
+
+    /// The first 16 lowercase hex characters of SHA-256 of the key's raw bytes.
+    pub fn fingerprint(&self) -> String {
+        match self {
+            KeyRef::Ed25519(bytes) => sha256_hex16(bytes),
+            KeyRef::MlDsa65(digest) => mldsa::hex(&digest[..8]),
+        }
+    }
+
+    /// An Ed25519 key's `b64`: a relay list's `public_key`.
+    pub fn b64(&self) -> Option<String> {
+        match self {
+            KeyRef::Ed25519(bytes) => Some(STANDARD.encode(bytes)),
+            KeyRef::MlDsa65(_) => None,
+        }
+    }
+
+    /// An ML-DSA-65 key's digest as 64 lowercase hex characters: a relay list's `key_fp`.
+    pub fn key_fp(&self) -> Option<String> {
+        match self {
+            KeyRef::Ed25519(_) => None,
+            KeyRef::MlDsa65(digest) => Some(mldsa::hex(digest)),
+        }
+    }
+}
+
+impl fmt::Debug for KeyRef {
+    /// `KeyRef(fp <fp>)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeyRef(fp {})", self.fingerprint())
     }
 }
 
@@ -141,15 +302,7 @@ impl SigningKey {
 
     /// One `PRIVATE KEY` PEM block.
     pub fn from_pkcs8_pem(pem: &[u8]) -> Result<SigningKey, KeyError> {
-        let mut blocks = pem_blocks(pem).map_err(KeyError)?;
-        match blocks.as_slice() {
-            [(label, _)] if label == KEY_LABEL => {}
-            [(label, _)] => return Err(KeyError(format!("a {label} block, not a {KEY_LABEL} block"))),
-            [] => return Err(KeyError(format!("no {KEY_LABEL} block"))),
-            more => return Err(KeyError(format!("{} PEM blocks, not one {KEY_LABEL} block", more.len()))),
-        }
-        let (_, der) = blocks.remove(0);
-        SigningKey::from_pkcs8_der(&der)
+        SigningKey::from_pkcs8_der(&one_key_block(pem)?)
     }
 
     /// PKCS#8 v2 DER, in zeroizing memory.
@@ -169,7 +322,7 @@ impl SigningKey {
     pub fn public_key(&self) -> PublicKey {
         let mut out = [0u8; PUBLIC_KEY_LEN];
         out.copy_from_slice(self.pair.public_key().as_ref());
-        PublicKey(out)
+        PublicKey::Ed25519(out)
     }
 
     /// The Ed25519 signature of `msg`.
@@ -185,6 +338,110 @@ impl fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SigningKey(fp {})", self.public_key().fingerprint())
     }
+}
+
+/// A worker's private key, of either algorithm. No `Clone`.
+pub enum WorkerKey {
+    /// An Ed25519 key.
+    Ed25519(SigningKey),
+    /// An ML-DSA-65 key.
+    MlDsa65(MlDsa65Key),
+}
+
+impl WorkerKey {
+    /// A fresh key.
+    pub fn generate(alg: Alg) -> Result<WorkerKey, KeyError> {
+        Ok(match alg {
+            Alg::Ed25519 => SigningKey::generate()?.into(),
+            Alg::MlDsa65 => MlDsa65Key::generate()?.into(),
+        })
+    }
+
+    /// PKCS#8 DER of either algorithm: ML-DSA-65's one encoding, else what `SigningKey::from_pkcs8_der` takes.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<WorkerKey, KeyError> {
+        if let Ok(key) = MlDsa65Key::from_pkcs8_der(der) {
+            return Ok(key.into());
+        }
+        SigningKey::from_pkcs8_der(der).map(WorkerKey::from).map_err(|_| KeyError("not a PKCS#8 Ed25519 or ML-DSA-65 private key".to_string()))
+    }
+
+    /// One `PRIVATE KEY` PEM block.
+    pub fn from_pkcs8_pem(pem: &[u8]) -> Result<WorkerKey, KeyError> {
+        WorkerKey::from_pkcs8_der(&one_key_block(pem)?)
+    }
+
+    /// PKCS#8 DER, in zeroizing memory.
+    pub fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        match self {
+            WorkerKey::Ed25519(key) => key.to_pkcs8_der(),
+            WorkerKey::MlDsa65(key) => Ok(key.to_pkcs8_der()?),
+        }
+    }
+
+    /// Its algorithm.
+    pub fn alg(&self) -> Alg {
+        match self {
+            WorkerKey::Ed25519(_) => Alg::Ed25519,
+            WorkerKey::MlDsa65(_) => Alg::MlDsa65,
+        }
+    }
+
+    /// Its public key.
+    pub fn public_key(&self) -> PublicKey {
+        match self {
+            WorkerKey::Ed25519(key) => key.public_key(),
+            WorkerKey::MlDsa65(key) => PublicKey::MlDsa65(key.public_key().clone()),
+        }
+    }
+
+    /// Its signature of `msg`, 64 or 3309 bytes.
+    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, KeyError> {
+        match self {
+            WorkerKey::Ed25519(key) => Ok(key.sign(msg).to_vec()),
+            WorkerKey::MlDsa65(key) => Ok(key.sign(msg)?),
+        }
+    }
+}
+
+impl From<SigningKey> for WorkerKey {
+    fn from(key: SigningKey) -> WorkerKey {
+        WorkerKey::Ed25519(key)
+    }
+}
+
+impl From<MlDsa65Key> for WorkerKey {
+    fn from(key: MlDsa65Key) -> WorkerKey {
+        WorkerKey::MlDsa65(key)
+    }
+}
+
+impl fmt::Debug for WorkerKey {
+    /// `WorkerKey(<alg> fp <fp>)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WorkerKey({} fp {})", self.alg().as_str(), self.public_key().fingerprint())
+    }
+}
+
+/// Nobody's key of `alg`, drawn once per process: a verifier checks against it on its way to a refusal, so that a
+/// refusal takes one verify too.
+pub fn decoy(alg: Alg) -> &'static PublicKey {
+    static ED25519: OnceLock<PublicKey> = OnceLock::new();
+    static ML_DSA_65: OnceLock<PublicKey> = OnceLock::new();
+    match alg {
+        Alg::Ed25519 => ED25519.get_or_init(|| decoy_pair().public_key()),
+        Alg::MlDsa65 => ML_DSA_65.get_or_init(|| PublicKey::MlDsa65(mldsa::decoy().clone())),
+    }
+}
+
+fn decoy_pair() -> &'static SigningKey {
+    static KEY: OnceLock<SigningKey> = OnceLock::new();
+    KEY.get_or_init(|| SigningKey::generate().expect("the system random generator works"))
+}
+
+/// The private half of the Ed25519 [`decoy`].
+#[cfg(test)]
+pub(crate) fn decoy_key() -> &'static SigningKey {
+    decoy_pair()
 }
 
 /// Whether `der` is one DER SEQUENCE and nothing after it.
@@ -235,7 +492,21 @@ pub(crate) fn pem_blocks(text: &[u8]) -> Result<Vec<PemBlock>, String> {
     }
 }
 
-/// Writes a 0600 key file: `O_CREAT|O_EXCL`, or with `force` a temp file renamed over the old one (WM-R4).
+/// The DER of the one `PRIVATE KEY` block in `pem`.
+fn one_key_block(pem: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    let mut blocks = pem_blocks(pem).map_err(KeyError)?;
+    match blocks.as_slice() {
+        [(label, _)] if label == KEY_LABEL => {}
+        [(label, _)] => return Err(KeyError(format!("a {label} block, not a {KEY_LABEL} block"))),
+        [] => return Err(KeyError(format!("no {KEY_LABEL} block"))),
+        more => return Err(KeyError(format!("{} PEM blocks, not one {KEY_LABEL} block", more.len()))),
+    }
+    let (_, der) = blocks.remove(0);
+    Ok(der)
+}
+
+/// Writes a 0600 key file of an Ed25519 key: `O_CREAT|O_EXCL`, or with `force` a temp file renamed over the old one
+/// (WM-R4).
 pub fn write_key_file(path: &Path, key: &SigningKey, force: bool) -> Result<(), KeyFileError> {
     let pem = key.to_pkcs8_pem().map_err(|e| KeyFileError(format!("{}: {e}", path.display())))?;
     write_private_pem(path, pem.as_bytes(), force)
@@ -279,17 +550,17 @@ fn write_synced(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Reads a key file: a regular file of the effective uid, no group or other bits, at most 4096 bytes, one
-/// `PRIVATE KEY` block of an Ed25519 key (WM-R4): `read_private_pem`, then the Ed25519 parse.
-pub fn read_key_file(path: &Path) -> Result<SigningKey, KeyFileError> {
+/// Reads a worker's key file: a regular file of the effective uid, no group or other bits, at most 4096 bytes, one
+/// `PRIVATE KEY` block of an Ed25519 or an ML-DSA-65 key (WM-R4): `read_private_pem`, then the key's parse.
+pub fn read_key_file(path: &Path) -> Result<WorkerKey, KeyFileError> {
     let pem = read_private_pem(path)?;
-    SigningKey::from_pkcs8_pem(&pem).map_err(|e| KeyFileError(format!("{}: {e}", path.display())))
+    WorkerKey::from_pkcs8_pem(&pem).map_err(|e| KeyFileError(format!("{}: {e}", path.display())))
 }
 
 /// Reads a private key file (WM-R4, R-119): a regular file (`lstat`, so never a symlink) of the effective uid,
 /// no group or other bits, at most `KEY_FILE_MAX` (4096) bytes, opened `O_NOFOLLOW | O_NONBLOCK`, holding one
-/// `PRIVATE KEY` block; its bytes back, in zeroizing memory. Both keys of a worker are read by it: its Ed25519
-/// key (`read_key_file`) and its P-256 TLS key (`RelayEndpoint::client_identity`'s `key_pem`).
+/// `PRIVATE KEY` block; its bytes back, in zeroizing memory. Both keys of a worker are read by it: the key it
+/// proves (`read_key_file`) and its P-256 TLS key (`RelayEndpoint::client_identity`'s `key_pem`).
 pub fn read_private_pem(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
     let shown = path.display();
     let refused = |why: String| KeyFileError(format!("{shown}: {why}"));
@@ -352,6 +623,12 @@ pub fn read_private_pem(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyFileError>
 #[error("{0}")]
 pub struct KeyError(String);
 
+impl From<MlDsaError> for KeyError {
+    fn from(e: MlDsaError) -> KeyError {
+        KeyError(e.to_string())
+    }
+}
+
 /// A key file refused or not written (WM-R4), naming the path. Phase 0 freezes the name; W chooses its variants.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -360,7 +637,10 @@ pub struct KeyFileError(String);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_keys::{key_seed, test_key};
+    use crate::test_keys::{key_seed, test_key, test_mldsa_key};
+
+    /// Set only in the child process of `the_decoys_are_drawn_once_per_process`.
+    const CHILD: &str = "AI_ENV_WORKER_DECOY_CHILD";
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -409,7 +689,7 @@ mod tests {
         let public = key.public_key();
         let pair = Ed25519KeyPair::from_seed_unchecked(&key_seed(7)).expect("a key pair");
         let raw = pair.public_key().as_ref();
-        assert_eq!(public.bytes().as_slice(), raw);
+        assert_eq!(public.bytes(), raw);
         let fingerprint = sha256(raw)[..16].to_string();
         assert_eq!(public.fingerprint(), fingerprint);
         let text = public.text();
@@ -420,8 +700,8 @@ mod tests {
         let ones = PublicKey::from_bytes(&[0xff; 32]).expect("32 bytes");
         assert_eq!(ones.text(), format!("ed25519:{}8=", "/".repeat(42)));
         assert_eq!(ones.fingerprint(), "af9613760f72635f");
-        assert_eq!(PublicKey::parse_text(&text), Ok(public));
-        assert_eq!(PublicKey::parse_b64(&public.b64()), Ok(public));
+        assert_eq!(PublicKey::parse_text(&text), Ok(public.clone()));
+        assert_eq!(PublicKey::parse_b64(&public.b64()), Ok(public.clone()));
         let b64 = public.b64();
         for bad in [
             format!("ed25519:{}", &b64[..43]),
@@ -442,6 +722,176 @@ mod tests {
         assert!(public.verify(b"msg", &sig));
         assert!(!public.verify(b"msh", &sig));
         assert!(!public.verify(b"msg", &sig[..63]));
+    }
+
+    /// The words, numbers and lengths of both algorithms, and what names a key of each: the key itself, or its digest.
+    #[test]
+    fn a_key_of_either_algorithm_has_a_name() {
+        assert_eq!((Alg::MlDsa65.as_str(), Alg::MlDsa65.wire() as i32), ("ml-dsa-65", 2));
+        for alg in [Alg::Ed25519, Alg::MlDsa65] {
+            assert_eq!((Alg::parse(alg.as_str()), Alg::of_wire(alg.wire() as i32)), (Some(alg), Some(alg)));
+        }
+        assert_eq!([Alg::parse("ML-DSA-65"), Alg::parse("mldsa65"), Alg::parse(""), Alg::of_wire(0), Alg::of_wire(3), Alg::of_wire(-1)], [None; 6]);
+        assert_eq!((Alg::Ed25519.public_key_len(), Alg::Ed25519.signature_len()), (32, 64));
+        assert_eq!((Alg::MlDsa65.public_key_len(), Alg::MlDsa65.signature_len()), (1952, 3309));
+
+        let ed25519 = test_key(1).public_key();
+        let mldsa = PublicKey::MlDsa65(test_mldsa_key(1).public_key().clone());
+        for (public, len) in [(&ed25519, 52), (&mldsa, 72)] {
+            let name = public.key_ref();
+            assert_eq!(PublicKey::from_raw(public.alg(), public.bytes()).as_ref(), Ok(public));
+            assert_eq!((name.alg(), name.text(), name.fingerprint()), (public.alg(), public.text(), public.fingerprint()));
+            assert_eq!(name.text().len(), len);
+            assert_eq!(KeyRef::parse_text(&name.text()), Ok(name));
+            assert_eq!(name.fingerprint(), sha256(public.bytes())[..16]);
+            assert_eq!(public.b64(), STANDARD.encode(public.bytes()));
+            assert_eq!(format!("{name:?} {public:?}"), format!("KeyRef(fp {0}) PublicKey(fp {0})", name.fingerprint()));
+        }
+        let fp = sha256(mldsa.bytes());
+        assert_eq!((ed25519.key_ref().b64(), ed25519.key_ref().key_fp()), (Some(ed25519.b64()), None));
+        assert_eq!((mldsa.key_ref().b64(), mldsa.key_ref().key_fp()), (None, Some(fp.clone())));
+        assert_eq!(mldsa.text(), format!("mldsa65:{fp}"));
+        assert_eq!(KeyRef::of_key_fp(&fp), Ok(mldsa.key_ref()));
+
+        let upper = fp.to_uppercase();
+        assert_ne!(upper, fp, "a digest with letters");
+        for bad in [upper, fp[..63].to_string(), format!("{fp}0"), format!("{}g", &fp[..63]), format!("{}\u{e9}", &fp[..62]), String::new()] {
+            for refused in [KeyRef::of_key_fp(&bad), KeyRef::parse_text(&format!("mldsa65:{bad}"))] {
+                assert_eq!(refused.expect_err("refused").to_string(), "a key_fp is 64 lowercase hex characters", "{bad:?}");
+            }
+        }
+        for bad in [fp.clone(), format!("MLDSA65:{fp}"), format!("ml-dsa-65:{fp}"), ed25519.b64(), String::new()] {
+            let e = KeyRef::parse_text(&bad).expect_err("refused").to_string();
+            assert_eq!(e, "a public key's text is ed25519:<base64 of 32 bytes> or mldsa65:<64 lowercase hex>", "{bad:?}");
+        }
+        assert!(KeyRef::parse_text(&format!("ed25519:{fp}")).is_err() && KeyRef::parse_text(&format!("mldsa65:{}", ed25519.b64())).is_err());
+        // Where only an Ed25519 key has a place, the other's text fails as any other text does.
+        assert_eq!(PublicKey::parse_text(&mldsa.text()).expect_err("refused").to_string(), "a public key's text is ed25519:<base64 of 32 bytes>");
+        for (alg, raw, want) in [
+            (Alg::MlDsa65, &mldsa.bytes()[1..], "an ML-DSA-65 public key is 1952 bytes, not 1951"),
+            (Alg::MlDsa65, ed25519.bytes(), "an ML-DSA-65 public key is 1952 bytes, not 32"),
+            (Alg::Ed25519, mldsa.bytes(), "a public key is 32 bytes, not 1952"),
+        ] {
+            assert_eq!(PublicKey::from_raw(alg, raw).expect_err("refused").to_string(), want);
+        }
+    }
+
+    /// A worker's key signs, is stored and is read back the same way, whichever its algorithm.
+    #[test]
+    fn a_workers_key_is_of_either_algorithm() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let keys = [Alg::Ed25519, Alg::MlDsa65].map(|alg| WorkerKey::generate(alg).expect("a key"));
+        for (i, key) in keys.iter().enumerate() {
+            let (alg, public) = (key.alg(), key.public_key());
+            assert_eq!(public.alg(), alg);
+            let sig = key.sign(b"msg").expect("signed");
+            assert_eq!(sig.len(), alg.signature_len());
+            assert!(public.verify(b"msg", &sig));
+            assert!(!public.verify(b"msh", &sig) && !public.verify(b"msg", &sig[1..]));
+            assert!(!keys[1 - i].public_key().verify(b"msg", &sig), "the other algorithm's key");
+
+            let der = key.to_pkcs8_der().expect("DER");
+            assert_eq!(WorkerKey::from_pkcs8_der(&der).expect("reads").public_key(), public);
+            let pem = crate::certs::pem(KEY_LABEL, &der);
+            let path = dir.path().join(format!("{}.key", alg.as_str()));
+            write_private_pem(&path, pem.as_bytes(), false).expect("written");
+            let back = read_key_file(&path).expect("read");
+            assert_eq!((back.alg(), back.public_key()), (alg, public.clone()));
+            assert_eq!(format!("{back:?}"), format!("WorkerKey({} fp {})", alg.as_str(), public.fingerprint()));
+
+            for (bad, want) in [
+                (format!("{pem}{pem}"), "2 PEM blocks, not one PRIVATE KEY block"),
+                (pem.replace(KEY_LABEL, "CERTIFICATE"), "a CERTIFICATE block, not a PRIVATE KEY block"),
+                ("no block here\n".to_string(), "no PRIVATE KEY block"),
+            ] {
+                assert_eq!(WorkerKey::from_pkcs8_pem(bad.as_bytes()).expect_err("refused").to_string(), want);
+                assert_eq!(SigningKey::from_pkcs8_pem(bad.as_bytes()).expect_err("refused").to_string(), want);
+            }
+            let mut cut = der.to_vec();
+            cut.pop();
+            for bad in [cut.as_slice(), &crate::certs::client_key().expect("a P-256 key")] {
+                let e = WorkerKey::from_pkcs8_der(bad).expect_err("refused").to_string();
+                assert_eq!(e, "not a PKCS#8 Ed25519 or ML-DSA-65 private key");
+            }
+        }
+        let der = keys[1].to_pkcs8_der().expect("DER");
+        assert_eq!((der.len(), crate::certs::pem(KEY_LABEL, &der).len()), (54, 128));
+        // A key that must be Ed25519 (a session key's) is never read from the other's file.
+        assert_eq!(SigningKey::from_pkcs8_der(&der).expect_err("refused").to_string(), "not a PKCS#8 Ed25519 private key");
+    }
+
+    /// No `Debug`, error or text of an ML-DSA-65 key holds a part of its seed or of the key, in hex or in base64.
+    #[test]
+    fn nothing_shown_holds_an_ml_dsa_key() {
+        let (seed, key) = (key_seed(7), test_mldsa_key(7));
+        let raw = key.public_key().raw();
+        let der = key.to_pkcs8_der().expect("DER");
+        let worker = WorkerKey::from_pkcs8_der(&der).expect("reads");
+        let public = worker.public_key();
+        assert_eq!(public.bytes(), raw);
+        assert_eq!(public.text().len(), 72);
+        let shown = [
+            format!("{key:?} {:?} {worker:?} {public:?} {:?}", key.public_key(), public.key_ref()),
+            public.text(),
+            format!("{:?}", MlDsa65Key::from_pkcs8_der(&der[1..]).expect_err("refused")),
+            MlDsa65Key::from_pkcs8_der(&der[1..]).expect_err("refused").to_string(),
+            MlDsa65Public::from_raw(&raw[1..]).expect_err("refused").to_string(),
+            format!("{:?}", WorkerKey::from_pkcs8_der(&der[1..]).expect_err("refused")),
+            format!("{:?}", PublicKey::from_raw(Alg::MlDsa65, &raw[1..]).expect_err("refused")),
+            format!("{:?}", KeyRef::parse_text(&public.b64()).expect_err("refused")),
+            format!("{:?}", KeyRef::parse_text(&format!("mldsa65:{}", hex(raw))).expect_err("refused")),
+        ];
+        let kept = [hex(&seed), STANDARD.encode(seed), hex(raw), STANDARD.encode(raw)];
+        for text in &shown {
+            let parts: Vec<char> = text.chars().collect();
+            for part in parts.windows(12) {
+                let part: String = part.iter().collect();
+                assert!(!kept.iter().any(|k| k.contains(&part)), "{part:?} in {text}");
+            }
+        }
+        assert!(shown[0].starts_with(&format!("MlDsa65Key(fp {0}) MlDsa65Public(fp {0}) WorkerKey(ml-dsa-65 fp {0}) ", public.fingerprint())), "{}", shown[0]);
+    }
+
+    fn decoy_texts() -> Vec<String> {
+        [Alg::Ed25519, Alg::MlDsa65].map(|alg| decoy(alg).text()).to_vec()
+    }
+
+    /// A decoy is one key for the whole process, no test's, and another process has another: nobody can look its private
+    /// half up.
+    #[test]
+    fn the_decoys_are_drawn_once_per_process() {
+        assert_eq!(*decoy(Alg::Ed25519), decoy_key().public_key());
+        assert_eq!(*decoy(Alg::MlDsa65), PublicKey::MlDsa65(mldsa::decoy_key().public_key().clone()));
+        let mine = decoy_texts();
+        assert!(mine[0].starts_with("ed25519:") && mine[1].starts_with("mldsa65:"), "{mine:?}");
+        assert_eq!(std::thread::spawn(decoy_texts).join().expect("joined"), mine, "one key in a process");
+        for n in 0..=u8::MAX {
+            assert!(!mine.contains(&test_key(n).public_key().text()) && !mine.contains(&test_mldsa_key(n).public_key().text()), "test key {n}");
+        }
+
+        let exe = std::env::current_exe().expect("the test binary");
+        let child = std::process::Command::new(exe)
+            .args(["--exact", "keys::tests::the_decoys_of_a_child", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the child runs");
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        let stdout = String::from_utf8(child.stdout).expect("text");
+        // The harness prints the test's name on the first answer's line.
+        let theirs: Vec<&str> = stdout.lines().filter_map(|l| l.split_once("decoy:").map(|(_, text)| text)).collect();
+        assert_eq!(theirs.len(), 2, "{stdout}");
+        assert!(theirs[0].starts_with("ed25519:") && theirs[1].starts_with("mldsa65:"), "{stdout}");
+        assert!(!mine.iter().any(|text| theirs.contains(&text.as_str())), "another key in another process");
+    }
+
+    /// The child half of `the_decoys_are_drawn_once_per_process` (nothing in the parent).
+    #[test]
+    fn the_decoys_of_a_child() {
+        if std::env::var_os(CHILD).is_some() {
+            for text in decoy_texts() {
+                println!("decoy:{text}");
+            }
+        }
     }
 
     /// WM-T5.
@@ -524,8 +974,8 @@ mod tests {
         assert_eq!(back.as_slice(), p256_pem.as_bytes());
         let blocks = pem_blocks(&back).expect("PEM");
         assert_eq!(crate::certs::client_point(&blocks[0].1), crate::certs::client_point(&der), "the P-256 key's own point");
-        let e = read_key_file(&p256).expect_err("not an Ed25519 key");
-        assert_eq!(e.to_string(), format!("{}: not a PKCS#8 Ed25519 private key", p256.display()));
+        let e = read_key_file(&p256).expect_err("not a worker's key");
+        assert_eq!(e.to_string(), format!("{}: not a PKCS#8 Ed25519 or ML-DSA-65 private key", p256.display()));
 
         let text = |p: &Path| read_private_pem(p).expect_err("refused").to_string();
         let write = |p: &Path, bytes: &[u8]| {

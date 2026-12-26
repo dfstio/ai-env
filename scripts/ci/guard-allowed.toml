@@ -4,6 +4,18 @@
 # python3 -I scripts/ci/guard.py --suggest-allow prints an entry for everything that is found. Write its reason.
 
 [[allow]]
+path = "Makefile"
+rule = "hex"
+line_sha256 = "5e4bfe10820ee01a46c482a7597b725b5fd36f3f6de54fc5c17a8b336d45306b"
+reason = "The commit of the public C2SP repository whose test cases make wycheproof fetches."
+
+[[allow]]
+path = "Makefile"
+rule = "hex"
+line_sha256 = "eb08b650d9cacb9c7a08196d96359041b99100e4754b7a9c9a50f2d5662db39a"
+reason = "The SHA-256 of that public file of test cases; make wycheproof checks it on every run."
+
+[[allow]]
 path = "crates/ai-env-cli/src/bridge/agent/exec.rs"
 rule = "credential"
 line_sha256 = "3619e570143cb2ed6dde22644cbd386c2b660872a08ab470749becd0d54d194b"
@@ -78,14 +90,8 @@ reason = "A word in the wire protocol's pinned lines, not a credential; the Mac'
 [[allow]]
 path = "crates/ai-env-relay-proto/src/gen/descriptor.bin"
 rule = "binary"
-file_sha256 = "b3a347b858acb5cfc8f328475c84507e4aa2d1de69b2a1432c039430a72398c6"
+file_sha256 = "e093f665f6295954eb43403a4a12468fb086fb42b37e9e8c842d8c9b44ec4294"
 reason = "relay.proto's descriptors, written by make relay-proto; make relay-proto-check compares them with new ones."
-
-[[allow]]
-path = "crates/ai-env-relay/src/handshake.rs"
-rule = "fixed-key"
-line_sha256 = "298e7e938c2715d0fb5538a6429ef0655feabb9f04e0809dc76921b951b7db46"
-reason = "THROWAWAY_SEED, public on purpose: a signature that its key verifies admits nobody."
 
 [[allow]]
 path = "crates/ai-env-source/src/wire.rs"
@@ -98,12 +104,6 @@ path = "crates/ai-env-worker/src/certs.rs"
 rule = "pem-block"
 line_sha256 = "37fe350c87067595b9a7b2460feb8eb428151e9f9944f15a87528fc90f477afa"
 reason = "The first line that the PEM writer under test must write; no certificate follows it."
-
-[[allow]]
-path = "crates/ai-env-worker/src/session.rs"
-rule = "fixed-key"
-line_sha256 = "dcbd0bf588eeff69a09ba21c40b1b1d58d701ec0b75289ccb05c5a4a2f01647c"
-reason = "THROWAWAY_SEED, public on purpose: a signature that its key verifies admits nobody."
 
 [[allow]]
 path = "infra/relay/reload.py"

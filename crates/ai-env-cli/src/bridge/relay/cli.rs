@@ -21,7 +21,7 @@ pub(crate) const HINT: &str = "make infra-status WRITE=1";
 /// `ai-env relay …`.
 pub fn main(store: &Keystore, cmd: RelayCmd) -> Result<()> {
     match cmd {
-        RelayCmd::Keygen { force, sole } => super::keys::cmd_keygen(store, force, sole),
+        RelayCmd::Keygen { force, sole, pq_worker } => super::keys::cmd_keygen(store, force, sole, pq_worker),
         RelayCmd::Pubkey { worker, session, sole, verify } => super::keys::cmd_pubkey(store, worker, session, sole, verify),
         RelayCmd::Allow { id, key, sources, token_signer, not_after, tls_key, grants } => {
             super::params::cmd_allow(store, &super::params::AllowArgs { id: &id, key: &key, sources: &sources, token_signer, not_after: not_after.as_deref(), tls_key: tls_key.as_deref(), grants: &grants })

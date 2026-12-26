@@ -58,6 +58,8 @@ message Challenge {
 enum SigAlg {
   SIG_ALG_UNSPECIFIED = 0;
   SIG_ALG_ED25519 = 1;
+  // Pure ML-DSA-65 (FIPS 204), empty context.
+  SIG_ALG_ML_DSA_65 = 2;
 }
 
 message Hello {

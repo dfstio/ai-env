@@ -10,7 +10,7 @@
 use super::aws_keys::{identity_env, DEPLOYER_TAIL, OPS_TAIL};
 use super::common::*;
 use super::common::age_material::{keystore_identity, keystore_meta, keystore_recipients};
-use ai_env_worker::keys::{PublicKey, SigningKey};
+use ai_env_worker::keys::{Alg, KeyRef, PublicKey, SigningKey, WorkerKey};
 use ai_env_worker::policy;
 use std::collections::BTreeMap;
 use std::fs;
@@ -402,7 +402,7 @@ fn relay_lists_are_written_by_the_deployer_only() {
     let put: Vec<String> = w.aws_calls().into_iter().filter(|l| l.starts_with("ssm put-parameter")).collect();
     assert_eq!(put.len(), 1, "{put:?}");
     assert!(put[0].contains(&format!("--name {WORKERS} ")) && put[0].contains(" --type String ") && put[0].contains(" --tier Standard ") && !put[0].contains("--overwrite"), "{}", put[0]);
-    let entry = |id: &str, seed: u8, globs: &[&str]| policy::WorkerEntry { worker_id: id.into(), alg: "ed25519".into(), public_key: key_of(seed).b64(), sources: globs.iter().map(|g| (*g).to_string()).collect(), not_after: format!("{}T23:59:59Z", default_day()), tls_fp: None };
+    let entry = |id: &str, seed: u8, globs: &[&str]| policy::WorkerEntry { worker_id: id.into(), alg: "ed25519".into(), public_key: Some(key_of(seed).b64()), key_fp: None, sources: globs.iter().map(|g| (*g).to_string()).collect(), not_after: format!("{}T23:59:59Z", default_day()), tls_fp: None };
     assert_eq!(w.param(WORKERS), Some((policy::render_workers(&[entry("worker-a", 1, &["example-*"])]).unwrap(), 1)));
     assert!(stdout(&o).contains(&format!("allowed worker worker-a (key fp {}) for sources example-* until {} ({WORKERS} v1, 1 worker(s)); the relay applies it within 60 s", key_of(1).fingerprint(), default_day())), "{}", stdout(&o));
     // Created meanwhile by another writer: exit 7, run it again.
@@ -697,7 +697,7 @@ fn relay_agent_answers_a_worker_and_the_wrapper_with_one_touch_id() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     // A worker on this Mac signs through the agent; the signature verifies with the sealed worker key.
     let signer = rt.block_on(ai_env_worker::signer::AgentSigner::connect(Some(socket.clone()))).unwrap();
-    assert_eq!((signer.public_key(), signer.bound_worker_id()), (worker, Some("mac")));
+    assert_eq!((signer.public_key(), signer.bound_worker_id()), (worker.clone(), Some("mac")));
     let challenge = ai_env_worker::signer::AuthChallenge { relay_id: "ai-env-relay".into(), nonce: vec![5; 32], worker_id: "mac".into(), protocol: 1 };
     let sig = rt.block_on(signer.sign_worker_auth(&challenge)).unwrap();
     let transcript = ai_env_worker::ai_env_source::wire::transcript("ai-env-relay", &[5; 32], "mac", 1, worker.bytes(), 1);
@@ -706,7 +706,7 @@ fn relay_agent_answers_a_worker_and_the_wrapper_with_one_touch_id() {
     let mint = Request::MintSession(MintRequest { vm_id: VM.into(), session_id: SPAWN.into(), chat_id: None, grant_id: "default".into(), exp: now + 3600 });
     let Response::Minted { token, exp } = rt.block_on(request(&socket, &mint, RUN_LIMIT)).unwrap() else { panic!("no token") };
     assert_eq!(exp, now + 3600);
-    let lookup = |kid: &str| (kid == "mac").then_some(ai_env_worker::session::SignerKey { public_key: session, not_after: now + 86_400, grants: None });
+    let lookup = |kid: &str| (kid == "mac").then_some(ai_env_worker::session::SignerKey { public_key: session.clone(), not_after: now + 86_400, grants: None });
     let claims = ai_env_worker::session::verify(&token, now, &lookup).unwrap().claims;
     assert_eq!((claims.vm_id.as_str(), claims.session_id.as_str(), claims.grant_id.as_str()), (VM, SPAWN, "default"));
     assert!(w.holding(&token).is_empty(), "the token is in no file: {:?}", w.holding(&token));
@@ -1590,7 +1590,7 @@ fn relay_allow_tls_key_issues_a_client_certificate() {
     // Over its limits, with the certificate's fingerprint counted: no Touch ID either.
     let mut full = Vec::new();
     for n in 10..200u8 {
-        full.push(policy::WorkerEntry { worker_id: format!("w{n:03}"), alg: "ed25519".into(), public_key: key_of(n).b64(), sources: vec!["example-*".into()], not_after: IN_FORCE.into(), tls_fp: None });
+        full.push(policy::WorkerEntry { worker_id: format!("w{n:03}"), alg: "ed25519".into(), public_key: Some(key_of(n).b64()), key_fp: None, sources: vec!["example-*".into()], not_after: IN_FORCE.into(), tls_fp: None });
         if policy::render_workers(&full).is_err() {
             full.pop();
             break;
@@ -1887,7 +1887,7 @@ fn relay_status_shows_the_peers_the_certificates_and_the_refused_hour() {
     w.unanswer("ssm.get-parameters.2.rc");
     w.unanswer("ssm.get-parameters.2.stderr");
     // A worker with no certificate: [NO ] under `client_certs: true`, naming the command with its key and globs.
-    let entry = |id: &str, seed: u8, not_after: &str, tls_fp: Option<String>| policy::WorkerEntry { worker_id: id.into(), alg: "ed25519".into(), public_key: key_of(seed).b64(), sources: vec!["example-*".into(), "other".into()], not_after: not_after.into(), tls_fp };
+    let entry = |id: &str, seed: u8, not_after: &str, tls_fp: Option<String>| policy::WorkerEntry { worker_id: id.into(), alg: "ed25519".into(), public_key: Some(key_of(seed).b64()), key_fp: None, sources: vec!["example-*".into(), "other".into()], not_after: not_after.into(), tls_fp };
     let cert = "ab".repeat(32);
     let list = [entry("worker-a", 1, IN_FORCE, None), entry("worker-b", 2, IN_FORCE, Some(cert.clone())), entry("worker-c", 3, LAPSED, None)];
     w.set_param(WORKERS, &policy::render_workers(&list).unwrap(), 2);
@@ -2847,7 +2847,7 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (1, 1), "one unseal (one Touch ID), one seal");
     let (worker2, session2, sole) = sealed_three(&w);
-    assert_eq!((worker2, session2), (worker, session), "both kept");
+    assert_eq!((&worker2, &session2), (&worker, &session), "both kept");
     assert!(sole != worker && sole != session, "a key of its own");
     let notes = w.notes("relay-worker.env");
     assert_eq!((notes["worker_id"].as_str(), notes["worker_key"].as_str(), notes["session_key"].as_str(), notes["sole_key"].as_str()), ("mac", worker.text().as_str(), session.text().as_str(), sole.text().as_str()));
@@ -2873,7 +2873,7 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
     assert_eq!(code(&o), 1, "{}", stderr(&o));
     let held = format!("already holds this Mac's relay keys (worker mac, worker key fp {}, session key fp {}, sole key fp {}): ai-env relay keygen --force replaces them", worker.fingerprint(), session.fingerprint(), sole.fingerprint());
     assert!(stderr(&o).contains(&held), "{}", stderr(&o));
-    assert_eq!(sealed_three(&w), (worker, session, sole), "left as it was");
+    assert_eq!(sealed_three(&w), (worker.clone(), session.clone(), sole.clone()), "left as it was");
 
     // pubkey: the three lines, and --sole the key, with no Touch ID; --verify checks the three with one.
     let o = w.run(&["pubkey"], Who::Nobody);
@@ -2925,8 +2925,8 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
     };
     let lookup = |kid: &str| {
         let key = match kid {
-            "mac" => session,
-            "mac-sole" => sole,
+            "mac" => session.clone(),
+            "mac-sole" => sole.clone(),
             _ => return None,
         };
         Some(ai_env_worker::session::SignerKey { public_key: key, not_after: now + 86_400, grants: None })
@@ -3016,6 +3016,394 @@ fn relay_keygen_sole_adds_a_key_and_keeps_both() {
 /// The worker key the notes of `credentials/relay-worker.env` name.
 fn key_of_notes(w: &World) -> PublicKey {
     PublicKey::parse_text(&w.notes("relay-worker.env")["worker_key"]).unwrap()
+}
+
+// ---- a worker key of either algorithm -----------------------------------------------------------------------------
+
+/// What `keygen` says of a fresh ML-DSA-65 worker key.
+const PQ_NOTE: &str = "ai-env: a relay before relay-v0.3.0 refuses an ML-DSA worker key, and a workers list that names one as a whole: deploy the relay first\n";
+
+/// The lines of the sealed plaintext, the worker key's first.
+fn sealed_lines(w: &World) -> Vec<String> {
+    let plain = w.open(&w.container("relay-worker.env"));
+    assert!(plain.ends_with('\n'));
+    plain.lines().map(str::to_string).collect()
+}
+
+/// The worker key of these lines: the base64 they hold, and what names the key.
+fn worker_key_of(lines: &[String]) -> (&str, KeyRef) {
+    use base64::Engine as _;
+    let b64 = lines[0].strip_prefix("AI_ENV_RELAY_WORKER_KEY=").expect("the worker key first");
+    let der = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    (b64, WorkerKey::from_pkcs8_der(&der).unwrap().public_key().key_ref())
+}
+
+/// The digest that names test key `n`, 64 lowercase hex.
+fn mldsa_fp(n: u8) -> String {
+    crate::temp_values::test_mldsa_key(n).public_key().key_fp()
+}
+
+/// A day 300 days ahead for `--not-after`: a test that names its day may run past midnight.
+fn day_ahead() -> String {
+    let now = ai_env_cli::wire::time::unix_now();
+    ai_env_cli::wire::time::rfc3339_utc(now + 300 * 86_400)[..10].to_string()
+}
+
+impl World {
+    /// `relay keygen` with `flags`.
+    fn keygen(&self, flags: &str) -> Output {
+        let args: Vec<&str> = std::iter::once("keygen").chain(flags.split_whitespace()).collect();
+        self.run(&args, Who::Nobody)
+    }
+
+    /// The containers `keygen` put aside.
+    fn baks(&self) -> Vec<PathBuf> {
+        let old = |name: &str| name.starts_with("relay-worker.env.") && name.ends_with(".bak");
+        fs::read_dir(self.bridge().join("credentials")).unwrap().flatten().filter(|e| old(&e.file_name().to_string_lossy())).map(|e| e.path()).collect()
+    }
+}
+
+/// `relay keygen` by what is sealed there and by its flags: which keys it makes and which stay byte for byte, and how many
+/// unseals (Touch IDs) it takes. The notes and the audit row name the worker key; a container that was replaced is kept as
+/// it was, and a refusal changes nothing. A fresh ML-DSA-65 key comes with its note. The worker's private key is in no file
+/// in the clear and never printed: no base64 is longer than the 64 hex characters of a digest.
+#[test]
+fn relay_keygen_makes_and_keeps_the_keys_its_flags_say() {
+    let (ed, pq) = (Some(Alg::Ed25519), Some(Alg::MlDsa65));
+    // The flags the sealed container was made with (none: no container) and this run's; its exit; the algorithm of a fresh
+    // worker key (none: the old one stays); whether the other keys stay; its unseals and its seals.
+    let rows = [
+        (None, "", 0, ed, false, (0, 1)),
+        (None, "--pq-worker", 0, pq, false, (0, 1)),
+        (Some(""), "", 1, None, true, (0, 0)),
+        (Some(""), "--force", 0, ed, false, (0, 1)),
+        (Some(""), "--force --pq-worker", 0, pq, false, (0, 1)),
+        (Some(""), "--pq-worker", 0, pq, true, (1, 1)),
+        (Some(""), "--sole", 0, None, true, (1, 1)),
+        (Some("--sole"), "--pq-worker", 0, pq, true, (1, 1)),
+        (Some("--sole"), "--force --pq-worker", 0, pq, false, (0, 1)),
+        (Some("--pq-worker"), "", 1, None, true, (0, 0)),
+        (Some("--pq-worker"), "--force", 0, pq, false, (0, 1)),
+        (Some("--pq-worker"), "--force --sole", 0, pq, false, (0, 1)),
+        (Some("--pq-worker"), "--force --pq-worker", 0, pq, false, (0, 1)),
+        (Some("--pq-worker"), "--pq-worker", 1, None, true, (0, 0)),
+        (Some("--pq-worker"), "--sole", 0, None, true, (1, 1)),
+    ];
+    for (sealed, flags, exit, fresh, stay, ages) in rows {
+        let what = format!("keygen {flags} on {sealed:?}");
+        let w = World::new();
+        let before = sealed.map(|first| {
+            assert_eq!(code(&w.keygen(first)), 0, "{what}");
+            (w.container("relay-worker.env"), sealed_lines(&w))
+        });
+        let o = w.keygen(flags);
+        assert_eq!(code(&o), exit, "{what}: {}", stderr(&o));
+        assert_eq!((w.age_calls("-d"), w.age_calls("-e")), ages, "{what}: the unseals (Touch IDs) and the seals");
+        let lines = sealed_lines(&w);
+        let sole = flags.contains("--sole") || sealed == Some("--sole");
+        assert_eq!(lines.len(), if sole { 3 } else { 2 }, "{what}");
+        let (b64, key) = worker_key_of(&lines);
+        assert!(fresh.is_none_or(|alg| alg == key.alg()), "{what}: {}", key.text());
+        if let Some((container, old)) = &before {
+            assert_eq!(w.container("relay-worker.env") == *container, exit != 0, "{what}: a refusal changes nothing");
+            assert_eq!(lines[0] == old[0], fresh.is_none(), "{what}: the worker key");
+            assert!(lines[1..].iter().zip(&old[1..]).all(|(now, then)| (now == then) == stay), "{what}: the other keys");
+        }
+        let kept: Vec<String> = w.baks().iter().map(|bak| fs::read_to_string(bak).unwrap()).collect();
+        assert!(kept.iter().eq(before.iter().filter(|_| exit == 0).map(|(container, _)| container)), "{what}: the old container, and nothing else, is a .bak");
+        assert_eq!(w.notes("relay-worker.env")["worker_key"], key.text(), "{what}");
+        let audited = w.audit("relay_keygen");
+        assert_eq!(audited.len(), usize::from(sealed.is_some()) + usize::from(exit == 0), "{what}: a row for each success: {audited:?}");
+        let detail = &audited.last().unwrap()["detail"];
+        let replaced = exit == 0 && sealed.is_some() && flags != "--sole";
+        assert_eq!((detail["worker_fp"].as_str(), detail["replaced"].as_str()), (Some(key.fingerprint().as_str()), replaced.then_some("true")), "{what}");
+        let out = stdout(&o) + &stderr(&o);
+        assert_eq!(out.matches(PQ_NOTE).count(), usize::from(fresh == pq), "{what}: {out}");
+        assert!(longest_b64(&out) <= 64 && w.holding(b64).is_empty(), "{what}: {out}");
+    }
+}
+
+/// `keygen --pq-worker` on three sealed keys tells of the new worker key alone: the key lines and the command that allows
+/// it, and on stderr the relay it needs and what the `.bak` holds. The notes and the audit row keep the other two keys.
+/// `pubkey` prints the digest with no Touch ID, and `--verify` checks the sealed key against it. A second `--pq-worker` and a
+/// plain `keygen` are exit 1, each naming `--force`, which makes three new keys, the worker's again ML-DSA-65.
+#[test]
+fn relay_keygen_pq_worker_replaces_the_worker_key_alone() {
+    let w = World::new();
+    assert_eq!(code(&w.keygen("--sole")), 0);
+    let first = w.audit("relay_keygen").pop().unwrap();
+    let mut notes = w.notes("relay-worker.env");
+    let shown = stdout(&w.run(&["pubkey"], Who::Nobody));
+    let others = shown.split_once('\n').unwrap().1;
+
+    let o = w.keygen("--pq-worker");
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let lines = sealed_lines(&w);
+    let (b64, key) = worker_key_of(&lines);
+    let digest = key.key_fp().expect("an ML-DSA-65 key");
+    let (text, fp) = (format!("mldsa65:{digest}"), &digest[..16]);
+    assert_eq!((b64.len(), text.len()), (72, 72));
+    let key_lines = format!("worker  mac  {text}  fp {fp}\n{others}");
+    let command = format!("  ai-env as deployer -- ai-env relay allow mac --key {text} --sources '<glob>'\n");
+    assert_eq!(stdout(&o), format!("{key_lines}allow its new worker key, for a Mac that serves sources (a worker under ai-env relay agent):\n{command}"));
+    let bak = w.baks().pop().unwrap();
+    let kept = format!("ai-env: the old container is kept as {}: it holds the old worker key and the same other keys\n", bak.display());
+    let err = stderr(&o);
+    assert!(err.contains(PQ_NOTE) && err.contains(&kept) && !err.contains("[relay].restricted") && !err.contains("a running relay agent"), "{err}");
+    let mut now = w.notes("relay-worker.env");
+    notes.insert("worker_key".into(), text.clone());
+    assert!(notes.remove("sealed").is_some() && now.remove("sealed").is_some());
+    assert_eq!(now, notes);
+    let row = w.audit("relay_keygen").pop().unwrap();
+    assert_eq!(detail_keys(&row), ["replaced", "session_fp", "sole_fp", "worker_fp", "worker_id"], "{row}");
+    assert_eq!(row["detail"]["worker_fp"].as_str(), Some(fp), "{row}");
+    assert!(["session_fp", "sole_fp"].iter().all(|k| row["detail"][k] == first["detail"][k]) && !row.to_string().contains(&digest), "{row}");
+
+    for (args, printed) in [(&["pubkey"][..], &key_lines), (&["pubkey", "--worker"][..], &format!("{text}\n"))] {
+        let o = w.run(args, Who::Nobody);
+        assert_eq!((code(&o), &stdout(&o), w.age_calls("-d")), (0, printed, 0), "{}", stderr(&o));
+    }
+    let path = w.bridge().join("credentials").join("relay-worker.env");
+    let held = w.container("relay-worker.env");
+    for (container, exit, said) in [(held.clone(), 0, "the sealed keys match their notes (worker mac)"), (held.replace(&digest, &mldsa_fp(1)), 9, "do not match its sealed keys: re-seal it with ai-env relay keygen --force")] {
+        fs::write(&path, container).unwrap();
+        let o = w.run(&["pubkey", "--verify"], Who::Nobody);
+        assert_eq!((code(&o), w.age_calls("-d")), (exit, 1), "{}", stderr(&o));
+        assert!(stderr(&o).contains(said), "{}", stderr(&o));
+    }
+    fs::write(&path, &held).unwrap();
+
+    let again = format!("credentials/relay-worker.env already holds an ML-DSA-65 worker key (worker mac, worker key fp {fp}): ai-env relay pubkey --worker prints it; ai-env relay keygen --force replaces every key\n");
+    let plain = format!("credentials/relay-worker.env already holds this Mac's relay keys (worker mac, worker key fp {fp}, session key fp ");
+    for (flags, why) in [("--pq-worker", &again), ("", &plain)] {
+        let o = w.keygen(flags);
+        assert_eq!((code(&o), stdout(&o)), (1, String::new()), "{flags}: {}", stderr(&o));
+        assert!(stderr(&o).contains(why.as_str()), "{flags}: {}", stderr(&o));
+    }
+
+    // A `.bak` is named by its second: with this one gone, the next may come in the same.
+    fs::remove_file(&bak).unwrap();
+    let o = w.keygen("--force");
+    assert_eq!((code(&o), w.age_calls("-d")), (0, 0), "{}", stderr(&o));
+    let new = sealed_lines(&w);
+    assert!(new.len() == 3 && new.iter().zip(&lines).all(|(now, then)| now != then), "three new keys");
+    let key = worker_key_of(&new).1;
+    assert_eq!(key.alg(), Alg::MlDsa65);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(out.contains(" relay allow mac --token-signer --key ed25519:") && out.contains(" relay allow mac-sole --token-signer --key ed25519:"), "{out}");
+    assert!(out.ends_with(&format!("and, for a Mac that serves sources (a worker under ai-env relay agent), its worker key:\n  ai-env as deployer -- ai-env relay allow mac --key {} --sources '<glob>'\n", key.text())), "{out}");
+    assert!(err.contains(PQ_NOTE) && err.contains(".bak: revoke the old keys once the new ones are allowed\n"), "{err}");
+}
+
+/// `keygen --pq-worker` on a sealed container is refused before any Touch ID, and leaves it as it was: for notes that name
+/// no worker key (exit 5), an ML-DSA-65 worker key, keys sealed for another worker id (exit 1 each), and a seal that would
+/// be refused (no recovery recipient, exit 9), in this order. `--force`, which cannot read the key in such notes, makes an
+/// Ed25519 one.
+#[test]
+fn relay_keygen_pq_worker_refuses_before_any_touch_id() {
+    let refused = |w: &World, exit: i32, why: &str| {
+        let held = w.container("relay-worker.env");
+        let o = w.keygen("--pq-worker");
+        assert_eq!((code(&o), stdout(&o)), (exit, String::new()), "{why}\n{}", stderr(&o));
+        assert!(stderr(&o).contains(why), "{why}\n{}", stderr(&o));
+        assert_eq!((w.age_calls("-d"), w.age_calls("-e")), (0, 0), "{why}");
+        assert!(w.container("relay-worker.env") == held && w.baks().is_empty(), "{why}");
+    };
+    // Keys sealed for `mac`, where the worker is `mac-b` now and the key has no recovery recipient.
+    let sealed = |flags: &str| {
+        let w = World::new();
+        assert_eq!(code(&w.keygen(flags)), 0, "{flags}");
+        w.config("[relay]\nworker_id = \"mac-b\"\n");
+        let key = w.root().join("keys").join("keys").join(KEY);
+        fs::write(key.join("recipients.txt"), format!("{}\n", keystore_recipients().0)).unwrap();
+        fs::write(key.join("meta.toml"), keystore_meta(None)).unwrap();
+        w
+    };
+    let w = sealed("--pq-worker");
+    let path = w.bridge().join("credentials").join("relay-worker.env");
+    let good = w.container("relay-worker.env");
+    let damaged = good.replace(" worker_key=mldsa65:", " worker_key=mldsa:");
+    assert_ne!(damaged, good);
+    fs::write(&path, &damaged).unwrap();
+    refused(&w, 5, "credentials/relay-worker.env's notes lack worker_key: re-seal it with ai-env relay keygen --force\n");
+    fs::write(&path, &good).unwrap();
+    let fp = worker_key_of(&sealed_lines(&w)).1.fingerprint();
+    refused(&w, 1, &format!("credentials/relay-worker.env already holds an ML-DSA-65 worker key (worker mac, worker key fp {fp}): "));
+    fs::write(&path, &damaged).unwrap();
+    let o = w.keygen("--force");
+    assert_eq!((code(&o), w.age_calls("-d")), (0, 0), "{}", stderr(&o));
+    assert_eq!(worker_key_of(&sealed_lines(&w)).1.alg(), Alg::Ed25519);
+
+    let w = sealed("");
+    refused(&w, 1, "credentials/relay-worker.env was sealed for worker mac, but [relay].worker_id is mac-b: ai-env relay keygen --force --pq-worker makes all its keys for mac-b\n");
+    w.config("");
+    refused(&w, 9, "or pass --force to accept that\nwith --force, keygen makes every key new, the session key too\n");
+}
+
+/// A running agent keeps the keys it unsealed: `keygen --pq-worker` names its pid, and it signs with the old worker key as
+/// before. Started again (one Touch ID), it signs with the ML-DSA-65 key, mints under the session key, which stayed, and
+/// refuses the worker that ran through the change, which still asks for the old key. `--stop` ends it as any agent.
+#[test]
+fn relay_agent_signs_with_the_new_worker_key_once_it_restarts() {
+    use ai_env_cli::bridge::vm::registry::{write_row, RowStatus, VmRow, GATE_PASSED};
+    use ai_env_cli::wire::time::unix_now;
+    use ai_env_worker::agent::{request, MintRequest, Request, Response};
+    use ai_env_worker::signer::{AgentSigner, AuthChallenge, Signer as _};
+    let w = World::new();
+    w.config("[relay]\ngrant = \"default\"\n");
+    assert_eq!(code(&w.keygen("")), 0);
+    let (old, session) = sealed_keys(&w);
+    let row = VmRow { id: VM.into(), status: RowStatus::Running, egress: "vpc".into(), egress_gate: Some(GATE_PASSED.into()), wall_deadline: Some(unix_now() + 36_000), client_token: uuid::Uuid::now_v7().to_string(), ..VmRow::default() };
+    write_row(&w.paths(), &row).unwrap();
+    let _stop = StopOnDrop::new(&w);
+    let socket = w.paths().relay_agent_socket();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let started = || {
+        w.reset();
+        let agent = w.cmd(&["agent", "--hours", "1"], Who::Nobody).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        wait_for("the agent's answer", RUN_LIMIT, || w.agent_answer().is_some_and(|s| s.pid == agent.id()));
+        agent
+    };
+    // `--stop`, like `keygen`, gives the agent a second to answer: on a busy machine each is asked again.
+    let stopped = |mut agent: std::process::Child| {
+        wait_for("the agent's end", RUN_LIMIT, || {
+            let _ = w.run(&["agent", "--stop"], Who::Nobody);
+            agent.try_wait().unwrap().is_some()
+        });
+        stderr(&finish(agent, RUN_LIMIT, "ai-env relay agent"))
+    };
+    let connected = || rt.block_on(AgentSigner::connect(Some(socket.clone()))).unwrap();
+    let challenge = AuthChallenge { relay_id: "ai-env-relay".into(), nonce: vec![5; 32], worker_id: "mac".into(), protocol: 1 };
+    let transcript = |key: &PublicKey, alg: u32| ai_env_worker::ai_env_source::wire::transcript("ai-env-relay", &[5; 32], "mac", alg, key.bytes(), 1);
+
+    let agent = started();
+    let before = connected();
+    let note = format!("ai-env: a running relay agent (pid {}) signs with the old worker key until it restarts: stop it and run ai-env relay agent again, then restart this Mac's workers\n", agent.id());
+    let (path, held) = (w.bridge().join("credentials").join("relay-worker.env"), w.container("relay-worker.env"));
+    wait_for("the note on the running agent", RUN_LIMIT, || {
+        fs::write(&path, &held).unwrap();
+        for bak in w.baks() {
+            fs::remove_file(bak).unwrap();
+        }
+        let o = w.keygen("--pq-worker");
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let named = stderr(&o).contains("a running relay agent");
+        assert!(!named || stderr(&o).contains(&note), "{note}{}", stderr(&o));
+        named
+    });
+    let signature = rt.block_on(before.sign_worker_auth(&challenge)).unwrap();
+    assert!(old.verify(&transcript(&old, 1), &signature), "the key it unsealed");
+    let err = stopped(agent);
+    assert!(err.contains(&format!("relay agent: worker mac (fp {}), session key fp {}; ", old.fingerprint(), session.fingerprint())) && err.contains("relay agent: stopped (1 signed, 0 minted)"), "{err}");
+
+    let agent = started();
+    assert_eq!(w.age_calls("-d"), 1, "one Touch ID");
+    let e = rt.block_on(before.sign_worker_auth(&challenge)).unwrap_err();
+    assert!(e.is_refusal() && e.to_string().ends_with(": refused: unsupported: this agent's worker key is ml-dsa-65, not ed25519"), "{e}");
+    let (worker, lines) = (connected(), sealed_lines(&w));
+    let (b64, key) = worker_key_of(&lines);
+    let public = worker.public_key();
+    assert_eq!((public.key_ref(), worker.alg(), worker.bound_worker_id()), (key, Alg::MlDsa65, Some("mac")));
+    let signature = rt.block_on(worker.sign_worker_auth(&challenge)).unwrap();
+    assert!(public.verify(&transcript(&public, 2), &signature), "the sealed worker key's signature");
+    let mint = Request::MintSession(MintRequest { vm_id: VM.into(), session_id: SPAWN.into(), chat_id: None, grant_id: "default".into(), exp: unix_now() + 3600 });
+    let Response::Minted { token, .. } = rt.block_on(request(&socket, &mint, RUN_LIMIT)).unwrap() else { panic!("no token") };
+    let now = unix_now();
+    let lookup = |kid: &str| (kid == "mac").then(|| ai_env_worker::session::SignerKey { public_key: session.clone(), not_after: now + 86_400, grants: None });
+    assert!(ai_env_worker::session::verify(&token, now, &lookup).is_ok(), "the session key stayed");
+    let err = stopped(agent);
+    assert!(err.contains(&format!("relay agent: worker mac (fp {}), session key fp {}; ", key.fingerprint(), session.fingerprint())) && err.contains("relay agent: stopped (1 signed, 1 minted)"), "{err}");
+    assert!(!err.contains(b64) && w.holding(b64).is_empty(), "{err}");
+}
+
+/// `relay allow --key mldsa65:…`: the entry names the key by its digest, in 18 bytes more than an Ed25519 key's. It takes the
+/// place of a worker's Ed25519 key, whose certificate stays; that key allowed again gives the old list, byte for byte. A
+/// list written with such an entry comes with a note on stderr, beside a certificate too; an Ed25519 key, and a run that
+/// writes nothing, have none. One key has one id. A text that is no key's, or an ML-DSA-65 key for a token signer, is
+/// exit 2 before anything is asked of AWS.
+#[test]
+fn relay_allow_names_an_ml_dsa_key_by_its_digest() {
+    let w = World::new();
+    assert_eq!(code(&w.run(&["tls", "init"], Who::Deployer)), 0);
+    let day = day_ahead();
+    let allow = |id: &str, key: &str, more: &[&str]| {
+        let args: Vec<&str> = ["allow", id, "--key", key, "--sources", "example-*", "--not-after", day.as_str()].into_iter().chain(more.iter().copied()).collect();
+        let o = w.run(&args, Who::Deployer);
+        assert_eq!(code(&o), 0, "{args:?}: {}", stderr(&o));
+        o
+    };
+    let (digest, ed) = (mldsa_fp(2), key_text(1));
+    let (text, fp) = (format!("mldsa65:{digest}"), &digest[..16]);
+    assert_eq!((text.len(), ed.len()), (72, 52));
+    let relay_note = |id: &str| format!("note: a relay before relay-v0.3.0 refuses this list whole, and every worker loses its tunnel: ai-env relay revoke {id} undoes it");
+
+    let o = allow("worker-a", &ed, &["--tls-key", &point_text()]);
+    assert_eq!(notes_of(&o), Vec::<String>::new());
+    let cert = sha256_hex(&one_certificate(&stdout(&o)));
+    let (old, _) = w.param(WORKERS).unwrap();
+    let o = allow("worker-a", &text, &[]);
+    let ed_fp = key_of(1).fingerprint();
+    assert_eq!(stdout(&o), format!("allowed worker worker-a (key fp {fp}, cert fp {} kept) for sources example-* until {day} ({WORKERS} v2, 1 worker(s)); replaced its key fp {ed_fp} by fp {fp}; the relay applies it within 60 s\n", &cert[..16]));
+    assert_eq!(notes_of(&o), [relay_note("worker-a")]);
+    let entry = format!("{{\"worker_id\":\"worker-a\",\"alg\":\"ml-dsa-65\",\"key_fp\":\"{digest}\",\"sources\":[\"example-*\"],\"not_after\":\"{day}T23:59:59Z\",\"tls_fp\":\"{cert}\"}}");
+    assert_eq!(w.param(WORKERS), Some((format!("[{entry}]"), 2)));
+    assert_eq!(entry.len() + 2, old.len() + 18);
+    let row = w.audit("relay_allow").pop().unwrap();
+    assert_eq!((row["detail"]["fp"].as_str(), row["detail"]["outcome"].as_str()), (Some(fp), Some("replaced")), "{row}");
+    assert!(!row.to_string().contains(&digest), "{row}");
+    let o = allow("worker-a", &text, &[]);
+    assert!(stdout(&o).ends_with("; nothing written\n") && notes_of(&o).is_empty() && puts(&w).is_empty(), "{}{}", stdout(&o), stderr(&o));
+    let o = allow("worker-a", &ed, &[]);
+    assert!(stdout(&o).contains(&format!("; replaced its key fp {fp} by fp {ed_fp}; ")) && notes_of(&o).is_empty(), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(w.param(WORKERS), Some((old, 3)));
+
+    let o = allow("worker-a", &text, &["--tls-key", &point_text()]);
+    let cert = sha256_hex(&one_certificate(&stdout(&o)));
+    assert_eq!(notes_of(&o), [relay_note("worker-a")]);
+    let o = w.run(&["allow", "worker-b", "--key", &text, "--sources", "example-*"], Who::Deployer);
+    assert_eq!(code(&o), 9, "{}", stderr(&o));
+    assert!(stderr(&o).contains(&format!("relay allow: the key fp {fp} is already allowed as worker-a: one key, one id")), "{}", stderr(&o));
+    // Beside another entry, with no certificate: that note first. The command the relay's note names takes the entry out.
+    let o = allow("worker-b", &format!("mldsa65:{}", mldsa_fp(3)), &[]);
+    let no_cert = "note: worker worker-b has no client certificate: a relay that requires one refuses it (ai-env relay allow worker-b … --tls-key p256:…, after tls-keygen on the worker)";
+    assert_eq!(notes_of(&o), [no_cert.to_string(), relay_note("worker-b")]);
+    let o = w.run(&["revoke", "worker-b"], Who::Deployer);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let left = policy::WorkerEntry { worker_id: "worker-a".into(), alg: "ml-dsa-65".into(), public_key: None, key_fp: Some(digest.clone()), sources: vec!["example-*".into()], not_after: format!("{day}T23:59:59Z"), tls_fp: Some(cert) };
+    assert_eq!(policy::parse_workers(&w.param(WORKERS).unwrap().0).unwrap(), [left]);
+
+    let no_key = "relay allow: --key is not a public key's text, ed25519:<base64 of 32 bytes> (52 characters) or mldsa65:<64 hex> (72), as keygen prints it";
+    let mut cases: Vec<(Vec<&str>, &str)> = vec![(vec!["--key", text.as_str(), "--token-signer"], "relay allow: --key mldsa65:… and --token-signer: a token signer's key is Ed25519")];
+    let bad = [format!("mldsa65:{}", digest.to_uppercase()), format!("mldsa65:{}", &digest[..63]), format!("{text}0"), format!("ml-dsa-65:{digest}"), format!("ed25519:{digest}"), digest.clone()];
+    cases.extend(bad.iter().map(|key| (vec!["--key", key.as_str(), "--sources", "example-*"], no_key)));
+    for (key, why) in cases {
+        let args: Vec<&str> = ["allow", "worker-c"].into_iter().chain(key).collect();
+        let o = w.run(&args, Who::Nobody);
+        assert_eq!(code(&o), 2, "{args:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(why) && w.aws_calls().is_empty(), "{args:?}: {}", stderr(&o));
+    }
+}
+
+/// `relay status` shows an ML-DSA-65 worker key as it shows any other: 16 characters of its digest in this Mac's keys, in the
+/// list's row and in both places of the JSON. The command for the worker's certificate takes the key's whole text.
+#[test]
+fn relay_status_shows_an_ml_dsa_worker_key() {
+    let s = StatusWorld::new();
+    let w = &s.w;
+    assert_eq!(code(&w.keygen("--pq-worker")), 0);
+    let key = worker_key_of(&sealed_lines(w)).1;
+    let (text, fp, day) = (key.text(), key.fingerprint(), day_ahead());
+    let o = w.run(&["allow", "mac", "--key", &text, "--sources", "example-*", "--not-after", &day], Who::Deployer);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    s.logs(status_of(Some(true), true), &[], &[]);
+    let (rc, out) = s.status();
+    assert_eq!(rc, 1, "no certificate: {out}");
+    assert!(out.contains(&format!("[ok ] keys: sealed in credentials/relay-worker.env for worker mac, worker key fp {fp}, session key fp ")), "{out}");
+    let row = format!("[-  ]   worker mac (key fp {fp}, no cert fp) for sources example-* until {day}T23:59:59Z\n");
+    let command = format!("on the worker: tls-keygen; then ai-env as deployer -- ai-env relay allow mac --key {text} --sources 'example-*' --tls-key <its p256 text> --not-after {day}");
+    assert!(out.contains(&format!("{row}[NO ] worker mac has no client certificate: the relay refuses it ({command})\n")), "{out}");
+    let (_, doc) = s.json();
+    assert_eq!((doc["workers"][0]["fp"].as_str(), doc["mac"]["worker_fp"].as_str()), (Some(fp.as_str()), Some(fp.as_str())), "{doc}");
 }
 
 // ---- R-156, R-157: restricted grants ------------------------------------------------------------------------------

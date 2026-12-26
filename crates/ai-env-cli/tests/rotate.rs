@@ -871,7 +871,8 @@ fn a_rotation_is_refused_before_anything_is_asked_for() {
     let held = fs::File::open(rig.ks().join("keys")).unwrap();
     held.lock().unwrap();
     refused("main", here(), &[], 1, "another ai-env is changing keys or files of a rotation");
-    drop(held);
+    // Not only closed: a child another test starts has a copy of the lock's file until its exec.
+    held.unlock().unwrap();
     for name in ["main-next", "main-classic"] {
         fs::rename(rig.key_dir("work"), rig.key_dir(name)).unwrap();
         refused("main", here(), &[], 1, &format!("a rotation of \"main\" needs the name \"{name}\", and a key that is not from one has it"));

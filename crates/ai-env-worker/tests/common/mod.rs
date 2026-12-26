@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use ai_env_worker::keys::SigningKey;
+use ai_env_worker::mldsa::MlDsa65Key;
 use ai_env_worker::signer::{FileSigner, Signer};
 use ai_env_worker::{RelayEndpoint, Tuning, WorkerBuilder};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -32,8 +33,8 @@ pub fn quick() -> Tuning {
     }
 }
 
-/// This process's test key number `n`: made at run time, the same for the same `n`.
-pub fn test_key(n: u8) -> SigningKey {
+/// The seed of [`test_key`] number `n`: random up to its last byte, `n`, so two numbers are never one key.
+fn key_seed(n: u8) -> [u8; 32] {
     static SEED: OnceLock<[u8; 32]> = OnceLock::new();
     let mut seed = *SEED.get_or_init(|| {
         let mut random = [0u8; 32];
@@ -41,7 +42,17 @@ pub fn test_key(n: u8) -> SigningKey {
         random
     });
     seed[31] = n;
-    SigningKey::from_seed(&seed).expect("a key")
+    seed
+}
+
+/// This process's test key number `n`: made at run time, the same for the same `n`.
+pub fn test_key(n: u8) -> SigningKey {
+    SigningKey::from_seed(&key_seed(n)).expect("a key")
+}
+
+/// The ML-DSA-65 key of the same seed.
+pub fn test_mldsa_key(n: u8) -> MlDsa65Key {
+    MlDsa65Key::from_seed(&key_seed(n)).expect("a key")
 }
 
 /// The worker's key: key 1.

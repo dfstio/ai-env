@@ -202,7 +202,8 @@ mod tests {
         WorkerEntry {
             worker_id: id.into(),
             alg: "ed25519".into(),
-            public_key: key_b64(seed),
+            public_key: Some(key_b64(seed)),
+            key_fp: None,
             sources: globs.iter().map(|g| g.to_string()).collect(),
             not_after: not_after.into(),
             tls_fp: None,

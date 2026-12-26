@@ -833,6 +833,9 @@ pub enum RelayCmd {
         /// Also make the sole key, which signs as <worker_id>-sole, the only token signer bound to [relay].restricted, for a chat on a VM of its own; added to keys sealed there, it keeps them (one Touch ID)
         #[arg(long)]
         sole: bool,
+        /// Make the worker key an ML-DSA-65 key; on a container of sealed keys it replaces the worker key alone and keeps the others (one Touch ID). The relay must be relay-v0.3.0 or later
+        #[arg(long, conflicts_with = "sole")]
+        pq_worker: bool,
     },
     /// Print this Mac's relay public keys from the sealed container's notes (no Touch ID; --verify checks them: one Touch ID)
     Pubkey {
@@ -853,7 +856,7 @@ pub enum RelayCmd {
     Allow {
         /// The worker's id (with --token-signer: the token signer's)
         id: String,
-        /// Its public key, ed25519:<base64>, as keygen printed it
+        /// Its public key, ed25519:<base64> or mldsa65:<64 hex>, as keygen printed it
         #[arg(long, value_name = "KEY")]
         key: String,
         /// The source names it may register: globs (`*` any run), comma-separated or repeated
@@ -2297,10 +2300,10 @@ mod tests {
                 _ => panic!("{args:?}: not relay"),
             }
         };
-        let RelayCmd::Keygen { force: false, sole: false } = relay(&["keygen"]) else { panic!("keygen") };
-        let RelayCmd::Keygen { force: true, sole: false } = relay(&["keygen", "--force"]) else { panic!("keygen --force") };
-        let RelayCmd::Keygen { force: false, sole: true } = relay(&["keygen", "--sole"]) else { panic!("keygen --sole") };
-        let RelayCmd::Keygen { force: true, sole: true } = relay(&["keygen", "--force", "--sole"]) else { panic!("keygen --force --sole") };
+        let RelayCmd::Keygen { force: false, sole: false, pq_worker: false } = relay(&["keygen"]) else { panic!("keygen") };
+        let RelayCmd::Keygen { force: true, sole: false, pq_worker: false } = relay(&["keygen", "--force"]) else { panic!("keygen --force") };
+        let RelayCmd::Keygen { force: false, sole: true, pq_worker: false } = relay(&["keygen", "--sole"]) else { panic!("keygen --sole") };
+        let RelayCmd::Keygen { force: true, sole: true, pq_worker: false } = relay(&["keygen", "--force", "--sole"]) else { panic!("keygen --force --sole") };
         let RelayCmd::Pubkey { worker: false, session: false, sole: false, verify: false } = relay(&["pubkey"]) else { panic!("pubkey") };
         let RelayCmd::Pubkey { worker: true, session: false, sole: false, verify: true } = relay(&["pubkey", "--worker", "--verify"]) else { panic!("pubkey --worker --verify") };
         let RelayCmd::Pubkey { worker: false, session: true, sole: false, verify: false } = relay(&["pubkey", "--session"]) else { panic!("pubkey --session") };
@@ -2410,6 +2413,22 @@ mod tests {
         let names: Vec<String> = Cli::command().get_subcommands().map(|c| c.get_name().to_string()).collect();
         let proxy = names.iter().position(|n| n == "proxy").expect("proxy");
         assert_eq!(names.get(proxy + 1).map(String::as_str), Some("relay"), "{names:?}");
+    }
+
+    /// `relay keygen --pq-worker` parses, with `--force` too; with `--sole` it is a usage error (exit 2). Its help names the
+    /// relay its key needs, the same as the command's messages do.
+    #[test]
+    fn relay_keygen_pq_worker_parses_without_sole() {
+        for (args, forced) in [(&["relay", "keygen", "--pq-worker"][..], false), (&["relay", "keygen", "--force", "--pq-worker"], true)] {
+            let Cmd::Relay { cmd: RelayCmd::Keygen { force, sole: false, pq_worker: true } } = cmd(args) else { panic!("{args:?}") };
+            assert_eq!(force, forced, "{args:?}");
+        }
+        for bad in [&["relay", "keygen", "--pq-worker", "--sole"][..], &["relay", "keygen", "--force", "--sole", "--pq-worker"]] {
+            let e = parse(bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+            assert_eq!(e.exit_code(), 2, "{bad:?}: a usage error");
+        }
+        let help = long_help("relay", "keygen").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(&format!("The relay must be {} or later", crate::bridge::relay::keys::PQ_RELAY)), "{help}");
     }
 
     /// go-live W1: `egress check --if-due HOURS` takes its hours (their range is the command's: `0` parses) and comes

@@ -2,7 +2,7 @@
 # `make help` lists targets from `## comments`.
 .PHONY: help build check-bins check test test-workspace test-worker-shared test-none test-shim test-bridge test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
-        relay-proto relay-proto-check check-advisories update allow check-crates check-deny check-msrv-cli start stop status \
+        relay-proto relay-proto-check wycheproof check-advisories update allow check-crates check-deny check-msrv-cli start stop status \
         check-fast check-contention check-build-env check-tracked no-keys
 .DEFAULT_GOAL := help
 
@@ -589,6 +589,19 @@ relay-proto-check: ## S13: the committed relay bindings are exactly what relay.p
 	CARGO_TARGET_DIR=target/relay-protogen $(CARGO) run --locked --manifest-path tools/relay-protogen/Cargo.toml -- target/relay-proto-check
 	@cmp -s crates/ai-env-relay-proto/src/gen/descriptor.bin target/relay-proto-check/descriptor.bin && cmp -s crates/ai-env-relay-proto/src/gen/ai_env.relay.v1.rs target/relay-proto-check/ai_env.relay.v1.rs || { echo "relay-proto-check: the committed bindings differ from relay.proto's (make relay-proto, review, commit)"; exit 1; }
 	@echo "relay-proto-check: ok"
+
+# C2SP's cases for ML-DSA-65's verify, pinned by commit and by content.
+WYCHEPROOF_COMMIT := 20b256949ea8f21a11375619b1825027ca0668bd
+WYCHEPROOF_SHA256 := 1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034
+WYCHEPROOF_FILE   := target/wycheproof/mldsa_65_verify_test.json
+wycheproof: ## ai-env-worker's ML-DSA-65 verify on C2SP's Wycheproof cases: one public file from GitHub, fetched once at a pinned commit, its SHA-256 checked on every run
+	@test -f $(WYCHEPROOF_FILE) || { mkdir -p $(dir $(WYCHEPROOF_FILE)) \
+	  && curl -fsSL --proto '=https' --max-time 60 -o $(WYCHEPROOF_FILE).tmp https://raw.githubusercontent.com/C2SP/wycheproof/$(WYCHEPROOF_COMMIT)/testvectors_v1/$(notdir $(WYCHEPROOF_FILE)) \
+	  && mv $(WYCHEPROOF_FILE).tmp $(WYCHEPROOF_FILE); } || { echo "wycheproof: the cases could not be fetched"; exit 1; }
+	@got=$$( (sha256sum $(WYCHEPROOF_FILE) 2>/dev/null || shasum -a 256 $(WYCHEPROOF_FILE)) | cut -d' ' -f1); \
+	  test -n "$$got" || { echo "wycheproof: neither sha256sum nor shasum works here"; exit 1; }; \
+	  test "$$got" = $(WYCHEPROOF_SHA256) || { echo "wycheproof: $(WYCHEPROOF_FILE) is not the pinned file: delete it and run again"; exit 1; }
+	AI_ENV_WYCHEPROOF="$(CURDIR)/$(WYCHEPROOF_FILE)" $(CARGO) test -p ai-env-worker --test mldsa -- --nocapture
 
 # What it refuses, and what to do instead: python3 -I scripts/ci/guard.py --explain. What may stay: guard-allowed.toml there.
 .PHONY: guard test-scripts

@@ -1,5 +1,5 @@
 //! The ai-env relay worker (plans/s13-contracts.md §WM-worker-mac.3): dial the relay over pinned TLS 1.3,
-//! prove a whitelisted Ed25519 key, serve `DataSource`s.
+//! prove a whitelisted key, serve `DataSource`s.
 //!
 //! Without the `runtime` feature (as ai-env-cli and the relay take it) the crate holds the shared formats
 //! only: ids and globs, keys, session tokens, the five relay lists, the signing agent's protocol, the signers,
@@ -23,6 +23,7 @@ pub mod certs;
 pub mod globs;
 pub mod keys;
 pub mod map;
+pub mod mldsa;
 pub mod policy;
 pub mod session;
 pub mod signer;

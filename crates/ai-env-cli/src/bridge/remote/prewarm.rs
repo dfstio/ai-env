@@ -728,6 +728,18 @@ mod tests {
         assert!(SKIP_WORDS.contains(&"sole_vm"));
     }
 
+    /// [`warm_lock`], asked again while it says `warming`: a child another test of this binary spawns holds a copy of
+    /// every descriptor between its fork and its exec, so a lock just let go may read as held for a moment.
+    fn warm_lock_soon(paths: &Paths) -> Result<File, &'static str> {
+        let until = std::time::Instant::now() + crate::bridge::MUST_HAPPEN;
+        loop {
+            match warm_lock(paths, "-w") {
+                Err("warming") if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                other => return other,
+            }
+        }
+    }
+
     /// The warm lock: taken without waiting; `warming` while another holds
     /// it; `recent` within the cool-down of a finish its file records, and
     /// free again once that is older.
@@ -740,9 +752,9 @@ mod tests {
         let path = w.paths.workspace_warm_lock("-w");
         let now = crate::wire::time::unix_now();
         std::fs::write(&path, format!("pid=1\nstarted_at={}\nfinished_at={}\n", now - 30, now - 10)).unwrap();
-        assert_eq!(warm_lock(&w.paths, "-w").err(), Some("recent"));
+        assert_eq!(warm_lock_soon(&w.paths).err(), Some("recent"));
         std::fs::write(&path, format!("pid=1\nstarted_at={}\nfinished_at={}\n", now - 400, now - 300)).unwrap();
-        assert!(warm_lock(&w.paths, "-w").is_ok(), "past the cool-down");
+        assert!(warm_lock_soon(&w.paths).is_ok(), "past the cool-down");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }

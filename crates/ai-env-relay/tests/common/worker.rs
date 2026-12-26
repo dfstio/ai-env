@@ -12,7 +12,7 @@ use ai_env_relay_proto::v1::{
 use tokio::sync::{mpsc, Notify};
 use tonic::transport::Channel;
 
-use super::keys::test_key;
+use super::keys::{test_key, test_mldsa_key};
 use super::rig::{Link, Rig};
 
 /// The longest any single read waits (on tokio's clock) before the test fails.
@@ -28,6 +28,17 @@ pub fn hello(worker_id: &str, seed: u8) -> Hello {
 pub fn proof(challenge: &Challenge, h: &Hello, seed: u8) -> AuthProof {
     let t = ai_env_source::wire::transcript(&challenge.relay_id, &challenge.nonce, &h.worker_id, h.alg as u32, &h.public_key, h.protocol);
     AuthProof { signature: test_key(seed).sign(&t).to_vec() }
+}
+
+/// `hello` of a seed's ML-DSA-65 key.
+pub fn mldsa_hello(worker_id: &str, seed: u8) -> Hello {
+    Hello { alg: SigAlg::MlDsa65 as i32, public_key: test_mldsa_key(seed).public_key().raw().to_vec(), ..hello(worker_id, seed) }
+}
+
+/// `proof` with a seed's ML-DSA-65 key.
+pub fn mldsa_proof(challenge: &Challenge, h: &Hello, seed: u8) -> AuthProof {
+    let t = ai_env_source::wire::transcript(&challenge.relay_id, &challenge.nonce, &h.worker_id, h.alg as u32, &h.public_key, h.protocol);
+    AuthProof { signature: test_mldsa_key(seed).sign(&t).unwrap() }
 }
 
 /// One worker frame.
@@ -128,6 +139,11 @@ impl TestWorker {
     pub async fn authenticate(&mut self, worker_id: &str, seed: u8) -> Result<AuthOk, tonic::Status> {
         let h = hello(worker_id, seed);
         let p = proof(&self.challenge, &h, seed);
+        self.prove(h, p).await
+    }
+
+    /// Sends this Hello and its AuthProof; the AuthOk, or the status that refused them.
+    pub async fn prove(&mut self, h: Hello, p: AuthProof) -> Result<AuthOk, tonic::Status> {
         self.send(worker_frame::Msg::Hello(h)).await;
         self.send(worker_frame::Msg::AuthProof(p)).await;
         match self.next().await? {

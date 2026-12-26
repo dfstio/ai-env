@@ -1299,7 +1299,14 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1 filtered out; 
         // 2.1.305's admission (a --redo) runs in another process: its lock is held.
         let held = VersionLock::take(&p, "2.1.305").unwrap().expect("free");
         let both = |v: &str| (p.claude_bin(v).exists(), p.claude_bin_dir(v).join(".partial").exists());
-        assert_eq!(local_doomed(&p, None).into_iter().map(|(v, _)| v).collect::<Vec<_>>(), ["2.1.301", "2.1.302"], "a dry look");
+        let looked = local_doomed(&p, None);
+        assert_eq!(looked.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>(), ["2.1.301", "2.1.302"], "a dry look");
+        // Unlocked, not only closed: a child another test spawns holds a copy of both until its exec ([`take_soon`]).
+        for lock in looked.iter().filter_map(|(_, l)| l.as_ref()) {
+            // SAFETY: flock(2) on the lock's open descriptor.
+            assert_eq!(unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(lock), libc::LOCK_UN) }, 0);
+        }
+        drop(looked);
         assert_eq!(prune_local(&p, None), ["2.1.301", "2.1.302"]);
         assert_eq!((both("2.1.301"), both("2.1.302")), ((false, false), (false, false)), "decided, past the 2 newest admitted");
         for v in ["2.1.303", "2.1.304", "2.1.305", "2.1.306", "2.1.307"] {
