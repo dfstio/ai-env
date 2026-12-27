@@ -1,7 +1,7 @@
 //! Opt-in Docker test of the real Mac client against the real image (plan S6
 //! T6.7 offline), run by `make test-docker` after the shim-only suite
-//! (`AI_ENV_DOCKER_TESTS=1`, every test `#[ignore]`d so `cargo test` never
-//! needs Docker). With the variable set, a missing daemon or local image is a
+//! (`AI_ENV_DOCKER_TESTS=1`, every test that needs Docker `#[ignore]`d, so
+//! `cargo test` never does). With the variable set, a missing daemon or local image is a
 //! FAILURE, never a skip. Every docker call and every process is bounded;
 //! every container is named `ai-env-s6-…` (S6 and S7's) or `ai-env-s8-…`
 //! (S8's, their internal networks `ai-env-s8-…-net`) and removed on drop.
@@ -28,7 +28,7 @@
 //! nothing in the container opened a connection out or sent a datagram in
 //! its life (it only accepted the forwarder's); the shim's one spawn is the
 //! `sh` asked for. The image's claude answers `auth status --json` logged
-//! out on `--network none` (a pinned fixture).
+//! out on `--network none` ([`logged_out`]).
 //!
 //! S8 (wave 2, W6): the workspace data plane and the remote session on L2
 //! with no route out. The image runs as shipped on `--network none`, its
@@ -945,11 +945,127 @@ fn l2_vm_exec_with_credential_delivers_the_token_and_the_agent_reads_its_byte_co
     eprintln!("L2 credential: fd 3 carried {count} bytes; {} Mac files and the container's disk clean; {reached:?}, {inbound} passive opens; endpoint {attempts:?}", seen.len());
 }
 
-/// The pinned image's `claude auth status --json`, run with no token and no
-/// network (`--network none`; the builder-only claude exception, never `claude
-/// -p`), reports a logged-out shape: the fixture pins its top-level key set and
-/// `loggedIn` false (no email, org or account value). This is the shape part B
-/// confirms for the recorded CLAUDE_VERSION.
+/// A logged-out claude's `auth status --json`, as the image's first claude gave it.
+const LOGGED_OUT: &str = include_str!("fixtures/claude/auth-status-logged-out.json");
+
+/// Judges a claude's answer to `auth status --json` with no token: the top-level keys that `fixture` lacks, or why it is
+/// no logged-out answer. It is a JSON object, its `loggedIn` is false, and no key at any depth that names a person, an
+/// account or an organisation holds a value. Every other key may come and go: a new claude adds some, and nothing here
+/// reads them. The error names the key, never its value.
+fn logged_out(answer: &[u8], fixture: &serde_json::Value) -> Result<Vec<String>, String> {
+    let answer: serde_json::Value = serde_json::from_slice(answer).map_err(|e| format!("no JSON: {e}"))?;
+    let keys = answer.as_object().ok_or("no JSON object")?;
+    match keys.get("loggedIn") {
+        Some(serde_json::Value::Bool(false)) => {}
+        Some(_) => return Err("loggedIn is not false".into()),
+        None => return Err("loggedIn is missing".into()),
+    }
+    match identity_held(&answer) {
+        Some(key) => Err(format!("{key} holds a value")),
+        None => Ok(keys.keys().filter(|k| fixture.get(k.as_str()).is_none()).cloned().collect()),
+    }
+}
+
+/// The first key in `v`, at any depth, that names a person, an account or an organisation and holds a value.
+fn identity_held(v: &serde_json::Value) -> Option<&str> {
+    match v {
+        serde_json::Value::Object(keys) => keys.iter().find_map(|(k, v)| if names_an_identity(k) && holds_a_value(v) { Some(k.as_str()) } else { identity_held(v) }),
+        serde_json::Value::Array(items) => items.iter().find_map(identity_held),
+        _ => None,
+    }
+}
+
+/// Whether `key` ends on a person, an account or an organisation, or on the id, uuid, name or address of one:
+/// `oauthAccount`, `activeOrgs`, `user_id`. A key that goes on with another word is about something else:
+/// `userSettingsPath`, `accountSignInOffered`.
+fn names_an_identity(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('_', "");
+    // One of several: `orgs`, but `address` ends so by itself.
+    let key = key.strip_suffix('s').filter(|k| !k.ends_with('s')).unwrap_or(&key);
+    let whose = ["uuid", "id", "name", "address"].iter().find_map(|what| key.strip_suffix(what)).unwrap_or(key);
+    ["email", "user", "person", "profile", "account", "org", "organization", "organisation"].iter().any(|who| whose.ends_with(who)) || ["firstname", "lastname", "fullname", "displayname"].contains(&key)
+}
+
+/// Null, false and an empty string are no value, nor is a list or an object of nothing else.
+fn holds_a_value(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(_) => true,
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(items) => items.iter().any(holds_a_value),
+        serde_json::Value::Object(keys) => keys.values().any(holds_a_value),
+    }
+}
+
+/// The fixture itself is a logged-out answer that names nobody.
+#[test]
+fn the_auth_status_fixture_is_logged_out_and_names_nobody() {
+    let fixture: serde_json::Value = serde_json::from_str(LOGGED_OUT).unwrap();
+    assert_eq!(logged_out(LOGGED_OUT.as_bytes(), &fixture), Ok(vec![]));
+    for k in ["email", "orgId", "organizationId", "organizationName", "account", "accountUuid", "userId", "oauthAccount"] {
+        assert!(names_an_identity(k), "{k}");
+        assert!(fixture.get(k).is_none(), "the fixture must carry no account identity ({k})");
+    }
+}
+
+/// The fixture's exact key set once stopped a good claude (2.1.319). Extra keys pass and are named, a key the fixture
+/// has may be gone, and an identity's key may be there with no value.
+#[test]
+fn a_logged_out_answer_may_have_other_keys_than_the_fixture() {
+    let fixture: serde_json::Value = serde_json::from_str(LOGGED_OUT).unwrap();
+    let judged = |answer: serde_json::Value| logged_out(answer.to_string().as_bytes(), &fixture);
+    let mut more = fixture.clone();
+    more["planTier"] = serde_json::json!(null);
+    more["gatewaySignInOffered"] = serde_json::json!(true);
+    more["allowedProviders"] = serde_json::json!(["firstParty"]);
+    assert_eq!(judged(more), Ok(vec!["allowedProviders".to_string(), "gatewaySignInOffered".into(), "planTier".into()]));
+    // About a user, an account or an organisation, but naming none.
+    for key in ["userSettingsPath", "accountSignInOffered", "personalPluginsAllowed", "org_policy_checked", "forgottenLogins"] {
+        assert_eq!(judged(serde_json::json!({ "loggedIn": false, key: "something" })), Ok(vec![key.to_string()]));
+    }
+    assert_eq!(judged(serde_json::json!({ "loggedIn": false })), Ok(vec![]));
+    assert_eq!(
+        judged(serde_json::json!({ "loggedIn": false, "email": null, "orgId": "", "hasAccount": false, "oauthAccount": { "accountUuid": null, "names": ["", {}] } })),
+        Ok(vec!["email".to_string(), "hasAccount".into(), "oauthAccount".into(), "orgId".into()])
+    );
+}
+
+/// What does fail: no JSON or no object, a missing or other `loggedIn`, and an identity with a value at any depth, by
+/// its key alone.
+#[test]
+fn an_answer_that_is_not_logged_out_or_names_somebody_is_refused() {
+    let fixture: serde_json::Value = serde_json::from_str(LOGGED_OUT).unwrap();
+    let judged = |answer: &str| logged_out(answer.as_bytes(), &fixture).unwrap_err();
+    assert!(judged("").starts_with("no JSON: ") && judged("Not logged in").starts_with("no JSON: "));
+    assert_eq!(judged("[]"), "no JSON object");
+    assert_eq!(judged(r#"{"authMethod":"none"}"#), "loggedIn is missing");
+    for other in ["true", "null", r#""""#, r#""false""#, "0"] {
+        assert_eq!(judged(&format!(r#"{{"loggedIn":{other}}}"#)), "loggedIn is not false", "{other}");
+    }
+    for (key, answer) in [
+        ("email", r#"{"loggedIn":false,"email":"somebody"}"#),
+        ("emailAddress", r#"{"loggedIn":false,"emailAddress":"somebody"}"#),
+        ("firstName", r#"{"loggedIn":false,"firstName":"somebody"}"#),
+        ("profile", r#"{"loggedIn":false,"profile":{"name":"somebody"}}"#),
+        ("accountUuids", r#"{"loggedIn":false,"accountUuids":["something"]}"#),
+        ("orgName", r#"{"loggedIn":false,"orgName":"something"}"#),
+        ("activeOrgs", r#"{"loggedIn":false,"activeOrgs":[1]}"#),
+        ("organisation_id", r#"{"loggedIn":false,"organisation_id":7}"#),
+        ("current_org", r#"{"loggedIn":false,"current_org":{"id":"something"}}"#),
+        ("userId", r#"{"loggedIn":false,"last":[{"userId":"somebody"}]}"#),
+        ("displayName", r#"{"loggedIn":false,"last":{"displayName":"somebody"}}"#),
+        ("oauthAccount", r#"{"loggedIn":false,"oauthAccount":{"tier":"something"}}"#),
+        ("hasAccount", r#"{"loggedIn":false,"hasAccount":true}"#),
+    ] {
+        assert_eq!(judged(answer), format!("{key} holds a value"));
+    }
+}
+
+/// The image's `claude auth status --json`, or the one of the claude under
+/// test, run with no token and no network (`--network none`; the builder-only
+/// claude exception, never `claude -p`), is a logged-out answer
+/// ([`logged_out`]). Keys that the fixture lacks are printed, no failure.
 #[test]
 #[ignore = "Docker: make test-docker"]
 fn l2_claude_auth_status_json_is_logged_out_with_no_network() {
@@ -963,20 +1079,9 @@ fn l2_claude_auth_status_json_is_logged_out_with_no_network() {
     args.extend(mount.iter().map(String::as_str));
     args.extend(["--entrypoint", "/usr/local/bin/claude", &image, "auth", "status", "--json"]);
     let out = docker(&args);
-    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}\n{}", text(&out.stdout), text(&out.stderr)));
-    let fixture: serde_json::Value = serde_json::from_str(include_str!("fixtures/claude/auth-status-logged-out.json")).unwrap();
-    let keys = |v: &serde_json::Value| {
-        let mut k: Vec<String> = v.as_object().expect("a JSON object").keys().cloned().collect();
-        k.sort();
-        k
-    };
-    assert_eq!(keys(&answer), keys(&fixture), "the auth status --json key set changed; re-pin tests/fixtures/claude/auth-status-logged-out.json");
-    assert_eq!(answer["loggedIn"], serde_json::json!(false), "no token: logged out: {answer}");
-    assert_eq!(fixture["loggedIn"], serde_json::json!(false), "the fixture pins logged out");
-    for k in ["email", "orgId", "organizationId", "organizationName", "account", "accountUuid", "userId", "oauthAccount"] {
-        assert!(fixture.get(k).is_none(), "the fixture must carry no account identity ({k})");
-    }
-    eprintln!("L2 claude auth status --json keys: {:?}", keys(&answer));
+    let fixture: serde_json::Value = serde_json::from_str(LOGGED_OUT).unwrap();
+    let extra = logged_out(&out.stdout, &fixture).unwrap_or_else(|why| panic!("claude auth status --json with no token: {why} ({}, {} bytes on stdout); stderr: {}", out.status, out.stdout.len(), text(&out.stderr)));
+    eprintln!("L2 claude auth status --json: logged out; keys the fixture lacks: {extra:?}");
 }
 
 // ---- S8: the workspace and the remote session on L2, no route out ------------------------

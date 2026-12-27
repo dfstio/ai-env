@@ -7,8 +7,8 @@
 //! with [`VIEW_MARK_PREFIX`], the title line first, Cursor's own
 //! `custom-title` lines last). A view is never a transcript: a local resume
 //! of one is refused ([`local_view_target`], [`LOCAL_RESUME_REFUSAL`]). The
-//! format is the one the 2.1.302 extension reads (`fetchSessionsInDir` for
-//! the list, the SDK reader's filter for a reopen), pinned by a golden test.
+//! format is the one the 2.1.302 extension read, and 2.1.358 reads still (a
+//! row of its session list, its filter for a reopen), pinned by a golden test.
 //! Frozen in S9 phase 0; G5 builds [`build_view`], G4 the Mac's writer.
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -47,15 +47,18 @@ pub const IMAGE_TEXT: &str = "[image]";
 pub const CUSTOM_TITLES_MAX: usize = 16;
 pub const CUSTOM_TITLE_LINE_MAX: usize = 4096;
 
-/// S11 (C.4): the extension version the view format is pinned at: the reader
-/// this module's doc names (`fetchSessionsInDir` for the list, the SDK
-/// reader's filter for a reopen).
-pub const VIEW_EXT_VERSION: &str = "2.1.302";
+/// S11 (C.4): the extension version the view format is pinned at. On 27 Dec
+/// 2026 the two readers of 2.1.358's `extension.js`, taken out of it, read the
+/// golden view: its row in the list (title, branch, folder, times), and both
+/// messages in order at a reopen.
+pub const VIEW_EXT_VERSION: &str = "2.1.358";
 
 /// S11 (C.4): what the picker and the SDK reader key on in a session file, as
-/// the 2.1.302 bundle's `extension.js` names them (each also in 2.1.309's,
-/// checked 23 Oct 2026): doctor greps a newer extension's bundle for each.
-pub const VIEW_READER_STRINGS: [&str; 15] = ["fetchSessionsInDir", "parentUuid", "isSidechain", "isMeta", "isCompactSummary", "sessionId", "aiTitle", "\"ai-title\"", "customTitle", "\"custom-title\"", "userType", "entrypoint", "gitBranch", "\"claude-vscode\"", "teamName"];
+/// the 2.1.358 bundle's `extension.js` names them: doctor greps a newer
+/// extension's bundle for each. Only names that a file's lines hold: a name of
+/// the reader's own code goes when the code moves (2.1.358 has no
+/// `fetchSessionsInDir`).
+pub const VIEW_READER_STRINGS: [&str; 14] = ["parentUuid", "isSidechain", "isMeta", "isCompactSummary", "sessionId", "aiTitle", "\"ai-title\"", "customTitle", "\"custom-title\"", "userType", "entrypoint", "gitBranch", "\"claude-vscode\"", "teamName"];
 
 /// `[tool: NAME]` for a NAME of `[A-Za-z0-9_.:-]{1,64}`, else `[tool]`.
 #[must_use]
@@ -507,10 +510,10 @@ mod tests {
         }
         let empty = TranscriptViewReply { present: true, entries: Vec::new(), first_parent: Some(parent.into()), ..good.clone() };
         assert!(empty.check(10).unwrap_err().contains("names a first parent but no message"));
-        assert_eq!((VIEW_EXT_VERSION, VIEW_READER_STRINGS.len()), ("2.1.302", 15));
+        assert_eq!((VIEW_EXT_VERSION, VIEW_READER_STRINGS.len()), ("2.1.358", 14));
         let unique: std::collections::BTreeSet<&str> = VIEW_READER_STRINGS.iter().copied().collect();
         assert_eq!(unique.len(), VIEW_READER_STRINGS.len());
-        assert!(VIEW_READER_STRINGS.contains(&"fetchSessionsInDir") && VIEW_READER_STRINGS.contains(&"\"claude-vscode\""));
+        assert!(VIEW_READER_STRINGS.contains(&"parentUuid") && VIEW_READER_STRINGS.contains(&"\"claude-vscode\""));
     }
 
     #[test]

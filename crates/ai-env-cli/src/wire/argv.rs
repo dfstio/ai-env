@@ -158,7 +158,7 @@ pub enum Route {
 }
 
 /// Flags that consume the following token (unless written as `--flag=value`).
-const VALUE_FLAGS: [&str; 32] = [
+const VALUE_FLAGS: [&str; 36] = [
     "--output-format",
     "--input-format",
     "--permission-mode",
@@ -192,6 +192,11 @@ const VALUE_FLAGS: [&str; 32] = [
     "--managed-settings",
     "--plugin-dir-no-mcp",
     "--channels",
+    // The rest of what 2.1.358's extension.js can pass with a value (its SDK's argv builder, read 27 Dec 2026).
+    "--settings",
+    "--project-config-root",
+    "--initialize-fields",
+    "--workload",
 ];
 
 #[must_use]
@@ -201,7 +206,7 @@ pub fn takes_value(flag: &str) -> bool {
 
 /// S11 (A.5, L1): flags an unknown-option respawn never drops: the session's wire and identity, and any whose
 /// removal could widen what the CLI may do (LD-4). A start refused for one of them fails as before.
-pub const NEVER_DROP: [&str; 19] = [
+pub const NEVER_DROP: [&str; 24] = [
     "--output-format",
     "--input-format",
     "--resume",
@@ -221,6 +226,13 @@ pub const NEVER_DROP: [&str; 19] = [
     "--setting-sources",
     "--settings",
     "--managed-settings",
+    // 2.1.358: each keeps settings, servers or a folder's trust out, or says that the `initialize` request carries
+    // limits, which a claude that does not know the option would not read. `--await-initialize` alone carries none.
+    "--safe-mode",
+    "--ignore-persisted-trust",
+    "--strict-mcp-config",
+    "--initialize-fields",
+    "--managed-settings-in-initialize",
 ];
 
 /// `argv` (P0's VM argv: `claude` first) without every form of `flag` before a bare `--`: `--x`, `--x=v`, and
@@ -287,9 +299,25 @@ pub enum FlagClass {
 pub const STRIPPED_FLAGS: [&str; 10] = ["--version", "--claude-in-chrome-mcp", "--bare", "--continue", "--debug", "--debug-to-stderr", "--no-session-persistence", "--session-mirror", "--fork-session", "--reply-on-resume"];
 
 /// The boolean flags a session's argv carries, reviewed: seeded from the
-/// argv fixtures of a session's shape (`route` `remote`) at `3abcf80`. A
-/// new one comes here once reviewed; doctor names it until then.
-pub const BOOL_FLAGS: [&str; 5] = ["--verbose", "--include-partial-messages", "--enable-auth-status", "--no-chrome", "--replay-user-messages"];
+/// argv fixtures of a session's shape (`route` `remote`) at `3abcf80`, then
+/// the ones 2.1.358's `extension.js` can pass (read 27 Dec 2026). A new one
+/// comes here once reviewed; doctor names it until then. `--args-from-env` is
+/// left out on purpose: it moves the argv into the environment, where the
+/// router cannot read it, so doctor must name it.
+pub const BOOL_FLAGS: [&str; 12] = [
+    "--verbose",
+    "--include-partial-messages",
+    "--enable-auth-status",
+    "--no-chrome",
+    "--replay-user-messages",
+    "--allow-dangerously-skip-permissions",
+    "--strict-mcp-config",
+    "--include-hook-events",
+    "--await-initialize",
+    "--managed-settings-in-initialize",
+    "--safe-mode",
+    "--ignore-persisted-trust",
+];
 
 /// `flag`'s class: `--name` alone (split a `--name=value` first).
 #[must_use]
@@ -874,7 +902,7 @@ mod n_tests {
             assert_eq!(flag_class(f), FlagClass::Unknown, "{f}");
         }
         let never: std::collections::BTreeSet<&str> = NEVER_DROP.iter().copied().collect();
-        assert_eq!(never.len(), 19, "unique");
+        assert_eq!(never.len(), 24, "unique");
         for f in ["--output-format", "--input-format", "--resume", "--session-id", "--resume-session-at", "--permission-mode", "--settings", "--managed-settings"] {
             assert!(never.contains(f), "{f}");
         }
@@ -911,6 +939,37 @@ mod a3_tests {
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// The options 2.1.358's `extension.js` can pass that no fixture shows: a value is read past, never taken for a
+    /// flag, and a value-less one leaves the next token alone; what a respawn may drop of them never widens a session.
+    #[test]
+    fn extension_2_1_358s_options_are_classified_by_whether_they_take_a_value() {
+        for (flag, class) in [
+            ("--settings", FlagClass::Value),
+            ("--project-config-root", FlagClass::Value),
+            ("--initialize-fields", FlagClass::Value),
+            ("--workload", FlagClass::Value),
+            ("--allow-dangerously-skip-permissions", FlagClass::Bool),
+            ("--strict-mcp-config", FlagClass::Bool),
+            ("--include-hook-events", FlagClass::Bool),
+            ("--await-initialize", FlagClass::Bool),
+            ("--managed-settings-in-initialize", FlagClass::Bool),
+            ("--safe-mode", FlagClass::Bool),
+            ("--ignore-persisted-trust", FlagClass::Bool),
+            ("--args-from-env", FlagClass::Unknown),
+        ] {
+            assert_eq!(flag_class(flag), class, "{flag}");
+            let args = v(&["--output-format", "stream-json", flag, "--model", "opus"]);
+            assert_eq!(value_of(&args, "--model"), (class != FlagClass::Value).then_some("opus"), "{flag}");
+        }
+        // Each one in the argv: one that limits the session stays, one that does not may go.
+        for kept in ["--safe-mode", "--ignore-persisted-trust", "--strict-mcp-config", "--initialize-fields", "--managed-settings-in-initialize", "--settings"] {
+            assert_eq!(drop_option(&v(&["claude", kept, "-p"]), kept), None, "{kept}");
+        }
+        for dropped in ["--allow-dangerously-skip-permissions", "--await-initialize", "--include-hook-events"] {
+            assert_eq!(drop_option(&v(&["claude", "--safe-mode", dropped, "-p"]), dropped), Some(v(&["claude", "--safe-mode", "-p"])), "{dropped}");
+        }
     }
 
     /// S11 (A.5, L1): the refused flag goes in every form before a bare `--` (`--x`, `--x=v`, `--x v` for a

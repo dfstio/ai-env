@@ -21,7 +21,7 @@
 //! `CLAUDE_CODE_EMIT_USER_PROMPT_SUBMIT_HOOK_EVENTS`; its
 //! `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and `CLAUDE_CODE_STARTUP_FAILURE_RESULTS`
 //! are reviewed (`drift::ENV_REVIEWED`), never forwarded by default, and a list
-//! may still name them.
+//! may still name them. So are 2.1.358's eleven names.
 use crate::bridge::agent::exec::{is_env_name, is_proxy_name, refused_name, PROXY_VARS};
 use crate::bridge::config::BridgeConfig;
 use crate::wire::frame::ENV_MAX_ENTRIES;

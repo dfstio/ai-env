@@ -1374,7 +1374,10 @@ make test-docker deploy   # the image with the rule (test-docker builds the zip 
   shows a prompt hook's start and end); extension 2.1.312's `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and
   `CLAUDE_CODE_STARTUP_FAILURE_RESULTS` are not forwarded: either makes a claude that fails at its start
   look started (it prints before its `initialize` answer), which costs the restart with the next claude
-  (stage S11). A list that names them forwards them anyway;
+  (stage S11). Extension 2.1.358 sets eleven more names, and none is forwarded (stage S11's drift rows
+  list them). A list that names one of these forwards it anyway; never name
+  `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` there: when a chat moves to another VM, claude would go on with the
+  cut-off turn by itself while ai-env sends its message again, and the turn could run twice;
 - the scans are tripwires, not proofs: a secret in a shape no rule knows, in a tracked or untracked
   file, goes to AWS; `box seed --dry-run` shows what a first seed would carry. A chat's transcript holds
   what its tools printed: since S9 a remote chat's stays in the VM and in S3 (the Mac never receives it
@@ -2156,9 +2159,12 @@ the image's claude.
 3. The admission (no Touch ID, no AWS call): the release's `manifest.json` and its signature, checked
    by `gpgv` against the release key alone; the Linux arm64 binary, downloaded and checked against the
    signed size and SHA-256; its markers (texts the code relies on, the strings a move needs among
-   them); then `make claude-admit-docker`, this checkout's claude-facing Docker tests run on that
-   binary in `target/claude-admit` (the first build takes several GB and many minutes, a later one 2 to
-   5 minutes), with no key in its environment. The verdict goes into `state/claude/V.toml`: admitted,
+   them), each in any form a build may hold it in (UTF-8, the one-byte or UTF-16 string tables of newer
+   builds, escaped source text); then `make claude-admit-docker`, this checkout's claude-facing Docker
+   tests run on that binary in `target/claude-admit` (the first build takes several GB and many minutes,
+   a later one 2 to 5 minutes), with no key in its environment. Its `claude auth status --json` test
+   wants JSON, `loggedIn` false and no value under a key that names a person, an account or an
+   organisation; other keys may come and go. The verdict goes into `state/claude/V.toml`: admitted,
    or `failed(STEP)`, which stands until `ai-env claude admit V --redo`, but for `failed(docker)`: a
    Docker run that failed (a busy Mac's load can fail one) is tried again by the automatic admission,
    up to 3 attempts in all, 15 minutes apart, each attempt checking every step again (the signed
@@ -2198,8 +2204,9 @@ which is not V), WHY the first reason V did not run: `no_ext` (no version in the
 13.0), `bad` (V failed to start on that VM before) or `start_failed` (it just did). `ai-env wrapper
 status` shows the newest remote chat's. Two restarts ask no Touch ID: a claude that refuses an option
 the extension passed (`error: unknown option …` before it answered `initialize`) starts again on the
-same VM without it (at most 3 options a chat, never one a session needs; census `argv_dropped:FLAG`,
-audit `argv_dropped`), and a cached claude that dies before it printed anything starts once more with the
+same VM without it (at most 3 options a chat, never one a session needs, nor one that limits what claude
+may do, such as `--safe-mode`: that chat ends with claude's error; census `argv_dropped:FLAG`, audit
+`argv_dropped`), and a cached claude that dies before it printed anything starts once more with the
 next claude (audit `claude_start_failed`; the VM's row keeps it as bad); neither restarts a claude
 that printed anything. A chat reopened on a VM that lacks the version its transcript was written by is
 resumed by another claude, which `claude_src` shows. When a reconnect cannot learn which claude a
@@ -2386,14 +2393,28 @@ offline, names and flags only, never a value: `[!! ]` for env names it starts ch
 `CLAUDE_CODE_SDK_READS_SESSION_STATE`, and since S13 `CLAUDE_CODE_EMIT_USER_PROMPT_SUBMIT_HOOK_EVENTS`,
 are forwarded by default instead, so this row names them only for a bridge.toml whose own
 `env_forward` and `env_extra` leave them out; since S13 extension 2.1.312's two start-up names,
-`CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and `CLAUDE_CODE_STARTUP_FAILURE_RESULTS`, are reviewed), `[-  ]`
-for a forwarded name it no longer sets (a window on an extension that does not set them lists them
-there: a window on 2.1.310, or on 2.1.312 with its experiment gate off, lists the hook name) and
-for a name a remote session never carries (one `vm exec` refuses, such as a TOKEN name; S12's two
-refresh names, which `[wrapper]` refuses, get no row), `[!! ]` for flags the router does not classify
-(add them to `VALUE_FLAGS` or `BOOL_FLAGS` in `src/wire/argv.rs`, then
-`make argv-fixtures EXT=V`), and per extension newer than 2.1.302 whether its reader still names the
+`CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and `CLAUDE_CODE_STARTUP_FAILURE_RESULTS`, are reviewed, as are
+2.1.358's eleven, below), `[-  ]` for a forwarded name it no longer sets (a window on an extension that
+does not set them lists them there: a window on 2.1.310, or on 2.1.312 with its experiment gate off,
+lists the hook name) and for a name a remote session never carries (one `vm exec` refuses, such as a
+TOKEN name; S12's two refresh names, which `[wrapper]` refuses, get no row), `[!! ]` for flags the router
+does not classify (add them to `VALUE_FLAGS` or `BOOL_FLAGS` in `src/wire/argv.rs`, then
+`make argv-fixtures EXT=V`), and per extension newer than 2.1.358 whether its reader still names the
 view's fields (`[ok ]`, else `[!! ]`: the view format changed). They replace S10's fixture-drift row.
+
+Extension 2.1.358's eleven names are reviewed and not forwarded. Three make claude go on by itself with a
+turn that a window's reload cut off (`CLAUDE_CODE_RESUME_INTERRUPTED_TURN`,
+`CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS`, `CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS`). They would
+stay set for every later claude of the chat, and when a chat moves to another VM ai-env sends the
+unanswered message again itself, so the turn could run twice. After a reload ai-env sends nothing again:
+in a VM, a turn that a reload cut off does not go on by itself, and Cursor may show no notice of it, so
+write again. Two may move lines around a turn's result, whose order ai-env relies on, and were never
+measured (`CLAUDE_CODE_DESKTOP_RESULT_FIRST`, `CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS`). The others say what the
+window shows or how it started the chat, and a chat in a VM does without them
+(`CLAUDE_CODE_HOST_SHOWS_CONNECTION_NOTICE`,
+`CLAUDE_CODE_HOST_READS_NO_BASH_EDIT_DIFF`, `CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF`,
+`CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME`, `CLAUDE_CODE_HOST_STARTED_AHEAD`,
+`CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS`).
 
 **The compressed stage.** `ai-env session stage` now stores each file as `/usr/bin/gzip -n -6` of its
 scanned bytes (`Content-Encoding: gzip`), keyed by the stored bytes' SHA-256; the manifest keeps the

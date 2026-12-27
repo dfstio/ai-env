@@ -1042,7 +1042,7 @@ mod tests {
         let checked = |r: &Run| Checked { event: r.event.as_ref().map(|(line, _)| line.clone()), ..Checked::of(&p, judge(r)) };
         let opus = r#"{"type":"result","is_error":true,"api_error":"usage_limit_reached","api_error_status":429,"result":"You've hit your Opus limit · resets Sat 10am","api_error_params":{"rate_limit_info":{"status":"rejected","rateLimitType":"seven_day_opus","resetsAt":1792836000}}}"#;
         assert_eq!(checked(&run(Some(1), None, Some(opus))).line("2.1.306", NOW), "work: limited: Opus weekly, \"resets Sat 10am\" (Sat 10:00Z)");
-        for (name, word) in [("Sonnet limit", "Sonnet weekly"), ("Fable limit", "Fable weekly"), ("weekly limit", "weekly"), ("session limit", "5-hour")] {
+        for (name, word) in [("Sonnet limit", "Sonnet weekly"), ("Fable limit", "Fable weekly"), ("weekly limit", "weekly"), ("5-hour limit", "5-hour"), ("session limit", "5-hour")] {
             let text = format!(r#"{{"type":"result","is_error":true,"api_error":"usage_limit_reached","result":"You've hit your {name} · resets 3pm"}}"#);
             assert_eq!(checked(&run(Some(1), None, Some(&text))).line("2.1.306", NOW), format!("work: limited: {word}, \"resets 3pm\""));
         }

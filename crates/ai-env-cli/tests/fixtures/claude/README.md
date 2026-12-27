@@ -1,16 +1,18 @@
 # claude fixtures (S7 W5, B7, B16)
 
-`auth-status-logged-out.json` is the pinned shape of `claude auth status
+`auth-status-logged-out.json` is the shape of `claude auth status
 --json` from the MicroVM image's own bundled claude (image/claude.lock), run
 with no token and no network (`docker run --network none ... claude auth
 status --json`, as uid 1000 with `HOME=/Users/mike`). It is the logged-out
 answer: `loggedIn` is false and `authMethod` is `none`. It holds no email,
 organisation or account value (claude reports none when logged out).
 
-`tests/docker_exec.rs` pins the top-level key set and `loggedIn` against it
-(`l2_claude_auth_status_json_is_logged_out_with_no_network`). Re-pin it from
-the image if the key set changes; this is the provisional part-A shape, set
-for the current `CLAUDE_VERSION` in image/claude.lock.
+`tests/docker_exec.rs` judges every claude's answer (`logged_out`): it is
+JSON, `loggedIn` is false, and no key that names a person, an account or an
+organisation holds a value. A new claude may add or drop other keys: the
+Docker test `l2_claude_auth_status_json_is_logged_out_with_no_network` prints
+the keys that the fixture lacks (`make claude-admit-docker` shows them), so the
+fixture needs no change for them.
 
 `refused-stream-json-2.1.296.jsonl` and `refused-json-2.1.296.json` are
 claude 2.1.296's own answer to a refused setup-token, from S7 part B step

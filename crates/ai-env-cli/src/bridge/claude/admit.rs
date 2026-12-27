@@ -247,8 +247,8 @@ fn size_and_sha256(path: &Path) -> Option<(u64, String)> {
     Some((n, hex::encode(h.finalize())))
 }
 
-/// The first `V_MARKERS` marker none of whose forms `path`'s bytes hold (std only, one streamed pass), or `None`
-/// when every marker is there. An unreadable file names the first marker.
+/// The first `V_MARKERS` marker none of whose forms (`wire::claude::byte_forms`) `path`'s bytes hold (std only, one
+/// streamed pass), or `None` when every marker is there. An unreadable file names the first marker.
 #[must_use]
 pub fn missing_marker(path: &Path) -> Option<&'static str> {
     scan_markers(path).unwrap_or_else(|_| crate::wire::claude::V_MARKERS.first().map(|m| m.name))
@@ -258,7 +258,7 @@ pub fn missing_marker(path: &Path) -> Option<&'static str> {
 /// refusal).
 fn scan_markers(path: &Path) -> std::io::Result<Option<&'static str>> {
     let markers = crate::wire::claude::V_MARKERS;
-    let forms: Vec<(usize, &[u8])> = markers.iter().enumerate().flat_map(|(i, m)| m.forms.iter().map(move |f| (i, f.as_bytes()))).filter(|(_, f)| !f.is_empty()).collect();
+    let forms: Vec<(usize, Vec<u8>)> = markers.iter().enumerate().flat_map(|(i, m)| crate::wire::claude::byte_forms(m.text).into_iter().map(move |f| (i, f))).filter(|(_, f)| !f.is_empty()).collect();
     let longest = forms.iter().map(|(_, f)| f.len()).max().unwrap_or(1);
     // The forms by their first byte: one table look per byte of the file.
     let mut by_first: Vec<Vec<usize>> = vec![Vec::new(); 256];
@@ -278,9 +278,9 @@ fn scan_markers(path: &Path) -> std::io::Result<Option<&'static str>> {
         let limit = if end { buf.len() } else { buf.len().saturating_sub(longest - 1) };
         for i in 0..limit {
             for &at in &by_first[usize::from(buf[i])] {
-                let (marker, form) = forms[at];
-                if !found[marker] && buf[i..].starts_with(form) {
-                    found[marker] = true;
+                let (marker, form) = &forms[at];
+                if !found[*marker] && buf[i..].starts_with(form) {
+                    found[*marker] = true;
                 }
             }
         }
@@ -1012,44 +1012,70 @@ mod tests {
     use super::*;
     use crate::temp_values::{anthropic_token, echoes, random_alnum, random_part};
 
-    /// One form of every marker, joined: a binary that holds them all.
-    fn all_markers() -> Vec<u8> {
+    /// Every marker in its byte form number `form` (0 UTF-8, 1 UTF-16LE), joined: a binary that holds them all.
+    fn all_markers(form: usize) -> Vec<u8> {
         let mut b = b"\x7fELF padding ".to_vec();
         for m in crate::wire::claude::V_MARKERS {
-            b.extend_from_slice(m.forms.last().unwrap().as_bytes());
+            b.extend_from_slice(&crate::wire::claude::byte_forms(m.text)[form]);
             b.extend_from_slice(b"\0junk\0");
         }
         b
+    }
+
+    /// `bytes` with its one `from` replaced by `to`.
+    fn with(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        let at = bytes.windows(from.len()).position(|w| w == from).expect("the bytes to replace");
+        [&bytes[..at], to, &bytes[at + from.len()..]].concat()
     }
 
     #[test]
     fn the_markers_are_searched_across_chunks_and_name_the_first_missing() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("claude");
-        std::fs::write(&p, all_markers()).unwrap();
+        let all = all_markers(0);
+        std::fs::write(&p, &all).unwrap();
         assert_eq!(missing_marker(&p), None);
         // A form split by the 16 MiB chunk boundary is still found.
-        let mut big = vec![b'x'; (16 << 20) - 5];
-        big.extend_from_slice(&all_markers());
+        let mut big = vec![b'x'; (16 << 20) - 20];
+        big.extend_from_slice(&all);
         std::fs::write(&p, &big).unwrap();
         assert_eq!(missing_marker(&p), None);
-        let without = String::from_utf8_lossy(&all_markers()).replace("--session-id", "--sessionXid").into_bytes();
-        std::fs::write(&p, without).unwrap();
+        std::fs::write(&p, with(&all, b"--session-id", b"--sessionXid")).unwrap();
         assert_eq!(missing_marker(&p), Some("session_id"));
         std::fs::write(&p, b"nothing").unwrap();
         assert_eq!(missing_marker(&p), Some("resume_session_at"), "the first in V_MARKERS' order");
         assert_eq!(missing_marker(&dir.path().join("none")), Some("resume_session_at"));
-        // Any one of a marker's forms counts (LD-39).
-        let utf8 = String::from_utf8_lossy(&all_markers()).replace(" \\u00B7 resets ", crate::wire::ratelimit::RESETS).into_bytes();
-        std::fs::write(&p, utf8).unwrap();
-        assert_eq!(missing_marker(&p), None);
-        let none = String::from_utf8_lossy(&all_markers()).replace(" \\u00B7 resets ", " resets ").into_bytes();
-        std::fs::write(&p, none).unwrap();
-        assert_eq!(missing_marker(&p), Some("rate_limit_resets"));
     }
 
-    /// The tail of a make log whose Docker test `l2_x` failed, as cargo and libtest print it (B4 (a)'s failure ended
-    /// on make's line alone).
+    /// Any one of a marker's byte forms counts (LD-39; the string tables of 2.1.358): each form of ` · resets `
+    /// alone is enough, whole or split by a chunk's end, and a text that is none of them is missing. A build that
+    /// holds every text in UTF-16LE passes too.
+    #[test]
+    fn a_marker_is_found_in_every_form_a_build_may_hold_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("claude");
+        let resets = crate::wire::claude::byte_forms(crate::wire::ratelimit::RESETS);
+        let all = all_markers(0);
+        assert_eq!(resets.len(), 5);
+        for form in &resets {
+            let held = with(&all, &resets[0], form);
+            std::fs::write(&p, &held).unwrap();
+            assert_eq!(missing_marker(&p), None, "{}", form.escape_ascii());
+            let at = held.windows(form.len()).position(|w| w == form.as_slice()).unwrap();
+            let split = [vec![b'x'; (16 << 20) - at - form.len() / 2], held].concat();
+            std::fs::write(&p, split).unwrap();
+            assert_eq!(missing_marker(&p), None, "split by the chunk's end: {}", form.escape_ascii());
+        }
+        for other in [&b" resets "[..], b" \xC2 resets ", b"\0\xB7\0 \0r\0e\0s\0e\0t\0s\0"] {
+            std::fs::write(&p, with(&all, &resets[0], other)).unwrap();
+            assert_eq!(missing_marker(&p), Some("rate_limit_resets"), "{}", other.escape_ascii());
+        }
+        std::fs::write(&p, all_markers(1)).unwrap();
+        assert_eq!(missing_marker(&p), None);
+    }
+
+    /// The tail of a make log whose Docker test `l2_x` failed, as cargo and libtest print it with `--show-output` (B4
+    /// (a)'s failure ended on make's line alone).
     const CARGO_FAILURE: &str = "\
    Compiling ai-env-cli v0.11.0 (/Users/someone/ai-env/crates/ai-env-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 01s
@@ -1058,6 +1084,15 @@ mod tests {
 running 2 tests
 test l2_claude_auth_status_json_is_logged_out_with_no_network ... ok
 test l2_x ... FAILED
+
+successes:
+
+---- l2_claude_auth_status_json_is_logged_out_with_no_network stdout ----
+L2 claude auth status --json: logged out; keys the fixture lacks: [\"planTier\"]
+
+
+successes:
+    l2_claude_auth_status_json_is_logged_out_with_no_network
 
 failures:
 

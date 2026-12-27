@@ -64,7 +64,7 @@ fn claude_bytes(version: &str) -> Vec<u8> {
     b.extend_from_slice(b"\n# the admission's markers:");
     for m in ai_env_cli::wire::claude::V_MARKERS {
         b.push(b' ');
-        b.extend_from_slice(m.forms[0].as_bytes());
+        b.extend_from_slice(m.text.as_bytes());
     }
     b.push(b'\n');
     b
