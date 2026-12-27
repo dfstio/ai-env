@@ -135,27 +135,50 @@ pub fn unknown_option(stderr: &str) -> Option<String> {
 pub struct VMarker {
     /// Its name in records and audit rows: a code word, never the text.
     pub name: &'static str,
-    /// The forms, any one of which counts (a bundle keeps some texts escaped), searched as bytes.
-    pub forms: &'static [&'static str],
+    /// The text itself; the bytes searched for are [`byte_forms`]' of it.
+    pub text: &'static str,
 }
 
 /// The texts an admitted version must hold (A §1.6): the Dockerfile's strings gate's four, in its order; the
-/// resume miss; the usage limit's two (`rate_limit_resets` in its UTF-8 form and its two escaped ones, LD-39); the
-/// four values `wire::managed::MANAGED_HARDENING` sets, by their last keys; the unknown option.
+/// resume miss; the usage limit's two; the four values `wire::managed::MANAGED_HARDENING` sets, by their last keys;
+/// the unknown option. A marker found proves that the build holds the text, not where it uses it.
 pub const V_MARKERS: [VMarker; 12] = [
-    VMarker { name: "resume_session_at", forms: &["--resume-session-at"] },
-    VMarker { name: "cut_miss", forms: &[CUT_MISS_MARKER] },
-    VMarker { name: "session_id", forms: &["--session-id"] },
-    VMarker { name: "in_use", forms: &["is already in use"] },
-    VMarker { name: "resume_miss", forms: &[RESUME_MISS_MARKER] },
-    VMarker { name: "rate_limit_hit", forms: &[crate::wire::ratelimit::HIT] },
-    VMarker { name: "rate_limit_resets", forms: &[crate::wire::ratelimit::RESETS, " \\xB7 resets ", " \\u00B7 resets "] },
-    VMarker { name: "bypass_mode", forms: &["disableBypassPermissionsMode"] },
-    VMarker { name: "auto_mode", forms: &["disableAutoMode"] },
-    VMarker { name: "autoupdater", forms: &["DISABLE_AUTOUPDATER"] },
-    VMarker { name: "updates", forms: &["DISABLE_UPDATES"] },
-    VMarker { name: "unknown_option", forms: &[UNKNOWN_OPTION_MARKER] },
+    VMarker { name: "resume_session_at", text: "--resume-session-at" },
+    VMarker { name: "cut_miss", text: CUT_MISS_MARKER },
+    VMarker { name: "session_id", text: "--session-id" },
+    VMarker { name: "in_use", text: "is already in use" },
+    VMarker { name: "resume_miss", text: RESUME_MISS_MARKER },
+    VMarker { name: "rate_limit_hit", text: crate::wire::ratelimit::HIT },
+    VMarker { name: "rate_limit_resets", text: crate::wire::ratelimit::RESETS },
+    VMarker { name: "bypass_mode", text: "disableBypassPermissionsMode" },
+    VMarker { name: "auto_mode", text: "disableAutoMode" },
+    VMarker { name: "autoupdater", text: "DISABLE_AUTOUPDATER" },
+    VMarker { name: "updates", text: "DISABLE_UPDATES" },
+    VMarker { name: "unknown_option", text: UNKNOWN_OPTION_MARKER },
 ];
+
+/// Every way a claude build may hold `text`, as bytes, none twice; the marker scan takes any one of them.
+/// * UTF-8: source text kept as it is.
+/// * A string table's: Latin-1, one byte a character, when every character of the string fits, else UTF-16LE. Both
+///   are tried, because a text inside a longer string takes that string's form. 2.1.358 keeps its strings so:
+///   ` · resets ` is there as ` \xB7 resets `, never as UTF-8.
+/// * Escaped source text (LD-39), each character beyond ASCII as `\xB7` (when all fit two digits) or `\u00B7`.
+///
+/// UTF-8 comes first, UTF-16LE second; an ASCII text is the same in every other form.
+#[must_use]
+pub fn byte_forms(text: &str) -> Vec<Vec<u8>> {
+    let mut forms = vec![text.as_bytes().to_vec(), text.encode_utf16().flat_map(u16::to_le_bytes).collect()];
+    if text.is_ascii() {
+        return forms;
+    }
+    let escaped = |escape: &dyn Fn(char) -> String| text.chars().map(|c| if c.is_ascii() { c.to_string() } else { escape(c) }).collect::<String>().into_bytes();
+    if let Ok(latin1) = text.chars().map(u8::try_from).collect::<Result<Vec<u8>, _>>() {
+        forms.push(latin1);
+        forms.push(escaped(&|c| format!("\\x{:02X}", u32::from(c))));
+    }
+    forms.push(escaped(&|c| c.encode_utf16(&mut [0; 2]).iter().map(|unit| format!("\\u{unit:04X}")).collect()));
+    forms
+}
 
 /// What the pump needs to know about one child → host line.
 #[derive(Debug, Clone)]
@@ -738,23 +761,42 @@ mod tests {
         let names: std::collections::BTreeSet<&str> = V_MARKERS.iter().map(|m| m.name).collect();
         assert_eq!(names.len(), V_MARKERS.len(), "unique names");
         for m in V_MARKERS {
-            assert!(!m.forms.is_empty() && m.forms.iter().all(|f| !f.is_empty()), "{}", m.name);
+            assert!(!m.text.is_empty(), "{}", m.name);
             assert!(m.name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{}", m.name);
         }
         let docker = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../image/Dockerfile")).unwrap();
         let gate = docker.lines().find(|l| l.contains("for want in")).expect("the Dockerfile's strings gate");
         let wants: Vec<&str> = gate.split_once("for want in").unwrap().1.split('\'').skip(1).step_by(2).collect();
-        assert_eq!(wants, V_MARKERS[..4].iter().map(|m| m.forms[0]).collect::<Vec<_>>(), "{gate}");
+        assert_eq!(wants, V_MARKERS[..4].iter().map(|m| m.text).collect::<Vec<_>>(), "{gate}");
         let managed: Vec<&str> = crate::wire::managed::MANAGED_HARDENING.iter().map(|(path, _)| *path.last().unwrap()).collect();
-        assert_eq!(managed, V_MARKERS[7..11].iter().map(|m| m.forms[0]).collect::<Vec<_>>());
-        let by_name = |n: &str| V_MARKERS.iter().find(|m| m.name == n).unwrap().forms;
-        assert_eq!(by_name("cut_miss"), [CUT_MISS_MARKER]);
-        assert_eq!(by_name("resume_miss"), [RESUME_MISS_MARKER]);
-        assert_eq!(by_name("rate_limit_hit"), [crate::wire::ratelimit::HIT]);
-        assert_eq!(by_name("rate_limit_resets"), [crate::wire::ratelimit::RESETS, " \\xB7 resets ", " \\u00B7 resets "]);
-        assert_eq!(by_name("rate_limit_resets")[1].len(), 13, "the four ASCII characters of the escape");
-        assert_eq!(by_name("rate_limit_resets")[2].len(), 15, "the six of the other");
-        assert_eq!(by_name("unknown_option"), [UNKNOWN_OPTION_MARKER]);
+        assert_eq!(managed, V_MARKERS[7..11].iter().map(|m| m.text).collect::<Vec<_>>());
+        let by_name = |n: &str| V_MARKERS.iter().find(|m| m.name == n).unwrap().text;
+        assert_eq!(by_name("cut_miss"), CUT_MISS_MARKER);
+        assert_eq!(by_name("resume_miss"), RESUME_MISS_MARKER);
+        assert_eq!(by_name("rate_limit_hit"), crate::wire::ratelimit::HIT);
+        assert_eq!(by_name("rate_limit_resets"), crate::wire::ratelimit::RESETS);
+        assert_eq!(by_name("unknown_option"), UNKNOWN_OPTION_MARKER);
+    }
+
+    /// The byte forms of a text, written out here once by hand: an ASCII text
+    /// has two (itself and UTF-16LE); one whose characters all fit a byte has
+    /// five; one that does not has no Latin-1 and no two-digit escape, and a
+    /// character past U+FFFF is two units in UTF-16LE and in its escape.
+    #[test]
+    fn a_texts_byte_forms_are_utf8_latin1_utf16le_and_the_two_escapes() {
+        assert_eq!(byte_forms("ab"), [b"ab".to_vec(), b"a\0b\0".to_vec()]);
+        assert_eq!(
+            byte_forms(crate::wire::ratelimit::RESETS),
+            [
+                b" \xC2\xB7 resets ".to_vec(),
+                b" \0\xB7\0 \0r\0e\0s\0e\0t\0s\0 \0".to_vec(),
+                b" \xB7 resets ".to_vec(),
+                br" \xB7 resets ".to_vec(),
+                br" \u00B7 resets ".to_vec(),
+            ]
+        );
+        assert_eq!(byte_forms("a\u{2019}"), [b"a\xE2\x80\x99".to_vec(), b"a\0\x19\x20".to_vec(), br"a\u2019".to_vec()]);
+        assert_eq!(byte_forms("\u{1F600}"), [b"\xF0\x9F\x98\x80".to_vec(), b"\x3D\xD8\x00\xDE".to_vec(), br"\uD83D\uDE00".to_vec()]);
     }
 
     /// The two lines S10's pump writes to the host, byte for byte: the

@@ -10,8 +10,9 @@
 //!   Enclave behind the Swift helper `ai-env-agent-signer`, and `/ai-env/relay/agent-key`, which only ai-env-deployer writes
 //!   (`ai-env relay token-key`); the tokens the owner mints with a touch, this Mac's record of them, and
 //!   `/ai-env/relay/agent-revoked`, which ai-env-ops writes (`ai-env relay token`).
-//! - `vm_env`: the agent tokens in the `.env` of a chat's checkout in its VM, which the Mac reads, sets and brings along when
-//!   the chat gets another VM.
+//! - `vm_env`: the agent tokens in the `.env` of a chat's checkout in its VM, and the credentials for Docker work beside them,
+//!   which the Mac reads, sets and brings along when the chat gets another VM; `session_env` sets such credentials from a
+//!   terminal (`ai-env session env`).
 //! - `params` (WM-R41 to WM-R45): the relay's five other lists, `/ai-env/relay/{workers,token-signers,grants,peers,access}`,
 //!   the first four written as ai-env-deployer only (`ai-env relay allow|revoke|allow-ip|revoke-ip|grant`), the access
 //!   list by ai-env-ops too (`ai-env relay access`, R-150).
@@ -31,6 +32,7 @@ pub mod keys;
 pub mod mint;
 pub mod ops;
 pub mod params;
+pub mod session_env;
 pub(crate) mod signer;
 pub mod tls;
 pub mod token;

@@ -135,7 +135,7 @@ impl World {
 }
 
 /// An `openpty` pair, both close-on-exec.
-fn openpty() -> (OwnedFd, OwnedFd) {
+pub(super) fn openpty() -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: both out-pointers are valid for the call; name, termios and winsize may be null.
     let rc = unsafe { libc::openpty(&raw mut master, &raw mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };

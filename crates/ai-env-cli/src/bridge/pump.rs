@@ -106,7 +106,7 @@ use crate::bridge::remote::{note_account, note_continues, note_move_at_next, not
 use crate::bridge::accounts::usage::{self, Observed, Recorded, Seen, UsageTap};
 use crate::bridge::park::QuietState;
 use crate::bridge::relay::vm_env::pasted::{Said, Taken};
-use crate::bridge::relay::vm_env::{variable, EnvFault, EnvFuture};
+use crate::bridge::relay::vm_env::{variable, EnvFault, StoreFuture, Stored};
 use crate::bridge::remote::link::{request_of, MigrateTrigger};
 use crate::bridge::remote::{note_migrating, note_stayed, StayedThen, MIGRATE_PREP_TRIES};
 use crate::bridge::route::Mode;
@@ -1087,18 +1087,18 @@ enum Wake {
     ChildInClosed,
     Child(Option<ChildEvent>),
     Host(Option<HostIn>),
-    /// A message's agent tokens were stored, or not ([`Paste::store`]).
-    Stored(Result<Vec<String>, EnvFault>),
+    /// A message's agent tokens and credentials were stored, or not ([`Paste::store`]).
+    Stored(Stored),
 }
 
-/// A host line whose agent tokens go into the `.env` in the chat's VM first, and what the host sent after it. The line is
-/// not recorded yet and no part of the pump has seen it: once its tokens are stored it goes on without them, as if the host
-/// had written it so ([`Pump::on_stored`]). Its echo, its resend after a move and its result are matched by its uuid, which
-/// stays.
+/// A host line whose agent tokens and credentials go into the `.env` in the chat's VM first, and what the host sent after it.
+/// The line is not recorded yet and no part of the pump has seen it: once they are stored it goes on without them, as if the
+/// host had written it so ([`Pump::on_stored`]). Its echo, its resend after a move and its result are matched by its uuid,
+/// which stays.
 struct Paste {
     taken: Taken,
     /// The store, from the moment the chat's claude runs.
-    store: Option<EnvFuture<Vec<String>>>,
+    store: Option<StoreFuture>,
     held: VecDeque<HostIn>,
 }
 
@@ -1111,7 +1111,7 @@ impl Paste {
 }
 
 /// The end of `paste`'s store, never without one (cancel-safe: the store stays in `paste`).
-async fn store_end(paste: &mut Option<Paste>) -> Result<Vec<String>, EnvFault> {
+async fn store_end(paste: &mut Option<Paste>) -> Stored {
     match paste.as_mut().and_then(|p| p.store.as_mut()) {
         Some(store) => store.await,
         None => std::future::pending().await,
@@ -1838,9 +1838,10 @@ impl Pump {
 
     // -- host → child --------------------------------------------------------------------
 
-    /// What the host sent, before anything here records or forwards it: a remote chat's line that holds whole agent tokens
-    /// waits until they are in the `.env` in the VM ([`Paste`]), the host's later lines behind it. A token that is not whole
-    /// only comes out of it, and a request (the chat's title is asked with the message's text) only loses its tokens.
+    /// What the host sent, before anything here records or forwards it: a remote chat's line that holds whole agent tokens or
+    /// credentials waits until they are in the `.env` in the VM ([`Paste`]), the host's later lines behind it. A token that is
+    /// not whole and a credential no line can hold only come out of it, and a request (the chat's title is asked with the
+    /// message's text) only loses them.
     fn take_host(&mut self, item: Option<HostIn>) {
         if let Some(paste) = self.paste.as_mut() {
             match item {
@@ -1848,8 +1849,9 @@ impl Pump {
                 Some(HostIn::TooLong(n)) => paste.held.push_back(HostIn::TooLong(n)),
                 Some(line @ HostIn::Line(_)) => self.on_host(Some(line)),
                 Some(HostIn::Eof) | None => {
-                    // The message still reaches claude before its stdin ends; its tokens are gone with the chat.
-                    self.on_stored(Err(EnvFault::Failed("the chat was closed first".into())));
+                    // The message still reaches claude before its stdin ends; what it held is gone with the chat.
+                    let unset = paste.taken.puts.unset(&EnvFault::Failed("the chat was closed first".into()));
+                    self.on_stored(unset);
                     self.take_host(item);
                 }
             }
@@ -1866,10 +1868,10 @@ impl Pump {
         if let Some(note) = taken.left_out() {
             self.note(&note);
         }
-        if taken.tokens.is_empty() {
+        if taken.puts.is_empty() {
             return self.on_host(Some(HostIn::Line(taken.line(Said::NotStored).into())));
         }
-        tracing::info!(gen = self.gen, tokens = taken.tokens.len(), "agent tokens in a host line: held until they are stored in the chat's VM");
+        tracing::info!(gen = self.gen, tokens = taken.puts.tokens.len(), credentials = taken.puts.credentials.len(), "lines for the .env in a host line: held until they are stored in the chat's VM");
         self.paste = Some(Paste { taken, store: None, held: VecDeque::new() });
     }
 
@@ -1877,7 +1879,7 @@ impl Pump {
     /// which this message is: it starts here.
     fn store_paste(&mut self) {
         let Some(paste) = self.paste.as_ref().filter(|p| p.store.is_none()) else { return };
-        let tokens = paste.taken.tokens.clone();
+        let puts = paste.taken.puts.clone();
         if self.finish.is_some() || self.close_requested {
             return;
         }
@@ -1896,27 +1898,32 @@ impl Pump {
             }
             return;
         }
-        let store = self.links.store_tokens(tokens);
+        let store = self.links.store_lines(puts);
         if let Some(paste) = self.paste.as_mut() {
             paste.store = Some(store);
         }
     }
 
-    /// The held message goes on, a text in each token's place that says where it is, and the owner is told; then the lines
-    /// behind it. A message never goes out with its tokens: when they were not stored the owner reads why, and the link
-    /// keeps them for the next try ([`LinkFactory::store_tokens`]).
-    fn on_stored(&mut self, stored: Result<Vec<String>, EnvFault>) {
+    /// The held message goes on, a text in the place of each token and credential that says where it is, and the owner is told;
+    /// then the lines behind it. A message never goes out with them: when they were not stored the owner reads why, and the
+    /// link keeps them for the next try ([`LinkFactory::store_lines`]).
+    fn on_stored(&mut self, stored: Stored) {
         let Some(Paste { taken, held, .. }) = self.paste.take() else { return };
-        let variables = |names: &mut dyn Iterator<Item = &String>| names.map(|n| variable(n)).collect::<Vec<_>>().join(", ");
-        let (line, note) = match &stored {
-            Ok(names) => (taken.line(Said::Stored(names)), format!("ai-env took the agent token out of your message and put it into the .env of this project in the chat's VM: {}.", variables(&mut names.iter()))),
-            Err(e) => (
-                taken.line(Said::NotStored),
-                format!("ai-env took the agent token out of your message ({}) but could not put it into the .env of this project in the chat's VM: {e}. It tries again after each turn; the message went out without the token.", variables(&mut taken.tokens.iter().map(|p| &p.name))),
-            ),
-        };
-        self.note(&note);
-        self.on_host(Some(HostIn::Line(line.into())));
+        let kinds = [
+            ("agent token", "token", &stored.tokens, taken.puts.tokens.iter().map(|p| variable(&p.name)).collect::<Vec<_>>()),
+            ("credential", "credential", &stored.credentials, taken.puts.credentials.iter().map(|p| p.name.clone()).collect()),
+        ];
+        for (what, short, end, names) in kinds.into_iter().filter(|(.., names)| !names.is_empty()) {
+            self.note(&match end {
+                Ok(lines) => {
+                    // A token may be on another line than its name's; a credential is on its own.
+                    let lines = if short == "token" { lines.iter().map(|n| variable(n)).collect() } else { names };
+                    format!("ai-env took the {what} out of your message and put it into the .env of this project in the chat's VM: {}.", lines.join(", "))
+                }
+                Err(e) => format!("ai-env took the {what} out of your message ({}) but could not put it into the .env of this project in the chat's VM: {e}. It tries again after each turn; the message went out without the {short}.", names.join(", ")),
+            });
+        }
+        self.on_host(Some(HostIn::Line(taken.line(Said::Stored(&stored)).into())));
         for item in held {
             self.take_host(Some(item));
         }
@@ -5992,6 +5999,7 @@ mod tests {
     /// `LocalSet` as `run` drives it.
     mod link_contract {
         use super::*;
+        use crate::bridge::relay::vm_env::Puts;
         use crate::bridge::remote::link::RemoteSnapshot;
         use crate::bridge::remote::CLOSE_BUDGET_MS;
         use crate::wire::frame::SpawnId;
@@ -6127,9 +6135,14 @@ mod tests {
             /// view's newest rename).
             titles: Vec<(String, String, bool)>,
             view_rename: Option<String>,
-            /// The tokens the pump gave to store, and the answers the test holds (without one: each token's own name).
-            stores: Vec<Vec<crate::bridge::relay::vm_env::Put>>,
-            store_answers: VecDeque<tokio::sync::oneshot::Receiver<Result<Vec<String>, EnvFault>>>,
+            /// What the pump gave to store, and the answers the test holds (without one: each token's and credential's own name).
+            stores: Vec<Puts>,
+            store_answers: VecDeque<tokio::sync::oneshot::Receiver<Stored>>,
+        }
+
+        /// All of `puts` on the lines of their names.
+        fn stored(puts: &Puts) -> Stored {
+            Stored { tokens: Ok(puts.tokens.iter().map(|p| p.name.clone()).collect()), credentials: Ok(puts.credentials.iter().map(|p| p.name.clone()).collect()) }
         }
 
         struct HandLinks(Rc<RefCell<Hand>>);
@@ -6180,15 +6193,15 @@ mod tests {
                 self.0.borrow_mut().prepares.push(trigger);
             }
 
-            fn store_tokens(&mut self, tokens: Vec<crate::bridge::relay::vm_env::Put>) -> EnvFuture<Vec<String>> {
+            fn store_lines(&mut self, puts: Puts) -> StoreFuture {
                 let mut h = self.0.borrow_mut();
-                let names = tokens.iter().map(|p| p.name.clone()).collect();
-                h.stores.push(tokens);
+                let (all, none) = (stored(&puts), puts.unset(&EnvFault::Failed("the test let it go".into())));
+                h.stores.push(puts);
                 let answer = h.store_answers.pop_front();
                 Box::pin(async move {
                     match answer {
-                        Some(rx) => rx.await.unwrap_or_else(|_| Err(EnvFault::Failed("the test let it go".into()))),
-                        None => Ok(names),
+                        Some(rx) => rx.await.unwrap_or(none),
+                        None => all,
                     }
                 })
             }
@@ -10448,7 +10461,7 @@ mod tests {
             }
 
             /// The next store's answer is the test's.
-            fn held_store(hand: &Rc<RefCell<Hand>>) -> oneshot::Sender<Result<Vec<String>, EnvFault>> {
+            fn held_store(hand: &Rc<RefCell<Hand>>) -> oneshot::Sender<Stored> {
                 let (tx, rx) = oneshot::channel();
                 hand.borrow_mut().store_answers.push_back(rx);
                 tx
@@ -10495,9 +10508,10 @@ mod tests {
                     assert_eq!(gen1.next_input().await.as_deref(), Some(r#"{"type":"keep_alive"}"#), "nothing of the message before its store ends");
                     {
                         let h = hand.borrow();
-                        assert_eq!((h.stores[0].len(), h.stores[0][0].name.as_str(), h.stores[0][0].token.expose() == &token), (1, "ONE", true));
+                        let tokens = &h.stores[0].tokens;
+                        assert_eq!((tokens.len(), tokens[0].name.as_str(), tokens[0].token.expose() == &token, h.stores[0].credentials.len()), (1, "ONE", true, 0));
                     }
-                    stored.send(Ok(vec!["ONE".into()])).unwrap();
+                    stored.send(Stored { tokens: Ok(vec!["ONE".into()]), credentials: Ok(Vec::new()) }).unwrap();
                     let sent = message(2, &format!("Read \"the\" logs with\n{STORED}\nplease"));
                     assert_eq!(gen1.next_input().await.as_ref(), Some(&sent));
                     assert_eq!(gen1.next_input().await, Some(TITLE.replace("AI_ENV_JWT_ONE=TOKEN", "[agent token]")), "the request behind it, its token only taken out");
@@ -10563,7 +10577,7 @@ mod tests {
                     host.send(&message(1, &format!("AI_ENV_JWT_ONE={token}"))).await;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     assert!(hand.borrow().stores.is_empty(), "no VM to store it in yet");
-                    held_store(&hand).send(Err(EnvFault::Refused { code: "not_ignored".into(), message: "git does not ignore .env".into() })).unwrap();
+                    held_store(&hand).send(Stored { tokens: Err(EnvFault::Refused { code: "not_ignored".into(), message: "git does not ignore .env".into() }), credentials: Ok(Vec::new()) }).unwrap();
                     gen1.started().await;
                     assert_eq!(gen1.next_input().await, Some(message(1, UNSTORED)));
                     assert!(notes(&host).iter().any(|n| n.contains("AI_ENV_JWT_ONE") && n.contains("git does not ignore .env") && n.contains("without the token")), "{:?}", notes(&host));
@@ -10580,6 +10594,47 @@ mod tests {
                     gen1.exit(0).await;
                     assert_eq!(ended(task).await.0, 0);
                     clean(&host, &token, &[]);
+                });
+            }
+
+            /// Credentials beside a token: one store for the message, a text in the place of each that says what became of its
+            /// kind, a note for each kind. One no line can hold comes out at once and is told.
+            #[test]
+            fn credentials_and_a_token_of_one_message_are_told_apart() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (token, value) = (agent_token("app-logs", "read", 3_600, 6), crate::temp_values::random_words::<2>().join(" "));
+                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    let task = supervise(pump, io);
+                    let mut gen1 = far(&hand).await;
+                    gen1.started().await;
+                    let text = format!("AI_DOCKER_GIT_A=\"{value}\"\nAI_ENV_JWT_ONE={token}\nAI_DOCKER_SECRET_B=\"{value}\nclone it");
+                    held_store(&hand).send(Stored { tokens: Ok(vec!["ONE".into()]), credentials: Err(EnvFault::NoCredentials) }).unwrap();
+                    host.send(&message(1, &text)).await;
+                    let gone = "[credential AI_DOCKER_SECRET_B: taken out of this message, its value cannot be stored]";
+                    assert_eq!(gen1.next_input().await, Some(message(1, &format!("[credential AI_DOCKER_GIT_A: taken out of this message and not in this project's .env yet]\n{STORED}\n{gone}\nclone it"))));
+                    {
+                        let h = hand.borrow();
+                        assert_eq!((h.stores.len(), h.stores[0].tokens.len(), h.stores[0].credentials.len()), (1, 1, 1));
+                        assert!(h.stores[0].credentials[0].name == "AI_DOCKER_GIT_A" && h.stores[0].credentials[0].value.expose() == &value);
+                    }
+                    let told = notes(&host);
+                    for want in [&["agent token", "put it into the .env", "AI_ENV_JWT_ONE"][..], &["the credential out of your message (AI_DOCKER_GIT_A)", "older than credentials for Docker work", "without the credential"], &["AI_DOCKER_SECRET_B (its value has no closing quote)"]] {
+                        assert!(told.iter().any(|n| want.iter().all(|w| n.contains(w))), "{want:?} in {told:?}");
+                    }
+                    host.send(&message(2, &format!("AI_DOCKER_GIT_A=\"{value}\""))).await;
+                    assert_eq!(gen1.next_input().await, Some(message(2, "[credential AI_DOCKER_GIT_A: stored in this project's .env]")));
+                    assert!(notes(&host).iter().any(|n| n.contains("put it into the .env of this project in the chat's VM: AI_DOCKER_GIT_A.")));
+                    // A message that only names one goes on at once.
+                    let about = message(3, "is AI_DOCKER_GIT_A=<repo token> in the .env?");
+                    host.send(&about).await;
+                    assert_eq!((gen1.next_input().await, hand.borrow().stores.len()), (Some(about), 2));
+                    host.eof().await;
+                    while gen1.next_input().await.is_some() {}
+                    gen1.exit(0).await;
+                    assert_eq!(ended(task).await.0, 0);
+                    clean(&host, &token, &[]);
+                    assert!(!String::from_utf8_lossy(&host.raw().concat()).contains(&value));
                 });
             }
 

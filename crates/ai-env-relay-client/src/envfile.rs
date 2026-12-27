@@ -1,10 +1,12 @@
 //! The project's `.env` as the Mac reaches it: `ai-env-relay-mcp --env-file read|set`, a short command the Mac runs in the
-//! chat's directory as the agent (`bridge::relay::vm_env`). `read` answers the token lines and no other line of the file;
-//! `set` puts lines there: a token the owner pasted into the chat or minted for it, and the ones a chat brings to its next
-//! VM. The project is the one the MCP server reads ([`Project`]): both start in the same directory.
+//! chat's directory as the agent (`bridge::relay::vm_env`). `read` answers the token lines and the credential lines
+//! ([`crate::credentials`]) and no other line of the file; `set` puts lines there: a token or a credential the owner pasted
+//! into the chat or gave it from a terminal, and the ones a chat brings to its next VM. The project is the one the MCP
+//! server reads ([`Project`]): both start in the same directory.
 //!
 //! A request comes on stdin and an answer goes to stdout, one JSON object each, since an argument list is world readable
 //! in the VM. A refusal names what is wrong with the file and never what it holds.
+use crate::credentials::{self, valid_value, valid_variable, CREDENTIALS_MAX, VALUE_MAX};
 use crate::tokens::{Project, ENV_FILE};
 use ai_env_worker::agent_env::{read, unreadable, upsert, valid_name, without_ended, AgentLine, FILE_MAX, NAME_MAX, TOKENS_MAX};
 use ai_env_worker::agent_jwt::{peek, TOKEN_MAX};
@@ -15,8 +17,9 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most bytes of a request: every token a file may hold, with its name.
-pub const REQUEST_MAX: usize = TOKENS_MAX * (TOKEN_MAX + NAME_MAX + 64);
+/// The most bytes of a request: every token and every credential a file may hold, with their names. JSON writes a quote and
+/// a backslash of a credential as two characters.
+pub const REQUEST_MAX: usize = TOKENS_MAX * (TOKEN_MAX + NAME_MAX + 64) + CREDENTIALS_MAX * (2 * VALUE_MAX + NAME_MAX + 96);
 /// How long a `set` waits for another one on the same file.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 /// The lock and the new file on its way, in the git directory: git never adds what lies there, whatever `.gitignore` says.
@@ -29,20 +32,21 @@ const EXCLUDE_LINE: &str = "/.env";
 /// What to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Op {
-    /// Answer the token lines
+    /// Answer the token and credential lines
     Read,
-    /// Set the token lines of the request on stdin
+    /// Set the lines of the request on stdin
     Set,
 }
 
-/// Which line a token goes to.
+/// Which line a token goes to. A credential goes to the line of its name, whose variable is what the agent knows it by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     /// The line of that name, whatever it holds.
     Named,
     /// The line that holds this token already; else the name, or the name with a number after it when its line holds an
-    /// unexpired token. A token without a name of its own, or one a chat brings from another VM.
+    /// unexpired token. A token without a name of its own, or one a chat brings from another VM. Of a credential, which a
+    /// chat brings too: a line of its name that is there already stays as it is.
     Free,
 }
 
@@ -62,14 +66,34 @@ impl std::fmt::Debug for Put {
     }
 }
 
+/// One credential of a request.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutCredential {
+    /// Its whole variable.
+    pub name: String,
+    pub value: String,
+    pub place: Place,
+}
+
+/// Without the value.
+impl std::fmt::Debug for PutCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PutCredential({} {:?}, {} bytes)", self.name, self.place, self.value.len())
+    }
+}
+
 /// A `set`'s request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetRequest {
     pub tokens: Vec<Put>,
     /// Lines a later request is to set: whether the file has room for them too.
     #[serde(default)]
     pub names: Vec<String>,
+    /// An image from before them refuses a request that has this field (`bad_request`).
+    #[serde(default)]
+    pub credentials: Vec<PutCredential>,
 }
 
 /// One token line of the file.
@@ -86,13 +110,34 @@ impl std::fmt::Debug for Line {
     }
 }
 
+/// One credential line of the file.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credential {
+    /// Its whole variable.
+    pub name: String,
+    pub value: String,
+}
+
+/// Without the value.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Credential({}, {} bytes)", self.name, self.value.len())
+    }
+}
+
 /// What a run answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
-    /// `read`: the token lines, and the names of those whose value is not one whole token.
-    Held { lines: Vec<Line>, damaged: Vec<String> },
-    /// `set`: the line each token of the request is on, in its order.
+    /// `read`: the token lines, the names of those whose value is not one whole token, and the credential lines (none: the
+    /// field is left out).
+    Held {
+        lines: Vec<Line>,
+        damaged: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        credentials: Vec<Credential>,
+    },
+    /// `set`: the line each token of the request is on, in its order, then each credential's.
     Set { names: Vec<String> },
     /// Nothing was read or changed.
     Refused { code: String, message: String },
@@ -111,7 +156,11 @@ fn failed(step: &str, e: &std::io::Error) -> Reply {
 pub fn answer(op: Op, project: &Project, input: &mut dyn std::io::Read, now: u64) -> Reply {
     match op {
         Op::Read => match project.text() {
-            Ok(text) => Reply::Held { damaged: unreadable(&text), lines: read(&text).into_iter().map(|l| Line { name: l.name, token: l.token }).collect() },
+            Ok(text) => Reply::Held {
+                damaged: unreadable(&text),
+                lines: read(&text).into_iter().map(|l| Line { name: l.name, token: l.token }).collect(),
+                credentials: credentials::read(&text).into_iter().map(|(name, value)| Credential { name, value }).collect(),
+            },
             Err(message) => refused("unreadable", message),
         },
         Op::Set => {
@@ -122,19 +171,20 @@ pub fn answer(op: Op, project: &Project, input: &mut dyn std::io::Read, now: u64
                 // serde's own text could quote a part of the request.
                 Ok(_) => match serde_json::from_slice::<SetRequest>(&bytes) {
                     Err(_) => refused("bad_request", "the request is not the JSON this command takes"),
-                    Ok(req) => set(project, &req.tokens, &req.names, now).map_or_else(|r| r, |names| Reply::Set { names }),
+                    Ok(req) => set(project, &req, now).map_or_else(|r| r, |names| Reply::Set { names }),
                 },
             }
         }
     }
 }
 
-/// Set `puts` in the project's `.env` and answer their lines' names. The file is replaced in one step, mode 0600; it is
-/// refused when it is a symlink or no regular file, and when git tracks it: a token must not reach a commit. The
-/// repository's own exclude list names it from then on, so that no branch's `.gitignore` decides that. A file with no room
-/// for `puts` and the lines `later` names loses its ended tokens first. No `puts` leaves the file as it is and answers
-/// whether those would be taken.
-pub fn set(project: &Project, puts: &[Put], later: &[String], now: u64) -> Result<Vec<String>, Reply> {
+/// Set what `req` holds in the project's `.env`, all of it or nothing, and answer the lines' names. The file is replaced in
+/// one step, mode 0600; it is refused when it is a symlink or no regular file, and when git tracks it: a token must not reach
+/// a commit. The repository's own exclude list names it from then on, so that no branch's `.gitignore` decides that. A file
+/// with no room for the tokens and the lines `req.names` asks about loses its ended tokens first. A request with nothing to
+/// set leaves the file as it is and answers whether those lines would be taken.
+pub fn set(project: &Project, req: &SetRequest, now: u64) -> Result<Vec<String>, Reply> {
+    let (puts, later) = (&req.tokens[..], &req.names[..]);
     if puts.len() > TOKENS_MAX || later.len() > TOKENS_MAX {
         return Err(refused("bad_request", format!("a request sets at most {TOKENS_MAX} tokens")));
     }
@@ -145,6 +195,13 @@ pub fn set(project: &Project, puts: &[Put], later: &[String], now: u64) -> Resul
         if p.token.len() > TOKEN_MAX || peek(&p.token).is_err() {
             return Err(refused("bad_token", format!("the value for {} is not one whole agent token", p.name)));
         }
+    }
+    // Another code than `bad_request`, by which the Mac knows an image from before credentials.
+    if !req.credentials.iter().all(|c| valid_variable(&c.name)) {
+        return Err(refused("bad_credential", "a credential's variable is none of ai-docker's"));
+    }
+    if let Some(c) = req.credentials.iter().find(|c| !valid_value(&c.value)) {
+        return Err(refused("bad_credential", format!("the value for {} is not one line of at most {VALUE_MAX} bytes without control characters", c.name)));
     }
     let git_dir = project.root().join(".git");
     if !std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
@@ -157,10 +214,13 @@ pub fn set(project: &Project, puts: &[Put], later: &[String], now: u64) -> Resul
     let Some((text, names)) = placed else {
         return Err(refused("full", format!("{ENV_FILE} has no room for them beside the agent tokens it holds: at most {TOKENS_MAX}, in {FILE_MAX} bytes")));
     };
-    if !puts.is_empty() && text != old {
+    let Some((text, variables)) = with_credentials(text, &req.credentials) else {
+        return Err(refused("full", format!("{ENV_FILE} has no room for them beside the credentials it holds: at most {CREDENTIALS_MAX}, in {FILE_MAX} bytes")));
+    };
+    if !(puts.is_empty() && req.credentials.is_empty()) && text != old {
         replace(&git_dir.join(NEW_FILE), &project.file(), &text).map_err(|e| failed(&format!("writing {ENV_FILE}"), &e))?;
     }
-    Ok(names)
+    Ok(names.into_iter().chain(variables).collect())
 }
 
 /// `text` with `puts` in it and their lines' names; `None` when it has no room for them and for the lines of `later`.
@@ -179,6 +239,18 @@ fn placed(text: &str, puts: &[Put], later: &[String], now: u64) -> Option<(Strin
     let more = later.iter().filter(|name| !there(name)).count();
     let fits = names.iter().all(there) && lines.len() + more <= TOKENS_MAX && text.len() + more * (TOKEN_MAX + NAME_MAX + 16) <= FILE_MAX;
     fits.then_some((text, names))
+}
+
+/// `text` with the credentials `puts` in it, and their variables; `None` when it has no room for them.
+fn with_credentials(mut text: String, puts: &[PutCredential]) -> Option<(String, Vec<String>)> {
+    let there = |text: &str, name: &str| credentials::read(text).iter().any(|(v, _)| v == name);
+    for p in puts {
+        if p.place == Place::Named || !there(&text, &p.name) {
+            text = credentials::upsert(&text, &p.name, &p.value);
+        }
+    }
+    let fits = puts.iter().all(|p| there(&text, &p.name)) && text.len() <= FILE_MAX;
+    fits.then(|| (text, puts.iter().map(|p| p.name.clone()).collect()))
 }
 
 /// The line for a token without a name of its own ([`Place::Free`]).
@@ -212,7 +284,7 @@ fn ignored(root: &Path, git_dir: &Path) -> Result<(), Reply> {
         }
     };
     if ask(&["ls-files", "--error-unmatch"])? {
-        return Err(refused("tracked", format!("git tracks {ENV_FILE} in this project, so a token there would get into a commit: take it out of git first (git rm --cached {ENV_FILE}, then a commit)")));
+        return Err(refused("tracked", format!("git tracks {ENV_FILE} in this project, so what goes there would get into a commit: take it out of git first (git rm --cached {ENV_FILE}, then a commit)")));
     }
     exclude(&git_dir.join(EXCLUDE_FILE)).map_err(|e| failed("git's exclude list", &e))?;
     if !ask(&["check-ignore", "-q"])? {
@@ -244,7 +316,7 @@ fn own_text(project: &Project) -> Result<String, Reply> {
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(e) => return Err(failed(ENV_FILE, &e)),
-        Ok(m) if m.file_type().is_symlink() => return Err(refused("symlink", format!("{} is a symlink: agent tokens go only into a file of its own", path.display()))),
+        Ok(m) if m.file_type().is_symlink() => return Err(refused("symlink", format!("{} is a symlink: tokens and credentials go only into a file of its own", path.display()))),
         Ok(m) if !m.is_file() => return Err(refused("not_a_file", format!("{} is not a regular file", path.display()))),
         Ok(_) => {}
     }
@@ -294,6 +366,7 @@ fn replace(new: &Path, to: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::testing::value;
     use crate::tokens::testing::token;
     use ai_env_worker::agent_env::line;
     use std::os::unix::fs::PermissionsExt as _;
@@ -328,6 +401,11 @@ mod tests {
         Put { name: name.into(), token: token.into(), place }
     }
 
+    /// [`super::set`] for tokens alone.
+    fn set(project: &Project, puts: &[Put], later: &[String], now: u64) -> Result<Vec<String>, Reply> {
+        super::set(project, &SetRequest { tokens: puts.to_vec(), names: later.to_vec(), credentials: Vec::new() }, now)
+    }
+
     fn code(r: Result<Vec<String>, Reply>, tokens: &[&str]) -> String {
         let Err(Reply::Refused { code, message }) = r else { panic!("not refused: {r:?}") };
         assert!(tokens.iter().all(|t| t.split('.').all(|part| !message.contains(&part[..24]))), "{message}");
@@ -357,7 +435,7 @@ mod tests {
 
         std::fs::write(&file, format!("{}{}\n", std::fs::read_to_string(&file).unwrap(), line("CUT", &one[..4_000]))).unwrap();
         let held = answer(Op::Read, &p, &mut std::io::empty(), NOW);
-        assert_eq!(held, Reply::Held { lines: vec![Line { name: "ONE".into(), token: two.clone() }, Line { name: "TWO".into(), token: one.clone() }], damaged: names(&["CUT"]) });
+        assert_eq!(held, Reply::Held { lines: vec![Line { name: "ONE".into(), token: two.clone() }, Line { name: "TWO".into(), token: one.clone() }], damaged: names(&["CUT"]), credentials: Vec::new() });
         assert!(!format!("{held:?} {:?}", put("ONE", &one, Place::Named)).contains(&one[..24]), "Debug holds no token");
     }
 
@@ -461,6 +539,85 @@ mod tests {
         std::fs::write(dir.path().join(".gitignore"), "!.env\n").unwrap();
         let Reply::Refused { code, .. } = ask(&p) else { panic!("a file git would add") };
         assert_eq!(code, "not_ignored");
+    }
+
+    fn credential(name: &str, value: &str, place: Place) -> PutCredential {
+        PutCredential { name: name.into(), value: value.into(), place }
+    }
+
+    fn set_credentials(p: &Project, puts: &[PutCredential]) -> Result<Vec<String>, Reply> {
+        super::set(p, &SetRequest { credentials: puts.to_vec(), ..SetRequest::default() }, NOW)
+    }
+
+    /// Credentials go into the file as tokens do: the owner's replaces the line of its name, one a chat brings along leaves the
+    /// line that is there; both kinds in one request are one change; a read answers them beside the tokens and no other line.
+    #[test]
+    fn credentials_go_into_the_file_and_come_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (one, [a, b, c]) = (token("app-logs", "read", NOW + 60, 1), [value(2), value(2), value(3)]);
+        let (dir, p) = checkout(Some("MODE='x'\nPLAIN_SECRET=1\n"));
+        let text = || std::fs::read_to_string(dir.path().join(ENV_FILE)).unwrap();
+        let both = SetRequest { tokens: vec![put("ONE", &one, Place::Named)], names: Vec::new(), credentials: vec![credential("AI_DOCKER_GIT_A", &a, Place::Free), credential("AI_DOCKER_REGISTRY_B", &c, Place::Named)] };
+        assert_eq!(super::set(&p, &both, NOW), Ok(names(&["ONE", "AI_DOCKER_GIT_A", "AI_DOCKER_REGISTRY_B"])));
+        assert_eq!(text(), format!("MODE='x'\nPLAIN_SECRET=1\n{}\nAI_DOCKER_GIT_A=\"{a}\"\nAI_DOCKER_REGISTRY_B=\"{c}\"\n", line("ONE", &one)));
+        assert_eq!(std::fs::metadata(dir.path().join(ENV_FILE)).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(set_credentials(&p, &[credential("AI_DOCKER_GIT_A", &b, Place::Free)]), Ok(names(&["AI_DOCKER_GIT_A"])));
+        assert!(text().contains(&a) && !text().contains(&b), "a line that is there already stays");
+        assert_eq!(set_credentials(&p, &[credential("AI_DOCKER_GIT_A", &b, Place::Named)]), Ok(names(&["AI_DOCKER_GIT_A"])));
+        assert!(text().contains(&b) && !text().contains(&a));
+        let held = answer(Op::Read, &p, &mut std::io::empty(), NOW);
+        let lines = vec![Credential { name: "AI_DOCKER_GIT_A".into(), value: b.clone() }, Credential { name: "AI_DOCKER_REGISTRY_B".into(), value: c.clone() }];
+        assert_eq!(held, Reply::Held { lines: vec![Line { name: "ONE".into(), token: one }], damaged: Vec::new(), credentials: lines });
+        assert!(!format!("{held:?} {both:?}").contains(&a[..12]) && !format!("{held:?}").contains(&b[..12]), "Debug holds no value");
+        // The place of a line without a value is free.
+        std::fs::write(dir.path().join(ENV_FILE), "AI_DOCKER_GIT_A=\n").unwrap();
+        assert_eq!(set_credentials(&p, &[credential("AI_DOCKER_GIT_A", &b, Place::Free)]), Ok(names(&["AI_DOCKER_GIT_A"])));
+        assert_eq!(text(), format!("AI_DOCKER_GIT_A=\"{b}\"\n"));
+    }
+
+    /// The same refusals as for a token, the file as it was, and none for what is no credential; its text holds no value.
+    #[test]
+    fn a_credential_is_refused_where_it_could_leak_or_is_none() {
+        let ask = |p: &Project, puts: &[PutCredential]| match set_credentials(p, puts) {
+            Err(Reply::Refused { code, message }) => {
+                assert!(puts.iter().all(|c| c.value == " " || !message.contains(&c.value)), "{message}");
+                code
+            }
+            other => panic!("not refused: {other:?}"),
+        };
+        let good = [credential("AI_DOCKER_GIT_A", &value(2), Place::Named)];
+        let (dir, p) = checkout(Some("MODE=1\n"));
+        for (name, bad) in [("AI_DOCKER_GIT_a", value(1)), ("AI_ENV_JWT_A", value(1)), ("PATH", value(1)), ("AI_DOCKER_GIT_A", format!("{}\nPATH=x", value(1))), ("AI_DOCKER_GIT_A", "x".repeat(VALUE_MAX + 1)), ("AI_DOCKER_GIT_A", " ".into())] {
+            assert_eq!(ask(&p, &[good[0].clone(), credential(name, &bad, Place::Named)]), "bad_credential", "{name}, {} bytes", bad.len());
+        }
+        std::fs::write(dir.path().join(".gitignore"), "!.env\n").unwrap();
+        assert_eq!(ask(&p, &good), "not_ignored");
+        assert_eq!(std::fs::read_to_string(dir.path().join(ENV_FILE)).unwrap(), "MODE=1\n");
+        let full: String = (0..CREDENTIALS_MAX).map(|i| credentials::line(&format!("AI_DOCKER_SECRET_N{i}"), "x") + "\n").collect();
+        let (dir, p) = checkout(Some(&full));
+        assert_eq!(ask(&p, &good), "full");
+        assert_eq!(std::fs::read_to_string(dir.path().join(ENV_FILE)).unwrap(), full);
+        assert!(set_credentials(&p, &[credential("AI_DOCKER_SECRET_N3", &value(1), Place::Named)]).is_ok(), "one of its own lines");
+        let one = token("app-logs", "read", NOW + 60, 1);
+        assert_eq!(set(&p, &[put("ONE", &one, Place::Named)], &[], NOW), Ok(names(&["ONE"])), "the tokens have places of their own");
+    }
+
+    /// The longest request there may be is read whole.
+    #[test]
+    fn every_line_a_file_may_hold_fits_one_request() {
+        let long = "\"".repeat(VALUE_MAX);
+        let (one, name) = (token("app-logs", "read", NOW + 60, 1), |i: usize, prefix: &str| format!("{prefix}{i:0>width$}", width = NAME_MAX));
+        let req = SetRequest {
+            tokens: (0..TOKENS_MAX).map(|i| put(&name(i, ""), &one, Place::Named)).collect(),
+            names: Vec::new(),
+            credentials: (0..CREDENTIALS_MAX).map(|i| credential(&name(i, "AI_DOCKER_REGISTRY_"), &long, Place::Named)).collect(),
+        };
+        let bytes = serde_json::to_vec(&req).unwrap();
+        assert!(bytes.len() + TOKENS_MAX * (TOKEN_MAX - one.len()) <= REQUEST_MAX, "{} of {REQUEST_MAX}", bytes.len());
+        let (_dir, p) = checkout(None);
+        let Reply::Set { names } = answer(Op::Set, &p, &mut std::io::Cursor::new(bytes), NOW) else { panic!("refused") };
+        assert_eq!(names.len(), TOKENS_MAX + CREDENTIALS_MAX);
+        assert!(credentials::read(&std::fs::read_to_string(p.file()).unwrap()).iter().all(|(_, v)| *v == long));
     }
 
     /// A request that is no JSON of this command is refused with a fixed text, and the lock has an end.

@@ -34,8 +34,11 @@ pub const USAGE_LIMIT_ERROR: &str = "usage_limit_reached";
 /// The statuses a `rate_limit_info` names.
 pub const STATUSES: [&str; 3] = ["allowed", "allowed_warning", "rejected"];
 /// Each limit kind (`rateLimitType`) and its name in the CLI's text
-/// (`You've hit your <name> · resets …`), as 2.1.305's bundle words them.
-pub const LIMIT_NAMES: [(&str, &str); 6] = [
+/// (`You've hit your <name> · resets …`), as 2.1.305's bundle words them;
+/// since about 2.1.319 real refusals say "5-hour limit" for the first. A
+/// kind's first name is the one ai-env shows ([`limit_words`]).
+pub const LIMIT_NAMES: [(&str, &str); 7] = [
+    ("five_hour", "5-hour limit"),
     ("five_hour", "session limit"),
     ("seven_day", "weekly limit"),
     ("seven_day_opus", "Opus limit"),
@@ -226,8 +229,8 @@ pub fn reset_phrase(text: &str) -> Option<&str> {
     text.split_once(RESETS).map(|(_, rest)| rest.trim()).filter(|r| !r.is_empty())
 }
 
-/// A kind's name as the CLI's text says it (`weekly limit`); `usage limit`
-/// for a kind it does not name.
+/// A kind's name as the CLI's text says it (`weekly limit`), the first of
+/// [`LIMIT_NAMES`]; `usage limit` for a kind it does not name.
 #[must_use]
 pub fn limit_words(kind: &str) -> &'static str {
     LIMIT_NAMES.iter().find(|(k, _)| *k == kind).map_or("usage limit", |(_, name)| name)
@@ -353,9 +356,11 @@ mod tests {
     fn every_limit_name_maps() {
         for (kind, name) in LIMIT_NAMES {
             assert_eq!(kind_of_text(&format!("You've hit your {name} · resets Fri 9am")), Some(kind), "{name}");
-            assert_eq!(limit_words(kind), name);
+            assert!(LIMIT_NAMES.contains(&(kind, limit_words(kind))), "{kind}");
             assert_ne!(kind_word(kind), kind, "{kind} has words");
         }
+        // The 5-hour limit's name since about 2.1.319, shown for an older claude's too.
+        assert_eq!((kind_of_text("You've hit your 5-hour limit · resets 3pm"), limit_words("five_hour")), (Some("five_hour"), "5-hour limit"));
         assert_eq!(kind_of_text("You've hit your monthly cap"), None);
         assert_eq!(kind_of_text("weekly limit"), None);
         assert_eq!((limit_words("monthly"), kind_word("monthly")), ("usage limit", "monthly"));

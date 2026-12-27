@@ -711,7 +711,8 @@ exit 0"#;
 
 /// `claude_under_test` and its mounts (S11, D2): what `make claude-admit-docker` runs, its usage and its local image
 /// checks before cargo; then one cargo test of the three claude-facing L2 tests, by their exact names, in its own target
-/// dir, with the claude under test and no key: the refusing line. S13 (LD-V11, V-R45): a second cargo test then runs
+/// dir, with the claude under test and no key: the refusing line, which also shows what a passing test printed (the
+/// `auth status` keys that the fixture lacks). S13 (LD-V11, V-R45): a second cargo test then runs
 /// `l2_the_pinned_claude_starts_the_relay_mcp_server` alone, the same way, as a recorded check: its failure prints one
 /// `[warn]` line and never fails the target.
 #[test]
@@ -737,7 +738,7 @@ fn claude_admit_docker_refuses_on_three_tests_and_records_the_relay_check() {
     let out = make(t.path(), &bin, &args).arg(&sha_arg).env("CARGO_LOG", &log).env("FAKE_DOCKER_IMAGE_ID", "sha256:0123").env("AWS_SECRET_ACCESS_KEY", "x").env("AI_ENV_BRIDGE_AS", "ops:9002").bounded();
     assert!(out.status.success(), "{}", all(&out));
     let calls = lines_of(&log);
-    let refusing = format!("+{} test -p ai-env-cli --features bridge --test docker_exec --test shim_docker -- --ignored --exact --test-threads=1 l2_wrapper_remote_session_initializes_the_pinned_claude l2_claude_auth_status_json_is_logged_out_with_no_network l2_claude_version_matches_the_lock", toolchain());
+    let refusing = format!("+{} test -p ai-env-cli --features bridge --test docker_exec --test shim_docker -- --ignored --exact --test-threads=1 --show-output l2_wrapper_remote_session_initializes_the_pinned_claude l2_claude_auth_status_json_is_logged_out_with_no_network l2_claude_version_matches_the_lock", toolchain());
     let recorded = format!("+{} test -p ai-env-cli --features bridge --test shim_docker -- --ignored --exact --test-threads=1 l2_the_pinned_claude_starts_the_relay_mcp_server", toolchain());
     let want = [
         format!("CARGO_TARGET_DIR={}/target/claude-admit", std::fs::canonicalize(REPO).unwrap().display()),

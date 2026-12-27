@@ -83,7 +83,11 @@
 //!   (the CPU of every process of the session, sid = pgid = the leader's
 //!   pid), and once more at the `park` (judged with them, never kept: the
 //!   kept samples stay one per [`ACTIVITY_SAMPLE`]); native macOS has the
-//!   stdio part only. A parked spawn keeps its socket; when that socket
+//!   stdio part only. A call on its relay socket is work too: a program that
+//!   waits there for a Docker job uses no CPU. No park while one is open, or
+//!   was within [`RELAY_WINDOWS`] windows: the same looks find an open one,
+//!   and the relay client's own line tells of each that ended (`relay`).
+//!   A parked spawn keeps its socket; when that socket
 //!   goes, it lives its park grace instead of its detach grace, frozen and
 //!   thawed with the others and given back time by the jump guard; its end
 //!   is TERM, then KILL, as a detach grace's. `unpark`, any frame for the
@@ -265,6 +269,12 @@ pub const ACTIVITY_SAMPLE: Duration = Duration::from_secs(10);
 /// The longest busy-check window a `park` may name (`min_quiet_s`); the
 /// samples are kept this long.
 const PARK_WINDOW_MAX_S: u32 = 3600;
+/// A relay call counts for this many windows of the busy check: 90 s at the
+/// Mac's 30 s. A wait is one call after another, and its pauses are longer
+/// than one window: ai-docker's client waits 5 s between two polls when the
+/// server says so (at most 60 s, whatever it says), up to 8.25 s after a
+/// refused call, and 30 s between two looks at a loaded server.
+const RELAY_WINDOWS: u32 = 3;
 
 // ---- state -------------------------------------------------------------------------------
 
@@ -521,7 +531,8 @@ impl Spawn {
     /// a grace or a window out of range, or a leader gone (`other`); stdout
     /// or stdin not acked (`unacked`); stdio within the window (`output`);
     /// a sample within it over `cpu_busy_ms`, or one that saw a process but
-    /// the leader running (`busy`). With the busiest sample's CPU in the window.
+    /// the leader running, or a relay call ([`Spawn::relay_call_age`])
+    /// (`busy`). With the busiest sample's CPU in the window.
     fn park_check(&self, activity: &Activity, ask: &ParkAsk, now: Instant) -> (Option<ParkRefusal>, u64) {
         let window = Duration::from_secs(u64::from(ask.min_quiet_s));
         let (busy, cpu_ms) = activity.busy(now, window, ask.cpu_busy_ms);
@@ -531,12 +542,19 @@ impl Spawn {
             Some(ParkRefusal::Unacked)
         } else if now.saturating_duration_since(self.last_io) < window {
             Some(ParkRefusal::Output)
-        } else if busy {
+        } else if busy || self.relay_call_age(ask, now).is_some() {
             Some(ParkRefusal::Busy)
         } else {
             None
         };
         (refusal, cpu_ms)
+    }
+
+    /// How long ago its last relay call was seen, when that is within
+    /// [`RELAY_WINDOWS`] of the busy check's windows (inclusive).
+    fn relay_call_age(&self, ask: &ParkAsk, now: Instant) -> Option<Duration> {
+        let age = now.saturating_duration_since(self.relay.as_ref()?.last_call()?);
+        (age <= Duration::from_secs(u64::from(ask.min_quiet_s)) * RELAY_WINDOWS).then_some(age)
     }
 
     fn abort_tasks(self) {
@@ -759,6 +777,16 @@ impl Inner {
     /// own uid runs everything else on the machine).
     fn escapers(&self) -> Option<(u32, Vec<u32>)> {
         (self.opts.sweep && self.opts.agent_uid != 0).then(|| (self.opts.agent_uid, self.lock().helper_groups()))
+    }
+
+    /// The busy check's look for open relay calls, on every spawn's relay
+    /// socket ([`crate::shim::relay::see_open_calls`]; it reads a file: off
+    /// the runtime's workers).
+    fn look_for_relay_calls(&self) {
+        if let Some(relay) = &self.opts.relay {
+            let clients: Vec<_> = self.lock().spawns.values().filter_map(|s| s.relay.clone()).collect();
+            crate::shim::relay::see_open_calls(&relay.unix_sockets, &clients);
+        }
     }
 
     fn bump(&self) {
@@ -1175,12 +1203,11 @@ impl SpawnManager {
         Ok(Frame::Spawned { spawn_id: id, pid, pgid: pid, claude_version, claude_sha256 })
     }
 
-    /// The clock task, once a runtime exists (the first hello or spawn); on
-    /// Linux the busy check's sampler with it (S10).
+    /// The clock task, once a runtime exists (the first hello or spawn), and
+    /// the busy check's sampler with it (S10).
     fn start_clock(&self) {
         if !self.inner.clock_started.swap(true, Ordering::SeqCst) {
             tokio::spawn(run_clock(Arc::downgrade(&self.inner), self.inner.clock_wake.clone()));
-            #[cfg(target_os = "linux")]
             tokio::spawn(run_sampler(Arc::downgrade(&self.inner)));
         }
     }
@@ -1422,11 +1449,13 @@ impl SpawnManager {
     /// spawn not this socket's (or no longer) is `not_attached`. The answer
     /// is `parked` (the quiet in whole seconds, the processes but the
     /// leader) or `park_refused` (its reason, the same two, and the busiest
-    /// sample's CPU in the window). A parked spawn parked again takes the
+    /// sample's CPU in the window; the log line also names a relay call
+    /// that counted). A parked spawn parked again takes the
     /// new terms; refused, it is parked no more (what its park held goes out).
     pub async fn park(&self, conn: ConnGen, id: &SpawnId, ask: ParkAsk) -> Frame {
-        let refused = |reason: ParkRefusal, quiet_s: u32, procs: u32, cpu_ms: u64| {
-            log(&format!("ai-env: spawn {} park refused ({}): quiet {quiet_s} s, procs {procs}, cpu {cpu_ms} ms", short(&id.0), refusal_word(reason)));
+        let refused = |reason: ParkRefusal, quiet_s: u32, procs: u32, cpu_ms: u64, relay_call: Option<Duration>| {
+            let relay_call = relay_call.map_or_else(String::new, |age| format!(", relay call {} s ago", age.as_secs()));
+            log(&format!("ai-env: spawn {} park refused ({}): quiet {quiet_s} s, procs {procs}, cpu {cpu_ms} ms{relay_call}", short(&id.0), refusal_word(reason)));
             Frame::ParkRefused { spawn_id: id.clone(), reason, quiet_s, procs, cpu_ms }
         };
         // Its leader and every live one, under one lock (BUSY-1: a look with this leader alone took the other
@@ -1435,23 +1464,29 @@ impl SpawnManager {
             let st = self.inner.lock();
             st.spawns.get(id).filter(|s| s.attached == Some(conn)).map(|s| (s.pid, st.live_leaders().into_iter().map(|(_, pid)| pid).collect::<Vec<u32>>()))
         };
-        let Some((pid, leaders)) = looked else { return refused(ParkRefusal::NotAttached, 0, 0, 0) };
-        let away = self.inner.escapers();
-        let session = tokio::task::spawn_blocking(move || session_now(pid, &leaders, away)).await.unwrap_or_default();
+        let Some((pid, leaders)) = looked else { return refused(ParkRefusal::NotAttached, 0, 0, 0, None) };
+        let (inner, away) = (self.inner.clone(), self.inner.escapers());
+        // Before the look: a call it finds open is 0 s old, and counts in a window of 0 too.
         let now = Instant::now();
+        let look = move || {
+            inner.look_for_relay_calls();
+            session_now(pid, &leaders, away)
+        };
+        let session = tokio::task::spawn_blocking(look).await.unwrap_or_default();
         let mut st = self.inner.lock();
-        let Some(s) = st.spawns.get_mut(id).filter(|s| s.attached == Some(conn) && s.pid == pid) else { return refused(ParkRefusal::NotAttached, 0, 0, 0) };
+        let Some(s) = st.spawns.get_mut(id).filter(|s| s.attached == Some(conn) && s.pid == pid) else { return refused(ParkRefusal::NotAttached, 0, 0, 0, None) };
         let mut seen = s.activity.clone();
         seen.record(now, &session);
         let quiet_s = s.quiet_s(now);
         let (refusal, cpu_ms) = s.park_check(&seen, &ask, now);
         if let Some(reason) = refusal {
+            let relay_call = s.relay_call_age(&ask, now);
             let was = s.unpark(id, "a refused park");
             drop(st);
             if was {
                 self.inner.bump();
             }
-            return refused(reason, quiet_s, session.procs, cpu_ms);
+            return refused(reason, quiet_s, session.procs, cpu_ms, relay_call);
         }
         s.park = Some(ParkState { grace: Duration::from_secs(u64::from(ask.grace_s)), owner: ask.owner, hold_output: ask.hold_output });
         log(&format!(
@@ -1899,11 +1934,11 @@ async fn run_clock(inner: Weak<Inner>, wake: Arc<Notify>) {
 
 // ---- the park's busy check (S10) ---------------------------------------------------------
 
-/// The busy check's sampler (Linux): every [`ACTIVITY_SAMPLE`], one look
-/// at the session of each live spawn (`/proc`, off the runtime's workers),
-/// recorded as a sample of its own. Holds the manager only while it works,
-/// so dropping the manager ends it at the next wake.
-#[cfg(target_os = "linux")]
+/// The busy check's sampler: every [`ACTIVITY_SAMPLE`], one look at the
+/// session of each live spawn (`/proc`, off the runtime's workers; native
+/// macOS has none), recorded as a sample of its own, and one at their relay
+/// sockets. Holds the manager only while it works, so dropping the manager
+/// ends it at the next wake.
 async fn run_sampler(inner: Weak<Inner>) {
     let hz = clock_ticks();
     loop {
@@ -1916,11 +1951,13 @@ async fn run_sampler(inner: Weak<Inner>) {
             continue;
         }
         let pids: Vec<u32> = leaders.iter().map(|(_, pid)| *pid).collect();
-        let away = match inner.upgrade() {
-            Some(i) => i.escapers(),
-            None => return,
+        let Some(i) = inner.upgrade() else { return };
+        let look = move || {
+            i.look_for_relay_calls();
+            let away = i.escapers();
+            sample_sessions(Path::new("/proc"), &pids, hz, away.as_ref().map(|(uid, helpers)| (*uid, helpers.as_slice())))
         };
-        let Ok(looks) = tokio::task::spawn_blocking(move || sample_sessions(Path::new("/proc"), &pids, hz, away.as_ref().map(|(uid, helpers)| (*uid, helpers.as_slice())))).await else { continue };
+        let Ok(looks) = tokio::task::spawn_blocking(look).await else { continue };
         let Some(i) = inner.upgrade() else { return };
         let at = Instant::now();
         let mut st = i.lock();
@@ -1933,7 +1970,6 @@ async fn run_sampler(inner: Weak<Inner>) {
 }
 
 /// The kernel's clock ticks a second (`/proc/<pid>/stat`'s CPU unit).
-#[cfg(target_os = "linux")]
 fn clock_ticks() -> u64 {
     // SAFETY: sysconf takes a name and returns a value, or -1.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -1975,7 +2011,6 @@ struct StatLine {
 /// (the last one: `comm` may hold spaces and parentheses): the state
 /// (field 3), the session (6), utime, stime, cutime and cstime (14 to 17).
 /// `None` for a text that does not parse.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_stat(text: &str) -> Option<StatLine> {
     let fields: Vec<&str> = text[text.rfind(')')? + 1..].split_whitespace().collect();
     let state = fields.first()?.chars().next()?;
@@ -2011,7 +2046,6 @@ struct SessionCount {
 /// running (R or D) are added; `procs` stays the session's own. A session
 /// left out of `leaders` is counted so too: every look passes every live
 /// spawn's leader ([`State::live_leaders`]).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn sample_sessions(proc: &Path, leaders: &[u32], hz: u64, away: Option<(u32, &[u32])>) -> BTreeMap<u32, SessionNow> {
     let Ok(rd) = std::fs::read_dir(proc) else { return BTreeMap::new() };
     let mut seen: BTreeMap<u32, SessionCount> = leaders.iter().map(|l| (*l, SessionCount::default())).collect();
@@ -3794,8 +3828,8 @@ mod tests {
     /// the max, a window past an hour, a leader gone) before `unacked`
     /// (stdout or stdin) before `output` (stdio within the window) before
     /// `busy` (a sample within it over the CPU threshold, or one that saw a
-    /// process but the leader running); a sample older than the window
-    /// counts for nothing; the busiest's CPU is named whatever the verdict.
+    /// process but the leader running, or a relay call); a sample older than the
+    /// window counts for nothing; the busiest's CPU is named whatever the verdict.
     #[test]
     fn the_park_check_refuses_in_its_order() {
         let ask = ParkAsk { grace_s: 600, min_quiet_s: 30, cpu_busy_ms: 500, hold_output: false, owner: ParkOwner { pid: 7, started: 8 } };
@@ -3823,6 +3857,36 @@ mod tests {
         assert_eq!(s.park_check(&s.activity, &ask, now).0, Some(ParkRefusal::Unacked), "stdout not acked");
         s.leader = Some(ExitInfo { code: Some(0), signal: None });
         assert_eq!(s.park_check(&s.activity, &ask, now).0, Some(ParkRefusal::Other), "a leader gone, before all");
+    }
+
+    /// A relay call is work without CPU: the park is refused `busy` for three
+    /// of its windows (inclusive) after the last one seen, 90 s at the Mac's
+    /// 30 s, so a wait's pauses (60 s is the longest ai-docker's client makes)
+    /// never let it park; past them it parks as before. A window of 0 counts
+    /// the look at the park alone. An older call told late takes nothing back.
+    #[test]
+    fn a_relay_call_keeps_a_spawn_from_parking_for_three_windows() {
+        let ask = ParkAsk { grace_s: 600, min_quiet_s: 30, cpu_busy_ms: 300, hold_output: false, owner: ParkOwner { pid: 7, started: 8 } };
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut s = bare_spawn();
+        s.last_io = t0;
+        let refusal = |s: &Spawn, ask: &ParkAsk, now: Instant| s.park_check(&s.activity, ask, now);
+        let client = crate::shim::relay::RelayClient::new(0, PathBuf::new());
+        s.relay = Some(client.clone());
+        assert_eq!(refusal(&s, &ask, at(1000)), (None, 0), "no call yet");
+        client.saw_call(at(1000));
+        client.saw_call(at(990));
+        assert_eq!(refusal(&s, &ask, at(1000)), (Some(ParkRefusal::Busy), 0), "open now");
+        assert_eq!(refusal(&s, &ask, at(1065)), (Some(ParkRefusal::Busy), 0), "a pause of 60 s, and a slow answer after it");
+        assert_eq!(refusal(&s, &ask, at(1090)), (Some(ParkRefusal::Busy), 0), "three windows, inclusive");
+        assert_eq!(refusal(&s, &ask, at(1091)), (None, 0), "the wait is over: it parks as before");
+        assert_eq!(s.relay_call_age(&ask, at(1065)), Some(Duration::from_secs(65)), "named in the refusal's line");
+        let now_alone = ParkAsk { min_quiet_s: 0, ..ask };
+        assert_eq!(refusal(&s, &now_alone, at(1000)), (Some(ParkRefusal::Busy), 0));
+        assert_eq!(refusal(&s, &now_alone, at(1001)), (None, 0), "a window of 0: the look at the park alone");
+        s.last_io = at(995);
+        assert_eq!(refusal(&s, &ask, at(1000)).0, Some(ParkRefusal::Output), "stdio comes first");
     }
 
     /// The busy check's samples: each the session's CPU since the one
@@ -4048,8 +4112,8 @@ mod tests {
     /// A relay client of §V-vm.9's behaviour (inline, as the module builds its own programs): it records next to its
     /// `--socket` its argv (one a line), `<uid>:<gid>`, its descriptors from 3 (comma-separated, `-` for none), its
     /// environment's names (sorted), whether it leads its session, its pid and fd 3's bytes; then by `mode`: `serve`
-    /// (a ready line, TERM writes `.term` and exits 0), `exit` (a refusal line, exit 2), `hang` (TERM ignored,
-    /// `.term-ignored` written, until KILL).
+    /// (a ready line, then the line of a call that ended once a test made `.call`; TERM writes `.term` and exits 0),
+    /// `exit` (a refusal line, exit 2), `hang` (TERM ignored, `.term-ignored` written, until KILL).
     fn fake_client(dir: &Path, mode: &str) -> PathBuf {
         let path = dir.join(format!("fake-relay-client-{mode}"));
         // Its TERM trap first (a TERM while it records runs it once the command at hand ends), its pid next.
@@ -4068,7 +4132,7 @@ mod tests {
                      sid=$(ps -o sess= -p $$ 2>/dev/null | tr -d ' '); if [ \"$sid\" = $$ ]; then echo leader; else echo member; fi > \"$sock.sid\"\n\
                      (umask 077; cat <&3 > \"$sock.session.tmp\"; mv \"$sock.session.tmp\" \"$sock.session\")\n";
         let tail = match mode {
-            "serve" => "echo 'ai-env-relay-client: ready (fake)' >&2\nwhile :; do sleep 0.1; done\n",
+            "serve" => "echo 'ai-env-relay-client: ready (fake)' >&2\nwhile [ ! -e \"$sock.call\" ]; do sleep 0.1; done\necho 'ai-env-relay-client: call - outcome=ok bytes=7 truncated=false ms=80 jti=-' >&2\nwhile :; do sleep 0.1; done\n",
             "exit" => "echo 'ai-env-relay-client: refused: session token' >&2\nexit 2\n",
             _ => "while :; do sleep 0.1; done\n",
         };
@@ -4093,6 +4157,7 @@ mod tests {
             mcp_config: root.join("relay-mcp.json"),
             run_dir: root.join("run/ai-env"),
             socket_dir: root.join("run/ai-env/relay"),
+            unix_sockets: root.join("unix-sockets"),
             net: None,
             agent: (1000, 1000),
         };
@@ -4286,6 +4351,66 @@ mod tests {
         assert_eq!(c.exited().1.code, Some(0), "the spawn ran without its client");
         let log = LOG.lock().unwrap().join("\n");
         assert!(!echoes(&log, &token) && !log.contains("\"MA==\"") && !log.contains("{\"v\":1"), "no line holds the session");
+    }
+
+    /// The relay client's line of a call that ended is that call seen, however short it was: a spawn that parked before
+    /// it (its client's other lines are no call) is refused `busy` after it, and the refusal's line names the call.
+    #[tokio::test]
+    async fn a_call_the_client_tells_of_refuses_the_park() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let m = SpawnManager::new(relay_opts(&root, &fake_client(&root, "serve")));
+        let (id, pid) = start(&m, 1, relay_req(&["sleep", "300"], &relay_token())).await;
+        let logged = |line: &str| LOG.lock().unwrap().iter().any(|l| l == line);
+        let ready = format!("ai-env: relay {id} ai-env-relay-client: ready (fake)");
+        assert!(wait_until(WAIT, || logged(&ready)).await);
+        // The Mac's window of 30 s: the spawn's last stdio (its start) is set back past it.
+        let ask = ParkAsk { grace_s: 600, min_quiet_s: 30, cpu_busy_ms: 300, hold_output: false, owner: ParkOwner { pid: 7, started: 8 } };
+        m.inner.lock().spawns.get_mut(&id).unwrap().last_io -= Duration::from_secs(60);
+        let parked = m.park(1, &id, ask).await;
+        assert!(matches!(parked, Frame::Parked { .. }), "no call yet: {parked:?}");
+        std::fs::write(root.join(format!("run/ai-env/relay/{pid}.sock.call")), "").unwrap();
+        let call = format!("ai-env: relay {id} ai-env-relay-client: call - outcome=ok bytes=7 truncated=false ms=80 jti=-");
+        assert!(wait_until(WAIT, || logged(&call)).await);
+        let refused = m.park(1, &id, ask).await;
+        assert!(matches!(refused, Frame::ParkRefused { reason: ParkRefusal::Busy, .. }), "a call a moment ago: {refused:?}");
+        let named = |l: &String| l.starts_with(&format!("ai-env: spawn {id} park refused (busy): ")) && l.contains(" ms, relay call ") && l.ends_with(" s ago");
+        assert!(LOG.lock().unwrap().iter().any(named), "the refusal's line names the call");
+        m.shutdown("test").await;
+    }
+
+    /// A call that is still open is seen in the kernel's list of sockets (a planted one here; the real one is
+    /// `shim_docker`'s): by the sampler, with no park asked, and by the look at the park, in a window of 0 too. A
+    /// listener alone is no call, and a call is its own spawn's alone.
+    #[tokio::test]
+    async fn an_open_relay_call_is_seen_by_the_sampler_and_at_the_park() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let o = relay_opts(&root, &fake_client(&root, "serve"));
+        let relay = o.relay.clone().unwrap();
+        let m = SpawnManager::new(o);
+        let (id, pid) = start(&m, 1, relay_req(&["sleep", "300"], &relay_token())).await;
+        let (other, _) = start(&m, 1, relay_req(&["sleep", "300"], &relay_token())).await;
+        let socket = crate::wire::relay::socket_path(&relay.socket_dir, pid);
+        let list = |calls: &str| {
+            // The agent's own socket first, its path not UTF-8: it hides nothing.
+            let mut text = b"Num       RefCount Protocol Flags    Type St Inode Path\n0000000000000000: 00000002 00000000 00010000 0001 01 20001 /tmp/\xff\xfe\n".to_vec();
+            text.extend_from_slice(format!("0000000000000000: 00000002 00000000 00010000 0001 01 20002 {}\n{calls}", socket.display()).as_bytes());
+            std::fs::write(&relay.unix_sockets, text).unwrap();
+        };
+        let open = format!("0000000000000000: 00000003 00000000 00000000 0001 03 20003 {}\n", socket.display());
+        let last_call = |id: &SpawnId| m.inner.lock().spawns[id].relay.as_ref().unwrap().last_call();
+        list(&open);
+        assert!(wait_until(ACTIVITY_SAMPLE * 3, || last_call(&id).is_some()).await, "the sampler's look, no park asked");
+        let ask = ParkAsk { grace_s: 600, min_quiet_s: 0, cpu_busy_ms: 300, hold_output: false, owner: ParkOwner { pid: 7, started: 8 } };
+        list("");
+        let parked = m.park(1, &id, ask).await;
+        assert!(matches!(parked, Frame::Parked { .. }), "the listener alone: {parked:?}");
+        list(&open);
+        let refused = m.park(1, &id, ask).await;
+        assert!(matches!(refused, Frame::ParkRefused { reason: ParkRefusal::Busy, .. }), "open now: {refused:?}");
+        assert_eq!(last_call(&other), None, "another spawn's call");
+        m.shutdown("test").await;
     }
 
     /// V-R2, V-R3: `SpawnOpts.relay` `None` and a relay field: `bad_request` naming the missing cap; with relay

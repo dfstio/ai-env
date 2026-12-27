@@ -172,6 +172,13 @@ pub const JWT_START: &str = start("eyJ ");
 const KEY_NAMES: [&str; 7] =
     ["x-aws-proxy-auth", "authorization", "accesstoken", "git_config_value_", "oauth", "token", "secret"];
 
+/// What the variables of credentials for Docker work start with (`bridge::relay::vm_env::credential`). A value under one may
+/// hold any character, quotes too, so all of the line behind the name is masked.
+pub const DOCKER_CREDENTIALS: [&str; 3] = ["AI_DOCKER_REGISTRY_", "AI_DOCKER_GIT_", "AI_DOCKER_SECRET_"];
+/// What follows such a name and its colon in a message the credential was taken out of (`vm_env::pasted`): no value. A chat
+/// keeps a title that repeats it, as `bridge::title::clean` drops one that is changed here.
+const TAKEN_OUT: [&str; 2] = ["stored in this project's .env]", "taken out of this message"];
+
 fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
@@ -183,8 +190,9 @@ fn is_ident_char(b: u8) -> bool {
 
 /// Mask secrets in a log line: `sk-ant-…` tokens, `eyJ…` tokens of at least
 /// [`JWE_MIN_LEN`] chars, AWS access key ids (`AKIA…`/`ASIA…`), registered
-/// values, and the values of key-shaped assignments (`token=`,
-/// `Authorization:`, `x-aws-proxy-auth:`, …).
+/// values, the values of key-shaped assignments (`token=`,
+/// `Authorization:`, `x-aws-proxy-auth:`, …), and what follows the name of a
+/// credential for Docker work ([`DOCKER_CREDENTIALS`]).
 pub fn scrub(text: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
@@ -248,7 +256,11 @@ pub fn scrub(text: &str) -> Cow<'_, str> {
                 let value = &rest[m.value_start..];
                 // A quoted value ends at its closing quote; a header value runs to the end of
                 // the line (it may hold `,`); a bare `k=v` stops at the next list delimiter.
-                let stops: &[char] = if m.quoted || m.header { &['"', '\n', '\r'] } else { &['"', ',', '}', '\n', '\r'] };
+                let stops: &[char] = match m {
+                    KeyMatch { whole_line: true, .. } => &['\n', '\r'],
+                    KeyMatch { quoted: true, .. } | KeyMatch { header: true, .. } => &['"', '\n', '\r'],
+                    _ => &['"', ',', '}', '\n', '\r'],
+                };
                 let vlen = value.find(stops).unwrap_or(value.len());
                 let raw = &value[..vlen];
                 if !raw.trim().is_empty() {
@@ -289,10 +301,25 @@ struct KeyMatch {
     /// credential after it is masked, and the value runs to the end of the
     /// line (header values may contain `,`).
     header: bool,
+    /// A credential for Docker work: the value is all that follows, its quotes
+    /// included.
+    whole_line: bool,
 }
 
 /// Auth schemes left visible in a header value; the credential follows them.
 const AUTH_SCHEMES: [&str; 2] = ["bearer", "basic"];
+
+/// The length of the quotes and blanks that `s` starts with, no line end among them, as JSON writes them too (`\"`, `\t`).
+fn quotes_and_blanks(s: &str) -> usize {
+    let mut len = 0;
+    loop {
+        match s[len..].chars().next() {
+            Some('\\') if s[len + 1..].starts_with('t') => len += 2,
+            Some(c) if matches!(c, '\\' | '"') || c.is_whitespace() && !matches!(c, '\n' | '\r') => len += c.len_utf8(),
+            _ => return len,
+        }
+    }
+}
 
 fn ws_len(s: &str) -> usize {
     s.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
@@ -306,6 +333,18 @@ fn key_shaped(rest: &str) -> Option<KeyMatch> {
     let key_len = rest.bytes().take_while(|b| is_ident_char(*b)).count();
     if key_len == 0 {
         return None;
+    }
+    if DOCKER_CREDENTIALS.iter().any(|k| rest[..key_len].contains(k)) {
+        // `NAME=…`, `NAME: …`, `"NAME": …`, `"name":"NAME","value":…` as the VM's command is asked and answers, and each of
+        // them in a JSON string.
+        let past = |s: &'_ str| rest.len() - s.len() + quotes_and_blanks(s);
+        let mut at = past(&rest[key_len..]);
+        if let Some(value) = rest[at..].strip_prefix(',').and_then(|s| rest[past(s)..].strip_prefix("value")) {
+            at = past(value);
+        }
+        let value = rest[at..].strip_prefix(['=', ':'])?.trim_start_matches([' ', '\t']);
+        let taken_out = TAKEN_OUT.iter().any(|text| value.starts_with(text));
+        return (!taken_out).then(|| KeyMatch { value_start: rest.len() - value.len(), quoted: false, header: false, whole_line: true });
     }
     let lower = rest[..key_len].to_ascii_lowercase();
     if !KEY_NAMES.iter().any(|k| lower.contains(k)) {
@@ -339,7 +378,7 @@ fn key_shaped(rest: &str) -> Option<KeyMatch> {
             }
         }
     }
-    Some(KeyMatch { value_start: pos, quoted, header })
+    Some(KeyMatch { value_start: pos, quoted, header, whole_line: false })
 }
 
 /// `io::Write` adapter that scrubs each complete line before forwarding it.
@@ -579,6 +618,32 @@ mod tests {
         // Non-matching keys are untouched.
         assert_eq!(scrub("tokens_per_second=8080 owner=mike"), "tokens_per_second=[redacted:len=15]");
         assert_eq!(scrub("port=8080 owner=mike token"), "port=8080 owner=mike token");
+    }
+
+    /// A credential for Docker work, whatever its value holds and however the line writes it: a raw line of the host's, a
+    /// request to the VM's command and its answer, a shell's trace. What stands before the name stays, and so does a line that
+    /// only names one.
+    #[test]
+    fn scrub_docker_credentials_to_the_lines_end() {
+        let (a, b) = (random_alnum(12), random_alnum(12));
+        for prefix in DOCKER_CREDENTIALS {
+            for value in [format!("\"{a} {b}\""), format!("'{a}\"{b}'"), format!("{a}, {b}}}"), format!("\"{a}\\\" {b}\"")] {
+                let plain = format!("+ export {prefix}ONE={value} && run");
+                let host = serde_json::json!({"type": "user", "message": {"content": format!("use\n{prefix}ONE={value}\nplease")}, "uuid": "u"}).to_string();
+                let traced = serde_json::to_string(&host).unwrap();
+                let held = serde_json::json!({format!("{prefix}ONE"): value}).to_string();
+                let request = format!(r#"{{"credentials":[{{"name":"{prefix}ONE","value":{},"place":"named"}}]}}"#, serde_json::to_string(&value).unwrap());
+                let asked = serde_json::to_string(&request).unwrap();
+                let blanks = ["\t", " \u{a0}", "\u{3000}"].map(|blank| serde_json::json!({"text": format!("{prefix}ONE{blank}={value}")}).to_string());
+                for line in [plain.clone(), host, traced, held, request, asked, format!("{prefix}ONE: {value}"), format!("{prefix}ONE\u{a0}= {value}")].into_iter().chain(blanks) {
+                    let out = scrub(&line);
+                    assert!(!echoes(&out, &a) && !echoes(&out, &b) && out.contains(&format!("{prefix}ONE")), "{out}");
+                }
+                assert_eq!(scrub(&format!("{plain}\nnext line")), format!("+ export {prefix}ONE=[redacted:len={}]\nnext line", value.len() + 7));
+            }
+            let named = format!("the credential {prefix}ONE is in the .env, {prefix}TWO too");
+            assert_eq!(scrub(&named), named);
+        }
     }
 
     #[test]

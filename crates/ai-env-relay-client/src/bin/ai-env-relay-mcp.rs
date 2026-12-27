@@ -20,7 +20,7 @@ struct Cli {
     /// Use this socket, with no discovery (tests)
     #[arg(long, value_name = "PATH", hide = true)]
     socket: Option<PathBuf>,
-    /// Read or set the agent tokens in the project's .env, for the Mac: JSON on stdin and stdout
+    /// Read or set the agent tokens and Docker credentials in the project's .env, for the Mac: JSON on stdin and stdout
     #[arg(long, value_name = "OP", hide = true, conflicts_with_all = ["socket", "socket_dir"])]
     env_file: Option<envfile::Op>,
 }

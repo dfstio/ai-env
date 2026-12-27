@@ -11,8 +11,10 @@
 //! The session brings a chat to the relay and opens nothing there. What opens a source is an agent token, which the owner
 //! mints and puts into the project's `.env`: the MCP server reads it at each call ([`tokens`]) and hands it to the client
 //! with the request.
-//! The Mac reads and sets those lines through the same program ([`envfile`]).
+//! The Mac reads and sets those lines through the same program ([`envfile`]), and the lines with credentials for Docker work
+//! beside them ([`credentials`]), which no program of this crate uses.
 pub mod convert;
+pub mod credentials;
 pub mod dial;
 pub mod envfile;
 pub mod local;

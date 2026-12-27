@@ -4699,14 +4699,14 @@ async fn carry_leave<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: End
         let (vm, _) = running_resumed(&**api, &c.from_vm, ctx.poll(Poll::RESUMED)).await?;
         let row = vm_registry::read_row(&plan.paths, &c.from_vm)?.ok_or_else(|| BridgeError::Config(format!("{} has no row", c.from_vm)))?;
         let tokens = async {
-            // This process ended no turn there, so it holds none of the chat's agent tokens yet.
+            // This process ended no turn there, so it holds none of the chat's agent tokens and credentials yet.
             if !has_relay(plan) {
                 return;
             }
             let Ok(env) = agent_env(ctx, &**api, &**ep, &row, Some(&vm)) else { return };
             match vm_env::read(&env, spawn_env(ctx, &row, &[]), &plan.ws.vm_cwd).await {
                 Ok(lines) => plan.env_tokens.bring(lines),
-                Err(e) => tracing::info!(vm = %c.from_vm, "the carry: the chat's agent tokens were not read: {e}"),
+                Err(e) => tracing::info!(vm = %c.from_vm, "the carry: the lines of the chat's .env were not read: {e}"),
             }
         };
         tokio::join!(leave_vm(ctx, &plan.ws, plan.transcript_sync.as_ref(), api, &row, &vm, plan.resume.as_deref()), tokens).0

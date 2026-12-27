@@ -124,7 +124,7 @@ name = "shim_docker"
 path = "tests/shim_docker.rs"
 required-features = ["shim"]
 
-# Opt-in (AI_ENV_DOCKER_TESTS=1, every test #[ignore]d): the real `ai-env vm exec` against the
+# Opt-in (AI_ENV_DOCKER_TESTS=1, every Docker test #[ignore]d): the real `ai-env vm exec` against the
 # locally built image through the tests' fake endpoint (`make test-docker`, after shim_docker).
 [[test]]
 name = "docker_exec"

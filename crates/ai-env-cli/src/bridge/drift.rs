@@ -26,12 +26,32 @@ pub const ENV_PREFIXES: [&str; 8] = ["CLAUDE_", "ANTHROPIC_", "MCP_", "DISABLE_"
 /// S13 (A6): extension 2.1.312 starts chats with three new names.
 /// `CLAUDE_CODE_EMIT_USER_PROMPT_SUBMIT_HOOK_EVENTS` is forwarded by default; the two start-up names are reviewed
 /// here, because the pump counts any stdout line as the CLI's start (`gen_output`).
+/// Extension 2.1.358 (read from its extension.js, 27 Dec 2026) sets eleven more, none forwarded. A name that makes
+/// claude go on with a cut-off turn must never be: it would stay set for every later claude of the chat, and at a move
+/// or a restart of claude ai-env replays the unanswered lines itself (`hoststate`), so the turn could run twice. After a
+/// window's reload nothing is replayed: there a cut-off turn stays cut off. A name that may move lines around a turn's
+/// result needs a measurement first: the pump settles a turn, parks a chat and tells an account's limit by the order of
+/// lines. The others say only what the window shows or how it started the chat, and a remote chat needs none of them.
 pub const ENV_REVIEWED: &[(&str, &str)] = &[
     ("CLAUDE_CODE_CONFIG_PROBE", "marks the extension's config probe; remote probes have run without it since S8"),
     ("CLAUDE_CODE_EMIT_STARTUP_TIMING", "start-up timing for the extension's own log; nothing remote reads it"),
     // S13 (A6): extension 2.1.312's two start-up names.
     ("CLAUDE_CODE_SDK_READS_STARTUP_MARKS", "start-up marks, keep_alive lines before the initialize answer that feed only the SDK's init-timeout note; on a VM they make a claude that dies at its start look started, which costs S11's start-up respawn"),
     ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "a result line on a known start-up failure, beside its stderr; on a VM it makes a failed start look started, which costs S11's start-up respawn; remote failures end on stderr, as since S8"),
+    // Extension 2.1.358: a cut-off turn, gone on with after a window's reload.
+    ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "claude goes on with a cut-off turn by itself; at a move ai-env replays the unanswered lines too, so the turn could run twice"),
+    ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "how old a turn RESUME_INTERRUPTED_TURN may run again; never without it"),
+    ("CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS", "how such a resume shows the cut-off tool calls; never without RESUME_INTERRUPTED_TURN"),
+    // Its lines around a turn's result.
+    ("CLAUDE_CODE_DESKTOP_RESULT_FIRST", "by its name it moves the result line; the pump relies on the order of lines and this one was never measured"),
+    ("CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS", "a Stop hook's start and end, which only the window's new look shows; whether such a line can follow the result was never measured"),
+    // What the window shows, and how it started the chat.
+    ("CLAUDE_CODE_HOST_SHOWS_CONNECTION_NOTICE", "the window has a connection notice of its own; nothing on a VM needs it"),
+    ("CLAUDE_CODE_HOST_READS_NO_BASH_EDIT_DIFF", "the window reads no diff of a Bash edit; without the name claude may send one that nobody reads"),
+    ("CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF", "the window can open a diff's question on No; what claude does without the name was never measured"),
+    ("CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME", "the same for the browser's questions"),
+    ("CLAUDE_CODE_HOST_STARTED_AHEAD", "the window started the chat's process before its first message; what claude does with it was never measured"),
+    ("CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS", "the chat was started from a suggestion in another one; nothing on a VM needs it"),
 ];
 /// The most names or flags one row lists before ` (+<k> more)`.
 pub const DRIFT_LIST_MAX: usize = 12;
@@ -512,7 +532,7 @@ mod tests {
         // Two windows on one version: its rows once; a window on another version: that version's rows only.
         assert_eq!(env_and_flag_rows(&rows, &[window(EXT), window(EXT)], &w).len(), 3);
         assert!(env_and_flag_rows(&rows, &[window("2.1.309")], &w).is_empty());
-        // Doctor's call: no root, no census, or no window still running: no env or flag row.
+        // Doctor's call, on a version newer than the view's pin: no root, no census, or no window still running: no env or flag row.
         let ext_dir = tempfile::tempdir().unwrap();
         assert!(doctor_rows(None, ext_dir.path(), &w).is_empty());
         let root = tempfile::tempdir().unwrap();
@@ -520,7 +540,7 @@ mod tests {
         assert!(doctor_rows(Some(&paths), ext_dir.path(), &w).is_empty(), "no census");
         std::fs::create_dir_all(paths.logs()).unwrap();
         let census = |host: u32| {
-            let r = json!({"v": 1, "ts": "2026-10-23T10:00:00Z", "start": crate::wire::time::unix_now_ms(), "pid": 4243, "ppid": host, "ext": EXT, "route": "remote", "reason": "session",
+            let r = json!({"v": 1, "ts": "2026-10-23T10:00:00Z", "start": crate::wire::time::unix_now_ms(), "pid": 4243, "ppid": host, "ext": "2.1.360", "route": "remote", "reason": "session",
                 "argv": ["/w/ai-env-claude", "/b/claude", "--new-flag"], "env_names": ["CLAUDE_CODE_NEW_THING"]});
             std::fs::write(paths.census(), format!("{r}\n")).unwrap();
         };
@@ -531,46 +551,46 @@ mod tests {
         census(std::process::id());
         let lines = texts(&doctor_rows(Some(&paths), ext_dir.path(), &w));
         assert_eq!(lines.len(), 4, "{lines:?}");
-        assert!(lines[0].starts_with("[!! ] extension 2.1.310 starts chats with env names neither forwarded nor reviewed: CLAUDE_CODE_NEW_THING  <- "), "{lines:?}");
-        assert!(lines[1].starts_with("[-  ] extension 2.1.310 starts chats without CLAUDE_AGENT_SDK_VERSION, "), "{lines:?}");
-        assert!(lines[2].starts_with("[!! ] extension 2.1.310 passes flags the router does not classify: --new-flag  <- "), "{lines:?}");
-        assert_eq!(lines[3], "[-  ] view format: 2.1.310's extension.js cannot be read (missing)");
+        assert!(lines[0].starts_with("[!! ] extension 2.1.360 starts chats with env names neither forwarded nor reviewed: CLAUDE_CODE_NEW_THING  <- "), "{lines:?}");
+        assert!(lines[1].starts_with("[-  ] extension 2.1.360 starts chats without CLAUDE_AGENT_SDK_VERSION, "), "{lines:?}");
+        assert!(lines[2].starts_with("[!! ] extension 2.1.360 passes flags the router does not classify: --new-flag  <- "), "{lines:?}");
+        assert_eq!(lines[3], "[-  ] view format: 2.1.360's extension.js cannot be read (missing)");
     }
 
     #[test]
     fn the_view_row_is_ok_with_every_reader_string_and_names_the_missing_ones() {
         let dir = tempfile::tempdir().unwrap();
-        bundle(dir.path(), "2.1.310", &every_string());
+        bundle(dir.path(), "2.1.360", &every_string());
         // Without `"ai-title"` (its bare word stays, unquoted) and `teamName`.
         let lacking = every_string().replace("a.\"ai-title\"=b;", "ai-title").replace("teamName", "team");
-        bundle(dir.path(), "2.1.311", &lacking);
+        bundle(dir.path(), "2.1.361", &lacking);
         let read = |v: &str| read_extension_js(dir.path(), v);
         assert_eq!(
-            texts(&view_rows(&s(&["2.1.310", "2.1.311"]), &read)),
+            texts(&view_rows(&s(&["2.1.360", "2.1.361"]), &read)),
             vec![
-                "[ok ] view format: 2.1.310's reader still names the view's fields (pinned at 2.1.302)".to_string(),
-                "[!! ] view format: 2.1.311's reader lacks: \"ai-title\", teamName  <- re-check src/wire/view.rs".to_string(),
+                "[ok ] view format: 2.1.360's reader still names the view's fields (pinned at 2.1.358)".to_string(),
+                "[!! ] view format: 2.1.361's reader lacks: \"ai-title\", teamName  <- re-check src/wire/view.rs".to_string(),
             ]
         );
         // Doctor's call with no census: the installed bundle (the highest) alone.
-        assert_eq!(texts(&doctor_rows(None, dir.path(), &WrapperCfg::default())), vec!["[!! ] view format: 2.1.311's reader lacks: \"ai-title\", teamName  <- re-check src/wire/view.rs".to_string()]);
+        assert_eq!(texts(&doctor_rows(None, dir.path(), &WrapperCfg::default())), vec!["[!! ] view format: 2.1.361's reader lacks: \"ai-title\", teamName  <- re-check src/wire/view.rs".to_string()]);
         // Every string missing: at most DRIFT_LIST_MAX named.
-        bundle(dir.path(), "2.1.312", "nothing here");
-        let lines = texts(&view_rows(&s(&["2.1.312"]), &read));
+        bundle(dir.path(), "2.1.362", "nothing here");
+        let lines = texts(&view_rows(&s(&["2.1.362"]), &read));
         assert!(lines[0].ends_with(&format!(" (+{} more)  <- re-check src/wire/view.rs", VIEW_READER_STRINGS.len() - DRIFT_LIST_MAX)), "{lines:?}");
     }
 
     #[test]
     fn a_version_at_or_below_the_pin_has_no_view_row() {
         let never = |v: &str| -> Result<Vec<u8>, String> { panic!("{v}'s bundle is never read") };
-        let low = s(&["2.1.302", "2.1.301", "2.0.999", "1.9.400", "2.1.302-beta", "2.1.302+b", "2.1.302.9", "unrecognised", "2.1", "2.1.x", ""]);
+        let low = s(&["2.1.358", "2.1.357", "2.0.999", "1.9.400", "2.1.358-beta", "2.1.358+b", "2.1.358.9", "unrecognised", "2.1", "2.1.x", ""]);
         assert!(view_rows(&low, &never).is_empty());
-        // Newer, numerically (2.1.1000 is newer than 2.1.302), a suffixed one by its core; each version once.
+        // Newer, numerically (2.1.1000 is newer than 2.1.358), a suffixed one by its core; each version once.
         let ok = |_: &str| -> Result<Vec<u8>, String> { Ok(every_string().into_bytes()) };
-        let lines = texts(&view_rows(&s(&["2.1.1000", "2.1.303-beta", "3.0.0", "2.1.1000", "2.1.302", "2.1.303.1"]), &ok));
+        let lines = texts(&view_rows(&s(&["2.1.1000", "2.1.359-beta", "3.0.0", "2.1.1000", "2.1.358", "2.1.359.1"]), &ok));
         assert_eq!(
             lines.iter().map(|l| l.split('\'').next().unwrap_or_default()).collect::<Vec<_>>(),
-            ["[ok ] view format: 2.1.1000", "[ok ] view format: 2.1.303-beta", "[ok ] view format: 3.0.0", "[ok ] view format: 2.1.303.1"]
+            ["[ok ] view format: 2.1.1000", "[ok ] view format: 2.1.359-beta", "[ok ] view format: 3.0.0", "[ok ] view format: 2.1.359.1"]
         );
     }
 
@@ -580,33 +600,33 @@ mod tests {
         let p = dir.path();
         let at = |v: &str| p.join(format!("anthropic.claude-code-{v}-darwin-arm64"));
         // No extension.js; a symlink to a good one; a directory; a FIFO (never waited on); one over VIEW_JS_MAX.
-        std::fs::create_dir_all(at("2.1.310")).unwrap();
+        std::fs::create_dir_all(at("2.1.360")).unwrap();
         bundle(p, "2.1.400", &every_string());
-        std::fs::create_dir_all(at("2.1.311")).unwrap();
-        std::os::unix::fs::symlink(at("2.1.400").join("extension.js"), at("2.1.311").join("extension.js")).unwrap();
-        std::fs::create_dir_all(at("2.1.312").join("extension.js")).unwrap();
-        std::fs::create_dir_all(at("2.1.313")).unwrap();
-        let fifo = std::ffi::CString::new(at("2.1.313").join("extension.js").to_string_lossy().into_owned()).unwrap();
+        std::fs::create_dir_all(at("2.1.361")).unwrap();
+        std::os::unix::fs::symlink(at("2.1.400").join("extension.js"), at("2.1.361").join("extension.js")).unwrap();
+        std::fs::create_dir_all(at("2.1.362").join("extension.js")).unwrap();
+        std::fs::create_dir_all(at("2.1.363")).unwrap();
+        let fifo = std::ffi::CString::new(at("2.1.363").join("extension.js").to_string_lossy().into_owned()).unwrap();
         // SAFETY: mkfifo reads the NUL-terminated path `fifo` owns and nothing else.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        std::fs::create_dir_all(at("2.1.314")).unwrap();
-        std::fs::File::create(at("2.1.314").join("extension.js")).unwrap().set_len(VIEW_JS_MAX + 1).unwrap();
+        std::fs::create_dir_all(at("2.1.364")).unwrap();
+        std::fs::File::create(at("2.1.364").join("extension.js")).unwrap().set_len(VIEW_JS_MAX + 1).unwrap();
         let read = |v: &str| read_extension_js(p, v);
         assert_eq!(
-            texts(&view_rows(&s(&["2.1.309-gone", "2.1.310", "2.1.311", "2.1.312", "2.1.313", "2.1.314", "2.1.400"]), &read)),
+            texts(&view_rows(&s(&["2.1.359-gone", "2.1.360", "2.1.361", "2.1.362", "2.1.363", "2.1.364", "2.1.400"]), &read)),
             vec![
-                "[-  ] view format: 2.1.309-gone's extension.js cannot be read (missing)".to_string(),
-                "[-  ] view format: 2.1.310's extension.js cannot be read (missing)".to_string(),
-                "[-  ] view format: 2.1.311's extension.js cannot be read (a symlink)".to_string(),
-                "[-  ] view format: 2.1.312's extension.js cannot be read (not a regular file)".to_string(),
-                "[-  ] view format: 2.1.313's extension.js cannot be read (not a regular file)".to_string(),
-                "[-  ] view format: 2.1.314's extension.js cannot be read (larger than 64 MiB)".to_string(),
-                "[ok ] view format: 2.1.400's reader still names the view's fields (pinned at 2.1.302)".to_string(),
+                "[-  ] view format: 2.1.359-gone's extension.js cannot be read (missing)".to_string(),
+                "[-  ] view format: 2.1.360's extension.js cannot be read (missing)".to_string(),
+                "[-  ] view format: 2.1.361's extension.js cannot be read (a symlink)".to_string(),
+                "[-  ] view format: 2.1.362's extension.js cannot be read (not a regular file)".to_string(),
+                "[-  ] view format: 2.1.363's extension.js cannot be read (not a regular file)".to_string(),
+                "[-  ] view format: 2.1.364's extension.js cannot be read (larger than 64 MiB)".to_string(),
+                "[ok ] view format: 2.1.400's reader still names the view's fields (pinned at 2.1.358)".to_string(),
             ]
         );
         // Any reader's error is the note's why.
-        assert_eq!(texts(&view_rows(&s(&["2.1.310"]), &|_| Err("denied".to_string()))), vec!["[-  ] view format: 2.1.310's extension.js cannot be read (denied)".to_string()]);
-        assert_eq!(read_extension_js(p, "../2.1.310"), Err("not a version".to_string()));
+        assert_eq!(texts(&view_rows(&s(&["2.1.360"]), &|_| Err("denied".to_string()))), vec!["[-  ] view format: 2.1.360's extension.js cannot be read (denied)".to_string()]);
+        assert_eq!(read_extension_js(p, "../2.1.360"), Err("not a version".to_string()));
     }
 
     /// S12 (R2-6): a refresh name an extension sets (`remote::env::HOST_REFRESH_NAMES`, which `[wrapper]` refuses) is
@@ -622,14 +642,30 @@ mod tests {
         assert_eq!(texts(&env_and_flag_rows(&rows, &[window(EXT)], &w)), Vec::<String>::new());
     }
 
-    /// S12 (R2), S13 (A6): `ENV_REVIEWED` keeps the four names no session forwards, in order (S8's two, then
-    /// extension 2.1.312's two start-up names), none of the default `env_forward`'s, each with its why: a reviewed
+    /// S12 (R2), S13 (A6): `ENV_REVIEWED` keeps the names no session forwards, in order (S8's two, extension 2.1.312's
+    /// two start-up names, then 2.1.358's eleven), none of the default `env_forward`'s, each with its why: a reviewed
     /// name that is also forwarded by default would hide a list that left it out (R2-2).
     #[test]
     fn no_reviewed_name_is_a_default_forwarded_one() {
         assert_eq!(
             ENV_REVIEWED.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
-            ["CLAUDE_CODE_CONFIG_PROBE", "CLAUDE_CODE_EMIT_STARTUP_TIMING", "CLAUDE_CODE_SDK_READS_STARTUP_MARKS", "CLAUDE_CODE_STARTUP_FAILURE_RESULTS"]
+            [
+                "CLAUDE_CODE_CONFIG_PROBE",
+                "CLAUDE_CODE_EMIT_STARTUP_TIMING",
+                "CLAUDE_CODE_SDK_READS_STARTUP_MARKS",
+                "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS",
+                "CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS",
+                "CLAUDE_CODE_DESKTOP_RESULT_FIRST",
+                "CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS",
+                "CLAUDE_CODE_HOST_SHOWS_CONNECTION_NOTICE",
+                "CLAUDE_CODE_HOST_READS_NO_BASH_EDIT_DIFF",
+                "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF",
+                "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME",
+                "CLAUDE_CODE_HOST_STARTED_AHEAD",
+                "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
+            ]
         );
         let forward = WrapperCfg::default().env_forward;
         for (name, why) in ENV_REVIEWED {
@@ -668,6 +704,20 @@ mod tests {
             s(&["CLAUDE_CODE_CONFIG_PROBE", "CLAUDE_CODE_EMIT_STARTUP_TIMING", "CLAUDE_CODE_SDK_READS_STARTUP_MARKS", "CLAUDE_CODE_STARTUP_FAILURE_RESULTS"])
         );
         assert_eq!(EXT, "2.1.310");
+    }
+
+    /// A 2.1.358 window whose chats carry the default forwarded names and every reviewed one has no env row, and a
+    /// remote session carries none of the names that make claude go on with a cut-off turn: at a move ai-env replays
+    /// the unanswered lines itself, so the turn could run twice.
+    #[test]
+    fn extension_2_1_358s_names_are_reviewed_and_a_cut_off_turn_is_never_resumed_twice() {
+        let w = WrapperCfg::default();
+        let env: Vec<&str> = forwarded().into_iter().chain(ENV_REVIEWED.iter().map(|(n, _)| *n)).collect();
+        let rows = vec![row("session", "2.1.358", &["--verbose"], &env)];
+        assert!(env_and_flag_rows(&rows, &[window("2.1.358")], &w).is_empty(), "{:?}", texts(&env_and_flag_rows(&rows, &[window("2.1.358")], &w)));
+        let carried = crate::bridge::remote::env::session_env(&crate::bridge::config::BridgeConfig::default(), &|n| env.contains(&n).then(|| "1".into())).unwrap();
+        assert!(carried.contains_key("CLAUDE_CODE_ENTRYPOINT"));
+        assert!(!carried.keys().any(|n| n.starts_with("CLAUDE_CODE_RESUME_")), "{carried:?}");
     }
 
     /// S13 (A6-6, A6-8): a 2.1.310 window, whose bundle never sets the hook name, gets exactly the gone note for

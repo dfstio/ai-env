@@ -277,6 +277,8 @@ ai-env session list [--json] [--title TEXT] | show UUID [--json] [--settings-dif
                                                           #   list: each chat's name last, --title only the chats whose name holds TEXT (S12)
 ai-env session migrate UUID [--json]                      # a remote chat to a new VM now: its running wrapper moves it between turns,
                                                           #   else this command does (S10; one Touch ID either way)
+ai-env session env UUID                                   # credentials for Docker work into the .env of a remote chat's project in its
+                                                          #   VM: their lines on stdin (pbpaste | …); one Touch ID; prints their names
 ai-env session stage UUID [--warm] [--json] | sync UUID [--json]   # a chat begun on this Mac into S3, its view left / a remote chat's
                                                           #   transcript from its VM to S3 now (S9; one Touch ID each; --warm adds vm warm's and restores the chat into its VM)
 ai-env session gc --remote [--older-than DAYS] [--yes] [--json] | migrate-s9 [--yes] [--json]   # the S3 transcripts of chats closed over
@@ -1374,7 +1376,10 @@ make test-docker deploy   # the image with the rule (test-docker builds the zip 
   shows a prompt hook's start and end); extension 2.1.312's `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and
   `CLAUDE_CODE_STARTUP_FAILURE_RESULTS` are not forwarded: either makes a claude that fails at its start
   look started (it prints before its `initialize` answer), which costs the restart with the next claude
-  (stage S11). A list that names them forwards them anyway;
+  (stage S11). Extension 2.1.358 sets eleven more names, and none is forwarded (stage S11's drift rows
+  list them). A list that names one of these forwards it anyway; never name
+  `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` there: when a chat moves to another VM, claude would go on with the
+  cut-off turn by itself while ai-env sends its message again, and the turn could run twice;
 - the scans are tripwires, not proofs: a secret in a shape no rule knows, in a tracked or untracked
   file, goes to AWS; `box seed --dry-run` shows what a first seed would carry. A chat's transcript holds
   what its tools printed: since S9 a remote chat's stays in the VM and in S3 (the Mac never receives it
@@ -1500,7 +1505,7 @@ ai-env lab list                  # the probes, touchid-gui among them (the prewa
 - IDE tools (diagnostics, open editors, diffs) are not available here.
 - Do not install system packages or change the machine's configuration. The network reaches only the Anthropic API, crates.io and the hosts the developer allowed.
 - Never write credentials, tokens or keys to disk, into commits, or into command lines.
-- The `AI_ENV_JWT_…` lines in the project's `.env` are the developer's tokens for information sources; the ai-env tool reads them itself. Leave them as they are, and never print, copy or commit one.
+- The `AI_ENV_JWT_…` lines in the project's `.env` are the developer's tokens for information sources, and the `AI_DOCKER_…` lines the credentials for Docker work; the ai-env and ai-docker tools read them themselves. Leave them as they are, and never print, copy or commit one.
 ```
 
 Debug builds also honour `AI_ENV_BRIDGE_LAB_TRANSCRIPT=skip`: a resumed remote session's first start
@@ -1940,10 +1945,24 @@ memory, and claude kept its token in its own). Several chats on one VM each park
 VM suspends only once all are silent. `ai-env session list` shows a parked chat as `parked`.
 
 The shim refuses a park while the chat's processes are at work: more than 300 ms of CPU in a 10 s
-sample, a process running (one the agent detached included) or any stdio, within the last 30 s; the
-wrapper asks again after `park_after_s`. A build or a test run therefore keeps its VM up and finishes.
-What waits quietly is frozen with the VM and goes on only when it resumes: a timer, a `sleep`, a
-server, a job waiting on the network.
+sample, a process running (one the agent detached included) or any stdio, within the last 30 s, or a
+call to the relay (stage S13) open now or within the last 90 s; the wrapper asks again after
+`park_after_s`. A build or a test run therefore keeps its VM up and finishes. So does a program that
+waits for a Docker job over the relay, as ai-docker's client does with one call after another, at most
+60 s apart; a VM of an image older than this rule still parks under it. What else waits quietly is
+frozen with the VM and goes on only when it resumes: a timer, a `sleep`, a server, a job waiting on
+any other connection.
+
+**What a long wait costs.** While a program waits over the relay, its VM runs and is billed as for a
+local build: about $0.16 an hour at S10's rates and the image's baseline, $1.30 for 8 hours. A wait
+that never ends keeps its VM up, at most until the VM's wall: stop the command, or close the chat.
+Three things cut a wait short, while the job on the Docker server goes its own way:
+
+- its agent token ends, 1, 8 or 24 hours after you minted it: mint one that outlives the job;
+- the VM nears its 8-hour wall: the chat moves to a new one and leaves behind the commands that ran in
+  the background, the wait among them;
+- the Mac sleeps and sends no pings, so the platform suspends the VM `[vm] max_idle_s` later, with the
+  wait in it.
 
 A suspend under a working chat (`ai-env vm suspend ID`) no longer ends it after
 `[transport].suspend_wait_s`: the chat waits for your next message, which resumes the VM. Closing a
@@ -2156,9 +2175,12 @@ the image's claude.
 3. The admission (no Touch ID, no AWS call): the release's `manifest.json` and its signature, checked
    by `gpgv` against the release key alone; the Linux arm64 binary, downloaded and checked against the
    signed size and SHA-256; its markers (texts the code relies on, the strings a move needs among
-   them); then `make claude-admit-docker`, this checkout's claude-facing Docker tests run on that
-   binary in `target/claude-admit` (the first build takes several GB and many minutes, a later one 2 to
-   5 minutes), with no key in its environment. The verdict goes into `state/claude/V.toml`: admitted,
+   them), each in any form a build may hold it in (UTF-8, the one-byte or UTF-16 string tables of newer
+   builds, escaped source text); then `make claude-admit-docker`, this checkout's claude-facing Docker
+   tests run on that binary in `target/claude-admit` (the first build takes several GB and many minutes,
+   a later one 2 to 5 minutes), with no key in its environment. Its `claude auth status --json` test
+   wants JSON, `loggedIn` false and no value under a key that names a person, an account or an
+   organisation; other keys may come and go. The verdict goes into `state/claude/V.toml`: admitted,
    or `failed(STEP)`, which stands until `ai-env claude admit V --redo`, but for `failed(docker)`: a
    Docker run that failed (a busy Mac's load can fail one) is tried again by the automatic admission,
    up to 3 attempts in all, 15 minutes apart, each attempt checking every step again (the signed
@@ -2198,8 +2220,9 @@ which is not V), WHY the first reason V did not run: `no_ext` (no version in the
 13.0), `bad` (V failed to start on that VM before) or `start_failed` (it just did). `ai-env wrapper
 status` shows the newest remote chat's. Two restarts ask no Touch ID: a claude that refuses an option
 the extension passed (`error: unknown option …` before it answered `initialize`) starts again on the
-same VM without it (at most 3 options a chat, never one a session needs; census `argv_dropped:FLAG`,
-audit `argv_dropped`), and a cached claude that dies before it printed anything starts once more with the
+same VM without it (at most 3 options a chat, never one a session needs, nor one that limits what claude
+may do, such as `--safe-mode`: that chat ends with claude's error; census `argv_dropped:FLAG`, audit
+`argv_dropped`), and a cached claude that dies before it printed anything starts once more with the
 next claude (audit `claude_start_failed`; the VM's row keeps it as bad); neither restarts a claude
 that printed anything. A chat reopened on a VM that lacks the version its transcript was written by is
 resumed by another claude, which `claude_src` shows. When a reconnect cannot learn which claude a
@@ -2386,14 +2409,28 @@ offline, names and flags only, never a value: `[!! ]` for env names it starts ch
 `CLAUDE_CODE_SDK_READS_SESSION_STATE`, and since S13 `CLAUDE_CODE_EMIT_USER_PROMPT_SUBMIT_HOOK_EVENTS`,
 are forwarded by default instead, so this row names them only for a bridge.toml whose own
 `env_forward` and `env_extra` leave them out; since S13 extension 2.1.312's two start-up names,
-`CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and `CLAUDE_CODE_STARTUP_FAILURE_RESULTS`, are reviewed), `[-  ]`
-for a forwarded name it no longer sets (a window on an extension that does not set them lists them
-there: a window on 2.1.310, or on 2.1.312 with its experiment gate off, lists the hook name) and
-for a name a remote session never carries (one `vm exec` refuses, such as a TOKEN name; S12's two
-refresh names, which `[wrapper]` refuses, get no row), `[!! ]` for flags the router does not classify
-(add them to `VALUE_FLAGS` or `BOOL_FLAGS` in `src/wire/argv.rs`, then
-`make argv-fixtures EXT=V`), and per extension newer than 2.1.302 whether its reader still names the
+`CLAUDE_CODE_SDK_READS_STARTUP_MARKS` and `CLAUDE_CODE_STARTUP_FAILURE_RESULTS`, are reviewed, as are
+2.1.358's eleven, below), `[-  ]` for a forwarded name it no longer sets (a window on an extension that
+does not set them lists them there: a window on 2.1.310, or on 2.1.312 with its experiment gate off,
+lists the hook name) and for a name a remote session never carries (one `vm exec` refuses, such as a
+TOKEN name; S12's two refresh names, which `[wrapper]` refuses, get no row), `[!! ]` for flags the router
+does not classify (add them to `VALUE_FLAGS` or `BOOL_FLAGS` in `src/wire/argv.rs`, then
+`make argv-fixtures EXT=V`), and per extension newer than 2.1.358 whether its reader still names the
 view's fields (`[ok ]`, else `[!! ]`: the view format changed). They replace S10's fixture-drift row.
+
+Extension 2.1.358's eleven names are reviewed and not forwarded. Three make claude go on by itself with a
+turn that a window's reload cut off (`CLAUDE_CODE_RESUME_INTERRUPTED_TURN`,
+`CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS`, `CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS`). They would
+stay set for every later claude of the chat, and when a chat moves to another VM ai-env sends the
+unanswered message again itself, so the turn could run twice. After a reload ai-env sends nothing again:
+in a VM, a turn that a reload cut off does not go on by itself, and Cursor may show no notice of it, so
+write again. Two may move lines around a turn's result, whose order ai-env relies on, and were never
+measured (`CLAUDE_CODE_DESKTOP_RESULT_FIRST`, `CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS`). The others say what the
+window shows or how it started the chat, and a chat in a VM does without them
+(`CLAUDE_CODE_HOST_SHOWS_CONNECTION_NOTICE`,
+`CLAUDE_CODE_HOST_READS_NO_BASH_EDIT_DIFF`, `CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF`,
+`CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME`, `CLAUDE_CODE_HOST_STARTED_AHEAD`,
+`CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS`).
 
 **The compressed stage.** `ai-env session stage` now stores each file as `/usr/bin/gzip -n -6` of its
 scanned bytes (`Content-Encoding: gzip`), keyed by the stored bytes' SHA-256; the manifest keeps the
@@ -2650,6 +2687,33 @@ A line you name yourself is replaced. Any other token leaves an unexpired one al
 token goes in, ai-env names the file in the repository's own exclude list (`.git/info/exclude`), which holds on every
 branch. It refuses a file that git tracks or that a rule (`!.env`) keeps, and a symlink. Unexpired tokens follow the chat
 to its next VM; the wrapper holds them in memory, never on disk. A chat reopened after its VM ended needs a new token.
+
+**Credentials for Docker work.** ai-docker's client in a VM reads three more kinds of lines from the same `.env`, by name:
+
+```sh
+AI_DOCKER_REGISTRY_<NAME>="<host> <user> <token>"
+AI_DOCKER_GIT_<NAME>="<repo> <token>"
+AI_DOCKER_SECRET_<NAME>="<value>"
+```
+
+`<NAME>` is 1 to 64 of A-Z, 0-9 and `_`; for `GIT`, give a token that can only read. ai-env never makes, asks for or renews
+such a credential; it brings its line there as it does a token's. Paste the line into a remote chat, and the wrapper takes it
+out before the message leaves this Mac, stores it and leaves `[credential AI_DOCKER_GIT_MAIN: stored in this project's .env]`
+in its place. Or keep it out of the chat's window: `pbpaste | ai-env session env UUID` puts the lines on stdin into that
+chat's `.env`, all of them or none, with one Touch ID, and prints their names; the chat may be parked. A line that is no
+credential's is refused by its number.
+
+Give each credential a line of its own, its value in quotes. Without quotes the value goes to the end of the line, so the
+words behind it are taken for a part of it. When more quotes on the line could close it, all of the line comes out and
+nothing is stored. A value is one line of at most 4,096 bytes, and a file holds at most 32 such lines. One that no line can
+hold, such as a key of many lines, comes out of the message and is not stored. A note says why each time. A name alone,
+`<…>`, `…`, `***` and `$NAME` are not taken.
+
+The line of a name is replaced; a pasted credential that had to wait does not replace a value that came after it. In a chat
+without relay tools the first one may, since ai-env has not read the lines there before. Credentials have no end that ai-env
+knows: they all follow the chat to its next VM, where a line that is there already stays. A chat reopened after its VM ended
+needs its credentials again. They need a VM image built after 17.0: in an older VM the command refuses, and a pasted one
+waits for the chat's next VM, which a note says.
 
 What the relay answers: `no agent token: this source needs one` and `agent token refused` (`unauthenticated`), `not
 granted` (`permission_denied`: no token given names that source and op, there is no such source, or a restricted one
@@ -3927,6 +3991,8 @@ the diffs annoy you.
   use it until it ends. In the VM any process of the agent can read it, a worker's host sees the token of each call
   to it, and one you pasted stays visible in Cursor's own window. `relay token revoke` stops it at the relay, not at
   the workers.
+- A credential for Docker work (`AI_DOCKER_…`) lies in the same `.env`, open to any process of the agent, and one you
+  pasted stays visible in Cursor's own window too. ai-env cannot end it: revoke it where it was made.
 - Agent tokens and the keys behind them are post-quantum; the session tokens beside them (Ed25519) and the relay's
   certificates (ECDSA) are not.
 

@@ -642,9 +642,10 @@ async fn no_line_of_the_client_holds_the_token() {
 }
 
 /// The Mac's side of the `.env`, as it runs it in the VM: `ai-env-relay-mcp --env-file set`, then `read`, started below the
-/// project's root. The answers are the JSON `bridge::relay::vm_env` reads; the token is in no argument; stderr is empty.
+/// project's root. The answers are the JSON `bridge::relay::vm_env` reads; the token is in no argument; stderr is empty. A
+/// request and an answer without credentials are what they were before there were any.
 #[test]
-fn the_env_file_command_sets_and_reads_token_lines() {
+fn the_env_file_command_sets_and_reads_token_and_credential_lines() {
     use std::io::Write as _;
     let dir = tempfile::tempdir().unwrap();
     let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").status().unwrap();
@@ -671,7 +672,13 @@ fn the_env_file_command_sets_and_reads_token_lines() {
     assert_eq!(run("set", set("APP_LOGS", &token)), serde_json::json!({"set": {"names": ["APP_LOGS"]}}));
     assert_eq!(run("read", String::new()), serde_json::json!({"held": {"lines": [{"name": "APP_LOGS", "token": token}], "damaged": []}}), "no other line of the file");
     assert_eq!(std::fs::read_to_string(dir.path().join(".env")).unwrap(), format!("MODE=private\nAI_ENV_JWT_APP_LOGS={token}\n"));
+    let value = format!("example/repo {token}").chars().take(200).collect::<String>();
+    let credential = serde_json::json!({"tokens": [], "names": [], "credentials": [{"name": "AI_DOCKER_GIT_A", "value": value, "place": "named"}]}).to_string();
+    assert_eq!(run("set", credential.clone()), serde_json::json!({"set": {"names": ["AI_DOCKER_GIT_A"]}}));
+    assert_eq!(run("read", String::new()), serde_json::json!({"held": {"lines": [{"name": "APP_LOGS", "token": token}], "damaged": [], "credentials": [{"name": "AI_DOCKER_GIT_A", "value": value}]}}));
+    assert_eq!(std::fs::read_to_string(dir.path().join(".env")).unwrap(), format!("MODE=private\nAI_ENV_JWT_APP_LOGS={token}\nAI_DOCKER_GIT_A=\"{value}\"\n"));
     std::fs::write(dir.path().join(".gitignore"), "!.env\n").unwrap();
+    assert_eq!(run("set", credential)["refused"]["code"], "not_ignored");
     let refused = run("set", set("OTHER", &common::agent_token("shop-api", "get", 600, 8)));
     assert_eq!(refused["refused"]["code"], "not_ignored", "{refused}");
 }

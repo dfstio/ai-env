@@ -102,8 +102,9 @@ nothing. Its `~/.claude/CLAUDE.md` holds the rules, in short:
 - the editor shows the Mac's copy of each file until the developer merges: name the files you
   changed;
 - no IDE tools, no package installs (the network reaches the Anthropic API and crates.io),
-  and never a credential on disk, in a commit or in a command line (the `AI_ENV_JWT_` lines of the
-  project's `.env`, below, are the user's to put there and stay where they are).
+  and never a credential on disk, in a commit or in a command line (the `AI_ENV_JWT_` lines, below,
+  and the `AI_DOCKER_` lines of the project's `.env` are the user's to put there and stay where they
+  are; ai-docker reads the latter itself, so never read, print, copy or commit one).
 
 **After a move, and while parked** (in the VM). A move to a new VM leaves a note in the chat
 (`ai-env: this chat's VM … was lost …`, or `moving the chat off …` before the wall), which
@@ -112,9 +113,10 @@ fetched it: its commits and uncommitted files as of the last turn's end, so an e
 that is gone. The message the loss interrupted reaches you again: do its work again, checking
 the files first. Background tasks and MCP servers you started did not survive: start again
 what you need. An idle chat parks and its VM is suspended until the next message: whatever
-waits quietly in it (a timer, a `sleep`, a server, a job waiting on the network) is frozen
-until then, while a process that keeps the CPU busy (a build, a test run) holds the park off
-and finishes.
+waits quietly in it (a timer, a `sleep`, a server, a job waiting on any connection but the
+relay's) is frozen until then, while a process that keeps the CPU busy (a build, a test run)
+holds the park off and finishes. So does a program that waits for a Docker job over the relay,
+with one call after another, but not in a VM of an older image, which parks under it.
 
 **Relay tools** (in the VM). A remote chat may have two more tools, from the MCP server
 `ai-env-relay`: `mcp__ai-env-relay__relay_catalog` and `mcp__ai-env-relay__relay_call`. They read

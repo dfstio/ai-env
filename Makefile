@@ -733,7 +733,7 @@ claude-admit-docker: ## (no AWS, no Touch ID) S11: the claude-facing Docker L2 t
 	@docker image inspect $(LOCAL_IMAGE) >/dev/null 2>&1 || { echo "claude-admit-docker: $(LOCAL_IMAGE) is missing: make image-build-local"; exit 2; }
 	$(NO_KEY) CARGO_TARGET_DIR='$(CURDIR)/target/claude-admit' AI_ENV_DOCKER_TESTS=1 AI_ENV_DOCKER_BASE='$(BASE_IMAGE)' AI_ENV_DOCKER_IMAGE='$(LOCAL_IMAGE)' AI_ENV_DOCKER_SHIM='$(CURDIR)/image/ai-env' \
 	  AI_ENV_CLAUDE_UNDER_TEST='$(CLAUDE_BIN)' AI_ENV_CLAUDE_UNDER_TEST_VERSION='$(CLAUDE_VERSION)' AI_ENV_CLAUDE_UNDER_TEST_SHA256='$(CLAUDE_SHA256)' \
-	  $(CARGO) test -p $(PKG) --features bridge --test docker_exec --test shim_docker -- --ignored --exact --test-threads=1 l2_wrapper_remote_session_initializes_the_pinned_claude l2_claude_auth_status_json_is_logged_out_with_no_network l2_claude_version_matches_the_lock
+	  $(CARGO) test -p $(PKG) --features bridge --test docker_exec --test shim_docker -- --ignored --exact --test-threads=1 --show-output l2_wrapper_remote_session_initializes_the_pinned_claude l2_claude_auth_status_json_is_logged_out_with_no_network l2_claude_version_matches_the_lock
 	@$(NO_KEY) CARGO_TARGET_DIR='$(CURDIR)/target/claude-admit' AI_ENV_DOCKER_TESTS=1 AI_ENV_DOCKER_BASE='$(BASE_IMAGE)' AI_ENV_DOCKER_IMAGE='$(LOCAL_IMAGE)' AI_ENV_DOCKER_SHIM='$(CURDIR)/image/ai-env' \
 	  AI_ENV_CLAUDE_UNDER_TEST='$(CLAUDE_BIN)' AI_ENV_CLAUDE_UNDER_TEST_VERSION='$(CLAUDE_VERSION)' AI_ENV_CLAUDE_UNDER_TEST_SHA256='$(CLAUDE_SHA256)' \
 	  $(CARGO) test -p $(PKG) --features bridge --test shim_docker -- --ignored --exact --test-threads=1 l2_the_pinned_claude_starts_the_relay_mcp_server \
