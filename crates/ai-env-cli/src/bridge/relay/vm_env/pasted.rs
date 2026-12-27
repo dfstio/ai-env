@@ -1,9 +1,16 @@
-//! Agent tokens in a host line: found, taken out, and a short text left in their place.
+//! Agent tokens and credentials for Docker work in a host line: found, taken out, and a short text left in their place.
 //!
 //! The line is a JSON object of the host's (a user message, an answer, a request) and is changed as bytes: a token holds no
-//! character JSON escapes, so it lies in one string and a text without such characters can replace it. Everything else of
-//! the line, its uuid first of all, keeps its bytes; the pump matches echoes, resends and results by that uuid.
-use super::{agent_env, name_from_scope, peek, valid_name, variable, Place, Put, Secret, PREFIX, TOKEN_MAX};
+//! character JSON escapes, so it lies in one string and a text without such characters can replace it. A credential may hold
+//! any: it is looked for in each string as JSON reads it ([`Text`]), in what the tokens leave, and the bytes it stands on are
+//! replaced. Everything else of the line, its uuid first of all, keeps its bytes; the pump matches echoes, resends and
+//! results by that uuid.
+use super::credential::{find_in, Text, Unfit, COMMON, CREDENTIALS_MAX};
+use super::{agent_env, name_from_scope, peek, valid_name, variable, Place, Put, PutCredential, Puts, Secret, Stored, PREFIX, TOKEN_MAX};
+use crate::wire::claude::{classify_host, HostFrame};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::ops::Range;
 
 /// A token's header and signature in characters: 96 and 3309 bytes in base64url.
 const HEADER_CHARS: usize = 128;
@@ -29,30 +36,37 @@ enum Out {
     More,
     /// A token that is not whole.
     Broken,
+    /// This one of the credentials.
+    Credential(usize),
+    /// This one of the credentials nobody stores.
+    Unfit(usize),
 }
 
-/// A host line without its tokens, and the tokens.
+/// A host line without its tokens and credentials, and these.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Taken {
     /// The line's bytes around what was taken out: one piece more than `at` has entries.
     pieces: Vec<Vec<u8>>,
     at: Vec<Out>,
-    /// The whole tokens, each once, named by its line in the message or by its scope.
-    pub tokens: Vec<Put>,
+    /// The whole tokens, each once, named by its line in the message or by its scope; the credentials that can be stored, each
+    /// variable once.
+    pub puts: Puts,
+    /// The variables of those that cannot, and why.
+    unfit: Vec<(String, Unfit)>,
 }
 
 /// Counts only: the line is the owner's message.
 impl std::fmt::Debug for Taken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Taken({} tokens at {} places, {} bytes left)", self.tokens.len(), self.at.len(), self.pieces.iter().map(Vec::len).sum::<usize>())
+        write!(f, "Taken({} tokens and {} credentials at {} places, {} bytes left)", self.puts.tokens.len(), self.puts.credentials.len(), self.at.len(), self.pieces.iter().map(Vec::len).sum::<usize>())
     }
 }
 
-/// What became of a message's tokens, as the text in its place says it.
+/// What became of a message's tokens and credentials, as the text in the place of each says it.
 #[derive(Debug, Clone, Copy)]
 pub enum Said<'a> {
-    /// Stored: each token's line.
-    Stored(&'a [String]),
+    /// The end of their store.
+    Stored(&'a Stored),
     /// Not stored, whatever the reason.
     NotStored,
     /// A line that is no message (a request for the chat's title): only taken out.
@@ -60,13 +74,32 @@ pub enum Said<'a> {
 }
 
 impl Taken {
-    /// The agent tokens in `line` (a `AI_ENV_JWT_NAME=` before one, its `export` and its quotes included), or `None` when it
-    /// holds none. A token broken by line ends or spaces, as a terminal copies it, is still whole; one that is not whole
-    /// comes out too, though nobody can use it.
+    /// The agent tokens in `line` (a `AI_ENV_JWT_NAME=` before one, its `export` and its quotes included) and the credentials
+    /// assigned in it, or `None` when it holds none. A token broken by line ends or spaces, as a terminal copies it, is still
+    /// whole; one that is not whole comes out too, though nobody can use it, and so does a credential that no line can hold.
     #[must_use]
     pub fn from_line(line: &[u8]) -> Option<Taken> {
-        let (mut pieces, mut at, mut tokens): (Vec<Vec<u8>>, Vec<Out>, Vec<Put>) = (Vec::new(), Vec::new(), Vec::new());
-        // `done`: where the current piece starts; `from`: where the next token is looked for.
+        let mut taken = Taken { pieces: Vec::new(), at: Vec::new(), puts: Puts::default(), unfit: Vec::new() };
+        let mut cuts = taken.tokens_in(line);
+        taken.credentials_in(line, &mut cuts);
+        if cuts.is_empty() {
+            return None;
+        }
+        cuts.sort_by_key(|(cut, _)| cut.start);
+        let mut done = 0;
+        for (cut, out) in cuts {
+            taken.pieces.push(line[done..cut.start].to_vec());
+            taken.at.push(out);
+            done = cut.end;
+        }
+        taken.pieces.push(line[done..].to_vec());
+        Some(taken)
+    }
+
+    /// Where the tokens of `line` stand, in its order; the whole ones go into `puts`.
+    fn tokens_in(&mut self, line: &[u8]) -> Vec<(Range<usize>, Out)> {
+        let (mut cuts, tokens) = (Vec::new(), &mut self.puts.tokens);
+        // `done`: where the last one ended; `from`: where the next one is looked for.
         let (mut done, mut from) = (0, 0);
         while let Some(start) = find(line, START, from) {
             let whole = token_at(line, start);
@@ -75,8 +108,7 @@ impl Taken {
                 continue;
             };
             let (begin, name) = assignment_before(line, start, done);
-            let closing = quote_len(line, end, begin, start);
-            at.push(match whole {
+            let out = match whole {
                 None => Out::Broken,
                 Some((token, _)) => match tokens.iter().position(|p| p.token.expose() == token.expose()) {
                     Some(known) => Out::Token(known),
@@ -87,29 +119,85 @@ impl Taken {
                         Out::Token(tokens.len() - 1)
                     }
                 },
-            });
-            pieces.push(line[done..begin].to_vec());
-            done = end + closing;
+            };
+            done = end + quote_len(line, end, begin, start);
+            cuts.push((begin..done, out));
             from = done;
         }
-        if at.is_empty() {
-            return None;
+        cuts
+    }
+
+    /// Adds to `cuts`, the places of the tokens in `line`, those of the credentials in its texts. Of a variable assigned twice
+    /// the last value that can be stored counts. A request holds a message's text once more, maybe cut: behind a value whose
+    /// closing quote is not found there nothing of its text stays, since a value of many lines may go on in it.
+    fn credentials_in(&mut self, line: &[u8], cuts: &mut Vec<(Range<usize>, Out)>) {
+        if [COMMON, "\\u"].iter().all(|mark| find(line, mark.as_bytes(), 0).is_none()) {
+            return;
         }
-        pieces.push(line[done..].to_vec());
-        Some(Taken { pieces, at, tokens })
+        let request = matches!(classify_host(line), HostFrame::ControlRequest { .. });
+        let tokens: Vec<Range<usize>> = cuts.iter().map(|(cut, _)| cut.clone()).collect();
+        for string in owners_words(line).into_iter().flat_map(|part| strings(line, part)) {
+            let ends = tokens.iter().filter(|t| string.contains(&t.start)).flat_map(|t| [t.start, t.end]).chain([string.end]);
+            let mut start = string.start;
+            for (n, end) in ends.enumerate() {
+                // Every second part is a token.
+                let part = std::mem::replace(&mut start, end)..end;
+                if n % 2 == 1 || [COMMON, "\\u"].iter().all(|mark| find(&line[part.clone()], mark.as_bytes(), 0).is_none()) {
+                    continue;
+                }
+                let text = Text::read(&line[part.clone()]);
+                for found in find_in(&text.text) {
+                    let cut_short = request && matches!(found.value, Err(Unfit::Open | Unfit::Unclear));
+                    let to = if cut_short { part.end } else { part.start + text.raw(found.to) };
+                    cuts.push((part.start + text.raw(found.from)..to, self.credential(found.name, found.value)));
+                    if cut_short {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn credential(&mut self, name: String, value: Result<Secret<String>, Unfit>) -> Out {
+        let credentials = &mut self.puts.credentials;
+        let known = credentials.iter().position(|c| c.name == name);
+        match (value, known) {
+            (Ok(value), Some(at)) => {
+                credentials[at].value = value;
+                Out::Credential(at)
+            }
+            (Ok(value), None) if credentials.len() < CREDENTIALS_MAX => {
+                credentials.push(PutCredential { name, value, place: Place::Named });
+                Out::Credential(credentials.len() - 1)
+            }
+            (value, _) => {
+                self.unfit.push((name, value.err().unwrap_or(Unfit::Many)));
+                Out::Unfit(self.unfit.len() - 1)
+            }
+        }
     }
 
     /// The line with a text in the place of each one.
     #[must_use]
     pub fn line(&self, said: Said<'_>) -> Vec<u8> {
+        let (tokens, credentials) = match said {
+            Said::Stored(stored) => (stored.tokens.as_ref().ok(), stored.credentials.is_ok()),
+            Said::NotStored | Said::Hidden => (None, false),
+        };
         let mut out = self.pieces[0].clone();
         for (what, piece) in self.at.iter().zip(&self.pieces[1..]) {
-            let text = match (*what, said) {
-                (_, Said::Hidden) => "[agent token]".to_string(),
-                (Out::Token(i), Said::Stored(names)) => format!("[agent token {}: stored in this project's .env]", variable(names.get(i).unwrap_or(&self.tokens[i].name))),
-                (Out::Token(i), Said::NotStored) => format!("[agent token {}: taken out of this message and not in this project's .env yet]", variable(&self.tokens[i].name)),
-                (Out::More, _) => format!("[agent token: taken out of this message, which held more than {TAKEN_MAX}]"),
-                (Out::Broken, _) => "[agent token: taken out of this message, it was not whole]".to_string(),
+            let text = match *what {
+                Out::Token(_) | Out::More | Out::Broken if matches!(said, Said::Hidden) => "[agent token]".to_string(),
+                Out::Credential(_) | Out::Unfit(_) if matches!(said, Said::Hidden) => "[credential]".to_string(),
+                Out::Token(i) => match tokens {
+                    Some(names) => format!("[agent token {}: stored in this project's .env]", variable(names.get(i).unwrap_or(&self.puts.tokens[i].name))),
+                    None => format!("[agent token {}: taken out of this message and not in this project's .env yet]", variable(&self.puts.tokens[i].name)),
+                },
+                Out::More => format!("[agent token: taken out of this message, which held more than {TAKEN_MAX}]"),
+                Out::Broken => "[agent token: taken out of this message, it was not whole]".to_string(),
+                Out::Credential(i) if credentials => format!("[credential {}: stored in this project's .env]", self.puts.credentials[i].name),
+                Out::Credential(i) => format!("[credential {}: taken out of this message and not in this project's .env yet]", self.puts.credentials[i].name),
+                Out::Unfit(i) => format!("[credential {}: taken out of this message, its value cannot be stored]", self.unfit[i].0),
             };
             out.extend_from_slice(text.as_bytes());
             out.extend_from_slice(piece);
@@ -121,13 +209,92 @@ impl Taken {
     #[must_use]
     pub fn left_out(&self) -> Option<String> {
         let of = |what: Out| self.at.iter().filter(|o| **o == what).count();
-        let broken = (of(Out::Broken) > 0).then(|| "ai-env took an agent token out of your message that is not a whole one, so it opens nothing: copy the whole AI_ENV_JWT_ line again.".to_string());
-        let more = (of(Out::More) > 0).then(|| format!("your message held more than {TAKEN_MAX} agent tokens: ai-env took them all out and stores the first {TAKEN_MAX}."));
-        match (broken, more) {
-            (Some(a), Some(b)) => Some(format!("{a} {b}")),
-            (a, b) => a.or(b),
+        let mut notes = Vec::new();
+        if of(Out::Broken) > 0 {
+            notes.push("ai-env took an agent token out of your message that is not a whole one, so it opens nothing: copy the whole AI_ENV_JWT_ line again.".to_string());
         }
+        if of(Out::More) > 0 {
+            notes.push(format!("your message held more than {TAKEN_MAX} agent tokens: ai-env took them all out and stores the first {TAKEN_MAX}."));
+        }
+        if !self.unfit.is_empty() {
+            // The same words may stand in two fields of a line: each is named once.
+            let mut each: Vec<String> = Vec::new();
+            for one in self.unfit.iter().map(|(name, why)| format!("{name} ({why})")) {
+                if !each.contains(&one) {
+                    each.push(one);
+                }
+            }
+            notes.push(format!("ai-env took a credential out of your message and did not store it: {}. A credential is a line of its own, its value in quotes.", each.join(", ")));
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
     }
+}
+
+/// The parts of a host line whose texts are the owner's words: all of it, but of an answer to the CLI only the reason of a
+/// refusal, the answers to questions and the comments on a plan. The rest of such an answer is what the agent asked for, such
+/// as the text of a file it is about to write, and goes back as it came.
+fn owners_words(line: &[u8]) -> Vec<Range<usize>> {
+    #[derive(Deserialize)]
+    struct Line<'a> {
+        #[serde(borrow, default)]
+        response: Option<Outer<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Outer<'a> {
+        #[serde(borrow, default)]
+        response: Option<Answer<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow, default)]
+        message: Option<&'a RawValue>,
+        /// What the owner typed of `message`, once more.
+        #[serde(borrow, default, rename = "typedFeedback")]
+        typed: Option<&'a RawValue>,
+        #[serde(borrow, default, rename = "updatedInput")]
+        input: Option<Input<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Input<'a> {
+        #[serde(borrow, default)]
+        answers: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        annotations: Option<&'a RawValue>,
+        /// The comments on an approved plan: as one text, and each.
+        #[serde(borrow, default, rename = "userFeedback")]
+        feedback: Option<&'a RawValue>,
+        #[serde(borrow, default, rename = "userComments")]
+        comments: Option<&'a RawValue>,
+    }
+    let all = 0..line.len();
+    if !matches!(classify_host(line), HostFrame::ControlResponse { .. }) {
+        return vec![all];
+    }
+    let Ok(Line { response }) = serde_json::from_slice::<Line<'_>>(line) else { return vec![all] };
+    let Some(answer) = response.and_then(|r| r.response) else { return Vec::new() };
+    let input = answer.input.map(|i| [i.answers, i.annotations, i.feedback, i.comments]).unwrap_or_default();
+    // Each is a slice of the line.
+    let place = |raw: &RawValue| raw.get().as_ptr() as usize - line.as_ptr() as usize;
+    [answer.message, answer.typed].into_iter().chain(input).flatten().map(|raw| place(raw)..place(raw) + raw.get().len()).collect()
+}
+
+/// The JSON strings in `part` of `line`, without their quotes. A key is left out: of an answer it is the agent's question.
+fn strings(line: &[u8], part: Range<usize>) -> Vec<Range<usize>> {
+    let (mut out, mut i, mut open) = (Vec::new(), part.start, None);
+    while i < part.end {
+        match (line[i], open) {
+            (b'\\', Some(_)) => i += 1,
+            (b'"', None) => open = Some(i + 1),
+            (b'"', Some(start)) => {
+                let key = line[i + 1..part.end].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':');
+                out.extend((!key).then_some(start..i));
+                open = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 /// How many characters of a token (its dots too) `rest` starts with.

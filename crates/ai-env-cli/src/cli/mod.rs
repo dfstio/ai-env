@@ -189,7 +189,7 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: WrapperCmd,
     },
-    /// Sessions the wrapper registered (state/sessions/*.toml): list, show, forget, drop-transport; a remote chat's transcript in S3 (S9): stage, sync, gc --remote, migrate-s9; a remote chat to a new VM now (S10): migrate
+    /// Sessions the wrapper registered (state/sessions/*.toml): list, show, forget, drop-transport; a remote chat's transcript in S3 (S9): stage, sync, gc --remote, migrate-s9; a remote chat to a new VM now (S10): migrate; credentials for Docker work into a remote chat's .env: env
     #[cfg(feature = "bridge")]
     Session {
         #[command(subcommand)]
@@ -1741,6 +1741,11 @@ pub enum SessionCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Put credentials for Docker work into the .env of a remote chat's project in its VM: their lines on stdin (pbpaste | ai-env session env UUID), each AI_DOCKER_REGISTRY_NAME="host user token", AI_DOCKER_GIT_NAME="repo token" or AI_DOCKER_SECRET_NAME="value", all of them or none; one Touch ID; prints their names
+    Env {
+        /// Session id (a uuid) of a remote chat
+        uuid: String,
+    },
     /// Close a remote session's socket from the wrapper's side; the session reattaches (T8.6)
     DropTransport {
         /// Session id (a uuid)
@@ -2043,6 +2048,7 @@ pub fn run(cli: Cli) -> Result<()> {
             SessionCmd::Show { uuid, json, settings_diff: true } => crate::bridge::settings_capture::cmd_settings_diff(&uuid, json),
             SessionCmd::Forget { uuids, purge } => crate::bridge::registry::cmd_forget(&store, &uuids, purge),
             SessionCmd::Migrate { uuid, json } => crate::bridge::migrate::cmd_migrate(&store, &uuid, json),
+            SessionCmd::Env { uuid } => crate::bridge::relay::session_env::cmd_env(&store, &uuid),
             SessionCmd::DropTransport { uuid } => crate::bridge::registry::cmd_drop_transport(&uuid),
             SessionCmd::Stage { uuid, warm, json } => crate::bridge::s3::stage::cmd_stage(&store, &uuid, warm, json),
             SessionCmd::Sync { uuid, json } => crate::bridge::s3::cmd_sync(&store, &uuid, json),
@@ -2172,6 +2178,8 @@ mod tests {
         let Cmd::Vm { cmd: VmCmd::Warm { dry_run: false, prewarm: true, .. } } = cmd(&["vm", "warm", "/w", "--prewarm"]) else { panic!("vm warm --prewarm") };
         let Cmd::Session { cmd: SessionCmd::Show { settings_diff: true, json: true, .. } } = cmd(&["session", "show", "u", "--settings-diff", "--json"]) else { panic!("session show --settings-diff") };
         let Cmd::Session { cmd: SessionCmd::DropTransport { uuid } } = cmd(&["session", "drop-transport", "u"]) else { panic!("session drop-transport") };
+        assert_eq!(uuid, "u");
+        let Cmd::Session { cmd: SessionCmd::Env { uuid } } = cmd(&["session", "env", "u"]) else { panic!("session env") };
         assert_eq!(uuid, "u");
         let Cmd::Wrapper { cmd: WrapperCmd::SettingsSync { session, rule, all_safe: true, write: true, image_dir } } =
             cmd(&["wrapper", "settings-sync", "u", "--rule", "Bash(git status)", "--rule", "Read", "--all-safe", "--write", "--image-dir", "/i"])

@@ -77,7 +77,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use crate::bridge::agent::ParkReport;
 use crate::bridge::config::VmCfg;
-use crate::bridge::relay::vm_env::{EnvFault, EnvFuture, Put, TokenKeeper};
+use crate::bridge::relay::vm_env::{EnvFault, Puts, StoreFuture, TokenKeeper};
 use crate::bridge::remote::{MIGRATE_PREP_TRIES, MOVE_HOLD};
 
 /// While a remote start is pending, the pump keeps reading the host until
@@ -137,13 +137,13 @@ pub trait LinkFactory {
     /// non-blocking and coalescing). A local one does nothing.
     fn on_result(&mut self) {}
 
-    /// Agent tokens the pump took out of a message go into the `.env` in the
-    /// chat's live VM (`relay::vm_env::TokenKeeper::store`): the name of each
-    /// one's line. On a failure a remote factory keeps them for each turn's
-    /// end and the next VM; the pump asks no second time.
-    fn store_tokens(&mut self, tokens: Vec<Put>) -> EnvFuture<Vec<String>> {
-        drop(tokens);
-        Box::pin(std::future::ready(Err(EnvFault::Failed("this chat runs in no VM".into()))))
+    /// The agent tokens and credentials the pump took out of a message go
+    /// into the `.env` in the chat's live VM
+    /// (`relay::vm_env::TokenKeeper::store`): the name of each one's line. On a
+    /// failure a remote factory keeps them for each turn's end and the next
+    /// VM; the pump asks no second time.
+    fn store_lines(&mut self, puts: Puts) -> StoreFuture {
+        Box::pin(std::future::ready(puts.unset(&EnvFault::Failed("this chat runs in no VM".into()))))
     }
 
     /// What the census end row and the registry row take from a remote link
@@ -419,9 +419,9 @@ impl LinkFactory for RemoteLinks {
         read_env_tokens(&self.shared);
     }
 
-    fn store_tokens(&mut self, tokens: Vec<Put>) -> EnvFuture<Vec<String>> {
+    fn store_lines(&mut self, puts: Puts) -> StoreFuture {
         let keeper = Rc::clone(&self.shared.borrow().env_tokens);
-        Box::pin(async move { keeper.store(tokens).await })
+        Box::pin(async move { keeper.store(puts).await })
     }
 
     fn snapshot(&self) -> Option<RemoteSnapshot> {
@@ -668,7 +668,7 @@ fn send_live(shared: &Rc<RefCell<Shared>>, ev: ChildEvent) {
     }
 }
 
-/// A turn's end for the chat's agent tokens (`TokenKeeper::after_turn`), a task of its own: no turn waits for it. A line for
+/// A turn's end for the lines of the chat's `.env` (`TokenKeeper::after_turn`), a task of its own: no turn waits for it. A line for
 /// the owner goes to the live link, or waits for the next one's `Started`.
 fn read_env_tokens(shared: &Rc<RefCell<Shared>>) {
     let (keeper, share) = (Rc::clone(&shared.borrow().env_tokens), Rc::clone(shared));
@@ -766,7 +766,7 @@ struct Shared {
     migration: MigrationState,
     /// S12 (T): an ensure that came while no trigger was live, for the next generation's.
     title_unsent: Option<crate::bridge::title::Ensure>,
-    /// The chat's agent tokens (the plan's: `SessionPlan::env_tokens`), and its reads under way.
+    /// The chat's agent tokens and credentials (the plan's: `SessionPlan::env_tokens`), and its reads under way.
     env_tokens: Rc<TokenKeeper>,
     env_reads: Vec<JoinHandle<()>>,
 }
@@ -2932,7 +2932,7 @@ mod tests {
     #[test]
     fn the_chats_agent_tokens_are_read_at_each_result_and_stored_from_a_message() {
         use crate::bridge::relay::vm_env::tests::{line_of, vm};
-        use crate::bridge::relay::vm_env::Place;
+        use crate::bridge::relay::vm_env::{Place, Put};
         async fn said(link: &mut ChildLink) -> String {
             loop {
                 match next(link).await {
@@ -2969,12 +2969,12 @@ mod tests {
             reads(&one, 1).await;
             links.on_result();
             reads(&one, 2).await;
-            let put = |exp: u64, fill: u8| Put { name: "ONE".into(), token: line_of("ONE", exp, fill).token, place: Place::Named };
-            assert_eq!(links.store_tokens(vec![put(now + 600, 1)]).await, Ok(vec!["ONE".to_string()]));
+            let put = |exp: u64, fill: u8| Puts { tokens: vec![Put { name: "ONE".into(), token: line_of("ONE", exp, fill).token, place: Place::Named }], credentials: Vec::new() };
+            assert_eq!(links.store_lines(put(now + 600, 1)).await.tokens, Ok(vec!["ONE".to_string()]));
             one.refuse.borrow_mut().push_back(EnvFault::Failed("no answer".into()));
-            assert_eq!(links.store_tokens(vec![put(now + 600, 2)]).await, Err(EnvFault::Failed("no answer".into())));
+            assert_eq!(links.store_lines(put(now + 600, 2)).await.tokens, Err(EnvFault::Failed("no answer".into())));
             links.on_result();
-            assert!(said(&mut link).await.contains("1 agent token that waited is in the .env"));
+            assert!(said(&mut link).await.contains("1 agent token that waited has its line in the .env"));
             assert_eq!(one.sets.borrow().len(), 3);
             reads(&one, 3).await;
             links.on_result();

@@ -1645,15 +1645,34 @@ mod tests {
     fn an_agent_token_in_a_chat_is_refused_and_the_text_in_its_place_passes() {
         use crate::bridge::relay::vm_env::agent_tokens::agent_token;
         use crate::bridge::relay::vm_env::pasted::{Said, Taken};
+        use crate::bridge::relay::vm_env::Stored;
         let token = agent_token("app-logs", "read", 3_600, 1);
         for text in [token.clone(), format!("AI_ENV_JWT_ONE={token}"), format!("use this:\nexport AI_ENV_JWT_ONE=\"{token}\"\nplease")] {
             let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}, "uuid": "00000001-0000-4000-8000-000000000001"}).to_string();
             assert_eq!(hits(&line), ["jwt"]);
             let taken = Taken::from_line(line.as_bytes()).expect("a token");
-            let names = vec!["ONE".to_string()];
-            for said in [Said::Stored(&names), Said::NotStored, Said::Hidden] {
+            let stored = Stored { tokens: Ok(vec!["ONE".to_string()]), credentials: Ok(Vec::new()) };
+            for said in [Said::Stored(&stored), Said::NotStored, Said::Hidden] {
                 assert_eq!(hits(&String::from_utf8(taken.line(said)).unwrap()), Vec::<String>::new(), "{said:?}");
             }
+        }
+    }
+
+    /// The texts that stand in a message for credentials for Docker work pass every rule, and the scrubber leaves them, so that a
+    /// chat's title may repeat them. A credential itself has no shape a rule could name, but a GitHub token has.
+    #[test]
+    fn the_text_in_a_credentials_place_passes() {
+        use crate::bridge::relay::vm_env::pasted::{Said, Taken};
+        use crate::bridge::relay::vm_env::Stored;
+        let token = crate::temp_values::github_token();
+        let text = format!("AI_DOCKER_GIT_A=\"example/repo {token}\"\nAI_DOCKER_REGISTRY_B=\"ghcr.io someone {token}\"\nAI_DOCKER_SECRET_C=\"{token}\nplease");
+        let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}}).to_string();
+        assert!(hits(&line).iter().all(|rule| rule == "github-pat") && !hits(&line).is_empty());
+        let taken = Taken::from_line(line.as_bytes()).expect("credentials");
+        let stored = Stored { tokens: Ok(Vec::new()), credentials: Ok(vec!["AI_DOCKER_GIT_A".to_string(), "AI_DOCKER_REGISTRY_B".to_string()]) };
+        for said in [Said::Stored(&stored), Said::NotStored, Said::Hidden] {
+            let left = String::from_utf8(taken.line(said)).unwrap();
+            assert_eq!((hits(&left), crate::wire::redact::scrub(&left).as_ref()), (Vec::<String>::new(), left.as_str()), "{said:?}");
         }
     }
 

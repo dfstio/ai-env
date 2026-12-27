@@ -54,7 +54,8 @@
 //! inside), no build-time state, modes, and (S6) `claude --version` and a
 //! `setsid` escaper through `/agent`; (S10) such an escaper makes a park
 //! `busy` while it spins and nothing once it sleeps (V-6), and
-//! `/var/lib/ai-env` is root's, 0700 and empty.
+//! `/var/lib/ai-env` is root's, 0700 and empty; an open call on the spawn's
+//! relay socket makes a park `busy` too, as `/proc/net/unix` shows it.
 //! S11 L2 (wave 2, K): the claude cache `/opt/ai-env/claude` root's, 0755,
 //! empty and not the agent's to write (`claude_stage_v1` named, and
 //! `/health/detail`'s `claude_cache` empty), `/validate`'s V4 line naming
@@ -2898,6 +2899,90 @@ fn l2_a_setsid_escaper_makes_a_park_busy() {
     let logs = c.logs();
     assert!(logs.lines().any(|l| l.starts_with("ai-env: spawn ") && l.contains(" park refused (busy): ") && l.contains(", procs 0, cpu ")), "the refusal:\n{logs}");
     eprintln!("L2 escaper: parked after {refusals} busy refusal(s) once the escaper slept");
+}
+
+/// The leader of [`l2_an_open_relay_call_makes_a_park_busy`]: once a file [`RELAY_CALL`]`.<n>` is there it connects to
+/// its relay socket, sends the call's bytes and waits for the client's answer. The first call sends nothing: the client
+/// holds it for the 10 s a request line may take. The second is a listing.
+const RELAY_CALLER: &str = r#"
+import os, socket, time
+for n, request in ((1, b""), (2, b'{"kind":"catalog","v":1}\n')):
+    go = f"/tmp/ai-env-relay-call.{n}"
+    while not os.path.exists(go):
+        time.sleep(0.2)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"/run/ai-env/relay/{os.getpid()}.sock")
+        s.sendall(request)
+        s.recv(1)
+time.sleep(300)
+"#;
+
+/// Touched (by root) with `.<n>` after it to have [`RELAY_CALLER`] make its call `n`.
+const RELAY_CALL: &str = "/tmp/ai-env-relay-call";
+
+impl Container {
+    /// Wait (at most `secs`) until `/proc/net/unix` lists the sockets of the path `socket` in exactly the states `want`
+    /// (sorted): 01 the listener, 02 a connection not accepted yet, 03 an accepted one.
+    fn wait_socket_states(&self, secs: u64, socket: &str, want: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let states = self.sh(&format!("awk -v p={socket} '$8 == p {{ print $6 }}' /proc/net/unix | sort"));
+            if states.lines().collect::<Vec<_>>() == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{socket} in the states {want:?} within {secs} s, not {states:?}:\n{}", self.logs());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A relay call is work without CPU, in the real image with its own relay client: the kernel's `/proc/net/unix` as the
+/// root shim reads it. With the client listening and no call the spawn parks. A caller that waits is refused `busy`,
+/// with no process at work and next to no CPU: while the client (stopped here) has not accepted it, and once it has.
+/// When the client closed the call, the spawn parks again within a sample's time. A call that ended at once (the relay
+/// is unreachable) counts by the client's line for three windows, then no more. The refusals' lines name the call.
+#[test]
+#[ignore = "Docker: make test-docker"]
+fn l2_an_open_relay_call_makes_a_park_busy() {
+    use ai_env_cli::shim::spawn::ACTIVITY_SAMPLE;
+    let vm = Vm::started(l2(), None, 120);
+    let c = &vm.c;
+    let mut a = vm.agent();
+    let token = format!("relay-l2-{}", SpawnId::new_v7());
+    let (id, pid) = a.spawn(&Spec { grace: Some(60), relay: Some(relay_spawn(&token)), ..Spec::argv(&["python3", "-c", RELAY_CALLER]) }).unwrap_or_else(|e| panic!("{e:?}"));
+    let client = relay_cpid(c, &id, pid);
+    let socket = format!("/run/ai-env/relay/{pid}.sock");
+    let settle = ACTIVITY_SAMPLE + Duration::from_secs(5);
+    let refused_for_the_call = |answer: Frame, what: &str| match answer {
+        Frame::ParkRefused { reason: ParkRefusal::Busy, procs: 0, cpu_ms, .. } if cpu_ms <= u64::from(CPU_BUSY_MS) => {}
+        other => panic!("{what}: park_refused busy for the call alone, got {other:?}\n{}", c.logs()),
+    };
+    // The listener alone.
+    c.wait_socket_states(10, &socket, &["01"]);
+    let (answer, _) = a.park_when_quiet(&id, 600, settle);
+    assert!(matches!(answer, Frame::Parked { procs: 0, .. }), "parked with no call, got {answer:?}");
+    // A caller the client has not accepted yet, then one it holds.
+    c.sh(&format!("kill -STOP {client} && touch {RELAY_CALL}.1"));
+    c.wait_socket_states(10, &socket, &["01", "02"]);
+    refused_for_the_call(a.park(&id, 600, 0), "not accepted yet");
+    c.sh(&format!("kill -CONT {client}"));
+    c.wait_socket_states(5, &socket, &["01", "03"]);
+    refused_for_the_call(a.park(&id, 600, 0), "accepted");
+    let logs = c.logs();
+    let named = logs.lines().filter(|l| l.contains(" park refused (busy): ") && l.ends_with(" ms, relay call 0 s ago")).count();
+    assert_eq!(named, 2, "both refusals name the call:\n{logs}");
+    // The client gives the empty call up after 10 s: a closed connection is none.
+    c.wait_socket_states(15, &socket, &["01"]);
+    let (answer, _) = a.park_when_quiet(&id, 600, settle);
+    assert!(matches!(answer, Frame::Parked { procs: 0, .. }), "parked once the call was closed, got {answer:?}");
+    // A call that ended before any look: the client's line counts for three windows of 5 s.
+    c.sh(&format!("touch {RELAY_CALL}.2"));
+    c.wait_log(10, &format!("ai-env: relay {id} ai-env-relay-client: catalog outcome=unavailable"));
+    c.wait_socket_states(5, &socket, &["01"]);
+    refused_for_the_call(a.park(&id, 600, 5), "ended a moment ago");
+    std::thread::sleep(Duration::from_secs(16));
+    let answer = a.park(&id, 600, 5);
+    assert!(matches!(answer, Frame::Parked { procs: 0, .. }), "parked three windows after the call, got {answer:?}\n{}", c.logs());
 }
 
 /// S10 (W3 #2, plans/s10-contracts.md §6.4) in the real image: the

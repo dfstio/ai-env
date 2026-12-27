@@ -444,7 +444,8 @@ pub enum EventKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParkRefusal {
-    /// CPU over `cpu_busy_ms` in a sample, or a non-leader process running (state R or D), within `min_quiet_s`.
+    /// CPU over `cpu_busy_ms` in a sample, or a non-leader process running (state R or D), within `min_quiet_s`; or a
+    /// relay call open, or seen within three times that.
     Busy,
     /// stdout or stdin I/O within `min_quiet_s`.
     Output,
@@ -698,7 +699,8 @@ pub enum Frame {
         spawn_id: SpawnId,
         /// The park grace: a parked spawn whose socket goes lives this long (1..=[`PARK_GRACE_MAX_S`]).
         grace_s: u32,
-        /// The busy check's window (0..=3600): no sample over `cpu_busy_ms`, no running non-leader, no stdio within it.
+        /// The busy check's window (0..=3600): no sample over `cpu_busy_ms`, no running non-leader, no stdio within it,
+        /// and no relay call within three of it.
         min_quiet_s: u32,
         /// CPU of the spawn's session per sample (`ACTIVITY_SAMPLE`) above which it is busy.
         cpu_busy_ms: u32,

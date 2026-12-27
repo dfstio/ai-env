@@ -12,7 +12,7 @@ use super::cli::{note, say, RelayCtx};
 use super::params::{locked, locked_at, read, rendered, rule_within, rules_meet, unparsed, write};
 use super::signer::{Helper, BATCH_MAX, REASON_MAX};
 use super::token_key::{restricted_ids, usable, AgentKeys, Published};
-use super::vm_env::{self, Place, Put};
+use super::vm_env::{self, Place, Put, SetRequest};
 use crate::bridge::audit::event::{AGENT_REVOKE, AGENT_TOKEN};
 use crate::bridge::audit::{self, AuditRow};
 use crate::bridge::config::{BridgeConfig, Paths};
@@ -185,24 +185,24 @@ struct Planned {
 
 /// The chat whose `.env` gets the lines: its session and its VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ChatTarget {
-    session: String,
+pub(super) struct ChatTarget {
+    pub(super) session: String,
     vm: String,
 }
 
-/// `sid` as a chat that runs on a VM of this Mac now: no session is exit 1, a chat on this Mac exit 9, one whose VM does
-/// not run exit 1.
-fn chat_target(paths: &Paths, sid: &str, now: u64) -> Result<ChatTarget> {
-    const WHAT: &str = "relay token mint --chat";
+/// `sid` as a chat that runs on a VM of this Mac now, or with `parked` one that is quiet there: no session is exit 1, a chat
+/// on this Mac exit 9, one whose VM does not run exit 1. The refusals name the command, `what`, and say what to do for a chat
+/// on this Mac and for one with no VM.
+pub(super) fn chat_target(paths: &Paths, sid: &str, now: u64, parked: bool, what: &str, on_mac: &str, no_vm: &str) -> Result<ChatTarget> {
     if !registry::is_uuid(sid) {
-        return Err(CliError::Usage(format!("{WHAT}: not a session id: {sid}")));
+        return Err(CliError::Usage(format!("{what}: not a session id: {sid}")));
     }
-    let row = registry::read(paths, sid)?.ok_or_else(|| CliError::Msg(format!("{WHAT}: no session {sid}")))?;
+    let row = registry::read(paths, sid)?.ok_or_else(|| CliError::Msg(format!("{what}: no session {sid}")))?;
     if row.mode != "remote" {
-        return Err(CliError::Policy(format!("{WHAT}: session {sid} runs on this Mac: mint without --chat")));
+        return Err(CliError::Policy(format!("{what}: session {sid} runs on this Mac: {on_mac}")));
     }
-    let gone = |why: &str| CliError::Msg(format!("{WHAT}: session {sid} {why}: open the chat first, or mint without --chat"));
-    if !matches!(row.status.as_str(), "active" | "detached") {
+    let gone = |why: &str| CliError::Msg(format!("{what}: session {sid} {why}: {no_vm}"));
+    if !(matches!(row.status.as_str(), "active" | "detached") || parked && row.status == "parked") {
         return Err(gone(&format!("is {}", row.status)));
     }
     let vm = row.microvm_id.ok_or_else(|| gone("has no VM"))?;
@@ -213,7 +213,7 @@ fn chat_target(paths: &Paths, sid: &str, now: u64) -> Result<ChatTarget> {
 }
 
 /// The way to the `.env` of a chat's project in its VM.
-struct ChatVm {
+pub(super) struct ChatVm {
     ctx: Ctx,
     backend: Backend,
     rt: tokio::runtime::Runtime,
@@ -221,19 +221,17 @@ struct ChatVm {
 }
 
 impl ChatVm {
-    /// The runtime key unsealed (a Touch ID of its own), the VM resumed when it sleeps, and its `.env` asked whether it takes
-    /// `lines`: what can be refused there is refused before anything is signed.
-    fn open(store: &Keystore, target: &ChatTarget, lines: &[String]) -> Result<ChatVm> {
+    /// The runtime key unsealed: a Touch ID of its own, once the chat's project is found.
+    pub(super) fn open(store: &Keystore, target: &ChatTarget) -> Result<ChatVm> {
         let (ctx, rt) = (Ctx::load()?, runtime()?);
+        vm_env::place_of(&ctx, &target.session)?;
         let backend = rt.block_on(backend(store, &ctx))?;
-        let vm = ChatVm { ctx, backend, rt, session: target.session.clone() };
-        vm.put(&[], lines)?;
-        Ok(vm)
+        Ok(ChatVm { ctx, backend, rt, session: target.session.clone() })
     }
 
-    /// Each token on the line of its name, all or none; the lines' names. `later`: the lines another call is to set.
-    fn put(&self, puts: &[Put], later: &[String]) -> Result<Vec<String>> {
-        with_backend!(&self.backend, |api, ep| self.rt.block_on(vm_env::set_in_chat(&self.ctx, api, ep, &self.session, puts, later)))
+    /// What `req` holds set, all or none, the VM resumed when it sleeps; the lines' names.
+    pub(super) fn set(&self, req: &SetRequest<'_>) -> Result<Vec<String>> {
+        with_backend!(&self.backend, |api, ep| self.rt.block_on(vm_env::set_in_chat(&self.ctx, api, ep, &self.session, req)))
     }
 }
 
@@ -352,14 +350,18 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
     cfg.validate_relay()?;
     let scopes = names.iter().zip(lines).map(|(name, line)| Ok((name.clone(), line, cfg.agent_scope(name)?))).collect::<Result<Vec<_>>>()?;
     let now = unix_now();
-    let chat = chat.map(|sid| chat_target(&paths, sid, now)).transpose()?;
+    let chat = chat.map(|sid| chat_target(&paths, sid, now, false, "relay token mint --chat", "mint without --chat", "open the chat first, or mint without --chat")).transpose()?;
     let keys = AgentKeys::load(store.root())?;
     let (key, published) = signing_key(&cfg, &keys, &Record::load(&paths)?)?;
     let planned = plan(&cfg, published, &key.iss, &scopes, agent, ttl, now)?;
     let helper = Helper::find().map_err(|e| e.into_cli(WHAT))?;
     usable(&helper, key, ACTIVE, WHAT)?;
     let into: Vec<String> = planned.iter().map(|p| p.name.clone()).collect();
-    let vm = chat.as_ref().map(|target| ChatVm::open(store, target, &into)).transpose()?;
+    let vm = chat.as_ref().map(|target| ChatVm::open(store, target)).transpose()?;
+    if let Some(vm) = &vm {
+        // Whether its `.env` takes these lines: what can be refused there is refused before anything is signed.
+        vm.set(&SetRequest { names: &into, ..SetRequest::default() })?;
+    }
 
     note(&format!("{} for {agent}, until {}:", counted(planned.len(), "agent token"), rfc3339_utc(now + ttl)));
     for p in &planned {
@@ -394,7 +396,7 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
 
     let ids = planned.iter().map(|p| p.claims.jti.as_str()).collect::<Vec<_>>().join(" ");
     let sent = match &vm {
-        Some(vm) => vm.put(&puts, &[]).map(|_| ()),
+        Some(vm) => vm.set(&SetRequest { tokens: &puts, ..SetRequest::default() }).map(|_| ()),
         None => print_lines(&puts),
     };
     sent.inspect_err(|_| {

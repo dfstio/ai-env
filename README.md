@@ -277,6 +277,8 @@ ai-env session list [--json] [--title TEXT] | show UUID [--json] [--settings-dif
                                                           #   list: each chat's name last, --title only the chats whose name holds TEXT (S12)
 ai-env session migrate UUID [--json]                      # a remote chat to a new VM now: its running wrapper moves it between turns,
                                                           #   else this command does (S10; one Touch ID either way)
+ai-env session env UUID                                   # credentials for Docker work into the .env of a remote chat's project in its
+                                                          #   VM: their lines on stdin (pbpaste | …); one Touch ID; prints their names
 ai-env session stage UUID [--warm] [--json] | sync UUID [--json]   # a chat begun on this Mac into S3, its view left / a remote chat's
                                                           #   transcript from its VM to S3 now (S9; one Touch ID each; --warm adds vm warm's and restores the chat into its VM)
 ai-env session gc --remote [--older-than DAYS] [--yes] [--json] | migrate-s9 [--yes] [--json]   # the S3 transcripts of chats closed over
@@ -1503,7 +1505,7 @@ ai-env lab list                  # the probes, touchid-gui among them (the prewa
 - IDE tools (diagnostics, open editors, diffs) are not available here.
 - Do not install system packages or change the machine's configuration. The network reaches only the Anthropic API, crates.io and the hosts the developer allowed.
 - Never write credentials, tokens or keys to disk, into commits, or into command lines.
-- The `AI_ENV_JWT_…` lines in the project's `.env` are the developer's tokens for information sources; the ai-env tool reads them itself. Leave them as they are, and never print, copy or commit one.
+- The `AI_ENV_JWT_…` lines in the project's `.env` are the developer's tokens for information sources, and the `AI_DOCKER_…` lines the credentials for Docker work; the ai-env and ai-docker tools read them themselves. Leave them as they are, and never print, copy or commit one.
 ```
 
 Debug builds also honour `AI_ENV_BRIDGE_LAB_TRANSCRIPT=skip`: a resumed remote session's first start
@@ -1943,10 +1945,24 @@ memory, and claude kept its token in its own). Several chats on one VM each park
 VM suspends only once all are silent. `ai-env session list` shows a parked chat as `parked`.
 
 The shim refuses a park while the chat's processes are at work: more than 300 ms of CPU in a 10 s
-sample, a process running (one the agent detached included) or any stdio, within the last 30 s; the
-wrapper asks again after `park_after_s`. A build or a test run therefore keeps its VM up and finishes.
-What waits quietly is frozen with the VM and goes on only when it resumes: a timer, a `sleep`, a
-server, a job waiting on the network.
+sample, a process running (one the agent detached included) or any stdio, within the last 30 s, or a
+call to the relay (stage S13) open now or within the last 90 s; the wrapper asks again after
+`park_after_s`. A build or a test run therefore keeps its VM up and finishes. So does a program that
+waits for a Docker job over the relay, as ai-docker's client does with one call after another, at most
+60 s apart; a VM of an image older than this rule still parks under it. What else waits quietly is
+frozen with the VM and goes on only when it resumes: a timer, a `sleep`, a server, a job waiting on
+any other connection.
+
+**What a long wait costs.** While a program waits over the relay, its VM runs and is billed as for a
+local build: about $0.16 an hour at S10's rates and the image's baseline, $1.30 for 8 hours. A wait
+that never ends keeps its VM up, at most until the VM's wall: stop the command, or close the chat.
+Three things cut a wait short, while the job on the Docker server goes its own way:
+
+- its agent token ends, 1, 8 or 24 hours after you minted it: mint one that outlives the job;
+- the VM nears its 8-hour wall: the chat moves to a new one and leaves behind the commands that ran in
+  the background, the wait among them;
+- the Mac sleeps and sends no pings, so the platform suspends the VM `[vm] max_idle_s` later, with the
+  wait in it.
 
 A suspend under a working chat (`ai-env vm suspend ID`) no longer ends it after
 `[transport].suspend_wait_s`: the chat waits for your next message, which resumes the VM. Closing a
@@ -2671,6 +2687,33 @@ A line you name yourself is replaced. Any other token leaves an unexpired one al
 token goes in, ai-env names the file in the repository's own exclude list (`.git/info/exclude`), which holds on every
 branch. It refuses a file that git tracks or that a rule (`!.env`) keeps, and a symlink. Unexpired tokens follow the chat
 to its next VM; the wrapper holds them in memory, never on disk. A chat reopened after its VM ended needs a new token.
+
+**Credentials for Docker work.** ai-docker's client in a VM reads three more kinds of lines from the same `.env`, by name:
+
+```sh
+AI_DOCKER_REGISTRY_<NAME>="<host> <user> <token>"
+AI_DOCKER_GIT_<NAME>="<repo> <token>"
+AI_DOCKER_SECRET_<NAME>="<value>"
+```
+
+`<NAME>` is 1 to 64 of A-Z, 0-9 and `_`; for `GIT`, give a token that can only read. ai-env never makes, asks for or renews
+such a credential; it brings its line there as it does a token's. Paste the line into a remote chat, and the wrapper takes it
+out before the message leaves this Mac, stores it and leaves `[credential AI_DOCKER_GIT_MAIN: stored in this project's .env]`
+in its place. Or keep it out of the chat's window: `pbpaste | ai-env session env UUID` puts the lines on stdin into that
+chat's `.env`, all of them or none, with one Touch ID, and prints their names; the chat may be parked. A line that is no
+credential's is refused by its number.
+
+Give each credential a line of its own, its value in quotes. Without quotes the value goes to the end of the line, so the
+words behind it are taken for a part of it. When more quotes on the line could close it, all of the line comes out and
+nothing is stored. A value is one line of at most 4,096 bytes, and a file holds at most 32 such lines. One that no line can
+hold, such as a key of many lines, comes out of the message and is not stored. A note says why each time. A name alone,
+`<…>`, `…`, `***` and `$NAME` are not taken.
+
+The line of a name is replaced; a pasted credential that had to wait does not replace a value that came after it. In a chat
+without relay tools the first one may, since ai-env has not read the lines there before. Credentials have no end that ai-env
+knows: they all follow the chat to its next VM, where a line that is there already stays. A chat reopened after its VM ended
+needs its credentials again. They need a VM image built after 17.0: in an older VM the command refuses, and a pasted one
+waits for the chat's next VM, which a note says.
 
 What the relay answers: `no agent token: this source needs one` and `agent token refused` (`unauthenticated`), `not
 granted` (`permission_denied`: no token given names that source and op, there is no such source, or a restricted one
@@ -3948,6 +3991,8 @@ the diffs annoy you.
   use it until it ends. In the VM any process of the agent can read it, a worker's host sees the token of each call
   to it, and one you pasted stays visible in Cursor's own window. `relay token revoke` stops it at the relay, not at
   the workers.
+- A credential for Docker work (`AI_DOCKER_…`) lies in the same `.env`, open to any process of the agent, and one you
+  pasted stays visible in Cursor's own window too. ai-env cannot end it: revoke it where it was made.
 - Agent tokens and the keys behind them are post-quantum; the session tokens beside them (Ed25519) and the relay's
   certificates (ECDSA) are not.
 

@@ -33,7 +33,8 @@ pub const PARK_GRACE_PAD_S: u32 = 3600;
 /// B0 (20 Oct 2026, claude 2.1.302): at rest claude used at most 50 ms at a
 /// pending prompt and 70 ms after a turn in any sample; a turn runs far above.
 pub const CPU_BUSY_MS: u32 = 300;
-/// The shim's busy check looks back this far; sent as `park.min_quiet_s` (§13, B0).
+/// The shim's busy check looks back this far, and three times as far for a relay call; sent as `park.min_quiet_s`
+/// (§13, B0).
 pub const MIN_QUIET_S: u32 = 30;
 /// Whether a parked spawn's stdout is held in its window instead of sent;
 /// sent as `park.hold_output` (§13, B0).

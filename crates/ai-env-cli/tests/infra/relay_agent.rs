@@ -428,17 +428,12 @@ fn a_mint_without_a_good_signature_prints_nothing() {
     assert_eq!(w.audit("agent_token").iter().map(|r| detail(r, "outcome")).collect::<Vec<_>>(), ["cancelled", "failed"]);
 }
 
-/// `--chat` takes a chat that runs on a VM of this Mac, and asks that VM before it asks for a signature: with no VM there
-/// (the fake service knows none of that id), nothing is signed or recorded.
-#[test]
-fn mint_for_a_chat_needs_one_that_runs() {
+/// `ask`, a command for a chat, is refused for everything but a chat that runs on a VM of this Mac, or with `parked` one that
+/// is quiet there. `on_mac`: what it says to one that runs here. The last ask reaches the fake service, which knows no VM of
+/// that id.
+fn only_for_a_chat_that_runs(w: &World, ask: &dyn Fn(&str) -> Output, parked: bool, on_mac: &str) {
     use ai_env_cli::bridge::registry::{write, SessionRow, REGISTRY_SCHEMA_V};
     use ai_env_cli::bridge::vm::registry::{write_row, RowStatus, VmRow};
-    let (w, enclave) = published();
-    let mint = |sid: &str| {
-        let mut cmd = w.cmd_of(&["relay", "token", "mint", "app-logs", "--agent", "ci-bot", "--ttl", "1h", "--chat", sid], Who::Nobody);
-        run(cmd.env("AI_ENV_BRIDGE_LAB_FAKE_API", w.root().join("vms.json")))
-    };
     let project = w.root().join("project");
     fs::create_dir_all(&project).unwrap();
     for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "one"]] {
@@ -447,19 +442,89 @@ fn mint_for_a_chat_needs_one_that_runs() {
     w.config(&format!("[workspaces]\nroots = [{:?}]\n\n{}", w.root().display().to_string(), config(&["vault"])));
     let cwd = Some(project.display().to_string());
     let row = |sid: &str, mode: &str, status: &str| SessionRow { v: REGISTRY_SCHEMA_V, session_id: sid.into(), status: status.into(), mode: mode.into(), pid: 1, cwd: cwd.clone(), microvm_id: Some(VM.into()), ..SessionRow::default() };
-    refused(&mint("not-a-uuid"), 2, "not a session id");
-    refused(&mint(CHAT_SID), 1, &format!("no session {CHAT_SID}"));
+    refused(&ask("not-a-uuid"), 2, "not a session id");
+    refused(&ask(CHAT_SID), 1, &format!("no session {CHAT_SID}"));
     write(&w.paths(), &row(MACS_SID, "local-child", "active")).unwrap();
-    refused(&mint(MACS_SID), 9, "runs on this Mac: mint without --chat");
+    refused(&ask(MACS_SID), 9, &format!("runs on this Mac: {on_mac}"));
     write(&w.paths(), &row(CHAT_SID, "remote", "closed")).unwrap();
-    refused(&mint(CHAT_SID), 1, "is closed: open the chat first");
-    write(&w.paths(), &row(CHAT_SID, "remote", "active")).unwrap();
-    refused(&mint(CHAT_SID), 1, "has no VM that runs");
-    assert!(enclave.asked("sign").is_empty());
+    refused(&ask(CHAT_SID), 1, "is closed: open the chat first");
+    for (status, why) in [("parked", if parked { "has no VM that runs" } else { "is parked: open the chat first" }), ("active", "has no VM that runs")] {
+        write(&w.paths(), &row(CHAT_SID, "remote", status)).unwrap();
+        refused(&ask(CHAT_SID), 1, why);
+    }
     let vm = VmRow { id: VM.into(), status: RowStatus::Running, egress: "vpc".into(), egress_gate: Some("passed".into()), client_token: super::temp_values::random_uuid(), ..VmRow::default() };
     write_row(&w.paths(), &vm).unwrap();
-    refused(&mint(CHAT_SID), 8, VM);
+    refused(&ask(CHAT_SID), 8, VM);
+}
+
+/// `--chat` asks the chat's VM before it asks for a signature: with no VM there nothing is signed or recorded.
+#[test]
+fn mint_for_a_chat_needs_one_that_runs() {
+    let (w, enclave) = published();
+    let mint = |sid: &str| {
+        let mut cmd = w.cmd_of(&["relay", "token", "mint", "app-logs", "--agent", "ci-bot", "--ttl", "1h", "--chat", sid], Who::Nobody);
+        run(cmd.env("AI_ENV_BRIDGE_LAB_FAKE_API", w.root().join("vms.json")))
+    };
+    only_for_a_chat_that_runs(&w, &mint, false, "mint without --chat");
     assert!(enclave.asked("sign").is_empty() && listed(&w).is_empty() && w.audit("agent_token").is_empty());
+}
+
+/// `ai-env session env` takes the lines on stdin alone, and all of them or none: what is no credential's line is refused by its
+/// number before the chat is looked at. No file of this Mac and no line of the command holds a value.
+#[test]
+fn credentials_for_a_chat_come_on_stdin_and_need_one_that_runs() {
+    let w = World::new();
+    let [value, other] = super::temp_values::random_words();
+    let env = |sid: &str, stdin: std::process::Stdio| {
+        let mut cmd = w.cmd_of(&["session", "env", sid], Who::Nobody);
+        let out = run(cmd.env("AI_ENV_BRIDGE_LAB_FAKE_API", w.root().join("vms.json")).stdin(stdin));
+        assert!(!stderr(&out).contains(&value) && !stderr(&out).contains(&other), "{}", stderr(&out));
+        out
+    };
+    let lines = |text: String| {
+        // A file without a name: the text is nowhere once it is read.
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        std::process::Stdio::from(file)
+    };
+    let good = format!("AI_DOCKER_GIT_A=\"example/repo {value}\"\n");
+    let (_master, slave) = super::handover::openpty();
+    refused(&env(CHAT_SID, slave.into()), 2, &format!("pbpaste | ai-env session env {CHAT_SID}"));
+    refused(&env(CHAT_SID, lines(String::new())), 2, "no line on stdin");
+    refused(&env(CHAT_SID, lines(format!("{good}\n{other}\n"))), 2, "line 3: no credential");
+    refused(&env(CHAT_SID, lines(format!("{good}AI_ENV_JWT_ONE={other}\n"))), 2, "line 2: an agent token goes into a chat's .env as it is minted: ai-env relay token mint");
+    only_for_a_chat_that_runs(&w, &|sid| env(sid, lines(good.clone())), true, "put the lines into the .env of its project");
+    let mut todo = vec![w.root().to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                todo.push(entry.path());
+            } else if kind.is_file() {
+                assert!(!String::from_utf8_lossy(&fs::read(entry.path()).unwrap_or_default()).contains(&value), "{}", entry.path().display());
+            }
+        }
+    }
+}
+
+/// A chat whose project is gone from this Mac is refused before the runtime key is asked for: here there is none.
+#[test]
+fn a_chat_without_its_project_costs_no_touch() {
+    use ai_env_cli::bridge::registry::{write, SessionRow, REGISTRY_SCHEMA_V};
+    use ai_env_cli::bridge::vm::registry::{write_row, RowStatus, VmRow};
+    let w = World::new();
+    w.config(&format!("[workspaces]\nroots = [{:?}]\n\n{}", w.root().display().to_string(), config(&["vault"])));
+    let cwd = Some(w.root().join("gone").display().to_string());
+    write(&w.paths(), &SessionRow { v: REGISTRY_SCHEMA_V, session_id: CHAT_SID.into(), status: "active".into(), mode: "remote".into(), pid: 1, cwd, microvm_id: Some(VM.into()), ..SessionRow::default() }).unwrap();
+    write_row(&w.paths(), &VmRow { id: VM.into(), status: RowStatus::Running, egress: "vpc".into(), egress_gate: Some("passed".into()), client_token: super::temp_values::random_uuid(), ..VmRow::default() }).unwrap();
+    let [value] = super::temp_values::random_words();
+    let mut lines = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut lines, format!("AI_DOCKER_SECRET_A={value}\n").as_bytes()).unwrap();
+    std::io::Seek::rewind(&mut lines).unwrap();
+    let mut cmd = w.cmd_of(&["session", "env", CHAT_SID], Who::Nobody);
+    cmd.env("AI_ENV_BRIDGE_LAB_FAKE_API", w.root().join("vms.json")).env("AI_ENV_BRIDGE_LAB_FAKE_API_UNSEAL", "1");
+    refused(&run(cmd.stdin(std::process::Stdio::from(lines))), 1, "gone: No such file");
 }
 
 /// `revoke` as ops, by id, by agent and by key: what the relay refuses then, what `list` says, and the list's upkeep.
