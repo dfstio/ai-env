@@ -18,11 +18,11 @@
 #
 # The normal run must succeed, then the plan check (scripts/check-plan.sh, the same one `make deploy` runs; always
 # the repo's copy, never the edited scratch copy) must accept the --json plan: exactly the stack inventory per type
-# and name (95 in dnsMode none: S3's 16, S5's 38 with the operator role's Deny, S8 operators' 13, the users
+# and name (96 in dnsMode none: S3's 16, S5's 38 with the operator role's Deny, S8 operators' 13, the users
 # ai-env-deployer and ai-env-ops, the policies ai-env-deployer and ai-env-ops, the six user policy attachments and
 # the proxy's three SSM documents, S9's 8, the transcripts bucket with its six settings and the S3 gateway
-# endpoint, S13's 19, the relay, and LD-R56's boot object; microvm61b's 6 of the scratch's two workers; the messenger's 13,
-# 114 in all; EGRESS_MODE=firewall previews the copy with dnsMode firewall: 119), the pinned providers, every egress input and
+# endpoint, S13's 19, the relay, LD-R56's boot object and the public port's IPv6 rule; microvm61b's 6 of the scratch's two
+# workers; the messenger's 14, 116 in all; EGRESS_MODE=firewall previews the copy with dnsMode firewall: 121), the pinned providers, every egress input and
 # reference, every IAM document (for the caller's account, read once from `aws sts
 # get-caller-identity` into a shell variable), who holds which policy, the documents' content (the files) and no
 # update of the parameters `ai-env egress` owns. A --json plan has no stack outputs, so the 51 outputs `ai-env infra
@@ -65,6 +65,9 @@
 #   vm-sg-open       an egress rule TCP 443 to 0.0.0.0/0 added to the VM security group's spec: spec, guard, plan
 #   private-route    a route 0.0.0.0/0 to the IGW added to the VM route table's spec: spec, guard, plan
 #   nacl-open        an allow rule added to the VM subnet's NACL in the spec: spec, guard, plan
+#   vm-sg-ipv6       IPv6: an egress rule TCP 443 to ::/0 added to the VM security group's spec: spec, guard, plan
+#   vm-route-ipv6    IPv6: a route ::/0 to the IGW added to the VM route table's spec: spec, guard, plan
+#   vm-subnet-ipv6   IPv6: the VM subnet gets the proxy subnet's IPv6 network too: guard, plan
 #   dns-support-on-in-none-mode
 #                    enableDnsSupport true in the spec (spec), then in egress.ts's VPC arguments with the spec
 #                    intact (guard, plan)
@@ -139,7 +142,7 @@ negative=${NEGATIVE:-}
 mode=${EGRESS_MODE:-}
 real_image_json=${IMAGE_JSON:?}
 
-negatives="no-logging no-logging-cast region vm-sg-open private-route nacl-open dns-support-on-in-none-mode stray-rule stray-type late-transform early-transform dns-firewall-qtype miswired iam-widen owned-param-reset identity-widen document-widen endpoint-on-vm-table endpoint-policy-widen bucket-policy-no-vpce relay-sg-open vm-relay-wide relay-nacl-wide relay-imds relay-eip-elsewhere relay-role-widen worker-trust-open worker-role-widen worker-profile-extra-role worker-anchor-other-pem"
+negatives="no-logging no-logging-cast region vm-sg-open private-route nacl-open vm-sg-ipv6 vm-route-ipv6 vm-subnet-ipv6 dns-support-on-in-none-mode stray-rule stray-type late-transform early-transform dns-firewall-qtype miswired iam-widen owned-param-reset identity-widen document-widen endpoint-on-vm-table endpoint-policy-widen bucket-policy-no-vpce relay-sg-open vm-relay-wide relay-nacl-wide relay-imds relay-eip-elsewhere relay-role-widen worker-trust-open worker-role-widen worker-profile-extra-role worker-anchor-other-pem"
 case " $negatives " in *" $negative "*) ;; *) test -z "$negative" || { echo "preview-scratch: unknown NEGATIVE=$negative ($negatives)" >&2; exit 2; } ;; esac
 case "$mode" in "" | none | firewall) ;; *) echo "preview-scratch: unknown EGRESS_MODE=$mode (none, firewall)" >&2; exit 2 ;; esac
 if [ "$mode" = firewall ] && [ -n "$negative" ]; then echo "preview-scratch: EGRESS_MODE=firewall is a positive preview; run the negatives without it" >&2; exit 2; fi
@@ -250,9 +253,9 @@ json_plan() {
 }
 # Disable a layer in the scratch copy, so the next one alone must refuse (the spec layer: both asserts of index.ts).
 no_spec() {
-    edit_file index.ts '/scratch:assert$/s/assertEgressSpec(egress, allowText);/void assertEgressSpec;/' \
+    edit_file index.ts '/scratch:assert$/s/assertEgressSpec(egress, allowText);/void [assertEgressSpec, allowText];/' \
         '/scratch:assert-documents$/s/assertProxyDocuments(documents);/void assertProxyDocuments;/'
-    grep -qF 'void assertEgressSpec; // scratch:assert' index.ts || fail "the scratch:assert marker no longer disables assertEgressSpec"
+    grep -qF 'void [assertEgressSpec, allowText]; // scratch:assert' index.ts || fail "the scratch:assert marker no longer disables assertEgressSpec"
     grep -qF 'void assertProxyDocuments; // scratch:assert-documents' index.ts || fail "the scratch:assert-documents marker no longer disables assertProxyDocuments"
 }
 no_guard() {
@@ -409,6 +412,8 @@ const relayObjectKey = byName("aws:s3/bucketObjectv2:BucketObjectv2", spec.NET.r
 const artifactValue = () => variant === "artifact-other-key"
     ? relaySpec.relayArtifactValue({ bucket, key: "relay/ai-env-relay-ffffffffffffffff", sha256: "f".repeat(64), version: relayJson.version })
     : relaySpec.relayArtifactValue({ bucket, key: relayObjectKey, sha256: relayJson.sha256, version: relayJson.version });
+// IPv6: the block the VPC has in its old state, and the parts of the proxy subnet and of the relay, which no dependency resolves.
+const vpcBlock = "2001:db8:1234:5600::/56", v6 = relaySpec.relayIpv6(vpcBlock);
 // LD-R56: the user data of the relay, as relay.ts renders it from the bucket and the text of the boot object.
 const relayBootInputs = byName("aws:s3/bucketObjectv2:BucketObjectv2", spec.NET.relayBoot).newState.inputs;
 const relayUserData = () => relaySpec.renderRelayUserData(bucket, relaySpec.relayBootPin(relayBootInputs.content), pol.REGION, path.join(path.dirname(egressConfig), "relay"));
@@ -440,7 +445,8 @@ for (const s of plan.steps) {
         inputs[k] = which && k === iamKey ? render(which, (tampered ? bad : good).get(which) ?? v) : resolve(v, (st.propertyDependencies || {})[k] || [], k);
     }
     if (st.type === "aws:ssm/parameter:Parameter" && name(s) === spec.NET.relayArtifactParameter) inputs.insecureValue = artifactValue();
-    if (st.type === "aws:ec2/instance:Instance" && name(s) === spec.NET.relayInstance) inputs.userData = relayUserData();
+    if (st.type === "aws:ec2/instance:Instance" && name(s) === spec.NET.relayInstance) Object.assign(inputs, { userData: relayUserData(), ipv6Addresses: [v6.address] });
+    if (st.type === "aws:ec2/subnet:Subnet" && name(s) === spec.NET.proxy) inputs.ipv6CidrBlock = v6.subnet;
     if (variant === "boot-other-text" && st.type === "aws:s3/bucketObjectv2:BucketObjectv2" && name(s) === spec.NET.relayBoot) inputs.content = `${inputs.content}# another text\n`;
     if (st.type === "aws-native:lambda:NetworkConnector") {
         // An ARN cannot be resolved from its two dependencies (the role and its attachment): it is the ARN of the operator role.
@@ -473,6 +479,7 @@ for (const s of plan.steps) {
     if (variant === "attachment-replaced" && st.type === "aws:iam/userPolicyAttachment:UserPolicyAttachment" && name(s) === pol.attachmentName(pol.DEPLOYER_USER_NAME, pol.DEPLOYER_POLICY_NAME)) s.op = "replace";
     s.newState = kept;
     s.oldState = st.type === "pulumi:pulumi:Stack" ? { ...kept } : { ...kept, id: ids.get(s.urn), outputs: { ...inputs, id: ids.get(s.urn) } };
+    if (st.type === "aws:ec2/vpc:Vpc") s.oldState.outputs.ipv6CidrBlock = vpcBlock;
     if (st.provider) {
         const purn = st.provider.slice(0, st.provider.lastIndexOf("::"));
         s.provider = s.newState.provider = s.oldState.provider = `${purn}::${ids.get(purn)}`;
@@ -735,6 +742,38 @@ nacl-open)
     no_guard
     expect_plan_refusal "network ACL ai-env-egress-vms: the VM subnet's network ACL must allow exactly two egress rules"
     echo "$label: ok (spec, guard and plan each refused an extra allow rule on the VM subnet's NACL)"
+    ;;
+vm-sg-ipv6)
+    # The VMs' way out past the proxy, over IPv6.
+    edit_file egress-spec.ts 's|^\( *\)], // scratch:vm-rules$|\1{ direction: "egress", protocol: "tcp", port: 443, peer: { cidr: "::/0" }, description: "open" }], // scratch:vm-rules|'
+    grep -qF 'peer: { cidr: "::/0" }, description: "open" }], // scratch:vm-rules' egress-spec.ts || fail "the scratch:vm-rules marker no longer adds an IPv6 rule to the VM security group"
+    expect_refusal spec "ai-env-vm-egress egress tcp 443 ::/0: the VM security group allows exactly two rules"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-ipv6-any-tcp-443"
+    no_guard
+    expect_plan_refusal "not in the stack inventory: ai-env-vm-egress-to-ipv6-any-tcp-443" \
+        "ai-env-vm-egress-to-ipv6-any-tcp-443: ai-env-vm-egress egress tcp 443 ::/0: the VM security group allows exactly two rules"
+    echo "$label: ok (spec, guard and plan each refused an IPv6 rule on the VM security group)"
+    ;;
+vm-route-ipv6)
+    edit_file egress-spec.ts '/scratch:vms-routes/s|routes: \[\]|routes: [{ cidr: "::/0", target: "igw" }]|'
+    grep -qF 'routes: [{ cidr: "::/0", target: "igw" }] }, // scratch:vms-routes' egress-spec.ts || fail "the scratch:vms-routes marker no longer adds an IPv6 route to the VM route table"
+    expect_refusal spec "the VM route table must have no route (only the implicit local one), got ::/0 -> igw"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/routeTable:RouteTable ai-env-egress-vms: the VM route table must have no route"
+    no_guard
+    expect_plan_refusal "route table ai-env-egress-vms: the VM route table must have no route (only the implicit local one), got ::/0 -> igw" \
+        "aws:ec2/routeTable:RouteTable ai-env-egress-vms: routes depends on aws:ec2/internetGateway:InternetGateway::ai-env-egress, expected"
+    echo "$label: ok (spec, guard and plan each refused an IPv6 route on the VM route table)"
+    ;;
+vm-subnet-ipv6)
+    # The spec holds no IPv6 network (it is the VPC's to give), so the guard is the first to see it.
+    edit_file egress.ts '/scratch:subnet-ipv6/s|t === "proxy" ?|true ?|'
+    grep -qF '...(true ? { ipv6CidrBlock: v6.apply((x) => x.subnet as string) } : {}), // scratch:subnet-ipv6' egress.ts || fail "the scratch:subnet-ipv6 marker no longer gives the VM subnet an IPv6 network"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/subnet:Subnet ai-env-egress-vms: input ipv6CidrBlock is outside the stack spec"
+    no_guard
+    expect_plan_refusal "aws:ec2/subnet:Subnet ai-env-egress-vms: input ipv6CidrBlock must be unset"
+    echo "$label: ok (guard and plan each refused an IPv6 network on the VM subnet)"
     ;;
 dns-support-on-in-none-mode)
     test "$(dns_mode)" = none || fail "egress-config.json is not in dnsMode none"

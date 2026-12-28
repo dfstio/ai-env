@@ -9,6 +9,7 @@ if [ ! -f /swapfile ]; then
 fi
 swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
 grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+printf 'precedence %s\n' '::1/128  50' '::/0  40' '2002::/16  30' '::/96  20' '::ffff:0:0/96  100' > /etc/gai.conf
 
 boot=/root/ai-env-relay-boot.sh
 stop=$(($(date +%s) + 300))

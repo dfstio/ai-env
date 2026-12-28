@@ -1,5 +1,5 @@
 // The S5 egress side of the stack (plans/s5-plan.md "Design → Infra", "W1 review, design changes"): a dedicated
-// VPC without Amazon DNS, the proxy subnet (0.0.0.0/0 → IGW) and the VM subnet (no route at all, its own NACL), the
+// VPC without Amazon DNS, the proxy subnet (0.0.0.0/0 and ::/0 → IGW) and the VM subnet (no route at all, its own NACL), the
 // two security groups, the squid proxy instance with its role, profile, SSM parameters and log group, the
 // connector's operator role (with an inline Deny confining its ENIs to the VM subnet and the VM security group) and
 // the aws-native NetworkConnector `ai-env-egress` whose ENIs sit in the VM subnet. S8 operators adds the proxy's three
@@ -37,6 +37,10 @@
 // The messenger (messenger.ts, with EgressSpec.messenger only): the guard checks its bucket and its DynamoDB endpoint with
 // the cases of the transcripts bucket and of the S3 endpoint, each against its own names and documents, and its table; the
 // S3 endpoint's policy also admits the messenger's role.
+//
+// IPv6: the VPC has a block of Amazon's, of which the proxy subnet and in it the relay instance alone get a part
+// (relay-spec.ts relayIpv6). The guard refuses IPv6 on every other resource: the VMs' subnet, route table, group and NACL,
+// the proxy instance, the connector, and any rule out.
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -44,11 +48,12 @@ import * as pulumi from "@pulumi/pulumi";
 import * as aws from "@pulumi/aws";
 import * as awsnative from "@pulumi/aws-native";
 import {
-    AMI_PARAMETER, DOCUMENT_ROLES, DocumentRole, EgressConfig, EgressSpec, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY,
+    AMI_PARAMETER, ANYWHERE6, DOCUMENT_ROLES, DocumentRole, EgressConfig, EgressSpec, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY,
     ImageNames, NET, NaclRuleSpec, PARAMETER_MAX_BYTES, PROVIDER_INPUTS, PROXY_PARAMETERS, PROXY_SG_DESCRIPTION, ProxyDocuments, ProxyParameter, RELAY_SG_DESCRIPTION, RouteSpec,
-    RuleSpec, SG_KEYS, SgKey, VM_SG_DESCRIPTION, allowValue, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, dnsQueryLogGroup, documentFile, documentNames,
+    RuleSpec, SG_KEYS, SgKey, VM_SG_DESCRIPTION, allowValue, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, cidrOf, dnsQueryLogGroup, documentFile, documentNames,
     embedded, inInventory, renderTemplate, ruleName, ruleOwner, stackInventory,
 } from "./egress-spec";
+import { inForce } from "./iam";
 import { MESSENGER_LIFECYCLE, MESSENGER_TABLE } from "./messenger-spec";
 import {
     BUCKET_PREFIX, CONNECTOR_OPERATOR_POLICY_ARN, DYNAMODB_ENDPOINT_SERVICE, MESSENGER_LOG_GROUP, MESSENGER_RESOURCE, Names, POLICY_DESCRIPTIONS, PolicyDocument, REGION,
@@ -56,7 +61,7 @@ import {
     WORKER_SESSION_SECONDS, attachmentName, canonicalPolicyText, messengerBucketName, messengerBucketPolicy, messengerEndpointPolicy, operatorRolePolicy, operatorTrustPolicy,
     proxyRolePolicy, proxyTrustPolicy, s3EndpointPolicy, transcriptsBucketName, transcriptsBucketPolicy, workerRoleName,
 } from "./policies";
-import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, relayBootPin } from "./relay-spec";
+import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, relayBootPin, relayIpv6 } from "./relay-spec";
 import { TRANSCRIPTS_LIFECYCLE } from "./transcripts";
 import { NO_WORKERS, WorkersSpec } from "./workers-spec";
 
@@ -185,10 +190,11 @@ const T = {
  * Ids the guard compares references against (tracked right after each resource is created). S9 adds the stack's
  * account (the policies the guard compares are built for it), the S3 gateway endpoint and the transcripts bucket; S13
  * the relay instance and its Elastic IP (a VPC address's id is its allocation id), and `sg:relay` through SgKey;
- * microvm61b each worker's role by its id, its ARN tracked (the profile's roleArns name them); the messenger its bucket.
+ * microvm61b each worker's role by its id, its ARN tracked (the profile's roleArns name them); the messenger its bucket;
+ * IPv6 the proxy subnet's network and the relay's address, both made from the VPC's block.
  */
 type IdKey = "vpc" | "dhcp" | "igw" | "nacl" | "fw-list" | "fw-group" | "query-log" | `subnet:${"proxy" | "vms"}` | `rt:${"proxy" | "vms"}` | `sg:${SgKey}`
-    | "account" | "s3-endpoint" | "transcripts" | "messenger" | "relay-instance" | "relay-eip" | `worker-role:${string}`;
+    | "account" | "s3-endpoint" | "transcripts" | "messenger" | "relay-instance" | "relay-eip" | "ipv6:subnet" | "ipv6:relay" | `worker-role:${string}`;
 
 export interface EgressGuard {
     /** Records a resource's id for the guard's reference checks (call right after creating the resource). */
@@ -348,6 +354,14 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
                 if (actual !== want) bad(`${field} ${actual} is not the egress ${key}${want === undefined ? " (unknown or not created by egress.ts)" : ` (${want})`}`);
             }));
         };
+        // The two inputs made from the VPC's IPv6 block. Absent only while there is no block: in a targeted run that leaves
+        // the VPC as it was (createEgress), where what was tracked is empty too.
+        const ipv6 = (field: string, key: "ipv6:subnet" | "ipv6:relay", actual: unknown) => {
+            if (actual !== undefined || unknownInUpdate.has(field)) { ref(field, key, actual); return; }
+            waits.push(within(ids.get(key), wait).then((want) => {
+                if (want !== "") bad(`${field} must reference the egress ${key}`);
+            }));
+        };
         const once = (key: string, max: number) => {
             const n = (counts.get(key) ?? 0) + 1;
             counts.set(key, n);
@@ -381,8 +395,9 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             eq("region", REGION);
             break;
         case T.vpc: {
-            only("cidrBlock", "enableDnsSupport", "enableDnsHostnames", "tags", "region");
+            only("cidrBlock", "assignGeneratedIpv6CidrBlock", "enableDnsSupport", "enableDnsHostnames", "tags", "region");
             eq("cidrBlock", cfg.vpcCidr);
+            eq("assignGeneratedIpv6CidrBlock", true);
             const dns = checkVpcDns(cfg, props.enableDnsSupport, props.enableDnsHostnames);
             if (dns) bad(dns);
             break;
@@ -402,9 +417,10 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             break;
         case T.subnet: {
             const t = tables.get(name)!;
-            only("vpcId", "cidrBlock", "availabilityZoneId", "mapPublicIpOnLaunch", "tags", "region");
+            only("vpcId", "cidrBlock", "availabilityZoneId", "mapPublicIpOnLaunch", "tags", "region", ...(t === "proxy" ? ["ipv6CidrBlock"] : []));
             ref("vpcId", "vpc", props.vpcId);
             eq("cidrBlock", t === "proxy" ? cfg.proxySubnetCidr : cfg.vmSubnetCidr);
+            if (t === "proxy") ipv6("ipv6CidrBlock", "ipv6:subnet", props.ipv6CidrBlock);
             eq("availabilityZoneId", cfg.azId);
             eq("mapPublicIpOnLaunch", false);
             break;
@@ -418,10 +434,11 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             const routes: RouteSpec[] = [];
             for (const r of props.routes as Props[]) {
                 const keys = Object.keys(r).filter((k) => isSet(r[k]));
-                const other = keys.filter((k) => k !== "cidrBlock" && k !== "gatewayId");
-                if (other.length > 0 || !isSet(r.gatewayId)) bad(`route ${show(r.cidrBlock)}: only an IPv4 CIDR to the internet gateway (got ${keys.join(", ")})`);
-                if (isSet(r.gatewayId)) ref(`route ${String(r.cidrBlock)} gatewayId`, "igw", r.gatewayId);
-                routes.push({ cidr: String(r.cidrBlock), target: "igw" });
+                const other = keys.filter((k) => k !== "cidrBlock" && k !== "ipv6CidrBlock" && k !== "gatewayId");
+                const to = cidrOf(r.cidrBlock, r.ipv6CidrBlock);
+                if (other.length > 0 || to === undefined || !isSet(r.gatewayId)) bad(`route ${show(r.cidrBlock ?? r.ipv6CidrBlock)}: only an IPv4 CIDR or ${ANYWHERE6} to the internet gateway (got ${keys.join(", ")})`);
+                if (isSet(r.gatewayId)) ref(`route ${String(to)} gatewayId`, "igw", r.gatewayId);
+                routes.push({ cidr: String(to), target: "igw" });
             }
             const r = checkRoutes(t, routes);
             if (r) bad(r);
@@ -473,38 +490,43 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
         case T.egress: {
             const sg = ruleOwner(spec, name);
             if (sg === undefined) return [`not part of the egress spec: ${type} ${name}`];
-            only("securityGroupId", "ipProtocol", "fromPort", "toPort", "cidrIpv4", "referencedSecurityGroupId", "description", "tags", "region");
+            only("securityGroupId", "ipProtocol", "fromPort", "toPort", "cidrIpv4", "cidrIpv6", "referencedSecurityGroupId", "description", "tags", "region");
             ref("securityGroupId", `sg:${sg}`, props.securityGroupId);
             const direction = type === T.ingress ? "ingress" : "egress";
-            const peers = [isSet(props.cidrIpv4), isSet(props.referencedSecurityGroupId)].filter(Boolean).length;
-            if (peers !== 1) { bad("exactly one peer: cidrIpv4 or referencedSecurityGroupId"); break; }
+            const peers = [props.cidrIpv4, props.cidrIpv6, props.referencedSecurityGroupId].filter(isSet).length;
+            if (peers !== 1) { bad("exactly one peer: cidrIpv4, cidrIpv6 or referencedSecurityGroupId"); break; }
             // What the rule opens must be visible here: literals only, never a computed value.
-            const computed = ["ipProtocol", "fromPort", "toPort", "cidrIpv4"].filter((k) => props[k] === UNKNOWN);
+            const computed = ["ipProtocol", "fromPort", "toPort", "cidrIpv4", "cidrIpv6"].filter((k) => props[k] === UNKNOWN);
             if (computed.length > 0) { bad(`${computed.join(", ")} must be literal values`); break; }
             if (props.fromPort !== props.toPort) { bad(`one port only, got ${String(props.fromPort)}-${String(props.toPort)}`); break; }
             // The only referenced group in the spec: the proxy's and the relay's ingress name the VM group.
             if (isSet(props.referencedSecurityGroupId)) ref("referencedSecurityGroupId", "sg:vm", props.referencedSecurityGroupId);
+            const from = cidrOf(props.cidrIpv4, props.cidrIpv6);
+            if (from === undefined && !isSet(props.referencedSecurityGroupId)) { bad(`cidrIpv6 takes ${ANYWHERE6} alone and cidrIpv4 no IPv6, got ${show(props.cidrIpv6 ?? props.cidrIpv4)}`); break; }
             const rule: RuleSpec = {
                 direction, protocol: props.ipProtocol as RuleSpec["protocol"], port: props.fromPort as number,
-                peer: isSet(props.cidrIpv4) ? { cidr: String(props.cidrIpv4) } : { sg: "vm" }, description: "",
+                peer: from !== undefined ? { cidr: from } : { sg: "vm" }, description: "",
             };
             const r = checkRule(cfg, sg, rule, spec.messenger);
             if (r) bad(r);
             if (sg === "vm") once(`rules of ${cfg.vmSecurityGroupName}`, 2);
             if (sg === "proxy" && direction === "ingress") once(`ingress rules of ${cfg.proxySecurityGroupName}`, 1);
-            if (sg === "relay" && direction === "ingress") once(`ingress rules of ${cfg.relaySecurityGroupName}`, spec.messenger ? 3 : 2);
+            if (sg === "relay" && direction === "ingress") once(`ingress rules of ${cfg.relaySecurityGroupName}`, spec.messenger ? 5 : 3);
             break;
         }
         // The proxy, and (S13) the relay by its name: both in the proxy subnet, each with its own group, address and profile.
         case T.instance: {
             const relay = name === NET.relayInstance;
             only("ami", "instanceType", "subnetId", "privateIp", "associatePublicIpAddress", "vpcSecurityGroupIds", "iamInstanceProfile", "metadataOptions",
-                "rootBlockDevice", "creditSpecification", "userData", "userDataReplaceOnChange", "tags", "volumeTags", "region");
+                "rootBlockDevice", "creditSpecification", "userData", "userDataReplaceOnChange", "tags", "volumeTags", "region", ...(relay ? ["ipv6Addresses"] : []));
             ref("subnetId", "subnet:proxy", props.subnetId);
             const sgs = props.vpcSecurityGroupIds;
             if (!Array.isArray(sgs) || sgs.length !== 1) bad(`vpcSecurityGroupIds must be exactly the ${relay ? "relay" : "proxy"} security group`);
             else ref("vpcSecurityGroupIds[0]", relay ? "sg:relay" : "sg:proxy", sgs[0]);
             eq("privateIp", relay ? cfg.relayIp : cfg.proxyIp);
+            // The relay's one address: a list of any other length is no string, so it is refused.
+            const v6 = props.ipv6Addresses;
+            if (relay) ipv6("ipv6Addresses", "ipv6:relay", Array.isArray(v6) && v6.length === 1 ? v6[0] : v6);
             eq("associatePublicIpAddress", true);
             eq("instanceType", relay ? cfg.relayInstanceType : cfg.instanceType);
             // Its profile's name: unknown only while that profile is a create the run skips (S13 part B: deploy-policies'
@@ -852,6 +874,8 @@ export interface Egress {
     relaySecurityGroup: aws.ec2.SecurityGroup;
     relayRules: pulumi.Resource[];
     proxySubnet: aws.ec2.Subnet;
+    /** The relay's one IPv6 address, as the instance takes it. */
+    relayIpv6: pulumi.Output<string[]>;
     proxyRouteAssociation: aws.ec2.RouteTableAssociation;
     dhcpAssociation: aws.ec2.VpcDhcpOptionsAssociation;
 }
@@ -871,13 +895,15 @@ const OWNED_IGNORE = ["allowedPattern", "arn", "dataType", "description", "insec
 
 /**
  * The egress resources, every one with the Pulumi name the inventory lists. The scratch:* markers are edited by
- * `make preview-scratch NEGATIVE=dns-support-on-in-none-mode|miswired|dns-firewall-qtype|iam-widen|document-widen|
- * endpoint-on-vm-table|endpoint-policy-widen` in a scratch copy. `docs` are the proxy's documents as index.ts read and
+ * `make preview-scratch NEGATIVE=vm-subnet-ipv6|dns-support-on-in-none-mode|miswired|dns-firewall-qtype|iam-widen|
+ * document-widen|endpoint-on-vm-table|endpoint-policy-widen` in a scratch copy. `docs` are the proxy's documents as index.ts read and
  * asserted them (readProxyDocuments). `accountId` is the stack's account (S9: the transcripts bucket's name, the S3
- * endpoint's policy and the allow value are built from it alone, so a preview knows them).
+ * endpoint's policy and the allow value are built from it alone, so a preview knows them). `deployDnsPolicy` gives the
+ * deployer the rights to the VPC's and the subnet's IPv6 blocks.
  */
 export function createEgress(
-    spec: EgressSpec, guard: EgressGuard, names: pulumi.Output<Names>, accountId: pulumi.Output<string>, docs: ProxyDocuments, tags: Record<string, string>, providers: EgressProviders,
+    spec: EgressSpec, guard: EgressGuard, names: pulumi.Output<Names>, accountId: pulumi.Output<string>, docs: ProxyDocuments, deployDnsPolicy: aws.iam.Policy,
+    tags: Record<string, string>, providers: EgressProviders,
 ): Egress {
     const cfg = spec.cfg;
     const opts = { provider: providers.aws };
@@ -887,11 +913,18 @@ export function createEgress(
     // ---- network ----
     const vpc = new aws.ec2.Vpc(spec.vpc.name, {
         cidrBlock: spec.vpc.cidr,
+        // An IPv6 /56 of Amazon's, for the relay alone. It stays the VPC's as long as the VPC lives.
+        assignGeneratedIpv6CidrBlock: true,
         enableDnsSupport: spec.vpc.enableDnsSupport, // scratch:dns
         enableDnsHostnames: spec.vpc.enableDnsHostnames,
         tags: named(spec.vpc.name),
-    }, opts);
+    }, { ...opts, dependsOn: inForce(deployDnsPolicy) });
     guard.track("vpc", vpc.id);
+    // Both parts are absent while the VPC has no block: in a targeted `pulumi up` that leaves the VPC as it was (make
+    // deploy-policies before the first deploy with IPv6), which leaves the subnet and the relay as they were too.
+    const v6 = vpc.ipv6CidrBlock.apply((block) => (block ? relayIpv6(block) : { subnet: undefined, address: undefined }));
+    guard.track("ipv6:subnet", v6.apply((x) => x.subnet ?? ""));
+    guard.track("ipv6:relay", v6.apply((x) => x.address ?? ""));
     const dhcp = new aws.ec2.VpcDhcpOptions(spec.dhcp.name, { domainNameServers: spec.dhcp.domainNameServers, tags: named(spec.dhcp.name) }, opts);
     guard.track("dhcp", dhcp.id);
     const dhcpAssociation = new aws.ec2.VpcDhcpOptionsAssociation(spec.dhcp.name, { vpcId: vpc.id, dhcpOptionsId: dhcp.id }, opts);
@@ -900,7 +933,10 @@ export function createEgress(
 
     const subnet = (t: "proxy" | "vms") => {
         const s = spec.subnets[t];
-        const r = new aws.ec2.Subnet(s.name, { vpcId: vpc.id, cidrBlock: s.cidr, availabilityZoneId: cfg.azId, mapPublicIpOnLaunch: false, tags: named(s.name) }, opts);
+        const r = new aws.ec2.Subnet(s.name, {
+            vpcId: vpc.id, cidrBlock: s.cidr, availabilityZoneId: cfg.azId, mapPublicIpOnLaunch: false, tags: named(s.name),
+            ...(t === "proxy" ? { ipv6CidrBlock: v6.apply((x) => x.subnet as string) } : {}), // scratch:subnet-ipv6
+        }, opts);
         guard.track(`subnet:${t}`, r.id);
         return r;
     };
@@ -912,7 +948,8 @@ export function createEgress(
     // The association, and the route table itself (S9: the S3 gateway endpoint sits on the proxy's).
     const table = (t: "proxy" | "vms", s: aws.ec2.Subnet) => {
         const rt = spec.routeTables[t];
-        const r = new aws.ec2.RouteTable(rt.name, { vpcId: vpc.id, routes: rt.routes.map((x) => ({ cidrBlock: x.cidr, gatewayId: igw.id })), tags: named(rt.name) }, opts);
+        const route = (x: RouteSpec) => ({ ...(x.cidr === ANYWHERE6 ? { ipv6CidrBlock: x.cidr } : { cidrBlock: x.cidr }), gatewayId: igw.id });
+        const r = new aws.ec2.RouteTable(rt.name, { vpcId: vpc.id, routes: rt.routes.map(route), tags: named(rt.name) }, opts);
         guard.track(`rt:${t}`, r.id);
         return { table: r, association: new aws.ec2.RouteTableAssociation(rt.name, { subnetId: s.id, routeTableId: r.id }, opts) };
     };
@@ -957,7 +994,7 @@ export function createEgress(
             const name = ruleName(spec, k, rule);
             const args = {
                 securityGroupId: sgs[k].id, ipProtocol: rule.protocol, fromPort: rule.port, toPort: rule.port, description: rule.description, // scratch:rule-sg
-                ...("sg" in rule.peer ? { referencedSecurityGroupId: sgs[rule.peer.sg].id } : { cidrIpv4: rule.peer.cidr }), // scratch:rule-peer
+                ...("sg" in rule.peer ? { referencedSecurityGroupId: sgs[rule.peer.sg].id } : rule.peer.cidr === ANYWHERE6 ? { cidrIpv6: rule.peer.cidr } : { cidrIpv4: rule.peer.cidr }), // scratch:rule-peer
                 tags: named(name),
             };
             rules[k].push(rule.direction === "ingress" ? new aws.vpc.SecurityGroupIngressRule(name, args, opts) : new aws.vpc.SecurityGroupEgressRule(name, args, opts));
@@ -1095,5 +1132,6 @@ export function createEgress(
         vpc, vmSubnet, vmSecurityGroup: sgs.vm, proxySecurityGroup: sgs.proxy, instance, logGroup, parameters, proxyRole, operatorRole, connector, documents,
         squidConfSha256: sha256(files.squidConf), allowSha256: allow.apply(sha256), s3Endpoint, s3EndpointPolicy: s3EndpointPolicyJson, proxyRouteTable: proxyRoutes.table,
         relaySecurityGroup: sgs.relay, relayRules: rules.relay, proxySubnet, proxyRouteAssociation: proxyRoutes.association, dhcpAssociation,
+        relayIpv6: v6.apply((x) => (x.address === undefined ? undefined : [x.address]) as string[]),
     };
 }

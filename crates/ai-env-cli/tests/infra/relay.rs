@@ -179,9 +179,9 @@ console.log(JSON.stringify({
     for (edit, want) in [
         ("the VM relay rule to 10.42.0.0/24", "the VM security group allows exactly two rules, egress TCP 3128 to 10.42.0.10/32 and TCP 7443 to 10.42.0.20/32"),
         ("a VM rule TCP 443 to 10.42.0.20/32", "the VM security group allows exactly two rules"),
-        ("the relay private ingress from 0.0.0.0/0", "the relay security group allows only TCP 443 from 0.0.0.0/0, TCP 7443 from the VM security group"),
+        ("the relay private ingress from 0.0.0.0/0", "the relay security group allows only TCP 443 from 0.0.0.0/0 and ::/0, TCP 7443 from the VM security group"),
         ("a relay rule on port 22", "no port 22"),
-        ("the relay group without its DNS rules", "the relay security group must have exactly 7 distinct rules"),
+        ("the relay group without its DNS rules", "the relay security group must have exactly 8 distinct rules"),
         ("the NACL without the relay ingress entry", "the VM subnet's network ACL must allow exactly two ingress rules"),
         ("the NACL relay egress entry to 10.42.0.0/16", "the VM subnet's network ACL must allow exactly two egress rules"),
     ] {
@@ -217,7 +217,7 @@ console.log(JSON.stringify({
         &[],
     );
     assert_eq!(r["spec"], "", "the spec passes");
-    assert_eq!(r["count"], 18, "three groups' descriptions and their fifteen rules'");
+    assert_eq!(r["count"], 19, "three groups' descriptions and their sixteen rules'");
     assert_eq!(r["outside"], json!([]), "every description in EC2's set");
     let set = "is not EC2's (at most 255 of a-z A-Z 0-9, space and ._-:/()#,@[]+=&;{}!$*)";
     for (k, want) in [
@@ -400,8 +400,8 @@ console.log(JSON.stringify({ none: inv(cfg), firewall: inv({ ...cfg, dnsMode: 'f
     )
 }
 
-/// I-R9's nineteen and the boot object (LD-R56): what S13 adds to the stack in every mode.
-const RELAY_INVENTORY: [(&str, &str); 20] = [
+/// I-R9's nineteen, the boot object (LD-R56) and the public port's IPv6 rule: what the relay adds to the stack in every mode.
+const RELAY_INVENTORY: [(&str, &str); 21] = [
     ("aws:s3/bucketObjectv2:BucketObjectv2", "relay-artifact"),
     ("aws:s3/bucketObjectv2:BucketObjectv2", "relay-boot"),
     ("aws:cloudwatch/logGroup:LogGroup", "relay-log-group"),
@@ -409,6 +409,7 @@ const RELAY_INVENTORY: [(&str, &str); 20] = [
     ("aws:iam/rolePolicy:RolePolicy", "ai-env-relay"),
     ("aws:ec2/securityGroup:SecurityGroup", "ai-env-relay"),
     ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-0.0.0.0-0-tcp-443"),
+    ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-ipv6-any-tcp-443"),
     ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-ai-env-vm-egress-tcp-7443"),
     ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", "ai-env-relay-to-0.0.0.0-0-tcp-443"),
     ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", "ai-env-relay-to-1.1.1.1-32-udp-53"),
@@ -424,13 +425,13 @@ const RELAY_INVENTORY: [(&str, &str); 20] = [
     ("aws:ssm/parameter:Parameter", "ai-env-relay-artifact"),
 ];
 
-/// I-T7: the inventory holds the relay's twenty (I-R9's nineteen, LD-R56's boot object) in every mode, and with the stack
-/// counts 95, 100 and 103 (S12: 75, 80, 83).
+/// I-T7: the inventory holds the relay's twenty-one (I-R9's nineteen, LD-R56's boot object, the IPv6 rule) in every mode, and
+/// with the stack counts 96, 101 and 104 (S12: 75, 80, 83).
 #[test]
-fn the_inventory_counts_the_relay_20_more() {
+fn the_inventory_counts_the_relay_21_more() {
     let inv = inventories();
     let total = |mode: &str| 1 + inv[mode].as_object().unwrap().values().map(|names| names.as_array().unwrap().len()).sum::<usize>();
-    assert_eq!((total("none"), total("firewall"), total("queryLog")), (95, 100, 103));
+    assert_eq!((total("none"), total("firewall"), total("queryLog")), (96, 101, 104));
     for mode in ["none", "firewall", "queryLog"] {
         for (ty, name) in RELAY_INVENTORY {
             assert!(inv[mode][ty].as_array().is_some_and(|names| names.iter().any(|n| n == name)), "{mode}: {ty} {name} missing");
@@ -474,10 +475,10 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
     o.stdout
 }
 
-/// `dir`'s files copied into `to` (flat: the relay's directories have no subdirectory).
+/// `dir`'s files copied into `to`, its subdirectories left out.
 pub(super) fn copy_dir(dir: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
+    for e in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()) {
         std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
     }
 }
@@ -501,6 +502,10 @@ pub(super) fn parses(dir: &Path, name: &str, script: &str) {
     assert!(o.status.success(), "bash -n {name}: {}", all(&o));
 }
 
+/// The user data's line that puts IPv4 first for every program of root's: glibc drops its whole default table for a file
+/// with one precedence line, so the line writes all five, with the last (IPv4) at 100 for its 10.
+const GAI_CONF: &str = r"printf 'precedence %s\n' '::1/128  50' '::/0  40' '2002::/16  30' '::/96  20' '::ffff:0:0/96  100' > /etc/gai.conf";
+
 /// The boot object's files, the user data rendered for them in [`BUCKET`], and R's required lines, from the tree (R's
 /// files through relayDeployDir()).
 fn rendered_relay() -> Value {
@@ -513,7 +518,7 @@ fn rendered_relay() -> Value {
 }
 
 /// I-T8 (split by LD-R56). The relay's user data, rendered from the tree, fits EC2's limit, leaves no placeholder, parses,
-/// and is the bootstrap alone: the swapfile first, kept in /etc/fstab (LD-R57), then the one fetch of the boot object in
+/// and is the bootstrap alone: the swapfile first, kept in /etc/fstab (LD-R57), IPv4 first in /etc/gai.conf, then the one fetch of the boot object in
 /// reload.py's form, its SHA-256 against the pin, and /bin/bash on the file. The boot script, rendered from the tree (R's
 /// files through relayDeployDir()), leaves no placeholder, parses, and carries reload.py (gzipped, base64), the
 /// CloudWatch file and R's three files byte for byte, every line slice I rests on, relay.env's lines (R's example less
@@ -561,6 +566,7 @@ fn the_relay_files_render_small_whole_and_hardened() {
     ];
     assert_eq!(ud_lines[3..3 + swap.len()], swap, "LD-R57: the swap first, and for good: on, and in /etc/fstab");
     assert!(ud_at(swap[7]) < ud_at(&fetch), "the swap steps come before the fetch (the aws CLI is OOM-killed at t4g.nano memory)");
+    assert!(ud_at(GAI_CONF) < ud_at(&fetch), "IPv4 first for the first program that looks a name up");
     assert_eq!(ud.matches("aws s3api get-object").count(), 1, "the bootstrap's one fetch");
     assert_eq!(ud.matches(sha).count(), 2, "the pin, and the refusal naming it: {ud}");
     let pin = ud_at(&format!("if [ \"$got\" != '{sha}' ]; then"));
@@ -594,6 +600,10 @@ fn the_relay_files_render_small_whole_and_hardened() {
             assert!(boot.lines().any(|l| l.trim() == want), "{file}'s line {want} is not a line of the boot script");
         }
     }
+    // One socket for both families rests on Linux's default, set before anything starts the relay; a kernel without IPv6 is no error.
+    let v6only = "printf 'net.ipv6.bindv6only = 0\\n' > /etc/sysctl.d/90-ai-env-relay.conf\nsysctl -q -p /etc/sysctl.d/90-ai-env-relay.conf || true\n";
+    let set = boot.find(v6only).unwrap_or_else(|| panic!("no lines {v6only}"));
+    assert!(set < boot.find("systemctl enable --now ").unwrap(), "before the reload's timer, which starts the relay");
     let example = text(&deploy.join("relay.env.example"));
     let example: Vec<&str> = example.lines().filter(|l| l.starts_with("AI_ENV_RELAY_")).collect();
     let written: Vec<&str> = rest.split('\'').filter(|w| w.starts_with("AI_ENV_RELAY_")).collect();
@@ -1197,7 +1207,7 @@ console.log(JSON.stringify({
 
 /// The tsc output of egress.ts (the guard), image.ts, relay.ts and budget.ts, compiled once per test run beside
 /// [`compiled`]'s: its own directory, so only the tests of those pay for the Pulumi SDK's types. relay.ts finds
-/// infra/relay beside it.
+/// infra/relay beside it, egress.ts infra/proxy.
 pub(super) fn compiled_guard() -> &'static Path {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     OUT.get_or_init(|| {
@@ -1212,13 +1222,16 @@ pub(super) fn compiled_guard() -> &'static Path {
             .stdin(Stdio::null());
         let o = bounded(&mut cmd, "tsc");
         assert!(o.status.success(), "tsc: {}", all(&o));
-        copy_dir(&infra.join("relay"), &out.join("relay"));
+        for dir in ["relay", "proxy"] {
+            copy_dir(&infra.join(dir), &out.join(dir));
+        }
         out
     })
 }
 
 /// The egress guard as the engine calls the transform (I-T56, I-T58): `transform`, the spec (`spec`, `pol`, `cfg`,
-/// `egress`), the existing resources' ids tracked known and the relay's three unknown (creates a targeted run skips),
+/// `egress`), the existing resources' ids tracked known and the relay's three unknown (creates a targeted run skips), the
+/// VPC without an IPv6 block (such a run leaves it as it was),
 /// `tags`, and `run(cases)`, which prints each case's refusal ('' when it passed) as one JSON object.
 pub(super) const GUARD_PRELUDE: &str = r#"const path = require('path');
 const out = process.env.RT_OUT, infra = process.env.RT_INFRA;
@@ -1232,6 +1245,7 @@ const guard = require(path.join(out, 'egress.js')).guardEgress(egress, require(p
   spec.readProxyDocuments(path.join(infra, 'proxy', 'documents')));
 for (const [k, v] of [['vpc', 'vpc-1'], ['subnet:proxy', 'subnet-p'], ['subnet:vms', 'subnet-v'], ['sg:vm', 'sg-vm'], ['sg:proxy', 'sg-proxy']]) guard.track(k, pulumi.output(v));
 for (const k of ['sg:relay', 'relay-instance', 'relay-eip']) guard.track(k, pulumi.output(pulumi.unknown));
+for (const k of ['ipv6:subnet', 'ipv6:relay']) guard.track(k, pulumi.output(''));
 const tags = { Project: 'ai-env' };
 const BOOT_TEXT = '#!/bin/bash\necho a boot script\n';
 const BOOT_OBJECT = (bucket) => ({ bucket, key: require(path.join(out, 'relay-spec.js')).relayBootPin(BOOT_TEXT).bootKey, content: BOOT_TEXT, contentType: 'text/x-shellscript', tags });
@@ -1294,7 +1308,7 @@ const cases = [
 ];
 for (const k of ['vm', 'relay']) for (const rule of egress.securityGroups[k].rules) {
   const name = spec.ruleName(egress, k, rule);
-  const peer = 'sg' in rule.peer ? { referencedSecurityGroupId: 'sg-' + rule.peer.sg } : { cidrIpv4: rule.peer.cidr };
+  const peer = 'sg' in rule.peer ? { referencedSecurityGroupId: 'sg-' + rule.peer.sg } : { [rule.peer.cidr === spec.ANYWHERE6 ? 'cidrIpv6' : 'cidrIpv4']: rule.peer.cidr };
   cases.push(['rule ' + name, 'aws:vpc/securityGroup' + (rule.direction === 'ingress' ? 'IngressRule:SecurityGroupIngressRule' : 'EgressRule:SecurityGroupEgressRule'), name,
     { securityGroupId: k === 'relay' ? U : 'sg-vm', ipProtocol: rule.protocol, fromPort: rule.port, toPort: rule.port, description: rule.description, ...peer, tags }]);
 }
@@ -1308,8 +1322,8 @@ run(cases);"#,
     );
     let refused: Vec<_> = r.iter().filter(|(k, v)| *k != "instance, the proxy profile" && *v != "").collect();
     assert!(refused.is_empty(), "the targeted run's inputs are refused: {refused:?}");
-    // The VM group's two rules and the relay group's seven, beside the thirteen cases.
-    assert_eq!(r.len(), 22, "{r:?}");
+    // The VM group's two rules and the relay group's eight, beside the thirteen cases.
+    assert_eq!(r.len(), 23, "{r:?}");
 }
 
 /// I-T58 (S13 part B, §Q.14): the same targeted run in its update phase. An update hands the transform each input
@@ -1350,7 +1364,7 @@ const cases = [
 ];
 for (const k of ['vm', 'relay']) for (const rule of egress.securityGroups[k].rules) {
   const name = spec.ruleName(egress, k, rule);
-  const peer = 'sg' in rule.peer ? { referencedSecurityGroupId: 'sg-' + rule.peer.sg } : { cidrIpv4: rule.peer.cidr };
+  const peer = 'sg' in rule.peer ? { referencedSecurityGroupId: 'sg-' + rule.peer.sg } : { [rule.peer.cidr === spec.ANYWHERE6 ? 'cidrIpv6' : 'cidrIpv4']: rule.peer.cidr };
   cases.push(['rule ' + name, 'aws:vpc/securityGroup' + (rule.direction === 'ingress' ? 'IngressRule:SecurityGroupIngressRule' : 'EgressRule:SecurityGroupEgressRule'), name,
     { securityGroupId: k === 'relay' ? U : 'sg-vm', ipProtocol: rule.protocol, fromPort: rule.port, toPort: rule.port, description: rule.description, ...peer, tags }]);
 }
@@ -1378,8 +1392,8 @@ run(cases);"#,
     }
     let refused: Vec<_> = r.iter().filter(|(k, v)| !refusals.iter().any(|(case, _, _)| *case == k.as_str()) && *v != "").collect();
     assert!(refused.is_empty(), "the targeted update's inputs are refused: {refused:?}");
-    // The VM group's two rules and the relay group's seven, beside the sixteen cases.
-    assert_eq!(r.len(), 25, "{r:?}");
+    // The VM group's two rules and the relay group's eight, beside the sixteen cases.
+    assert_eq!(r.len(), 26, "{r:?}");
 }
 
 /// LD-R56: the guard holds the boot object as it holds the artifact: its one key shape (the hash of its literal content),
@@ -2369,18 +2383,17 @@ fn the_reload_says_why_disk() {
     assert_eq!(log.lines().filter(|l| l.contains(" why=disk")).count(), 2, "{log}");
 }
 
-/// R-94's table with the set line `set`.
-fn peers_table(set: &str) -> String {
+/// R-94's table: a set and a rule for each family, `v4` and `v6` the elements of the sets. A family without one lets
+/// nobody in: every SYN of it to 443 drops, whatever the other set holds.
+pub(super) fn peers_table(v4: &str, v6: &str) -> String {
+    let set = |name: &str, ty: &str, elements: &str| {
+        let elements = if elements.is_empty() { String::new() } else { format!(" elements = {{ {elements} }}") };
+        format!("    set {name} {{ type {ty}; flags interval;{elements} }}\n")
+    };
+    let sets = set("allowed", "ipv4_addr", v4) + &set("allowed6", "ipv6_addr", v6);
     format!(
-        "table inet ai_env_relay_peers\ndelete table inet ai_env_relay_peers\ntable inet ai_env_relay_peers {{\n    {set}\n    chain input {{\n        type filter hook input priority filter; policy accept;\n        tcp dport 443 tcp flags & (syn | ack) == syn ip saddr != @allowed counter drop\n    }}\n}}\n"
+        "table inet ai_env_relay_peers\ndelete table inet ai_env_relay_peers\ntable inet ai_env_relay_peers {{\n{sets}    chain input {{\n        type filter hook input priority filter; policy accept;\n        tcp dport 443 tcp flags & (syn | ack) == syn ip saddr != @allowed counter drop\n        tcp dport 443 tcp flags & (syn | ack) == syn ip6 saddr != @allowed6 counter drop\n    }}\n}}\n"
     )
-}
-
-/// R-94's set line of no entry: every SYN to 443 drops.
-const EMPTY_SET: &str = "set allowed { type ipv4_addr; flags interval; }";
-
-fn set_of(elements: &str) -> String {
-    format!("set allowed {{ type ipv4_addr; flags interval; elements = {{ {elements} }} }}")
 }
 
 /// I-T60 (R-94, LD-R54): after `publish` every run renders /etc/ai-env-relay/peers.nft (0644) and loads it with `nft -f`.
@@ -2405,7 +2418,7 @@ fn the_peers_kernel_set_renders_fail_closed() {
     let ran = w.run(&[]);
     assert_eq!(ran.code, 0, "{}", ran.line);
     let file = w.peers_nft();
-    let want = peers_table(&set_of("198.51.100.0/24, 203.0.113.7/32"));
+    let want = peers_table("198.51.100.0/24, 203.0.113.7/32", "");
     assert_eq!(text(&file), want, "R-94's text");
     assert_eq!(mode(&file), 0o644);
     assert_eq!(ran.nft, [format!("-f {}", file.display())], "one load of that file");
@@ -2431,11 +2444,11 @@ fn the_peers_kernel_set_renders_fail_closed() {
         w.set("peers", &peer_list(&entries));
         let ran = w.run(&[]);
         assert_eq!(ran.code, 0, "{entries:?}: {}", ran.line);
-        assert_eq!(text(&file), peers_table(&set_of(elements)), "{entries:?}");
+        assert_eq!(text(&file), peers_table(elements, ""), "{entries:?}");
     }
 
     // The empty set: no entry in force, [], absent, not JSON, a bad cidr beside a good one, a repeated network.
-    let empty = peers_table(EMPTY_SET);
+    let empty = peers_table("", "");
     let good = ("198.51.100.0/24", LATER);
     for (what, value, code) in [
         ("all lapsed", Some(peer_list(&[("198.51.100.0/24", LAPSED)])), 0),
@@ -2451,7 +2464,7 @@ fn the_peers_kernel_set_renders_fail_closed() {
     ] {
         w.set("peers", &peers("192.0.2.0/24"));
         assert_eq!(w.run(&[]).code, 0);
-        assert_eq!(text(&file), peers_table(&set_of("192.0.2.0/24")));
+        assert_eq!(text(&file), peers_table("192.0.2.0/24", ""));
         match &value {
             Some(v) => w.set("peers", v),
             None => w.delete("peers"),
@@ -2478,7 +2491,7 @@ fn the_peers_kernel_set_renders_fail_closed() {
     // a cidr or a not_after.
     let entry = |cidr: Value, not_after: Value| json!([{"cidr": "198.51.100.0/24", "label": "good", "not_after": LATER}, {"cidr": cidr, "label": "other", "not_after": not_after}]).to_string();
     let mut refused: Vec<String> = vec![];
-    for cidr in ["203.0.113.0/33", "203.0.113.0", "203.0.113.300/24", "203.0.113.01/24", "203.0.113.0/024", "2001:db8::/32", "example.invalid/24", "203.0.113.0/", "/24", "203.0.113.0/2\u{0664}", "\u{0662}03.0.113.0/24", " 203.0.113.0/24"] {
+    for cidr in ["203.0.113.0/33", "203.0.113.0", "203.0.113.300/24", "203.0.113.01/24", "203.0.113.0/024", "2001:db8::/129", "example.invalid/24", "203.0.113.0/", "/24", "203.0.113.0/2\u{0664}", "\u{0662}03.0.113.0/24", " 203.0.113.0/24"] {
         refused.push(entry(json!(cidr), json!(LATER)));
     }
     for not_after in ["2099-13-01T00:00:00Z", "2099-02-30T00:00:00Z", "2099-12-31T24:00:00Z", "2099-12-31T23:60:00Z", "2099-12-31T23:59:60Z", "2099-12-31 23:59:59Z", "2099-12-31T23:59:59", "1969-12-31T23:59:59Z", "0000-01-01T00:00:00Z", "2099-12-31T23:59:5\u{0669}Z", "2099-12-31T23:59:59+00:00"] {
@@ -2529,7 +2542,7 @@ fn the_peers_kernel_set_renders_fail_closed() {
     assert!(ran.line.starts_with("ai-env-relay-reload: FAILED ") && ran.line.ends_with(&format!(" relay=active why={said}")), "{}", ran.line);
     assert!(!ran.line.contains("203.0.113"), "never a value: {}", ran.line);
     assert_eq!(ran.nft.len(), 1, "one load, one failure");
-    assert_eq!(text(&file), peers_table(&set_of("203.0.113.0/24")));
+    assert_eq!(text(&file), peers_table("203.0.113.0/24", ""));
     assert!(ran.systemctl.contains(&"reload ai-env-relay.service".to_string()), "the relay is told of the new list all the same: {:?}", ran.systemctl);
     assert!(stale.exists(), "a failed run prunes nothing");
     let ran = w.run(&[]);
@@ -2566,6 +2579,65 @@ fn the_peers_kernel_set_renders_fail_closed() {
     let ran = w.run(&[("FAKE_AWS_FAIL_OP", "ssm get-parameters")]);
     assert_eq!(ran.code, 1, "{}", ran.line);
     assert!(ran.nft.is_empty() && !file.exists() && !ran.line.contains("peers.nft"), "{:?} {}", ran.nft, ran.line);
+}
+
+/// The kernel's table has a set and a rule for each family, and each is closed on its own: a list of IPv4 networks lets
+/// nobody in over IPv6, one of IPv6 networks nobody over IPv4. The IPv6 networks are truncated, sorted and nested as the
+/// IPv4 ones are, `::/0` holds no IPv4 network, a lapsed one is left out; and any entry the relay refuses empties both
+/// sets, whichever family it is of.
+#[test]
+fn the_peers_kernel_sets_are_closed_for_each_family_on_its_own() {
+    const LATER: &str = "2099-12-31T23:59:59Z";
+    const LAPSED: &str = "2001-01-01T00:00:00Z";
+    let mut w = World::new();
+    w.complete();
+    let file = w.peers_nft();
+    let four = ("198.51.100.77/24", LATER);
+    for (entries, v4, v6) in [
+        (vec![four], "198.51.100.0/24", ""),
+        (vec![("2001:DB8::1/64", LATER)], "", "2001:db8::/64"),
+        (vec![("2001:db8:0:1::/64", LATER), four, ("2001:db8::7/128", LATER), ("203.0.113.7/32", LATER)], "198.51.100.0/24, 203.0.113.7/32", "2001:db8::7/128, 2001:db8:0:1::/64"),
+        (vec![("2001:db8::7/128", LATER), ("2001:db8::/32", LATER), four], "198.51.100.0/24", "2001:db8::/32"),
+        (vec![("::/0", LATER), ("2001:db8::/32", LATER), four], "198.51.100.0/24", "::/0"),
+        (vec![("0.0.0.0/0", LATER), ("2001:db8::/32", LATER)], "0.0.0.0/0", "2001:db8::/32"),
+        (vec![("2001:db8::/32", LAPSED), ("2001:db8::7/128", LATER), four], "198.51.100.0/24", "2001:db8::7/128"),
+        (vec![("2001:db8::/32", LAPSED), four], "198.51.100.0/24", ""),
+        // Refused whole: a bad entry of either family, and one network twice.
+        (vec![four, ("2001:db8::/129", LATER)], "", ""),
+        (vec![("2001:db8::/32", LATER), ("203.0.113.0/33", LATER)], "", ""),
+        (vec![four, ("2001:db8::1%eth0/128", LATER)], "", ""),
+        (vec![four, ("::ffff:192.0.2.1/128", LATER)], "", ""),
+        (vec![four, ("2001:db8::1/32", LATER), ("2001:db8::2/32", LATER)], "", ""),
+        (vec![four, ("2001:db8::/32", "2099-02-30T00:00:00Z")], "", ""),
+    ] {
+        w.set("peers", &peer_list(&entries));
+        let ran = w.run(&[]);
+        assert_eq!((ran.code, ran.nft.len()), (0, 1), "{entries:?}: {}", ran.line);
+        assert_eq!(text(&file), peers_table(v4, v6), "{entries:?}");
+    }
+}
+
+/// The relay and the reload read a peer's `cidr` alike: crates/ai-env-worker/tests/data/peers-cidrs.json, which the relay's
+/// own parser is held to, holds the reload here: each accepted text gives the network it is written with, each refused one
+/// empties the list.
+#[test]
+fn the_reload_reads_every_network_as_the_relay_does() {
+    let table: Value = serde_json::from_str(&text(&Path::new(REPO).join("crates/ai-env-worker/tests/data/peers-cidrs.json"))).unwrap();
+    let (accepted, refused) = (table["accepted"].as_array().unwrap(), table["refused"].as_array().unwrap());
+    assert!(accepted.len() > 20 && refused.len() > 50, "{} and {}", accepted.len(), refused.len());
+    let good = json!({"cidr": "198.51.100.0/24", "label": "good", "not_after": "2099-12-31T23:59:59Z"});
+    let entry = |cidr: &Value| json!({"cidr": cidr, "label": "other", "not_after": "2099-12-31T23:59:59Z"});
+    let values: Vec<String> = accepted.iter().map(|c| json!([entry(&c[0])]).to_string()).chain(refused.iter().map(|c| json!([good, entry(c)]).to_string())).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let got = reload_module(dir.path(), "for v in json.loads(sys.argv[2]):\n    print(json.dumps(list(map(str, m.networks(v)))))", &[&json!(values).to_string()]);
+    let got: Vec<Value> = got.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(got.len(), values.len());
+    for (case, got) in accepted.iter().zip(&got) {
+        assert_eq!(*got, json!([case[1]]), "{case}");
+    }
+    for (case, got) in refused.iter().zip(&got[accepted.len()..]) {
+        assert_eq!(*got, json!([]), "{case}");
+    }
 }
 
 /// I-T63 (LD-R57): every run reads /proc/swaps. /swapfile listed: nothing more. Not listed: `swapon /swapfile`, and with
@@ -2658,7 +2730,7 @@ fn absolute_paths(script: &str, sys: &str) -> std::collections::BTreeSet<String>
         .collect()
 }
 
-/// The first script's world (I-T64): the rendered user data with `/swapfile`, `/etc/fstab` and `/root` under a temporary
+/// The first script's world (I-T64): the rendered user data with `/swapfile`, `/etc/fstab`, `/etc/gai.conf` and `/root` under a temporary
 /// directory, run by `/bin/bash` with a PATH that finds these fakes first: dd, mkswap and swapon (a list of files in
 /// `swaps`), aws (`FAKE_AWS_FAILS` failures, then `object` copied to its last argument), sleep and date (a clock in a
 /// file that only sleep moves), timeout (runs the rest) and sha256sum (the Mac has none on this PATH). Each logs to
@@ -2678,7 +2750,7 @@ impl Bootstrap {
         ("swapon", "#!/bin/sh\necho \"swapon $*\" >> \"$W/calls\"\ncase $1 in --show*) cat \"$W/swaps\" 2> /dev/null; exit 0 ;; esac\necho \"$1\" >> \"$W/swaps\"\n"),
         (
             "aws",
-            "#!/bin/sh\necho \"aws $*\" >> \"$W/calls\"\nn=$(cat \"$W/aws.count\" 2> /dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$W/aws.count\"\nif [ \"$n\" -le \"${FAKE_AWS_FAILS:-0}\" ]; then echo 'Could not connect to the endpoint URL' >&2; exit 255; fi\nfor out in \"$@\"; do :; done\ncat \"$W/object\" > \"$out\"\necho '{\"ContentLength\": 1}'\n",
+            "#!/bin/sh\necho \"aws $*\" >> \"$W/calls\"\ncp \"$W/sys/etc/gai.conf\" \"$W/gai.at-aws\"\nn=$(cat \"$W/aws.count\" 2> /dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$W/aws.count\"\nif [ \"$n\" -le \"${FAKE_AWS_FAILS:-0}\" ]; then echo 'Could not connect to the endpoint URL' >&2; exit 255; fi\nfor out in \"$@\"; do :; done\ncat \"$W/object\" > \"$out\"\necho '{\"ContentLength\": 1}'\n",
         ),
         ("sleep", "#!/bin/sh\necho \"sleep $*\" >> \"$W/calls\"\necho $(($(cat \"$W/clock\") + $1)) > \"$W/clock\"\n"),
         ("date", "#!/bin/sh\ncat \"$W/clock\"\n"),
@@ -2697,10 +2769,11 @@ impl Bootstrap {
             &[("RT_BUCKET", BUCKET), ("RT_KEY", &format!("relay/ai-env-relay-boot-{}", &sha[..16])), ("RT_SHA", &sha)],
         );
         let sys = w.join("sys").display().to_string();
-        let script = rendered.as_str().unwrap().replace("/root/", &format!("{sys}/root/")).replace("/swapfile", &format!("{sys}/swapfile")).replace("/etc/fstab", &format!("{sys}/etc/fstab"));
+        let script = rendered.as_str().unwrap().replace("/root/", &format!("{sys}/root/")).replace("/swapfile", &format!("{sys}/swapfile")).replace("/etc/fstab", &format!("{sys}/etc/fstab")).replace("/etc/gai.conf", &format!("{sys}/etc/gai.conf"));
         // Every absolute path left is one it may name for real: /bin/bash runs it, /dev/null takes output, and /dev/zero
-        // is an argument of the fake dd, which never opens it.
-        assert_eq!(absolute_paths(&script, &sys), ["/bin/bash", "/dev/null", "/dev/zero"].map(String::from).into(), "a system path this test does not rewrite:\n{script}");
+        // is an argument of the fake dd, which never opens it. The first three are no paths but the lengths of networks in
+        // gai.conf's table (`::/0`).
+        assert_eq!(absolute_paths(&script, &sys), ["/0", "/16", "/96", "/bin/bash", "/dev/null", "/dev/zero"].map(String::from).into(), "a system path this test does not rewrite:\n{script}");
         for d in ["sys/root", "sys/etc", "bin"] {
             std::fs::create_dir_all(w.join(d)).unwrap();
         }
@@ -2785,6 +2858,8 @@ fn the_bootstrap_runs_only_the_object_it_pinned() {
     assert_eq!(mode(&w.join("sys/swapfile")), 0o600);
     let fstab = format!("UUID=0000 / xfs defaults 0 1\n{sys}/swapfile none swap defaults 0 0\n");
     assert_eq!(text(&w.join("sys/etc/fstab")), fstab, "the swap stays on across a reboot (LD-R57)");
+    let ipv4_first = "precedence ::1/128  50\nprecedence ::/0  40\nprecedence 2002::/16  30\nprecedence ::/96  20\nprecedence ::ffff:0:0/96  100\n";
+    assert_eq!(text(&w.join("gai.at-aws")), ipv4_first, "glibc's table with IPv4 first, there before the aws CLI looks a name up");
 
     // Safe to run twice.
     std::fs::remove_file(w.join("calls")).unwrap();
@@ -2793,6 +2868,7 @@ fn the_bootstrap_runs_only_the_object_it_pinned() {
     assert_eq!(b.marker(), "0022\nran\n0022\nran\n");
     assert_eq!(b.calls(), ["swapon --show=NAME --noheadings".to_string(), "timeout 60".to_string(), get.clone()], "no second dd, mkswap or swapon");
     assert_eq!(text(&w.join("sys/etc/fstab")), fstab, "one fstab line");
+    assert_eq!(text(&w.join("sys/etc/gai.conf")), ipv4_first, "and one table");
 
     // A wrong object: not run, whatever else is on the disk.
     std::fs::remove_file(w.join("marker")).unwrap();
@@ -2853,7 +2929,7 @@ const opts = { provider };
 const bucket = new aws.s3.Bucket('ai-env-artifacts', {}, opts);
 const artifacts = { bucket, publicAccess: new aws.s3.BucketPublicAccessBlock('ai-env-artifacts', { bucket: bucket.id }, opts) };
 const net = {
-  proxySubnet: { id: pulumi.output('subnet-p') }, relaySecurityGroup: { id: pulumi.output('sg-r') }, relayRules: [],
+  proxySubnet: { id: pulumi.output('subnet-p') }, relaySecurityGroup: { id: pulumi.output('sg-r') }, relayRules: [], relayIpv6: pulumi.output(['2001:db8::20']),
   proxyRouteAssociation: new aws.ec2.RouteTableAssociation('rt', { routeTableId: 'r', subnetId: 's' }, opts),
   dhcpAssociation: new aws.ec2.VpcDhcpOptionsAssociation('dhcp', { vpcId: 'v', dhcpOptionsId: 'o' }, opts),
   s3Endpoint: new aws.ec2.VpcEndpoint('s3', { vpcId: 'v', serviceName: 's' }, opts),
@@ -3206,8 +3282,8 @@ const WORKER_ANCHOR_ID: &str = "0199a1b2-0000-7000-8000-0000000012a3";
 const TRUST_ANCHOR: &str = "aws:rolesanywhere/trustAnchor:TrustAnchor";
 const WORKERS_PROFILE: &str = "aws:rolesanywhere/profile:Profile";
 /// The deploy-dns policy's size (6 144 its quota): microvm61b's five statements took it from 2 173 to 3 848, the
-/// messenger's four to 5 231.
-const DEPLOY_DNS_SIZE: usize = 5231;
+/// messenger's four to 5 231, IPv6's one to 5 458.
+const DEPLOY_DNS_SIZE: usize = 5458;
 
 /// A worker role's trust as policies.ts workerTrustPolicy must write it, for the trust anchor `anchor` and the worker `id`.
 fn worker_trust(anchor: &str, id: &str) -> Value {
@@ -3284,7 +3360,7 @@ fn a_workers_role_reads_its_own_config_alone() {
 }
 
 /// microvm61b: ai-env-deploy-dns carries the deployer's rights to the workers' IAM Roles Anywhere resources, after its
-/// three DNS statements and before the messenger's four (tests/infra/messenger.rs): the creates, the lists and ListTagsForResource on "*" (AWS gives them no resource type), the
+/// three DNS statements and before the messenger's four (tests/infra/messenger.rs) and IPv6's one (tests/infra/relay_ipv6.rs): the creates, the lists and ListTagsForResource on "*" (AWS gives them no resource type), the
 /// rest of the anchor's and the profile's lifecycle and a subject's read on this account's ARNs, PassRole of the workers'
 /// roles to Roles Anywhere alone, the deletion of a worker's config, and the creation of Roles Anywhere's service-linked
 /// role alone, which the account's first trust anchor makes with the deployer's rights; its description is the
@@ -3295,7 +3371,7 @@ fn the_deployer_manages_the_workers_trust_and_ops_writes_their_configs_alone() {
     let dns = document("deploy-dns");
     let sids: Vec<&str> = dns["Statement"].as_array().unwrap().iter().map(|s| s["Sid"].as_str().unwrap()).collect();
     assert_eq!(sids, ["DnsFirewall", "DnsFirewallUnscoped", "DnsQueryLogGroup", "WorkerTrustUnscoped", "WorkerTrust", "PassWorkerRoles", "WorkerParameters", "RolesAnywhereServiceLinkedRole",
-        "MessengerTable", "MessengerBucket", "MessengerObjects", "MessengerLogGroup"]);
+        "MessengerTable", "MessengerBucket", "MessengerObjects", "MessengerLogGroup", "RelayIpv6"]);
     let unscoped = statement(&dns, "WorkerTrustUnscoped");
     assert_eq!(list(&unscoped["Resource"]), ["*"]);
     assert_eq!(
@@ -3543,7 +3619,7 @@ console.log(JSON.stringify({
 }));"#,
         &[],
     );
-    assert_eq!((r["totals"].clone(), r["none"].clone(), r["counts"].clone()), (json!([101, 106, 109]), json!([95, 95]), json!([6, 0])));
+    assert_eq!((r["totals"].clone(), r["none"].clone(), r["counts"].clone()), (json!([102, 107, 110]), json!([96, 96]), json!([6, 0])));
     assert_eq!(r["inv"][TRUST_ANCHOR], json!(["ai-env-workers"]));
     assert_eq!(r["inv"][WORKERS_PROFILE], json!(["ai-env-workers"]));
     for t in ["aws:iam/role:Role", "aws:iam/rolePolicy:RolePolicy"] {

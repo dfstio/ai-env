@@ -62,13 +62,18 @@
 // rule for its port and the budget's three more services; its parts after ai-env-deploy-dns, and the relay instance after
 // all of them. Without that line any of these is outside the inventory.
 //
+// IPv6: the VPC has a block of Amazon's and is made or changed after ai-env-deploy-dns, which gives the right to it. Of that
+// block the proxy subnet has the first /64 and the relay instance its one address (relay-spec.ts relayIpv6), each built
+// from the VPC (by URN, and by value once the plan knows the block; unknown only while the VPC is created, replaced or
+// updated). The VM subnet, its route table, NACL and group, the proxy instance and every rule out have no IPv6.
+//
 // Exit: 0 the plan matches; 1 it does not (each violation on stderr); 2 bad arguments or not a JSON plan.
 import * as fs from "fs";
 import * as path from "path";
 import {
-    DNS_MODES, DOCUMENT_ROLES, egressNames, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY, NET, NaclRuleSpec,
+    ANYWHERE6, DNS_MODES, DOCUMENT_ROLES, egressNames, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY, NET, NaclRuleSpec,
     PARAMETER_MAX_BYTES, PROVIDERS, PROVIDER_INPUTS, PROXY_PARAMETERS, PROXY_SG_DESCRIPTION, ProxyDocuments, RELAY_SG_DESCRIPTION, RouteSpec, RuleSpec, SG_KEYS, SgKey,
-    VM_SG_DESCRIPTION, allowValue, assertEgressSpec, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, dnsQueryLogGroup, documentFile, documentNames, egressSpec,
+    VM_SG_DESCRIPTION, allowValue, assertEgressSpec, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, cidrOf, dnsQueryLogGroup, documentFile, documentNames, egressSpec,
     loadEgressConfig, readAllowText, readProxyDocuments, ruleOwner, stackInventory,
 } from "../egress-spec";
 import { MESSENGER_RESOURCES, messengerOn } from "../messenger-spec";
@@ -82,7 +87,7 @@ import {
     transcriptsBucketPolicy, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, messengerBucketName, messengerBucketPolicy, messengerEndpointPolicy, messengerRolePolicy,
     messengerTrustPolicy, rolesAnywhereArn, workerRoleName, workerRolePolicy, workerTrustPolicy,
 } from "../policies";
-import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, renderRelayUserData } from "../relay-spec";
+import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, relayIpv6, renderRelayUserData } from "../relay-spec";
 import { NO_WORKERS, WorkersSpec, loadEnvConfig, loadWorkersSpec, workerResourceCount } from "../workers-spec";
 
 /**
@@ -165,6 +170,7 @@ interface State {
     /** Every resource this one depends on (dependsOn and its inputs' dependencies), by URN. */
     dependencies?: string[];
     inputs?: Record<string, unknown>;
+    outputs?: Record<string, unknown>;
     propertyDependencies?: Record<string, string[]>;
 }
 interface Step {
@@ -304,11 +310,12 @@ for (const t of types) {
 console.log(`  ${String(all.length).padStart(3)}  resources in total, the stack included (expected ${expectedTotal})`);
 if (all.length !== expectedTotal) bad(`${all.length} resources, expected ${expectedTotal}`);
 // The inventory's own size is pinned (contracts §7.1: S9 took it from 67 and 72 to 75 and 80; S13 took it from 75, 80
-// and 83 to 94, 99 and 102, the relay's nineteen; LD-R56 to 95, 100 and 103, its boot object; microvm61b adds the
-// workers' 2 and 2 per worker, none without WORKERS; the messenger 13, none without it): a resource added to the stack
+// and 83 to 94, 99 and 102, the relay's nineteen; LD-R56 to 95, 100 and 103, its boot object; IPv6 to 96, 101 and 104, the
+// relay group's second rule for 443; microvm61b adds the
+// workers' 2 and 2 per worker, none without WORKERS; the messenger 14, none without it): a resource added to the stack
 // changes this pin too, where review sees it.
-const pinnedTotal = (cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 103 : 100) : 95) + workerResourceCount(workers) + (messenger ? MESSENGER_RESOURCES : 0);
-if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (95 in none, 100 in firewall, 103 with the query log; with WORKERS 2 more and 2 per worker; with MESSENGER=on ${MESSENGER_RESOURCES} more)`);
+const pinnedTotal = (cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 104 : 101) : 96) + workerResourceCount(workers) + (messenger ? MESSENGER_RESOURCES : 0);
+if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (96 in none, 101 in firewall, 104 with the query log; with WORKERS 2 more and 2 per worker; with MESSENGER=on ${MESSENGER_RESOURCES} more)`);
 
 // ---- every resource: a child of the stack, the pinned provider of its package, unprotected, in the region ----
 const providerUrn = (name: string) => all.find((r) => r.type.startsWith("pulumi:providers:") && r.name === name)?.urn;
@@ -605,7 +612,29 @@ const vpc = one(T.vpc, NET.vpc);
 eq("VPC cidrBlock", vpc.i.cidrBlock, cfg.vpcCidr);
 const dnsAttrs = checkVpcDns(cfg, vpc.i.enableDnsSupport, vpc.i.enableDnsHostnames);
 if (dnsAttrs) bad(`VPC: ${dnsAttrs}`);
-absent(vpc, ["assignGeneratedIpv6CidrBlock", "ipv6CidrBlock", "ipv6IpamPoolId", "ipv4IpamPoolId", "ipv6NetmaskLength"]);
+// Its IPv6 block is Amazon's; the deployer's right to it comes in the same deploy (egress.ts waits for the policy).
+eq("VPC assignGeneratedIpv6CidrBlock", vpc.i.assignGeneratedIpv6CidrBlock, true);
+absent(vpc, ["ipv6CidrBlock", "ipv6IpamPoolId", "ipv4IpamPoolId", "ipv6NetmaskLength"]);
+const blockRights = one(T.policy, DEPLOY_DNS_POLICY_NAME);
+if (vpc !== EMPTY && vpc.op !== "same" && !vpc.dependencies.includes(blockRights.urn)) {
+    bad(`${vpc.type} ${vpc.name}: a ${vpc.op} step that does not depend on ${DEPLOY_DNS_POLICY_NAME} (its new version gives the deployer the right to the VPC's IPv6 block)`);
+}
+// The block of a VPC that stays, as the last deploy read it; empty before the deploy that gives it one.
+const vpcStep = (plan.steps ?? []).find((s) => s.urn === vpc.urn && (s.op === "same" || s.op === "update"));
+const block = vpcStep?.oldState?.outputs?.ipv6CidrBlock;
+let v6: { subnet: string; address: string } | undefined;
+try {
+    v6 = known(block) ? relayIpv6(block) : undefined;
+} catch (e) {
+    bad(`VPC: ${(e as Error).message}`);
+}
+/** `prop` of `r`, whose value is `v`, is that part of the VPC's IPv6 block. */
+const fromBlock = (r: Res, prop: string, v: unknown, part: "subnet" | "address") => {
+    ref(r, prop, [vpc], false);
+    if (v === UNKNOWN) {
+        if (!CREATING.has(vpc.op) && vpc.op !== "update") bad(`${r.type} ${r.name}: ${prop} is unknown while the VPC is neither created, replaced nor updated: cannot prove it is of its IPv6 block`);
+    } else if (!known(v) || v !== v6?.[part]) bad(`${r.type} ${r.name}: ${prop} ${json(v)} is not ${v6?.[part] ?? "of the VPC's IPv6 block, which the plan does not know"}`);
+};
 const dhcp = one(T.dhcp, NET.dhcp);
 eq("DHCP domainNameServers", dhcp.i.domainNameServers, cfg.resolvers);
 absent(dhcp, ["domainName", "ntpServers", "netbiosNameServers", "netbiosNodeType"]);
@@ -622,7 +651,8 @@ for (const t of ["proxy", "vms"] as const) {
     eq(`subnet ${s.name} cidrBlock`, s.i.cidrBlock, t === "proxy" ? cfg.proxySubnetCidr : cfg.vmSubnetCidr);
     eq(`subnet ${s.name} availabilityZoneId`, s.i.availabilityZoneId, cfg.azId);
     eq(`subnet ${s.name} mapPublicIpOnLaunch`, s.i.mapPublicIpOnLaunch, false);
-    absent(s, ["assignIpv6AddressOnCreation", "ipv6CidrBlock", "ipv6Native", "enableDns64", "mapCustomerOwnedIpOnLaunch", "customerOwnedIpv4Pool", "outpostArn"]);
+    absent(s, ["assignIpv6AddressOnCreation", "ipv6Native", "enableDns64", "mapCustomerOwnedIpOnLaunch", "customerOwnedIpv4Pool", "outpostArn", ...(t === "vms" ? ["ipv6CidrBlock"] : [])]);
+    if (t === "proxy") fromBlock(s, "ipv6CidrBlock", s.i.ipv6CidrBlock, "subnet");
     ref(s, "vpcId", [vpc]);
     const rt = tables[t];
     ref(rt, "vpcId", [vpc]);
@@ -630,9 +660,10 @@ for (const t of ["proxy", "vms"] as const) {
     const routes = Array.isArray(rt.i.routes) ? (rt.i.routes as Record<string, unknown>[]) : undefined;
     if (routes === undefined) bad(`route table ${rt.name}: routes must be an explicit list`);
     const specRoutes: RouteSpec[] = (routes ?? []).map((r) => {
-        const other = userKeys(r).filter((k) => k !== "cidrBlock" && k !== "gatewayId");
-        if (other.length > 0) bad(`route table ${rt.name}: route ${json(r.cidrBlock)} has ${other.join(", ")} (only an IPv4 CIDR to the internet gateway)`);
-        return { cidr: String(r.cidrBlock), target: "igw" };
+        const other = userKeys(r).filter((k) => k !== "cidrBlock" && k !== "ipv6CidrBlock" && k !== "gatewayId");
+        const to = cidrOf(r.cidrBlock, r.ipv6CidrBlock);
+        if (other.length > 0 || to === undefined) bad(`route table ${rt.name}: route ${json(r.cidrBlock ?? r.ipv6CidrBlock)} has ${userKeys(r).join(", ")} (only an IPv4 CIDR or ${ANYWHERE6} to the internet gateway)`);
+        return { cidr: String(to), target: "igw" };
     });
     const rr = checkRoutes(t, specRoutes);
     if (rr) bad(`route table ${rt.name}: ${rr}`);
@@ -680,15 +711,17 @@ for (const r of [...(found.get(T.ingress) ?? []), ...(found.get(T.egress) ?? [])
     const owner = ruleOwner(spec, r.name);
     if (owner === undefined) { bad(`${r.type} ${r.name}: belongs to no security group of the spec`); continue; }
     ref(r, "securityGroupId", [sgs[owner]]);
-    absent(r, ["cidrIpv6", "prefixListId"]);
-    const peers = [set(r.i.cidrIpv4), set(r.i.referencedSecurityGroupId)].filter(Boolean).length;
-    if (peers !== 1) { bad(`${r.type} ${r.name}: exactly one peer (cidrIpv4 or referencedSecurityGroupId)`); continue; }
+    absent(r, ["prefixListId"]);
+    const peers = [r.i.cidrIpv4, r.i.cidrIpv6, r.i.referencedSecurityGroupId].filter(set).length;
+    if (peers !== 1) { bad(`${r.type} ${r.name}: exactly one peer (cidrIpv4, cidrIpv6 or referencedSecurityGroupId)`); continue; }
+    const from = cidrOf(r.i.cidrIpv4, r.i.cidrIpv6);
+    if (from === undefined && !set(r.i.referencedSecurityGroupId)) { bad(`${r.type} ${r.name}: cidrIpv6 takes ${ANYWHERE6} alone and cidrIpv4 no IPv6, got ${json(r.i.cidrIpv6 ?? r.i.cidrIpv4)}`); continue; }
     if (r.i.fromPort !== r.i.toPort) { bad(`${r.type} ${r.name}: one port only, got ${json(r.i.fromPort)}-${json(r.i.toPort)}`); continue; }
     if (set(r.i.referencedSecurityGroupId)) ref(r, "referencedSecurityGroupId", [sgs.vm]);
     else ref(r, "referencedSecurityGroupId", []);
     const rule: RuleSpec = {
         direction: r.type === T.ingress ? "ingress" : "egress", protocol: r.i.ipProtocol as RuleSpec["protocol"], port: r.i.fromPort as number,
-        peer: set(r.i.cidrIpv4) ? { cidr: String(r.i.cidrIpv4) } : { sg: "vm" }, description: "",
+        peer: from !== undefined ? { cidr: from } : { sg: "vm" }, description: "",
     };
     const p = checkRule(cfg, owner, rule, messenger);
     if (p) bad(`${r.type} ${r.name}: ${p}`);
@@ -751,7 +784,10 @@ eq("relay instance credits", ((relayInst.i.creditSpecification ?? {}) as Record<
 eq("relay instance userDataReplaceOnChange", relayInst.i.userDataReplaceOnChange, true);
 if (relayInst.i.sourceDestCheck === false) bad("relay instance: sourceDestCheck must stay on");
 for (const k of ["ami", "userData"]) present(relayInst, k);
-absent(relayInst, ["keyName", "networkInterfaces", "ipv6AddressCount", "ipv6Addresses", "secondaryPrivateIps", "securityGroups", "launchTemplate"]);
+absent(relayInst, ["keyName", "networkInterfaces", "ipv6AddressCount", "secondaryPrivateIps", "securityGroups", "launchTemplate"]);
+// One address; the whole list is unknown while the VPC's block is.
+const relayV6 = relayInst.i.ipv6Addresses;
+fromBlock(relayInst, "ipv6Addresses", Array.isArray(relayV6) && relayV6.length === 1 ? relayV6[0] : relayV6, "address");
 ref(relayInst, "subnetId", [subnets.proxy]);
 ref(relayInst, "vpcSecurityGroupIds", [sgs.relay]);
 eq("relay instance security groups", (Array.isArray(relayInst.i.vpcSecurityGroupIds) ? relayInst.i.vpcSecurityGroupIds : []).length, 1);

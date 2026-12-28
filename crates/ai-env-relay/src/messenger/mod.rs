@@ -337,12 +337,12 @@ impl Run<'_> {
     }
 
     /// Opens the port. `running` is written first: without it a crash would not be counted.
-    fn open(&self, switch: Switch) -> Result<Port, String> {
+    async fn open(&self, switch: Switch) -> Result<Port, String> {
         if !self.health.switched_on(switch.at) {
             return Err("held back since its last start, relay.log says why: switch it on again".into());
         }
         self.health.running().map_err(|e| format!("its state folder cannot be written: {e}"))?;
-        Port::open(self.addr).map_err(|e| {
+        Port::open(self.addr).await.map_err(|e| {
             self.health.ended();
             format!("its port cannot be bound: {e}")
         })
@@ -360,7 +360,7 @@ impl Run<'_> {
                     () = stop.cancelled() => return Ok(()),
                 }
                 let opened = match self.ready() {
-                    Ok(switch) => self.open(switch).inspect_err(|_| look.reset_after(REST)),
+                    Ok(switch) => self.open(switch).await.inspect_err(|_| look.reset_after(REST)),
                     Err(why) => Err(why),
                 };
                 match opened {

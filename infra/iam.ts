@@ -49,9 +49,23 @@ function managedPolicy(name: string, policy: pulumi.Output<string>, tags: Record
     return new aws.iam.Policy(name, { name, description: policyDescription(name), policy, tags }, { provider });
 }
 
-/** ai-env-deploy-dns, apart from the others: the messenger's parts wait for it, and the relay for them, before createIam runs. */
+/** ai-env-deploy-dns, apart from the others: the VPC and the messenger's parts wait for it (inForce), before createIam runs. */
 export function createDeployDnsPolicy(names: pulumi.Output<Names>, tags: Record<string, string>, provider: aws.Provider): aws.iam.Policy {
     return managedPolicy(DEPLOY_DNS_POLICY_NAME, render(names, deployDnsPolicy), tags, provider);
+}
+
+/** IAM is eventually consistent: the deployer's new rights can still be refused a moment after they are written. */
+const IAM_PROPAGATION_MS = 20_000;
+
+/**
+ * `policy` in force, for the `dependsOn` of whatever needs a right it gives the deployer: its new version is written and
+ * had time to spread, and what depends on it is deleted before it is. A preview does not wait.
+ */
+export function inForce(policy: aws.iam.Policy): pulumi.Output<aws.iam.Policy[]> {
+    return policy.id.apply(async () => {
+        if (!pulumi.runtime.isDryRun()) await new Promise((resolve) => setTimeout(resolve, IAM_PROPAGATION_MS));
+        return [policy];
+    });
 }
 
 /**

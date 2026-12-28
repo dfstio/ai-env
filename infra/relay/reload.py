@@ -21,17 +21,22 @@ BINARY_MAX = 64 << 20
 # The label of the TLS pair's key block (PKCS#8). block() writes a marker's dashes as a count: no key block in this file (I-R78).
 KEY_LABEL = "PRIVATE KEY"
 # R-94: a peer's cidr and not_after as R-86 holds them (ASCII digits: json.loads turns \u escapes into any digit), and
-# the kernel's table, replaced whole by each load.
+# the kernel's table, replaced whole by each load. Of an IPv6 cidr CIDR6_RE refuses what ipaddress would take beyond R-86
+# (a zone, a prefix length with a leading zero), ipaddress the rest; MAPPED holds IPv4 written as IPv6, which no peer is.
 CIDR_RE = re.compile(r"(?:(?:0|[1-9][0-9]{0,2})\.){3}(?:0|[1-9][0-9]{0,2})/(?:0|[1-9][0-9]?)")
+CIDR6_RE = re.compile(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:0|[1-9][0-9]{0,2})")
+MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
 UTC = "%Y-%m-%dT%H:%M:%SZ"
 UTC_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 NFT = """table inet ai_env_relay_peers
 delete table inet ai_env_relay_peers
 table inet ai_env_relay_peers {
     set allowed { type ipv4_addr; flags interval;%s }
+    set allowed6 { type ipv6_addr; flags interval;%s }
     chain input {
         type filter hook input priority filter; policy accept;
         tcp dport 443 tcp flags & (syn | ack) == syn ip saddr != @allowed counter drop
+        tcp dport 443 tcp flags & (syn | ack) == syn ip6 saddr != @allowed6 counter drop
     }
 }
 """
@@ -225,22 +230,35 @@ def publish(run, values):
     run.fetched = str(now)
 
 
+def network(cidr):
+    """The network of one cidr, IPv4 or IPv6, its host bits cleared. A ValueError if R-86 refuses it."""
+    if CIDR_RE.fullmatch(cidr):
+        return ipaddress.IPv4Network(cidr, strict=False)
+    if not CIDR6_RE.fullmatch(cidr):
+        raise ValueError("not a network")
+    n = ipaddress.IPv6Network(cidr, strict=False)
+    if n.subnet_of(MAPPED):
+        raise ValueError("IPv4 written as IPv6")
+    return n
+
+
 def networks(value):
-    """R-94: the in-force peers' networks, sorted, none inside another; none at all if R-86 refuses a cidr or a not_after."""
+    """R-94: the in-force peers' networks, IPv4 before IPv6, sorted, none inside another; none at all if R-86 refuses a cidr or a not_after."""
     nets, now = {}, time.strftime(UTC, time.gmtime())
     try:
         for p in json.loads(value):
             cidr, t = p["cidr"], p["not_after"]
-            if not CIDR_RE.fullmatch(cidr) or not UTC_RE.fullmatch(t) or time.strptime(t, UTC).tm_sec > 59 or t < "1970":
+            if not UTC_RE.fullmatch(t) or time.strptime(t, UTC).tm_sec > 59 or t < "1970":
                 return []
-            n = ipaddress.IPv4Network(cidr, strict=False)
+            n = network(cidr)
             if n in nets:
                 return []
             nets[n] = t >= now
     except (TypeError, KeyError) + NOT_JSON:
         return []
     live = [n for n in nets if nets[n]]
-    return sorted(n for n in live if not any(n != m and n.subnet_of(m) for m in live))
+    inside = lambda n, m: n != m and n.version == m.version and n.subnet_of(m)
+    return sorted((n for n in live if not any(inside(n, m) for m in live)), key=ipaddress.get_mixed_type_key)
 
 
 def load_set(run):
@@ -254,7 +272,8 @@ def load_set(run):
 def kernel_set(run, value):
     """R-94: peers.nft rendered and loaded on every run (a reboot empties the kernel's tables, not the file)."""
     nets = [] if value is None or invalid("peers", value) else networks(value)
-    text = NFT % (" elements = { %s }" % ", ".join(map(str, nets)) if nets else "")
+    of = lambda version: ", ".join(str(n) for n in nets if n.version == version)
+    text = NFT % tuple(" elements = { %s }" % of(v) if of(v) else "" for v in (4, 6))
     try:
         write(run, run.peers_nft, text.encode(), 0o644, False)
     except OSError as e:

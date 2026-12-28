@@ -8,9 +8,11 @@ install -d -m 0700 -o root -g root /var/lib/ai-env-relay/stage
 install -d -m 0750 -o ai-env-relay -g ai-env-relay /var/log/ai-env-relay/requests
 [ -e /var/log/ai-env-relay/relay.log ] || install -m 0644 -o root -g root /dev/null /var/log/ai-env-relay/relay.log
 printf 'PARAM_PREFIX=%s\nREGION=%s\n' '@PARAM_PREFIX@' '@REGION@' > /etc/ai-env-relay/reload.env
-printf '%s\n' 'AI_ENV_RELAY_PUBLIC_ADDR=0.0.0.0:443' 'AI_ENV_RELAY_PRIVATE_ADDR=@RELAY_IP@:@RELAY_PORT@' 'AI_ENV_RELAY_PRIVATE_PEERS=@VM_SUBNET_CIDR@' \
+printf '%s\n' 'AI_ENV_RELAY_PUBLIC_ADDR=[::]:443' 'AI_ENV_RELAY_PRIVATE_ADDR=@RELAY_IP@:@RELAY_PORT@' 'AI_ENV_RELAY_PRIVATE_PEERS=@VM_SUBNET_CIDR@' \
   'AI_ENV_RELAY_LIVE_DIR=/var/lib/ai-env-relay/live' 'AI_ENV_RELAY_REQUEST_LOG=/var/log/ai-env-relay/requests/requests.log'@MESSENGER_SETTINGS@ > /etc/ai-env-relay/relay.env
 chmod 0644 /etc/ai-env-relay/reload.env /etc/ai-env-relay/relay.env
+printf 'net.ipv6.bindv6only = 0\n' > /etc/sysctl.d/90-ai-env-relay.conf
+sysctl -q -p /etc/sysctl.d/90-ai-env-relay.conf || true
 
 base64 -d <<'AIENV_RELAY_RELOAD_EOF' | python3 -I -c 'import gzip,sys; sys.stdout.buffer.write(gzip.decompress(sys.stdin.buffer.read()))' > /usr/local/sbin/ai-env-relay-reload
 @RELOAD_PY_GZ@

@@ -25,7 +25,7 @@
 use super::agent::{runs_detached, time_left, RENEW_BELOW_S};
 use super::cli::{audit, note, runtime, say, shell_word, RelayCtx};
 use super::keys::{read_notes, MacKeyNotes};
-use super::params::{access_day, fp16, overlaps, restricted_in, restricted_mark, restricted_reached, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX, WIDE_BELOW};
+use super::params::{access_day, fp16, overlaps, restricted_in, restricted_mark, restricted_reached, widest, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX};
 use crate::bridge::audit::event::{RELAY_START, RELAY_STOP};
 use crate::bridge::awscli::aws_json;
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
@@ -354,13 +354,17 @@ fn instance_rows(ctx: &RelayCtx, instance: &str, report: &mut Report) -> CertSta
     let private_ip = text(&doc, "PrivateIpAddress").to_string();
     let public_ip = Some(text(&doc, "PublicIpAddress")).filter(|ip| !ip.is_empty()).map(str::to_string).or_else(|| ctx.state.relay_public_ip.clone()).unwrap_or_default();
     let shown = |ip: &str| if ip.is_empty() { "-".to_string() } else { ip.to_string() };
+    let (ipv6, dialed) = ipv6_shown(&doc);
     let mut inst = json!({"id": instance, "state": state, "private_ip": private_ip, "public_ip": public_ip, "refused": null, "disk_full": null});
+    if !ipv6.is_empty() {
+        inst["ipv6"] = json!(ipv6);
+    }
     if state != "running" {
-        report.row(Mark::No, format!("instance {instance}: {state} (private {}, public {}): {}", shown(&private_ip), shown(&public_ip), not_running_cure(&state)));
+        report.row(Mark::No, format!("instance {instance}: {state} (private {}, public {}{dialed}): {}", shown(&private_ip), shown(&public_ip), not_running_cure(&state)));
         report.doc.insert("instance".into(), inst);
         return CertStance::Later;
     }
-    report.row(Mark::Ok, format!("instance {instance}: running (private {}, public {})", shown(&private_ip), shown(&public_ip)));
+    report.row(Mark::Ok, format!("instance {instance}: running (private {}, public {}{dialed})", shown(&private_ip), shown(&public_ip)));
     match ops::ssm_ping(instance) {
         Ok(Some(ping)) if ping == "Online" => report.row(Mark::Ok, "ssm: Online".to_string()),
         Ok(Some(ping)) => report.row(Mark::Warn, format!("ssm: {ping}")),
@@ -375,6 +379,15 @@ fn instance_rows(ctx: &RelayCtx, instance: &str, report: &mut Report) -> CertSta
     inst["disk_full"] = disk_full(instance, report);
     report.doc.insert("instance".into(), inst);
     stance
+}
+
+/// The relay's IPv6 address (empty without one) and how the instance's row names it: `, IPv6 [<address>]:443`, the form in
+/// which a worker's config takes it. Not probed: this Mac's network may have no IPv6.
+fn ipv6_shown(instance: &Value) -> (String, String) {
+    match ops::ipv6_of(instance).first() {
+        Some(address) => ((*address).to_string(), format!(", IPv6 [{address}]:443")),
+        None => (String::new(), String::new()),
+    }
 }
 
 /// A plain TCP probe of `<public ip>:443` (LD-WM15, §RS.3.2 row 2): informational, never the exit code.
@@ -960,8 +973,9 @@ fn peer_rows(report: &mut Report) {
         if lapsed && p.label == MAC_LABEL {
             report.row(Mark::Warn, format!("peer {MAC_LABEL} lapsed at {}: this Mac's worker is refused (ai-env relay allow-ip --mine)", p.not_after));
         }
-        if !lapsed && p.network().1 < WIDE_BELOW {
-            report.row(Mark::Warn, format!("peer {} {} is wider than /16: it admits much of the internet (ai-env relay revoke-ip --label {})", p.label, p.cidr, p.label));
+        let widest = widest(p.network());
+        if !lapsed && p.network().1 < widest {
+            report.row(Mark::Warn, format!("peer {} {} is wider than /{widest}: it admits much of the internet (ai-env relay revoke-ip --label {})", p.label, p.cidr, p.label));
         }
     }
     let docs: Vec<Value> = list.iter().map(|p| json!({"label": p.label, "cidr": p.cidr, "not_after": p.not_after, "expired": now > p.not_after_unix()})).collect();

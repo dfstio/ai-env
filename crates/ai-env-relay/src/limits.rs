@@ -13,6 +13,7 @@ use dashmap::DashMap;
 use tokio::time::Instant;
 
 use crate::config::Limits;
+use crate::net::counted_as;
 use crate::tls::Face;
 
 /// One token, in the bucket's unit: a token a minute refills one unit a nanosecond, so every refill is exact.
@@ -102,7 +103,7 @@ impl Refusal {
     }
 }
 
-/// One public peer (R-2, R-98): its accept bucket, its live connections, its faults and ban, its tunnels.
+/// One public peer (R-2, R-98), which is an IPv4 address or an IPv6 /64 ([`counted_as`]): its accept bucket, its live connections, its faults and ban, its tunnels.
 struct PerIp {
     bucket: TokenBucket,
     live: u32,
@@ -152,6 +153,7 @@ impl PerIp {
 
 #[derive(Default)]
 struct SlotState {
+    /// By [`counted_as`], which every method applies to the address it is given.
     per_ip: HashMap<IpAddr, PerIp>,
     public_live: u32,
     private_live: u32,
@@ -163,6 +165,7 @@ struct SlotState {
 pub struct ConnSlot {
     state: Arc<Mutex<SlotState>>,
     face: Face,
+    /// As [`counted_as`] has it.
     ip: IpAddr,
 }
 
@@ -232,6 +235,7 @@ impl IpSlots {
     /// (a ban that passed is cleared here), then the face's cap, the peer's bucket and its live count. Private: the
     /// face's cap, then the face's one bucket.
     pub fn admit(&self, face: Face, ip: std::net::IpAddr, now: tokio::time::Instant) -> Result<ConnSlot, Refusal> {
+        let ip = counted_as(ip);
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match face {
             Face::Public => {
@@ -278,7 +282,7 @@ impl IpSlots {
     /// `ban_s`. A full map of live or banned peers drops the fault (R-100).
     pub fn fault(&self, ip: std::net::IpAddr, now: tokio::time::Instant) -> bool {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(p) = self.peer(&mut st, ip, now) else { return false };
+        let Some(p) = self.peer(&mut st, counted_as(ip), now) else { return false };
         p.last_seen = now;
         if p.exempt(now, self.ban_window) || p.banned(now) {
             return false;
@@ -299,7 +303,7 @@ impl IpSlots {
     /// R-98: a tunnel of `ip` authenticated (`AuthOk`).
     pub fn authenticated(&self, ip: std::net::IpAddr, now: tokio::time::Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = self.peer(&mut st, ip, now) {
+        if let Some(p) = self.peer(&mut st, counted_as(ip), now) {
             p.tunnels += 1;
         }
     }
@@ -307,7 +311,7 @@ impl IpSlots {
     /// R-98: a tunnel of `ip` ended: one tunnel fewer, and the end stamped.
     pub fn tunnel_ended(&self, ip: std::net::IpAddr, now: tokio::time::Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = self.peer(&mut st, ip, now) {
+        if let Some(p) = self.peer(&mut st, counted_as(ip), now) {
             p.tunnels = p.tunnels.saturating_sub(1);
             p.last_tunnel_end = Some(now);
         }
@@ -323,7 +327,7 @@ impl IpSlots {
     /// Whether the per-IP map holds `ip` (the unit tests).
     #[cfg(test)]
     fn holds(&self, ip: IpAddr) -> bool {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_ip.contains_key(&ip)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_ip.contains_key(&counted_as(ip))
     }
 
     /// The per-IP map's size (the unit tests).
@@ -655,14 +659,42 @@ mod tests {
         assert!(s.holds(live), "a live tunnel's entry is kept");
     }
 
+    /// IPv6: whatever address of its /64 a host takes next, it is the same peer to its bucket, its live connections, its
+    /// faults and ban, and its tunnels; the /64 beside it is another one.
+    #[test]
+    fn an_ipv6_slash_64_is_one_peer() {
+        let l = Limits { public_accepts_burst: 6, public_conns_per_ip: 3, ban_faults: 4, ..Limits::default() };
+        let t0 = Instant::now();
+        let ip = |net: u16, host: u16| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, net, host, 0, 0, host));
+        let refused = |slots: &IpSlots, net: u16, host: u16| slots.admit(Face::Public, ip(net, host), t0).err();
+
+        let slots = IpSlots::new(&l);
+        let live: Vec<ConnSlot> = (1..=3).map(|host| slots.admit(Face::Public, ip(1, host), t0).expect("within the live count")).collect();
+        assert_eq!(refused(&slots, 1, 4), Some(Refusal::TooManyConnections), "a fourth address of the /64");
+        assert_eq!(refused(&slots, 2, 4), None, "another /64");
+        drop(live);
+        assert_eq!((refused(&slots, 1, 5), refused(&slots, 1, 6)), (None, None), "their places are free again");
+        assert_eq!(refused(&slots, 1, 7), Some(Refusal::RateLimited), "six tokens for the /64");
+        assert_eq!(slots.peers(), 2);
+
+        let faults = |slots: &IpSlots, net: u16| (1..=4).map(|host| slots.fault(ip(net, host), t0)).collect::<Vec<_>>();
+        assert_eq!(faults(&slots, 3), [false, false, false, true], "four faults, each from another address");
+        assert_eq!((refused(&slots, 3, 9), refused(&slots, 4, 9)), (Some(Refusal::Banned), None));
+        slots.authenticated(ip(5, 1), t0);
+        assert_eq!(faults(&slots, 5), [false; 4], "a tunnel from the /64 stands");
+        slots.tunnel_ended(ip(5, 2), t0);
+        let later = t0 + Duration::from_secs(u64::from(l.ban_window_s));
+        assert_eq!((1..=4).map(|host| slots.fault(ip(5, host), later)).collect::<Vec<_>>(), [false, false, false, true], "its end was the /64's too");
+    }
+
     /// Unit 40 (R-100).
     #[test]
     fn the_per_ip_map_is_capped_and_evicts_the_oldest_idle_peer() {
         let l = Limits { public_conns_max: 10_000, ..Limits::default() };
         let slots = IpSlots::new(&l);
         let t0 = Instant::now();
-        // 8193 peers: the IPv6 documentation prefix (2001:db8::/32), since the IPv4 ranges hold 768 addresses.
-        let ip = |i: usize| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, i as u16));
+        // 8193 peers, each a /64 of the IPv6 documentation prefix (2001:db8::/32), since the IPv4 ranges hold 768 addresses.
+        let ip = |i: usize| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, i as u16, 0, 0, 0, 1));
         // 8192 peers: the first idle (seen at t0), every other one live, seen later.
         drop(slots.admit(Face::Public, ip(0), t0).unwrap());
         let mut held = Vec::new();

@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn the_env_example_loads_and_refuses() {
         let (cfg, warnings) = Config::from_vars(example()).expect("the example loads");
-        assert_eq!(cfg.public_addr, "0.0.0.0:443".parse().unwrap());
+        assert_eq!(cfg.public_addr, "[::]:443".parse().unwrap());
         assert_eq!(cfg.private_addr, "10.42.0.20:7443".parse().unwrap());
         assert_eq!(cfg.private_peers, vec!["10.42.1.0/24".parse::<ipnet::IpNet>().unwrap()]);
         assert_eq!(cfg.live_dir, PathBuf::from("/var/lib/ai-env-relay/live"));
@@ -562,7 +562,7 @@ mod tests {
         let all = [example(), lines.clone()].concat();
         let (cfg, warnings) = of(all.clone());
         let Wanted::Yes(settings) = &cfg.messenger else { panic!("{:?}", cfg.messenger) };
-        assert!(settings.addr.port() == ai_env_messenger::limits::PORT && settings.log.starts_with(&settings.state_dir) && warnings.is_empty(), "{settings:?} {warnings:?}");
+        assert!(settings.addr == (std::net::Ipv6Addr::UNSPECIFIED, ai_env_messenger::limits::PORT).into() && settings.log.starts_with(&settings.state_dir) && warnings.is_empty(), "{settings:?} {warnings:?}");
         assert_eq!(format!("{:?}", Config { messenger: Wanted::No, ..cfg }), format!("{alone:?}"), "nothing else of the relay changes");
 
         for (name, _) in &lines {
@@ -574,8 +574,10 @@ mod tests {
         }
         // Its port is one of the relay's own; and a name given twice, of which the last counts.
         assert!(matches!(of(with(all.clone(), PRIVATE_ADDR, Some("10.42.0.20:8443"))).0.messenger, Wanted::Broken(_)));
-        let twice = [all, vec![(MESSENGER_NAMES[0].to_string(), "0.0.0.0:443".to_string())]].concat();
-        assert!(matches!(of(twice).0.messenger, Wanted::Broken(_)));
+        for relays in ["0.0.0.0:443", "[::]:443"] {
+            let twice = [all.clone(), vec![(MESSENGER_NAMES[0].to_string(), relays.to_string())]].concat();
+            assert!(matches!(of(twice).0.messenger, Wanted::Broken(_)), "{relays}");
+        }
     }
 
     /// Unit 28: the faces' defaults, and what a peer with no token or handshake pins with them (R-5, R-2a, R-9 and

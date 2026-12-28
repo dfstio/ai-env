@@ -394,10 +394,12 @@ fn is_uuid(s: &[u8]) -> bool {
 }
 
 /// Words that examples, tests and descriptions have in the place of a password.
+/// A password's own names stand last: a scanner of secrets takes the word behind one of them for its value.
 const PLAIN: [&str; 64] = [
     "a", "abc", "abcdef", "admin", "alice", "anonymous", "app", "bar", "base", "baz", "bob", "changeme", "char", "client", "correct", "db", "demo", "fake", "foo", "guest", "hash", "here",
-    "host", "int", "key", "letmein", "local", "md", "me", "ms", "my", "name", "new", "none", "oauth", "old", "pass", "passphrase", "password", "passwd", "postgres", "pw", "pwd", "qwerty",
+    "host", "int", "key", "letmein", "local", "md", "me", "ms", "my", "name", "new", "none", "oauth", "old", "postgres", "qwerty",
     "repo", "root", "s", "sample", "secret", "sha", "some", "someone", "str", "string", "temp", "test", "the", "token", "uint", "user", "utf", "value", "varchar", "wrong",
+    "pass", "password", "passwd", "passphrase", "pw", "pwd",
 ];
 
 /// Whether `s` holds a few plain words and no other, whatever digits and signs stand between them.

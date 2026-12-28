@@ -10,7 +10,8 @@
 //!   the handshake, one head and one answer. And an agent that asks too often has one signature check for each new
 //!   connection, of which its address has a bucket: a check costs far more than the refusal.
 //! - An address that showed a good token within a day is known. All others together have one bucket for their new
-//!   connections, and none of them ever takes a known one's place, however many they are.
+//!   connections, and none of them ever takes a known one's place, however many they are. All of an IPv6 /48 get no more of
+//!   that bucket than one address does.
 //! - A name has a few connections, and what its bodies and answers hold in memory is counted together: one agent leaves
 //!   room for the others, whatever it does.
 //! - hyper reads the head and frames the bodies. What is no HTTP/1 request at all (a bad line or header, two different
@@ -53,6 +54,7 @@ use super::room::{Held, Place, Room};
 use crate::config::ms;
 use crate::limits::TokenBucket;
 use crate::lists::{AgentKey, AgentRevoked};
+use crate::net::{counted_as, site_of};
 
 /// Connections at the same time.
 pub const CONNS: u32 = 48;
@@ -85,8 +87,13 @@ const HYPER_BUFFER_MIN: usize = 8_192;
 pub struct Port(TcpListener);
 
 impl Port {
+    /// The port at `addr`: at `[::]` for the callers of both families, see [`crate::net::open`].
+    pub async fn open(addr: SocketAddr) -> io::Result<Port> {
+        crate::net::open(addr, |addr| std::future::ready(Port::bind(addr))).await
+    }
+
     /// Each connection has the buffers of the socket that listens.
-    pub fn open(addr: SocketAddr) -> io::Result<Port> {
+    fn bind(addr: SocketAddr) -> io::Result<Port> {
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
         socket.set_reuseaddr(true)?;
         socket.set_send_buffer_size(SOCKET_BUFFER as u32)?;
@@ -197,7 +204,7 @@ pub struct FaceLimits {
     pub unproven: u32,
     /// The same of one address.
     pub unproven_per_ip: u32,
-    /// New connections of one address at once.
+    /// New connections of one address at once, and of all addresses of an IPv6 /48 together that are not known.
     pub accepts_burst: u32,
     /// And a minute.
     pub accepts_per_min: u32,
@@ -458,7 +465,7 @@ impl<W: Work> Face<W> {
 
     /// A refusal of the face's own, which the record hears of.
     fn refused(&self, conn: &Conn, name: Option<&str>, code: Code, text: &str) -> No {
-        self.work.refused(name, conn.slot.ip, code);
+        self.work.refused(name, conn.slot.from, code);
         No::Refused(Refused { code, text: text.into(), name: None, until: None })
     }
 
@@ -730,6 +737,8 @@ struct Inside {
     conns: BTreeMap<u64, Live>,
     /// The last number.
     last: u64,
+    /// By [`counted_as`], as every `ip` in here: an IPv6 address counts as its /64. And by [`site_of`] the /48 of the IPv6
+    /// strangers, of which only the bucket is used.
     peers: HashMap<IpAddr, Peer>,
     /// The new connections of all addresses that are not known.
     strangers: TokenBucket,
@@ -813,28 +822,35 @@ impl Door {
         self.inside.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for a new connection from `ip`. The counts come before the bucket: many agents behind one address connect at
+    /// A place for a new connection `from` an address. The counts come before the bucket: many agents behind one address connect at
     /// once after a restart, and those that have to come again pay nothing for it.
     ///
     /// When all places are taken, one that showed no token yet gives up its own: else a few addresses that only connect
     /// would keep everybody out. An agent needs its place among the unproven for a moment. From an address that is known no
     /// stranger can push it out. From another one it is a stranger itself, and all strangers together get new places only as
     /// fast as their bucket gives them.
-    fn enter(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Option<Slot> {
-        let l = &self.limits;
+    fn enter(self: &Arc<Self>, from: IpAddr, now: Instant) -> Option<Slot> {
+        let (l, ip) = (&self.limits, counted_as(from));
         let mut inside = self.inside();
         let (live, unproven) = inside.of(ip);
+        if live >= l.conns_per_ip as usize || unproven >= l.unproven_per_ip as usize {
+            return None;
+        }
         let known = inside.knows(ip, now);
         let full = inside.conns.len() >= l.conns as usize || inside.unproven() >= l.unproven as usize;
         let weakest = if full { Some(inside.weakest(known, now)?) } else { None };
-        if inside.peers.len() >= PEERS_MAX && !inside.peers.contains_key(&ip) {
-            self.forget(&mut inside, now);
+        // Before anything is remembered of its /64: a host with a /48 has 65,536 of them.
+        if let Some(site) = site_of(ip).filter(|_| !known) {
+            let site = self.peer(&mut inside, site, now);
+            if !site.bucket.take(now) {
+                return None;
+            }
+            site.seen = now;
         }
-        let new = || Peer { bucket: TokenBucket::new(l.accepts_burst, l.accepts_per_min, now), forged: Vec::new(), shut_until: None, seen: now, good: None };
-        let peer = inside.peers.entry(ip).or_insert_with(new);
+        let peer = self.peer(&mut inside, ip, now);
         // A good connection of this address stands: it is not the attacker's alone.
         let shut = peer.is_shut(now) && live == unproven;
-        if shut || live >= l.conns_per_ip as usize || unproven >= l.unproven_per_ip as usize || !peer.bucket.take(now) {
+        if shut || !peer.bucket.take(now) {
             return None;
         }
         peer.seen = now;
@@ -848,7 +864,16 @@ impl Door {
         inside.last += 1;
         let (number, cut) = (inside.last, CancellationToken::new());
         inside.conns.insert(number, Live { ip, name: None, held: false, listens: false, cut: cut.clone() });
-        Some(Slot { door: Arc::clone(self), ip, number, cut })
+        Some(Slot { door: Arc::clone(self), from, ip, number, cut })
+    }
+
+    /// What is remembered of `ip`: of a new one nothing yet.
+    fn peer<'a>(&self, inside: &'a mut Inside, ip: IpAddr, now: Instant) -> &'a mut Peer {
+        if inside.peers.len() >= PEERS_MAX && !inside.peers.contains_key(&ip) {
+            self.forget(inside, now);
+        }
+        let bucket = || TokenBucket::new(self.limits.accepts_burst, self.limits.accepts_per_min, now);
+        inside.peers.entry(ip).or_insert_with(|| Peer { bucket: bucket(), forged: Vec::new(), shut_until: None, seen: now, good: None })
     }
 
     /// Forgets the addresses of which nothing matters any more: no connection, no rest, not known, and quiet for so long that
@@ -880,6 +905,9 @@ impl Door {
 /// A connection's place at the door, until it is dropped.
 struct Slot {
     door: Arc<Door>,
+    /// The caller's whole address, for whoever hears of a refusal.
+    from: IpAddr,
+    /// What it counts as.
     ip: IpAddr,
     number: u64,
     /// The place went to another connection.
@@ -1118,6 +1146,10 @@ mod tests {
 
         fn refused_now(&self) -> Vec<(Option<String>, Code)> {
             std::mem::take(&mut *self.refused.lock().unwrap()).into_iter().map(|(name, _, code)| (name, code)).collect()
+        }
+
+        fn refused_from(&self) -> Vec<IpAddr> {
+            std::mem::take(&mut *self.refused.lock().unwrap()).into_iter().map(|(_, ip, _)| ip).collect()
         }
 
         fn will_answer(&self, answer: Result<Held, Refused>) {
@@ -2172,6 +2204,71 @@ mod tests {
         assert_eq!(come(2), 20);
     }
 
+    /// IPv6: whatever address of its /64 a stranger takes next, its forged tokens shut out all of them, and a good token
+    /// makes all of them known; the /64 beside it is another address. Who hears of a refusal gets the whole address.
+    #[tokio::test(start_paused = true)]
+    async fn an_ipv6_slash_64_is_one_address() {
+        let ip6 = |net: u16, host: u16| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, net, host, 0, 0, host));
+        let door = Door::new(FaceLimits { forged: 3, ..FaceLimits::default() });
+        let now = Instant::now();
+        let held: Vec<Slot> = (1..=4).map(|host| door.enter(ip6(1, host), now).expect("a place")).collect();
+        assert!(door.enter(ip6(1, 5), now).is_none(), "four unproven ones of the /64");
+        assert!(door.enter(ip6(2, 5), now).is_some(), "another /64");
+        drop(held);
+        for host in 11..=13 {
+            door.enter(ip6(1, host), now).expect("a place").forged(now);
+        }
+        assert!(door.enter(ip6(1, 14), now).is_none(), "shut out");
+        assert!(door.enter(ip6(2, 14), now).expect("a place").prove("a"));
+        assert!(door.inside().knows(counted_as(ip6(2, 15)), now) && !door.inside().knows(counted_as(ip6(3, 15)), now));
+        assert_eq!(door.inside().peers.len(), 3, "two /64 and their /48");
+
+        let rig = Rig::new();
+        for host in 1..=2 {
+            let mut client = Client::over(rig.dial(ip6(1, host), 64 * KIB).expect("admitted")).await;
+            assert_eq!(client.ask(get("/v1/listen", &forged())).await.status, 401);
+        }
+        assert_eq!(rig.work.refused_from(), [ip6(1, 1), ip6(1, 2)]);
+    }
+
+    /// One host with an IPv6 /48 comes from the next of its /64 with each connection. The /48 has the bucket of one address, so
+    /// the host cannot use up what is for all strangers.
+    #[tokio::test(start_paused = true)]
+    async fn an_ipv6_slash_48_is_one_stranger() {
+        let ip6 = |site: u16, net: u16| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, site, net, 0, 0, 0, 1));
+        let door = Door::new(FaceLimits::default());
+        let enter = |from: IpAddr| door.enter(from, Instant::now());
+        let friend = enter(ip6(7, 0)).expect("a place");
+        assert!(friend.prove("a"));
+        assert_eq!((1..=1_000).filter(|net| enter(ip6(7, *net)).is_some()).count(), 19, "20 with the friend");
+        assert_eq!(door.inside().peers.len(), 21, "20 /64 and the /48: of one that is refused nothing is remembered");
+        assert!(enter(ip6(7, 0)).is_some(), "it is known");
+        // One that the counts refuse costs its /48 nothing.
+        let held: Vec<Slot> = (0..4).map(|_| enter(ip6(8, 0)).expect("another /48")).collect();
+        assert!((0..100).all(|_| enter(ip6(8, 0)).is_none()));
+        drop(held);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!((1..=1_000).filter(|net| enter(ip6(8, *net)).is_some()).count(), 18, "20 with the 4, and 2 s later");
+
+        // 250 connections a second for a minute. An agent that nobody knows gets in each second, over IPv4 and from another
+        // /48, and has its place for the 200 ms that it needs to show its token.
+        let (mut near, mut agents) = (VecDeque::new(), Vec::new());
+        for n in 0..15_000u32 {
+            tokio::time::advance(Duration::from_millis(4)).await;
+            near.extend(enter(ip6(7, n as u16)));
+            if near.len() > 16 {
+                near.pop_front();
+            }
+            match n % 250 {
+                100 => agents = [ip(9), ip6(9, 0)].map(|from| enter(from).unwrap_or_else(|| panic!("{from} refused at {n}"))).into(),
+                150 => assert!(agents.drain(..).all(|slot| !slot.cut.is_cancelled()), "pushed out at {n}"),
+                _ => {}
+            }
+        }
+        door.sweep(Instant::now() + Duration::from_secs(590));
+        assert!(door.inside().peers.contains_key(&site_of(ip6(7, 0)).expect("a /48")), "its bucket is kept while it comes");
+    }
+
     /// 24 names of an address listen, each as often as it comes, and its other places are left for requests.
     #[tokio::test(start_paused = true)]
     async fn an_addresss_last_places_are_not_for_listeners() {
@@ -2256,7 +2353,11 @@ mod tests {
 
     /// The face over real sockets, and its address.
     async fn served(rig: &Rig) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
-        let port = Port::open("127.0.0.1:0".parse().expect("an address")).expect("a port");
+        served_at(rig, "127.0.0.1:0").await
+    }
+
+    async fn served_at(rig: &Rig, addr: &str) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
+        let port = Port::open(addr.parse().expect("an address")).await.expect("a port");
         let at = port.0.local_addr().expect("an address");
         (tokio::spawn(Arc::clone(&rig.face).serve(port, rig.stop.clone())), at)
     }
@@ -2271,7 +2372,7 @@ mod tests {
             [near.send_buffer_size(), near.recv_buffer_size()].map(|size| size.expect("a size") as usize)
         }
         for addr in ["127.0.0.1:0", "[::1]:0"] {
-            let port = Port::open(addr.parse().expect("an address")).expect("a port");
+            let port = Port::open(addr.parse().expect("an address")).await.expect("a port");
             let (ours, usual) = (sizes(&port.0).await, sizes(&TcpListener::bind(addr).await.expect("a port")).await);
             assert!(ours[0] < usual[0] && ours[1] < usual[1], "{ours:?}, by itself {usual:?}");
             // macOS makes them larger than it was told: whole segments of the loopback, of 16 KiB each.
@@ -2319,6 +2420,18 @@ mod tests {
         assert!(!listener.more().await);
         assert!(TcpStream::connect(at).await.is_err(), "the port is closed");
         rig.all_gone().await;
+    }
+
+    /// One socket at `[::]`, as production has it: an IPv4 caller is read as its IPv4 address, not as `::ffff:a.b.c.d`.
+    #[tokio::test]
+    async fn one_port_takes_both_families() {
+        let rig = Rig::new();
+        let (_serving, at) = served_at(&rig, "[::]:0").await;
+        for from in ["127.0.0.1", "::1"] {
+            let mut client = dialled((from.parse::<IpAddr>().expect("an address"), at.port()).into()).await.expect("a connection");
+            assert_eq!(client.ask(get("/v1/listen", &forged())).await.status, 401);
+            assert_eq!(rig.work.refused_from(), [from.parse::<IpAddr>().expect("an address")]);
+        }
     }
 
     #[tokio::test]

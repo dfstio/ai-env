@@ -2,6 +2,7 @@
 //! JSON array in one SSM String parameter. What verifies agent tokens is `agent_lists`'.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -142,7 +143,8 @@ pub const PEERS: &str = "/ai-env/relay/peers";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerEntry {
-    /// `a.b.c.d/n`, an IPv4 network (n 0 to 32), never a host name; `render_peers` writes it as its network.
+    /// `a.b.c.d/n`, an IPv4 network (n 0 to 32), or `<IPv6>/n`, an IPv6 one (n 0 to 128), never a host name;
+    /// `render_peers` writes it as its network.
     pub cidr: String,
     /// The entry's id: what the network is (`allow-ip --mine` labels this Mac's address `mac`).
     pub label: String,
@@ -158,13 +160,14 @@ impl PeerEntry {
 
     /// Its network: `cidr` truncated to its prefix (host bits cleared: `198.51.100.7/24` is `198.51.100.0/24`), the
     /// entry's identity (R-86, LD-R40). An entry `parse_peers` would refuse has `0.0.0.0/32`, no peer's network.
-    pub fn network(&self) -> (std::net::Ipv4Addr, u8) {
-        cidr_of(&self.cidr).map_or((std::net::Ipv4Addr::UNSPECIFIED, 32), |(addr, prefix)| (truncated(addr, prefix), prefix))
+    pub fn network(&self) -> (IpAddr, u8) {
+        network_of(&self.cidr).unwrap_or((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 32))
     }
 
-    /// Whether its network holds `ip`, in force or not (`not_after_unix` is the caller's).
-    pub fn contains(&self, ip: std::net::Ipv4Addr) -> bool {
-        cidr_of(&self.cidr).is_some_and(|(addr, prefix)| truncated(ip, prefix) == truncated(addr, prefix))
+    /// Whether its network holds `ip`, in force or not (`not_after_unix` is the caller's). No IPv6 network holds an IPv4
+    /// address, nor the other way round: an IPv4-mapped address is the caller's to read as IPv4 (`to_canonical`).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        network_of(&self.cidr).is_some_and(|(addr, prefix)| truncated(ip, prefix) == addr)
     }
 }
 
@@ -189,17 +192,17 @@ pub fn render_peers(list: &[PeerEntry]) -> Result<String, PolicyError> {
     render("peers", &sorted)
 }
 
-/// R-86, each entry in turn: its `cidr` an IPv4 network whose network no earlier entry holds, its `label` an id no
-/// earlier entry holds, its `not_after` a UTC time; then at most 64 entries. A text names the entry and the field,
+/// R-86, each entry in turn: its `cidr` an IPv4 or IPv6 network whose network no earlier entry holds, its `label` an id
+/// no earlier entry holds, its `not_after` a UTC time; then at most 64 entries. A text names the entry and the field,
 /// never a value.
 fn check_peers(list: &[PeerEntry]) -> Result<(), PolicyError> {
     let (mut networks, mut labels) = (HashMap::new(), HashMap::new());
     for (i, p) in list.iter().enumerate() {
         let bad = |why: String| PolicyError(format!("peers: entry {i}: {why}"));
-        let Some((addr, prefix)) = cidr_of(&p.cidr) else {
-            return Err(bad("cidr is not an IPv4 network (a.b.c.d/n, n 0 to 32)".to_string()));
+        let Some(network) = network_of(&p.cidr) else {
+            return Err(bad(format!("cidr is not {}", network_rule(&p.cidr))));
         };
-        if let Some(first) = networks.insert((truncated(addr, prefix), prefix), i) {
+        if let Some(first) = networks.insert(network, i) {
             return Err(bad(format!("cidr repeats entry {first}'s (one network, one label)")));
         }
         if !valid_id(&p.label) {
@@ -216,29 +219,50 @@ fn check_peers(list: &[PeerEntry]) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// R-86's `a.b.c.d/n`: four decimal octets as `Ipv4Addr`'s parser takes them (no leading zero, no IPv6), `/`, then a
-/// prefix of 0 to 32 in decimal with no leading zero (`0` itself allowed); the address and the prefix.
-fn cidr_of(cidr: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+/// What a `cidr` that is refused should have been: an IPv6 network when it has a colon, else an IPv4 one.
+pub fn network_rule(cidr: &str) -> &'static str {
+    if cidr.contains(':') {
+        "an IPv6 network (n 0 to 128, no zone, no IPv4-mapped network)"
+    } else {
+        "an IPv4 network (a.b.c.d/n, n 0 to 32)"
+    }
+}
+
+/// R-86's grammar: an address as the standard library's parser takes it (IPv4: four decimal octets, no leading zero; IPv6:
+/// no zone), `/`, then a prefix of 0 to 32 or 128 in decimal with no leading zero (`0` itself allowed). The network: the
+/// address truncated to the prefix, and the prefix. No IPv4-mapped network (`::ffff:0:0/96` and all inside it): an IPv4
+/// peer is read as its IPv4 address, so such an entry would admit nobody. The relay's own server reads the same texts in
+/// Python (`infra/relay/reload.py`): `tests/data/peers-cidrs.json` holds both to one table.
+fn network_of(cidr: &str) -> Option<(IpAddr, u8)> {
     let (addr, prefix) = cidr.split_once('/')?;
     let decimal = !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) && (prefix == "0" || !prefix.starts_with('0'));
-    let prefix: u8 = if decimal { prefix.parse().ok()? } else { return None };
-    if prefix > 32 {
-        return None;
-    }
-    Some((addr.parse().ok()?, prefix))
+    let (addr, prefix): (IpAddr, u8) = if decimal { (addr.parse().ok()?, prefix.parse().ok()?) } else { return None };
+    let network = truncated(addr, prefix);
+    let good = match network {
+        IpAddr::V4(_) => prefix <= 32,
+        IpAddr::V6(v6) => prefix <= 128 && (prefix < 96 || v6.to_ipv4_mapped().is_none()),
+    };
+    good.then_some((network, prefix))
 }
 
 /// `ip` with the bits after its first `prefix` cleared.
-fn truncated(ip: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
-    let mask = u32::MAX.checked_shl(32u32.saturating_sub(u32::from(prefix))).unwrap_or(0);
-    std::net::Ipv4Addr::from(u32::from(ip) & mask)
+fn truncated(ip: IpAddr, prefix: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX.checked_shl(32u32.saturating_sub(u32::from(prefix))).unwrap_or(0);
+            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(128u32.saturating_sub(u32::from(prefix))).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    }
 }
 
 /// WM-T51 (R-85, R-86): the peers list's grammar, as WM-T8 holds the other three's.
 #[cfg(test)]
 mod peers_tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     fn peer(cidr: &str, label: &str) -> PeerEntry {
         PeerEntry { cidr: cidr.into(), label: label.into(), not_after: "2027-10-29T23:59:59Z".into() }
@@ -288,7 +312,6 @@ mod peers_tests {
             "198.51.100.0/33",
             "198.51.100.0",
             "198.051.100.0/24",
-            "2001:db8::/32",
             "198.51.100.0/08",
             "198.51.100.0/00",
             "198.51.100.0/",
@@ -375,9 +398,9 @@ mod peers_tests {
         ];
         for (cidr, network, cases) in table {
             let p = peer(cidr, "office");
-            assert_eq!(p.network(), network, "{cidr}");
+            assert_eq!(p.network(), (network.0.into(), network.1), "{cidr}");
             for (ip, inside) in cases {
-                assert_eq!(p.contains(*ip), *inside, "{cidr} holds {ip}");
+                assert_eq!(p.contains((*ip).into()), *inside, "{cidr} holds {ip}");
             }
         }
         // Wider prefixes, written and probed with documentation addresses alone: a /9 and a /16 hold their own range and
@@ -389,14 +412,74 @@ mod peers_tests {
         ];
         for (cidr, ip, prefix, inside, outside) in wider {
             let p = peer(cidr, "office");
-            assert_eq!(p.network(), (masked(ip, prefix), prefix), "{cidr}");
-            assert!(p.contains(ip) && p.contains(inside), "{cidr}");
-            assert!(outside.iter().all(|o| !p.contains(*o)), "{cidr}");
+            assert_eq!(p.network(), (masked(ip, prefix).into(), prefix), "{cidr}");
+            assert!(p.contains(ip.into()) && p.contains(inside.into()), "{cidr}");
+            assert!(outside.iter().all(|o| !p.contains((*o).into())), "{cidr}");
         }
         let unparsed = peer("198.51.100.0", "office");
-        assert_eq!(unparsed.network(), (Ipv4Addr::UNSPECIFIED, 32), "an entry that does not parse holds no peer's network");
-        assert!(!unparsed.contains(Ipv4Addr::new(198, 51, 100, 0)) && !unparsed.contains(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(unparsed.network(), (Ipv4Addr::UNSPECIFIED.into(), 32), "an entry that does not parse holds no peer's network");
+        assert!(!unparsed.contains(Ipv4Addr::new(198, 51, 100, 0).into()) && !unparsed.contains(Ipv4Addr::UNSPECIFIED.into()));
         assert_eq!(PEERS, format!("{PARAMETER_PREFIX}/peers"));
+    }
+
+    /// The table that `infra/relay/reload.py` is held to as well: each text that is taken, as it is written, and each that is
+    /// refused, with the text of the family it looks like.
+    #[test]
+    fn the_shared_table_of_networks_is_read_as_it_says() {
+        #[derive(serde::Deserialize)]
+        struct Table {
+            accepted: Vec<(String, String)>,
+            refused: Vec<String>,
+        }
+        let table: Table = serde_json::from_str(include_str!("../tests/data/peers-cidrs.json")).expect("the table");
+        let families = |of: &mut dyn Iterator<Item = &String>| of.fold([0, 0], |[v4, v6], cidr| if cidr.contains(':') { [v4, v6 + 1] } else { [v4 + 1, v6] });
+        assert!(families(&mut table.accepted.iter().map(|(given, _)| given)).iter().chain(&families(&mut table.refused.iter())).all(|n| *n > 5), "both families");
+        for (given, written) in &table.accepted {
+            let text = render_peers(&[peer(given, "office")]).unwrap_or_else(|e| panic!("{given}: {e}"));
+            let back = parse_peers(&text).expect("a rendered list parses");
+            assert_eq!(back, [peer(written, "office")], "{given}");
+            assert_eq!(render_peers(&back).expect("renders"), text, "{written} is written as itself");
+            assert_eq!(back[0].network(), peer(given, "office").network(), "{given}");
+        }
+        for given in &table.refused {
+            let why = if given.contains(':') { "an IPv6 network (n 0 to 128, no zone, no IPv4-mapped network)" } else { "an IPv4 network (a.b.c.d/n, n 0 to 32)" };
+            let want = format!("peers: entry 0: cidr is not {why}");
+            assert_eq!(render_peers(&[peer(given, "office")]).expect_err(given).to_string(), want, "{given:?}");
+            assert_eq!(parse_peers(&serde_json::to_string(&[peer(given, "office")]).expect("json")).expect_err(given).to_string(), want, "{given:?}");
+        }
+    }
+
+    /// One list holds both families: the same network twice is one entry too many whatever its text, and an entry admits
+    /// its own family alone, `::/0` and `0.0.0.0/0` too.
+    #[test]
+    fn a_list_holds_networks_of_both_families() {
+        let list = vec![peer("2001:DB8:0:7::1/64", "server"), peer("198.51.100.7/32", "mac"), peer("2001:db8::9/128", "lab")];
+        let text = render_peers(&list).expect("renders");
+        assert_eq!(
+            text,
+            r#"[{"cidr":"2001:db8::9/128","label":"lab","not_after":"2027-10-29T23:59:59Z"},{"cidr":"198.51.100.7/32","label":"mac","not_after":"2027-10-29T23:59:59Z"},{"cidr":"2001:db8:0:7::/64","label":"server","not_after":"2027-10-29T23:59:59Z"}]"#
+        );
+        assert_eq!(render_peers(&parse_peers(&text).expect("parses")).expect("renders"), text);
+        let twice = [peer("2001:db8::/64", "a"), peer("192.0.2.0/24", "b"), peer("2001:0db8:0:0:ffff::1/64", "c")];
+        assert_eq!(render_peers(&twice).expect_err("one network").to_string(), "peers: entry 2: cidr repeats entry 0's (one network, one label)");
+        assert!(render_peers(&[peer("0.0.0.0/0", "a"), peer("::/0", "b")]).is_ok(), "two networks");
+
+        let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
+        // A network, addresses that it holds, and addresses that it does not.
+        let table: [(&str, &[&str], &[&str]); 6] = [
+            ("2001:db8:0:7::/64", &["2001:db8:0:7::", "2001:db8:0:7:ffff:ffff:ffff:ffff"], &["2001:db8:0:6:ffff:ffff:ffff:ffff", "2001:db8:0:8::", "198.51.100.7"]),
+            ("2001:db8::9/128", &["2001:db8::9"], &["2001:db8::8", "2001:db8::a"]),
+            ("2001:db8::6/126", &["2001:db8::4", "2001:db8::7"], &["2001:db8::3", "2001:db8::8"]),
+            ("2001:db8:0:8000::/49", &["2001:db8:0:8000::", "2001:db8:0:ffff::1"], &["2001:db8:0:7fff::1", "2001:db8:1::"]),
+            // An IPv4-mapped address is an IPv6 one until its caller reads it as IPv4.
+            ("::/0", &["2001:db8::1", "::", "::ffff:198.51.100.7"], &["198.51.100.7", "0.0.0.0"]),
+            ("0.0.0.0/0", &["198.51.100.7"], &["2001:db8::1", "::", "::ffff:198.51.100.7"]),
+        ];
+        for (cidr, inside, outside) in table {
+            let p = peer(cidr, "office");
+            assert!(inside.iter().all(|i| p.contains(ip(i))), "{cidr}");
+            assert!(outside.iter().all(|o| !p.contains(ip(o))), "{cidr}");
+        }
     }
 }
 

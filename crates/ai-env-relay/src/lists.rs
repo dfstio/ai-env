@@ -112,7 +112,7 @@ pub struct Peers {
     /// Its entries.
     pub entries: Vec<policy::PeerEntry>,
     /// Each entry's network (its `cidr` truncated, `PeerEntry::network`) and `not_after_unix()`.
-    networks: Vec<(ipnet::Ipv4Net, u64)>,
+    networks: Vec<(ipnet::IpNet, u64)>,
 }
 
 /// `policy::parse_peers` of the bytes as UTF-8; refused whole on any fault, the text `PolicyError`'s.
@@ -123,7 +123,7 @@ pub fn parse_peers(bytes: &[u8]) -> Result<Peers, String> {
         .enumerate()
         .map(|(i, e)| {
             let (addr, prefix) = e.network();
-            let net = ipnet::Ipv4Net::new(addr, prefix).map_err(|_| format!("peers: entry {i}: cidr is not an IPv4 network (a.b.c.d/n, n 0 to 32)"))?;
+            let net = ipnet::IpNet::new(addr, prefix).map_err(|_| format!("peers: entry {i}: cidr is not {}", policy::network_rule(&e.cidr)))?;
             Ok((net, e.not_after_unix()))
         })
         .collect::<Result<_, String>>()?;
@@ -132,12 +132,10 @@ pub fn parse_peers(bytes: &[u8]) -> Result<Peers, String> {
 
 impl Peers {
     /// R-87: whether an entry in force at `now_unix` (`now <= not_after_unix()`) holds `ip`, an IPv4-mapped address
-    /// read as its IPv4 address (`to_canonical`); any other IPv6 address is never allowed.
+    /// read as its IPv4 address (`to_canonical`). A network holds addresses of its own family alone.
     pub fn allows(&self, ip: std::net::IpAddr, now_unix: u64) -> bool {
-        match ip.to_canonical() {
-            std::net::IpAddr::V4(v4) => self.networks.iter().any(|(net, not_after)| now_unix <= *not_after && net.contains(&v4)),
-            std::net::IpAddr::V6(_) => false,
-        }
+        let ip = ip.to_canonical();
+        self.networks.iter().any(|(net, not_after)| now_unix <= *not_after && net.contains(&ip))
     }
 }
 
@@ -376,8 +374,8 @@ mod tests {
     }
 
     /// Unit 38 (R-87): a `/32` and a `/24` allowed and an address beside them not; an IPv4-mapped address read as
-    /// its IPv4 address, any other IPv6 address never; an entry allowed through its `not_after` second and not one
-    /// second later; `[]` allows nobody. The bytes load as W/M's parser reads them, refused whole with its text.
+    /// its IPv4 address, any other IPv6 address not by an IPv4 network; an entry allowed through its `not_after` second and
+    /// not one second later; `[]` allows nobody. The bytes load as W/M's parser reads them, refused whole with its text.
     #[test]
     fn a_peers_file_allows_its_in_force_networks_only() {
         use crate::files::Entries;
@@ -397,7 +395,7 @@ mod tests {
         assert!(peers.allows(ip("::ffff:198.51.100.7"), at), "an IPv4-mapped address is its IPv4 address");
         assert!(!peers.allows(ip("::ffff:192.0.2.7"), at));
         for v6 in ["2001:db8::7", "::198.51.100.7", "::1"] {
-            assert!(!peers.allows(ip(v6), at), "IPv6 is never allowed: {v6}");
+            assert!(!peers.allows(ip(v6), at), "no IPv4 network holds {v6}");
         }
         assert!(peers.allows(ip("198.51.100.7"), at), "in force through its not_after second");
         assert!(!peers.allows(ip("198.51.100.7"), at + 1), "lapsed one second later");
@@ -413,6 +411,30 @@ mod tests {
             assert_eq!(parse_peers(bad.as_bytes()).unwrap_err(), shared, "PolicyError's text");
         }
         assert_eq!(parse_peers(&[0xff, 0xfe]).unwrap_err(), "not UTF-8");
+    }
+
+    /// IPv6: a `/128` and a `/48` allowed and an address beside them not, each through its own `not_after`; `::/0` and
+    /// `0.0.0.0/0` each allow their own family alone, and a caller that a dual stack socket shows as `::ffff:a.b.c.d` is IPv4.
+    #[test]
+    fn an_ipv6_network_allows_its_own_addresses_only() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let entry = |cidr: &str, label: &str, not_after: &str| policy::PeerEntry { cidr: cidr.into(), label: label.into(), not_after: not_after.into() };
+        let peers = |entries: &[policy::PeerEntry]| parse_peers(policy::render_peers(entries).unwrap().as_bytes()).expect("W/M's rendering loads");
+        let at = policy::unix_of("2026-10-29T23:59:59Z").unwrap();
+        let two = peers(&[entry("2001:db8::7/128", "host", "2026-10-29T23:59:59Z"), entry("2001:db8:1:2::3/48", "office", "2027-01-01T23:59:59Z")]);
+        for inside in ["2001:db8::7", "2001:db8:1::", "2001:db8:1:ffff:ffff:ffff:ffff:ffff"] {
+            assert!(two.allows(ip(inside), at), "{inside}");
+        }
+        for beside in ["2001:db8::6", "2001:db8::8", "2001:db8:0:ffff::1", "2001:db8:2::", "::1", "::", "198.51.100.7", "::ffff:198.51.100.7"] {
+            assert!(!two.allows(ip(beside), at), "{beside}");
+        }
+        assert!(!two.allows(ip("2001:db8::7"), at + 1) && two.allows(ip("2001:db8:1::1"), at + 1), "one lapsed, one in force");
+
+        let all = |cidr: &str| peers(&[entry(cidr, "all", "2027-01-01T23:59:59Z")]);
+        for (cidr, v6, v4) in [("::/0", true, false), ("0.0.0.0/0", false, true)] {
+            assert_eq!(all(cidr).allows(ip("2001:db8::7"), at), v6, "{cidr}");
+            assert_eq!((all(cidr).allows(ip("198.51.100.7"), at), all(cidr).allows(ip("::ffff:198.51.100.7"), at)), (v4, v4), "{cidr}");
+        }
     }
 
     /// Unit 58 (R-144): an entry names its chat's grants through its `not_after` second and not one second later, and

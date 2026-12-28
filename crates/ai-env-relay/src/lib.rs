@@ -21,6 +21,7 @@ pub mod handshake;
 pub mod limits;
 pub mod lists;
 pub mod messenger;
+mod net;
 pub mod notify;
 pub mod private;
 pub mod registry;

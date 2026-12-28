@@ -1454,7 +1454,8 @@ fn proxy_describe_args(id: &str) -> [&str; 3] {
 /// No id recorded is `[-  ]` (an unreadable file: its error named), an id
 /// that is not one `[!! ]` without a call. Running is `[ok ]` with its
 /// private IP (`[!! ]` when that is not the address the VMs are told,
-/// [`effective_proxy_ip`] of `configured_ip` = `[aws].proxy_private_ip`).
+/// [`effective_proxy_ip`] of `configured_ip` = `[aws].proxy_private_ip`; also when it
+/// has an IPv6 address, which belongs to the relay alone).
 /// Stopped, stopping or pending is `[-  ]`, never `[NO ]`: `make
 /// proxy-stop` when idle is the routine, and a vpc VM simply has no way out
 /// until `make proxy-start`. Terminated, shutting-down or an unknown state
@@ -1488,6 +1489,9 @@ pub fn row_proxy(configured_ip: Option<&str>, state: &Result<Option<InfraState>,
     match st {
         "running" => match (ip, effective_proxy_ip(configured_ip, s)) {
             (Some(ip), (want, from)) if ip != want => DoctorLine::row(Tag::Warn, format!("{name} running at {ip}, but the VMs' proxy address is {want} ({from})  <- {INFRA_STATUS_HINT}")),
+            _ if !crate::bridge::egress::ops::ipv6_of(instance).is_empty() => {
+                DoctorLine::row(Tag::Warn, format!("{name} running with an IPv6 address, which belongs to the relay alone  <- ai-env egress status, then redeploy the stack"))
+            }
             (ip, _) => DoctorLine::row(Tag::Ok, format!("{name} running ({})", ip.unwrap_or("no private IP reported"))),
         },
         "stopped" | "stopping" => DoctorLine::row(Tag::Skip, format!("{name} {st}: make proxy-start (vpc VMs have no way out until it runs)")),
@@ -2819,6 +2823,10 @@ mod tests {
         let (tag, t) = text(&row_proxy(None, &s, Some(Ok(&described("running", Some("10.42.0.99"))))));
         assert_eq!((tag, t.as_str()), (Tag::Warn, "egress proxy i-0123456789abcdef0 running at 10.42.0.99, but the VMs' proxy address is 10.42.0.10 (state/infra.toml)  <- make infra-status WRITE=1"));
         assert_eq!(text(&row_proxy(None, &s, Some(Ok(&described("running", None))))).1, "egress proxy i-0123456789abcdef0 running (no private IP reported)");
+        let mut v6: serde_json::Value = serde_json::from_str(&described("running", Some("10.42.0.10"))).unwrap();
+        v6["Reservations"][0]["Instances"][0]["NetworkInterfaces"] = serde_json::json!([{"Ipv6Addresses": [{"Ipv6Address": "2001:db8:1234:1a00::10"}]}]);
+        let (tag, t) = text(&row_proxy(None, &s, Some(Ok(&v6.to_string()))));
+        assert_eq!((tag, t.as_str()), (Tag::Warn, "egress proxy i-0123456789abcdef0 running with an IPv6 address, which belongs to the relay alone  <- ai-env egress status, then redeploy the stack"));
 
         // The address the VMs are told wins, as `ai-env egress env` picks it: [aws] first, then the state, then the default.
         let at_99 = described("running", Some("10.42.0.99"));

@@ -149,10 +149,10 @@ fn ops_controls_the_messenger_and_the_deployer_reads_the_files() {
     }
 }
 
-/// The messenger opens one port, 8443 of the relay from anywhere, and changes nothing of the VMs' network. With it the
-/// stack holds 13 resources more, in every mode; without it none of them.
+/// The messenger opens one port, 8443 of the relay from anywhere over IPv4 and IPv6, and changes nothing of the VMs' network.
+/// With it the stack holds 14 resources more, in every mode; without it none of them.
 #[test]
-fn the_messenger_adds_one_port_and_thirteen_resources() {
+fn the_messenger_adds_one_port_and_fourteen_resources() {
     let r = node(
         r#"const image = JSON.parse(fs.readFileSync(path.join(infra, 'image-config.json'), 'utf-8'));
 const names = { imageName: String(image.imageName), logGroup: String(image.logGroup) };
@@ -166,6 +166,7 @@ const rest = (s) => { const { messenger, securityGroups: { relay, ...groups }, .
 console.log(JSON.stringify({
   none: more(cfg), firewall: more({ ...cfg, dnsMode: 'firewall' }),
   rules: relayRules(on).filter((x) => !relayRules(off).some((y) => JSON.stringify(x) === JSON.stringify(y))),
+  ipv6: relayRules(off).filter((x) => x.peer.cidr === '::/0').length,
   same: JSON.stringify(rest(on)) === JSON.stringify(rest(off)),
   on: refused(on), off: refused(off),
   port: refused(spec.egressSpec({ ...cfg, relayPort: 8443 }, true)),
@@ -188,15 +189,23 @@ console.log(JSON.stringify({
         "aws:s3/bucketServerSideEncryptionConfiguration:BucketServerSideEncryptionConfiguration ai-env-messenger",
         "aws:s3/bucketVersioning:BucketVersioning ai-env-messenger",
         "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-relay-from-0.0.0.0-0-tcp-8443",
+        "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-relay-from-ipv6-any-tcp-8443",
     ];
-    assert_eq!(r["none"], json!({"off": 95, "lost": [], "more": want}));
-    assert_eq!(r["firewall"], json!({"off": 100, "lost": [], "more": want}));
-    let rule = &r["rules"];
-    assert_eq!(rule.as_array().unwrap().len(), 1, "{rule}");
-    assert_eq!((&rule[0]["direction"], &rule[0]["protocol"], &rule[0]["port"], &rule[0]["peer"]), (&json!("ingress"), &json!("tcp"), &json!(8443), &json!({"cidr": "0.0.0.0/0"})));
-    assert_eq!((&r["same"], &r["on"], &r["off"]), (&json!(true), &json!(""), &json!("")), "nothing but the relay group's rule");
+    assert_eq!(r["none"], json!({"off": 96, "lost": [], "more": want}));
+    assert_eq!(r["firewall"], json!({"off": 101, "lost": [], "more": want}));
+    // The version that brought the messenger gave the relay IPv6 too, so its first preview has more than these.
+    let first = want.len() as u64 + r["ipv6"].as_u64().unwrap();
+    let readme = text(&Path::new(REPO).join("README.md"));
+    assert!(readme.contains(&format!("one paste) {first} more resources, and the relay replaced")), "the README's first preview: {first}");
+    let rules = &r["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 2, "{rules}");
+    for (n, anyone) in ["0.0.0.0/0", "::/0"].into_iter().enumerate() {
+        let rule = &rules[n];
+        assert_eq!((&rule["direction"], &rule["protocol"], &rule["port"], &rule["peer"]), (&json!("ingress"), &json!("tcp"), &json!(8443), &json!({"cidr": anyone})));
+    }
+    assert_eq!((&r["same"], &r["on"], &r["off"]), (&json!(true), &json!(""), &json!("")), "nothing but the relay group's rules");
     assert!(r["port"].as_str().unwrap().contains("relayPort 8443 is the messenger's port, which is open to anyone"), "{}", r["port"]);
-    assert!(r["undeclared"].as_str().unwrap().contains("the relay security group allows only TCP 443 from 0.0.0.0/0, TCP 7443"), "the port without the messenger: {}", r["undeclared"]);
+    assert!(r["undeclared"].as_str().unwrap().contains("the relay security group allows only TCP 443 from 0.0.0.0/0 and ::/0, TCP 7443"), "the port without the messenger: {}", r["undeclared"]);
     assert!(r["narrow"].as_str().unwrap().contains("the VM security group allows exactly two rules"), "no way from the VMs to the port: {}", r["narrow"]);
 }
 
@@ -229,7 +238,7 @@ fn the_boot_script_adds_the_messenger_after_the_relay_is_up() {
 
     // The settings, on the one line that writes relay.env.
     let settings = [
-        "AI_ENV_RELAY_MESSENGER_ADDR=0.0.0.0:8443",
+        "AI_ENV_RELAY_MESSENGER_ADDR=[::]:8443",
         "AI_ENV_RELAY_MESSENGER_REGION=eu-central-1",
         "AI_ENV_RELAY_MESSENGER_TABLE=ai-env-messenger",
         "AI_ENV_RELAY_MESSENGER_BUCKET=ai-env-messenger-123456789012",
@@ -714,8 +723,9 @@ const LOG_GROUP: &str = "aws:cloudwatch/logGroup:LogGroup";
 const BUDGET: &str = "aws:budgets/budget:Budget";
 const LIFECYCLE: &str = "aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration";
 const PORT: (&str, &str) = ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-0.0.0.0-0-tcp-8443");
+const PORT6: (&str, &str) = ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-ipv6-any-tcp-8443");
 
-/// What relay.ts makes with the messenger: the twelve parts beside the port's rule, the boot object with the messenger's
+/// What relay.ts makes with the messenger: the twelve parts beside the port's two rules, the boot object with the messenger's
 /// text, and a relay instance that waits for every part. So a part that cannot be made leaves the running relay alone.
 #[test]
 fn the_relay_instance_waits_for_every_part_of_the_messenger() {
@@ -860,9 +870,11 @@ fn the_plan_check_holds_the_messengers_parts() {
     }
     let table = &mut step(&mut base, DYNAMO, "ai-env-messenger")["inputs"];
     (table["tableClass"], table["__defaults"]) = (json!("STANDARD"), json!(["tableClass"]));
-    // The port's rule, which createEgress makes.
+    // The port's two rules, which createEgress makes.
     let group = json!({"securityGroupId": [urn("aws:ec2/securityGroup:SecurityGroup", "ai-env-relay")]});
-    set_state(&mut base, PORT.0, PORT.1, json!({"securityGroupId": UNKNOWN, "ipProtocol": "tcp", "fromPort": 8443, "toPort": 8443, "cidrIpv4": "0.0.0.0/0"}), group);
+    for (port, key, anyone) in [(PORT, "cidrIpv4", "0.0.0.0/0"), (PORT6, "cidrIpv6", "::/0")] {
+        set_state(&mut base, port.0, port.1, json!({"securityGroupId": UNKNOWN, "ipProtocol": "tcp", "fromPort": 8443, "toPort": 8443, key: anyone}), group.clone());
+    }
 
     type Edit = Box<dyn Fn(&mut Vec<Value>)>;
     let m = "ai-env-messenger";
@@ -874,6 +886,7 @@ fn the_plan_check_holds_the_messengers_parts() {
     }
     let cases: Vec<(&str, Edit)> = vec![
         ("the relay security group allows only", input(PORT.0, PORT.1, |i| (i["fromPort"], i["toPort"]) = (json!(8444), json!(8444)))),
+        ("ai-env-relay-from-ipv6-any-tcp-8443: cidrIpv6 takes ::/0 alone and cidrIpv4 no IPv6, got \"2001:db8::/32\"", input(PORT6.0, PORT6.1, |i| i["cidrIpv6"] = json!("2001:db8::/32"))),
         ("aws:dynamodb/table:Table ai-env-messenger: input deletionProtectionEnabled must be unset", input(DYNAMO, m, |i| i["deletionProtectionEnabled"] = json!(true))),
         ("messenger table: [\"ai-env-messenger\",\"PROVISIONED\",\"pk\",\"sk\"]", input(DYNAMO, m, |i| i["billingMode"] = json!("PROVISIONED"))),
         ("messenger table class: \"STANDARD_INFREQUENT_ACCESS\", expected \"STANDARD\"", input(DYNAMO, m, |i| i["tableClass"] = json!("STANDARD_INFREQUENT_ACCESS"))),
@@ -921,7 +934,7 @@ fn the_plan_check_holds_the_messengers_parts() {
         assert!(o.status.code() == Some(1) && stderr(&o).contains(want), "want {want}: {}", lines(&o).join("\n"));
     }
     let o = worker_plan_again(&base, Some(&off), &compile);
-    for want in ["aws:dynamodb/table:Table: not in the stack inventory: ai-env-messenger", "not in the stack inventory: ai-env-relay-from-0.0.0.0-0-tcp-8443"] {
+    for want in ["aws:dynamodb/table:Table: not in the stack inventory: ai-env-messenger", "not in the stack inventory: ai-env-relay-from-0.0.0.0-0-tcp-8443, ai-env-relay-from-ipv6-any-tcp-8443"] {
         assert!(stderr(&o).contains(want), "want {want}: {}", lines(&o).join("\n"));
     }
     let o = worker_plan_again(&base, Some(&wrong), &compile);

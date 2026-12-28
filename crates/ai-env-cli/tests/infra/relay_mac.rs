@@ -1292,7 +1292,8 @@ fn relay_allow_ip_edits_the_peers_list() {
     // Usage errors come before the gate.
     for (args, why) in [
         (vec!["allow-ip", "198.51.100.0/33", "--label", "x"], "relay allow-ip: 198.51.100.0/33 is not an IPv4 address or network (a.b.c.d or a.b.c.d/n, n 0 to 32)"),
-        (vec!["allow-ip", "2001:db8::/32", "--label", "x"], "relay allow-ip: 2001:db8::/32 is not an IPv4 address or network"),
+        (vec!["allow-ip", "2001:db8::/129", "--label", "x"], "relay allow-ip: 2001:db8::/129 is not an IPv6 address or network (n 0 to 128, no zone, no IPv4-mapped address)"),
+        (vec!["allow-ip", "2001:db8::7/32", "--label", "x"], "relay allow-ip: 2001:db8::/32 is wider than /48, which admits much of the internet: pass --wide if that is meant"),
         (vec!["allow-ip", "example.invalid", "--label", "x"], "relay allow-ip: example.invalid is not an IPv4 address or network"),
         (vec!["allow-ip", "198.51.100.0/24", "--label", "Not-An-Id"], "is not an id"),
         (vec!["allow-ip", "198.51.100.0/24", "--label", "198.51.100.7"], "relay allow-ip: --label \"198.51.100.7\" reads as an address: a label says what the network is, and the audit never holds an address"),

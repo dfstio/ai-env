@@ -667,6 +667,8 @@ relay_role=$(pp --arn relay-role)
 to_ec2="ContextKeyName=iam:PassedToService,ContextKeyValues=ec2.amazonaws.com,ContextKeyType=string"
 for p in workers grants token-signers agent-key agent-revoked peers access tls; do sim allowed "deployer: ai-env relay writes $p" "$relay_prefix/$p" - ssm:PutParameter ssm:GetParameters ssm:DeleteParameter; done
 sim allowed "deployer: the relay's address" "$ec2_arn:elastic-ip/eipalloc-0123456789abcdef0" - ec2:AllocateAddress ec2:AssociateAddress ec2:DisassociateAddress ec2:ReleaseAddress
+sim allowed "deployer: the VPC's IPv6 block" "$ec2_arn:vpc/vpc-0123456789abcdef0" - ec2:AssociateVpcCidrBlock ec2:DisassociateVpcCidrBlock
+sim allowed "deployer: the proxy subnet's IPv6 block" "$ec2_arn:subnet/subnet-0123456789abcdef0" - ec2:AssociateSubnetCidrBlock ec2:DisassociateSubnetCidrBlock
 sim allowed "deployer: the VM subnet's NACL entries" "$ec2_arn:network-acl/acl-0123456789abcdef0" - ec2:CreateNetworkAclEntry ec2:DeleteNetworkAclEntry ec2:ReplaceNetworkAclEntry
 sim allowed "deployer: the relay's instance profile" "$(pp --arn relay-instance-profile)" - \
     iam:CreateInstanceProfile iam:AddRoleToInstanceProfile iam:GetInstanceProfile iam:RemoveRoleFromInstanceProfile iam:DeleteInstanceProfile

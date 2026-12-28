@@ -1033,6 +1033,8 @@ export function deployEgressPolicy(n: Names): PolicyDocument {
  * here without the messenger too: the deploy that takes it away changes this policy first and deletes the parts last, and
  * would lack the right to. Its role and endpoint need nothing new (deployPolicy's Roles, deployEgressPolicy's
  * Ec2EgressNetwork).
+ * RelayIpv6, for the same reason of size: the IPv6 blocks of the VPC and of the proxy subnet, given and taken away, which are
+ * the calls the provider makes for them. The relay's address needs none: RunInstances brings it (Ec2EgressNetwork).
  */
 export function deployDnsPolicy(n: Names): PolicyDocument {
     const acct = n.accountId;
@@ -1105,6 +1107,10 @@ export function deployDnsPolicy(n: Names): PolicyDocument {
             Sid: "MessengerLogGroup", Effect: "Allow", Resource: messengerLogGroupArns(n),
             Action: ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy", "logs:DeleteRetentionPolicy", "logs:TagResource", "logs:UntagResource",
                 "logs:ListTagsForResource"],
+        },
+        {
+            Sid: "RelayIpv6", Effect: "Allow", Resource: [`arn:aws:ec2:${n.region}:${acct}:*`],
+            Action: ["ec2:AssociateVpcCidrBlock", "ec2:DisassociateVpcCidrBlock", "ec2:AssociateSubnetCidrBlock", "ec2:DisassociateSubnetCidrBlock"],
         },
     );
 }

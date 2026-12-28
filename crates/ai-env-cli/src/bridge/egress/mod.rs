@@ -118,6 +118,9 @@ pub fn param_name(param: &str) -> String {
 
 /// S13: the relay's fixed private address in the proxy subnet: the VMs' second and last way out (TCP [`RELAY_PORT`]).
 pub const RELAY_IP: &str = "10.42.0.20";
+/// The relay's host part in the proxy subnet's IPv6 network (infra/relay-spec.ts `RELAY_IPV6_HOST`): the one IPv6 address of the
+/// VPC, for workers and agents.
+pub const RELAY_IPV6_HOST: u16 = 0x20;
 /// S13: the relay's private port: the VM security group's second egress rule.
 pub const RELAY_PORT: u16 = 7443;
 /// The messenger's port on the relay, open to agents anywhere in a stack with MESSENGER=on (infra/egress-spec.ts

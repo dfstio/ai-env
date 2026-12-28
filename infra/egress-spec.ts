@@ -33,6 +33,9 @@
 // The messenger (messenger-spec.ts): with MESSENGER=on the relay's group has one rule more, TCP 8443 in from anywhere, and
 // the inventory the messenger's table, bucket, log group, role and endpoint. Nothing changes for the VMs: their group
 // still allows two rules out, their subnet's NACL two, and their route table has no route.
+//
+// IPv6: only the relay has it, and only inward. ANYWHERE6 is a route of the proxy subnet's table and the peer of the
+// relay's public ports; checkRule, checkRoutes and checkNacl refuse any IPv6 anywhere else, the VMs' three layers first.
 import * as fs from "fs";
 import * as path from "path";
 import {
@@ -193,6 +196,17 @@ export interface RuleSpec {
     description: string;
 }
 
+/**
+ * The CIDR of a route (cidrBlock, ipv6CidrBlock) or of a rule (cidrIpv4, cidrIpv6) from its two inputs, one per family:
+ * exactly one is set, and the IPv6 one is ANYWHERE6, the only IPv6 network of the stack. Undefined when it is not so.
+ */
+export function cidrOf(v4: unknown, v6: unknown): string | undefined {
+    const isSet = (v: unknown) => v !== undefined && v !== null && v !== "";
+    if (isSet(v4) === isSet(v6)) return undefined;
+    if (isSet(v6)) return v6 === ANYWHERE6 ? ANYWHERE6 : undefined;
+    return v4 === ANYWHERE6 ? undefined : String(v4);
+}
+
 export interface SgSpec {
     /** The AWS name, also the Pulumi name (fixed: a new name or description replaces the SG under the connector's ENIs). */
     name: string;
@@ -293,6 +307,8 @@ export const RELAY_SG_DESCRIPTION = "ai-env relay: TCP 443 from workers anywhere
  */
 export const EC2_DESCRIPTION = /^[A-Za-z0-9 ._:\/()#,@\[\]+=&;{}!$*-]{0,255}$/;
 export const ANYWHERE = "0.0.0.0/0";
+/** Anywhere over IPv6: who may reach the relay's public ports, and the proxy subnet's second route. No rule out has it. */
+export const ANYWHERE6 = "::/0";
 export const HTTPS = 443;
 export const DNS = 53;
 /** The messenger's port on the relay, open to agents anywhere (they show a token, not a certificate). */
@@ -327,8 +343,8 @@ export function relayCidr(cfg: EgressConfig): string {
 
 /**
  * The spec of the egress network, from the config alone. The scratch:* markers are edited by
- * `make preview-scratch NEGATIVE=vm-sg-open|private-route|dns-support-on-in-none-mode|nacl-open|relay-sg-open|vm-relay-wide|relay-nacl-wide`
- * in a scratch copy.
+ * `make preview-scratch NEGATIVE=vm-sg-open|private-route|dns-support-on-in-none-mode|nacl-open|vm-sg-ipv6|vm-route-ipv6|
+ * relay-sg-open|vm-relay-wide|relay-nacl-wide` in a scratch copy.
  */
 export function egressSpec(cfg: EgressConfig, messenger = false): EgressSpec {
     const dnsRules: RuleSpec[] = cfg.resolvers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => (
@@ -340,7 +356,7 @@ export function egressSpec(cfg: EgressConfig, messenger = false): EgressSpec {
         igw: { name: NET.igw },
         subnets: { proxy: { name: NET.proxy, cidr: cfg.proxySubnetCidr }, vms: { name: NET.vms, cidr: cfg.vmSubnetCidr } },
         routeTables: {
-            proxy: { name: NET.proxy, routes: [{ cidr: ANYWHERE, target: "igw" }] },
+            proxy: { name: NET.proxy, routes: [{ cidr: ANYWHERE, target: "igw" }, { cidr: ANYWHERE6, target: "igw" }] },
             vms: { name: NET.vms, routes: [] }, // scratch:vms-routes
         },
         nacl: {
@@ -380,16 +396,20 @@ export function egressSpec(cfg: EgressConfig, messenger = false): EgressSpec {
                     { direction: "ingress", protocol: "tcp", port: cfg.relayPort, peer: { sg: "vm" }, description: "from the MicroVM egress ENIs (the relay private face)" },
                     { direction: "egress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE }, description: "SSM, CloudWatch Logs, S3 through the gateway endpoint" },
                     ...dnsRules,
-                    ...(messenger ? [{ direction: "ingress" as const, protocol: "tcp" as const, port: MESSENGER_PORT, peer: { cidr: ANYWHERE }, description: "agents (the relay messenger)" }] : []),
+                    { direction: "ingress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE6 }, description: "worker tunnels over IPv6 (the relay internet face)" },
+                    ...(messenger ? [
+                        { direction: "ingress" as const, protocol: "tcp" as const, port: MESSENGER_PORT, peer: { cidr: ANYWHERE }, description: "agents (the relay messenger)" },
+                        { direction: "ingress" as const, protocol: "tcp" as const, port: MESSENGER_PORT, peer: { cidr: ANYWHERE6 }, description: "agents over IPv6 (the relay messenger)" },
+                    ] : []),
                 ], // scratch:relay-rules
             },
         },
     };
 }
 
-/** The Pulumi name of a rule: `<sg name>-<to|from>-<peer>-<protocol>-<port>` (a CIDR's `/` becomes `-`). */
+/** The Pulumi name of a rule: `<sg name>-<to|from>-<peer>-<protocol>-<port>` (a CIDR's `/` becomes `-`; `::` separates the parts of a URN, so ANYWHERE6 is `ipv6-any`). */
 export function ruleName(spec: EgressSpec, sg: SgKey, rule: RuleSpec): string {
-    const peer = "sg" in rule.peer ? spec.securityGroups[rule.peer.sg].name : rule.peer.cidr.replace("/", "-");
+    const peer = "sg" in rule.peer ? spec.securityGroups[rule.peer.sg].name : rule.peer.cidr === ANYWHERE6 ? "ipv6-any" : rule.peer.cidr.replace("/", "-");
     return `${spec.securityGroups[sg].name}-${rule.direction === "ingress" ? "from" : "to"}-${peer}-${rule.protocol}-${rule.port}`;
 }
 
@@ -413,35 +433,36 @@ function sgName(cfg: EgressConfig, sg: SgKey): string {
  * One rule against the design, wherever it comes from (the spec, a rule resource seen by the transform, a planned rule):
  *   vm SG:    egress TCP <proxyPort> → <proxyIp>/32 and (S13) TCP <relayPort> → <relayIp>/32, nothing else;
  *   proxy SG: ingress TCP <proxyPort> ← the vm SG; egress TCP 443 → 0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32;
- *   relay SG (S13): ingress TCP 443 ← 0.0.0.0/0 (the workers) and TCP <relayPort> ← the vm SG; egress TCP 443 →
- *             0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32; with the messenger also ingress TCP 8443 ← 0.0.0.0/0.
- * Never port 22, never protocol -1. Undefined when the rule is allowed, else why not.
+ *   relay SG (S13): ingress TCP 443 ← 0.0.0.0/0 and ::/0 (the workers) and TCP <relayPort> ← the vm SG; egress TCP 443 →
+ *             0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32; with the messenger also ingress TCP 8443 ← 0.0.0.0/0 and ::/0.
+ * Never port 22, never protocol -1, no IPv6 but ::/0 into the relay's public ports. Undefined when the rule is allowed,
+ * else why not.
  */
 export function checkRule(cfg: EgressConfig, sg: SgKey, rule: RuleSpec, messenger = false): string | undefined {
     const what = `${sgName(cfg, sg)} ${rule.direction} ${rule.protocol} ${rule.port} ${"sg" in rule.peer ? `sg:${rule.peer.sg}` : rule.peer.cidr}`;
     if (rule.protocol !== "tcp" && rule.protocol !== "udp") return `${what}: only tcp or udp (never all protocols)`;
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535) return `${what}: not a port`;
     if (rule.port === SSH) return `${what}: no port 22 (the proxy and the relay are reached through SSM only)`;
-    if ("cidr" in rule.peer && cidr(rule.peer.cidr) === undefined) return `${what}: not an IPv4 CIDR`;
+    if ("cidr" in rule.peer && rule.peer.cidr !== ANYWHERE6 && cidr(rule.peer.cidr) === undefined) return `${what}: not an IPv4 CIDR`;
     const one = (direction: RuleSpec["direction"], protocol: RuleSpec["protocol"], port: number, peer: Peer): RuleSpec => ({ direction, protocol, port, peer, description: "" });
     const dns = cfg.resolvers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => one("egress", protocol, DNS, { cidr: `${r}/32` })));
     const allowed: RuleSpec[] = sg === "vm"
         ? [one("egress", "tcp", cfg.proxyPort, { cidr: proxyCidr(cfg) }), one("egress", "tcp", cfg.relayPort, { cidr: relayCidr(cfg) })]
         : sg === "proxy"
             ? [one("ingress", "tcp", cfg.proxyPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns]
-            : [one("ingress", "tcp", HTTPS, { cidr: ANYWHERE }), one("ingress", "tcp", cfg.relayPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns,
-                ...(messenger ? [one("ingress", "tcp", MESSENGER_PORT, { cidr: ANYWHERE })] : [])];
+            : [one("ingress", "tcp", cfg.relayPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns,
+                ...[HTTPS, ...(messenger ? [MESSENGER_PORT] : [])].flatMap((port) => [ANYWHERE, ANYWHERE6].map((from) => one("ingress", "tcp", port, { cidr: from })))];
     if (allowed.some((a) => sameRule(a, rule))) return undefined;
     if (sg === "vm") return `${what}: the VM security group allows exactly two rules, egress TCP ${cfg.proxyPort} to ${proxyCidr(cfg)} and TCP ${cfg.relayPort} to ${relayCidr(cfg)}`;
     if (sg === "proxy") return `${what}: the proxy security group allows only TCP ${cfg.proxyPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
-    return `${what}: the relay security group allows only TCP 443 from ${ANYWHERE}, ${messenger ? `TCP ${MESSENGER_PORT} from ${ANYWHERE}, ` : ""}TCP ${cfg.relayPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
+    return `${what}: the relay security group allows only TCP 443 from ${ANYWHERE} and ${ANYWHERE6}, ${messenger ? `TCP ${MESSENGER_PORT} from ${ANYWHERE} and ${ANYWHERE6}, ` : ""}TCP ${cfg.relayPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
 }
 
-/** A route table's routes: the VM table has none; the proxy table has exactly 0.0.0.0/0 → the IGW. */
+/** A route table's routes: the VM table has none; the proxy table has exactly 0.0.0.0/0 and ::/0 → the IGW. */
 export function checkRoutes(table: "proxy" | "vms", routes: RouteSpec[]): string | undefined {
     if (table === "vms") return routes.length === 0 ? undefined : `the VM route table must have no route (only the implicit local one), got ${routes.map((r) => `${r.cidr} -> ${r.target}`).join(", ")}`;
-    return routes.length === 1 && routes[0].cidr === ANYWHERE && routes[0].target === "igw"
-        ? undefined : `the proxy route table must have exactly one route, ${ANYWHERE} -> the internet gateway`;
+    return routes.length === 2 && [ANYWHERE, ANYWHERE6].every((c) => routes.some((r) => r.cidr === c && r.target === "igw"))
+        ? undefined : `the proxy route table must have exactly two routes, ${ANYWHERE} and ${ANYWHERE6} -> the internet gateway`;
 }
 
 /**
@@ -634,9 +655,9 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
         err(`the proxy security group must have exactly ${expectedProxy} distinct rules (3128 in, 443 out, UDP/TCP 53 to each resolver), got ${proxyRules.length}`);
     }
     const relayRules = spec.securityGroups.relay.rules;
-    const expectedRelay = 3 + 2 * cfg.resolvers.length + (spec.messenger ? 1 : 0);
+    const expectedRelay = 4 + 2 * cfg.resolvers.length + (spec.messenger ? 2 : 0);
     if (distinct(relayRules) !== expectedRelay || relayRules.length !== expectedRelay) {
-        err(`the relay security group must have exactly ${expectedRelay} distinct rules (443 in from anywhere, ${spec.messenger ? `${MESSENGER_PORT} in from anywhere, ` : ""}${cfg.relayPort} in from the VM security group, 443 out, UDP/TCP 53 to each resolver), got ${relayRules.length}`);
+        err(`the relay security group must have exactly ${expectedRelay} distinct rules (443 in from anywhere over IPv4 and IPv6, ${spec.messenger ? `${MESSENGER_PORT} in from anywhere over both, ` : ""}${cfg.relayPort} in from the VM security group, 443 out, UDP/TCP 53 to each resolver), got ${relayRules.length}`);
     }
 
     if (errors.length > 0) throw new Error(`egress spec (infra/egress-spec.ts, infra/egress-config.json) refused:\n  - ${errors.join("\n  - ")}`);
@@ -807,8 +828,9 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
  * guard refuses any resource outside it (CloudFormation stacks, Cloud Control and other generic resources, SSM
  * associations, extra providers, components, and every IAM kind the operator identities must never have: an access
  * key, a login profile, a group or group membership, a PolicyAttachment or UserPolicyAttachmentsExclusive, an
- * attachment not in USER_POLICY_ATTACHMENTS); check-plan.ts counts the planned resources against it exactly: 95 in
- * dnsMode none, 100 in firewall, 103 with the query log, the stack included (LD-R56 added the relay's boot object; S13
+ * attachment not in USER_POLICY_ATTACHMENTS); check-plan.ts counts the planned resources against it exactly: 96 in
+ * dnsMode none, 101 in firewall, 104 with the query log, the stack included (IPv6 added the relay group's second rule for
+ * 443; LD-R56 its boot object, to 95, 100 and 103; S13
  * added nineteen, to 94, 99 and 102: the relay instance, its Elastic IP and association, role, inline policy, SSM
  * attachment, instance profile, security group with seven rules, the VM group's rule to it, its log group, artifact
  * object and artifact parameter; before S13, 75, 80 and 83; S9 added eight: transcripts.ts's bucket ai-env-transcripts
@@ -817,7 +839,7 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
  * fails. microvm61b: with `workers` (the stack's WORKERS, workers-spec.ts; none by default), their IAM Roles Anywhere
  * trust anchor and profile ai-env-workers and each worker's role and inline policy ai-env-worker-<id> (workers.ts): 2
  * more, and 2 per worker (workerResourceCount); without WORKERS, none, and the counts above. With `messenger` (the
- * stack's MESSENGER, messenger-spec.ts), 13 more (MESSENGER_RESOURCES): the relay group's rule for its port, its table,
+ * stack's MESSENGER, messenger-spec.ts), 14 more (MESSENGER_RESOURCES): the relay group's two rules for its port, its table,
  * its bucket with the six settings the transcripts bucket has, its log group, its role and inline policy, and the
  * DynamoDB gateway endpoint (messenger.ts, egress.ts).
  */

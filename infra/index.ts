@@ -88,10 +88,11 @@ const names: pulumi.Output<Names> = pulumi.all([accountId, artifacts.bucket.buck
     accountId: acct, region: REGION, bucket, imageName: imageConfig.imageName, logGroup: imageConfig.logGroup, egress: egressNames(egressConfig),
     transcriptsBucket: transcriptsBucketName(acct), messenger,
 }));
-const net = createEgress(egress, guard, names, accountId, documents, tags, { aws: awsProvider, native: nativeProvider });
+// First of the policies: the VPC and the messenger's parts wait for the rights it gives the deployer.
+const deployDnsPolicy = createDeployDnsPolicy(names, tags, awsProvider);
+const net = createEgress(egress, guard, names, accountId, documents, deployDnsPolicy, tags, { aws: awsProvider, native: nativeProvider });
 // S9: the bucket's policy names the S3 gateway endpoint (its aws:SourceVpce conditions): built from that resource.
 const transcripts = createTranscripts(guard, accountId, net.s3Endpoint.id, tags, awsProvider);
-const deployDnsPolicy = createDeployDnsPolicy(names, tags, awsProvider);
 // S13: the relay, in the proxy subnet beside the proxy; with the messenger, its parts too.
 const relay = createRelay(egress, guard, names, net, artifacts, relayJson, tags, { aws: awsProvider, native: nativeProvider }, messenger ? { accountId, deployDnsPolicy } : undefined);
 // The deploy policy (ai-env-deployer's) waits for the VM subnet and security group (its CreateNetworkConnector

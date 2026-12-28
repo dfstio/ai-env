@@ -156,7 +156,7 @@ reason = "The first line that the PEM writer under test must write; no certifica
 [[allow]]
 path = "infra/relay/reload.py.gz"
 rule = "binary"
-file_sha256 = "5e1acceae46b8318252b9a8680834334d4c37e119a3ba7a2bc7c6b501051b92b"
+file_sha256 = "a06a491b8e65726683963a25723ccdf237a9253f642e43677042cfd0b15dd806"
 reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in tests/infra/relay.rs compares the two."
 
 [[allow]]

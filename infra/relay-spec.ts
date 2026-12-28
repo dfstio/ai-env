@@ -21,6 +21,7 @@ import * as zlib from "zlib";
 import { EgressConfig, embedded, renderTemplate } from "./egress-spec";
 import { MESSENGER_LOG, messengerSettings } from "./messenger-spec";
 import { BUCKET_PREFIX, MESSENGER_LOG_GROUP, MESSENGER_ROLE_NAME, RELAY_KEY_PREFIX, messengerBucketName } from "./policies";
+import { ipv6, ipv6Text } from "./workers-spec";
 
 /**
  * infra/relay: the relay's user-data.sh and boot.sh, reload.py (and its .gz) and cloudwatch-agent.json, and for the
@@ -35,6 +36,11 @@ import { BUCKET_PREFIX, MESSENGER_LOG_GROUP, MESSENGER_ROLE_NAME, RELAY_KEY_PREF
  *   worst case, about 441 MiB, is a slowdown and not a restart. The root volume is encrypted (LD-I18), so swapped pages
  *   are too. The reload turns it on again if it is ever off (`why=swap` if it stays off), unless the messenger's
  *   encrypted swap of the same size is on in its place (messenger-aws.py below);
+ * - /etc/gai.conf, before the first program that looks up a name (the aws CLI below, dnf in boot.sh, each reload): of a
+ *   name's addresses, IPv4 first. The relay has an IPv6 address and a route, but its security group lets nothing out over
+ *   IPv6, so a program that tried IPv6 first would wait for a timeout. glibc drops its whole default table at the first
+ *   `precedence` line (gai.conf(5)), so the file is that table with IPv4's line (::ffff:0:0/96) raised from 10 to 100. The
+ *   SSM and CloudWatch agents are Go programs, which do not read it and try the other family themselves;
  * - the boot object, `aws s3api get-object` in reload.py's form, retried for about 5 minutes (the endpoint and the
  *   instance role's first credentials), each try cut at 60 s;
  * - its SHA-256 against the one rendered in: only the deployer can write the object, and a replaced one runs nothing. A
@@ -49,7 +55,10 @@ import { BUCKET_PREFIX, MESSENGER_LOG_GROUP, MESSENGER_ROLE_NAME, RELAY_KEY_PREF
  *   an existing file's mode and the unit's UMask=0077 would make it 0600 (the CloudWatch agent reads it as cwagent);
  *   made only when missing, since install unlinks the file it replaces: a second run would leave the running relay
  *   writing to a deleted file (I-R26: safe to run twice);
- * - reload.env and relay.env, 0644;
+ * - reload.env and relay.env, 0644. The public face listens on [::], one socket for IPv6 and IPv4; the private one is IPv4;
+ * - net.ipv6.bindv6only = 0, for now and for each start: Linux's default, by which a socket at [::] takes IPv4 callers too.
+ *   With 1 they would find the port closed, and nothing would say so. Not fatal: a kernel without IPv6 has no such setting,
+ *   and there the relay listens on 0.0.0.0 (crates/ai-env-relay/src/net.rs);
  * - the reload unit (reload.py gzipped, LD-I19; pipefail makes a bad decode fatal) and the weekly patch;
  * - R's unit and guard as they are; the reload's and the patch's units and timers; logrotate every 5 minutes, so a log
  *   past its `size 20M` waits at most 5 minutes for its rotation (R-95, F23), and on time by its own drop-in: AL2023's
@@ -259,6 +268,22 @@ export function renderRelayUserData(bucket: string, files: Pick<RelayFiles, "boo
     const bytes = Buffer.byteLength(userData, "utf-8");
     if (bytes > USER_DATA_MAX_BYTES) throw new Error(`${path.join(dir, "user-data.sh")}: rendered ${bytes} bytes, over EC2's ${USER_DATA_MAX_BYTES}-byte user data limit`);
     return userData;
+}
+
+// ---- the relay's IPv6 address ----
+
+/** The relay's host part in the proxy subnet's IPv6 network: fixed, so a replaced relay has the address again. */
+const RELAY_IPV6_HOST = 0x20n;
+
+/**
+ * The relay's side of the VPC's IPv6 block (Amazon's, a /56): the proxy subnet's network, the block's first /64, and the
+ * relay's address in it. AWS keeps the first four addresses of a subnet and its last. Throws on anything but a /56.
+ */
+export function relayIpv6(vpcBlock: string): { subnet: string; address: string } {
+    const [text, bits, ...rest] = vpcBlock.split("/");
+    const base = ipv6(text);
+    if (base === undefined || bits !== "56" || rest.length > 0 || (base & ((1n << 72n) - 1n)) !== 0n) throw new Error(`the VPC's IPv6 block ${JSON.stringify(vpcBlock)} is not an IPv6 /56`);
+    return { subnet: `${ipv6Text(base)}/64`, address: ipv6Text(base | RELAY_IPV6_HOST) };
 }
 
 // ---- the boot object ----

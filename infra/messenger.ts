@@ -16,14 +16,12 @@ import * as pulumi from "@pulumi/pulumi";
 import * as aws from "@pulumi/aws";
 import { Egress, EgressGuard } from "./egress";
 import { NET } from "./egress-spec";
+import { inForce } from "./iam";
 import { MESSENGER_DAYS, MESSENGER_LIFECYCLE, MESSENGER_TABLE } from "./messenger-spec";
 import {
     DYNAMODB_ENDPOINT_SERVICE, MESSENGER_LOG_GROUP, MESSENGER_RESOURCE, MESSENGER_ROLE_NAME, REGION, messengerBucketName, messengerBucketPolicy, messengerEndpointPolicy,
     messengerRolePolicy, messengerTrustPolicy,
 } from "./policies";
-
-/** IAM is eventually consistent: the deployer's new rights to these parts can still be refused a moment after they are written. */
-const IAM_PROPAGATION_MS = 20_000;
 
 export interface Messenger {
     table: aws.dynamodb.Table;
@@ -47,11 +45,7 @@ export function createMessenger(
     guard: EgressGuard, net: Pick<Egress, "vpc" | "proxyRouteTable">, accountId: pulumi.Output<string>, relayRole: aws.iam.Role, deployDnsPolicy: aws.iam.Policy,
     tags: Record<string, string>, provider: aws.Provider,
 ): Messenger {
-    const allowed = deployDnsPolicy.id.apply(async () => {
-        if (!pulumi.runtime.isDryRun()) await new Promise((resolve) => setTimeout(resolve, IAM_PROPAGATION_MS));
-        return [deployDnsPolicy];
-    });
-    const opts: pulumi.CustomResourceOptions = { provider, dependsOn: allowed };
+    const opts: pulumi.CustomResourceOptions = { provider, dependsOn: inForce(deployDnsPolicy) };
     const after = (...resources: pulumi.Resource[]): pulumi.CustomResourceOptions => ({ provider, dependsOn: resources });
 
     const table = new aws.dynamodb.Table(MESSENGER_RESOURCE, {

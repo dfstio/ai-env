@@ -906,7 +906,7 @@ pub enum RelayCmd {
     },
     /// Allow a network on the relay's public face (as ai-env-deployer); --mine allows this Mac's current address
     AllowIp {
-        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, n 0 to 32
+        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, n 0 to 32; or an IPv6 address (read as /128) or network, once the relay has an IPv6 address
         #[arg(value_name = "CIDR", required_unless_present = "mine", conflicts_with = "mine")]
         cidr: Option<String>,
         /// The entry's id: what the network is (an entry with this label is replaced)
@@ -915,7 +915,7 @@ pub enum RelayCmd {
         /// The last valid day, UTC (default: a year from today; at most two years ahead)
         #[arg(long, value_name = "YYYY-MM-DD", conflicts_with = "mine")]
         not_after: Option<String>,
-        /// A network wider than /16 (a prefix 0 to 15) is meant: it admits much of the internet
+        /// A network wider than /16 (a prefix 0 to 15), or than /48 of IPv6, is meant: it admits much of the internet
         #[arg(long, conflicts_with = "mine")]
         wide: bool,
         /// This Mac's current address, as checkip.amazonaws.com answers it, as a /32 labelled mac (again: refreshed)
@@ -928,7 +928,7 @@ pub enum RelayCmd {
     },
     /// Remove a network from the relay's public face (as ai-env-deployer)
     RevokeIp {
-        /// The network, a.b.c.d (read as /32) or a.b.c.d/n
+        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, or an IPv6 address (read as /128) or network
         #[arg(value_name = "CIDR", required_unless_present = "label", conflicts_with = "label")]
         cidr: Option<String>,
         /// The entry's label, in place of its network

@@ -197,7 +197,12 @@
                             "CidrIp": "0.0.0.0/0"
                         }
                     ],
-                    "Ipv6Ranges": [],
+                    "Ipv6Ranges": [
+                        {
+                            "Description": "worker tunnels over IPv6 (the relay internet face)",
+                            "CidrIpv6": "::/0"
+                        }
+                    ],
                     "PrefixListIds": []
                 },
                 {

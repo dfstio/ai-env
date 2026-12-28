@@ -41,6 +41,8 @@ const RELAY_INSTANCE: &str = "i-0123456789abcdef1";
 const RELAY_SG: &str = "sg-0ccc9999dddd0000e";
 const RELAY_ENI: &str = "eni-0bbb00000000000b1";
 const RELAY_EIP: &str = "203.0.113.20";
+/// The relay's one IPv6 address: the host part ::20 in the first /64 of the VPC's block.
+const RELAY_IPV6: &str = "2001:db8:1234:1a00::20";
 /// What `egress status` reads for the relay's address (I-R60).
 const RELAY_ENIS: &str = "ec2 describe-network-interfaces --filters Name=vpc-id,Values=vpc-0123456789abcdef0 Name=addresses.private-ip-address,Values=10.42.0.20 ";
 const STILL_ALLOWED: &str = "STILL ALLOWED on the proxy; `make proxy-stop` to fail closed";
@@ -173,13 +175,15 @@ impl Eg {
 
     /// `ai-env <args>` against this world's fakes, run as `ai-env as ops`
     /// leaves it (S8 operators §11.2: the ops key and its marker), but for
-    /// `egress allow`, which only ai-env-deployer may run (O3): the deployer's
-    /// key and marker. A test that needs another identity sets it after this.
+    /// `egress allow`, which only ai-env-deployer may run (O3), and the edits
+    /// of the relay's peers: the deployer's key and marker. A test that needs
+    /// another identity sets it after this.
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = self.w.cmd(args);
         c.env("PATH", &self.path).env("FAKE_AWS_LOG", &self.log).env("FAKE_AWS_ANSWERS", &self.answers).env("FAKE_AWS_SSM_DIR", &self.ssm).env("FAKE_AWS_PIN_ALL", "1");
         use crate::aws_keys::{identity_env, DEPLOYER_TAIL, OPS_TAIL};
-        let identity = if args.starts_with(&["egress", "allow"]) { identity_env("deployer", DEPLOYER_TAIL) } else { identity_env("ops", OPS_TAIL) };
+        let deployers = [["egress", "allow"], ["relay", "allow-ip"], ["relay", "revoke-ip"]];
+        let identity = if deployers.iter().any(|d| args.starts_with(d)) { identity_env("deployer", DEPLOYER_TAIL) } else { identity_env("ops", OPS_TAIL) };
         c.envs(identity);
         c
     }
@@ -413,15 +417,17 @@ fn row(o: &Output, check: &str) -> String {
 }
 
 /// I-R60's rows of a stack in dnsMode none without the transcript store.
-const GREEN_ROWS: [&str; 21] = [
+const GREEN_ROWS: [&str; 23] = [
     "connector",
     "connector-enis",
     "vm-route-table",
+    "ipv6-routes",
     "vm-nacl",
     "vm-sg",
     "proxy-sg",
     "relay-sg",
     "default-sg",
+    "ipv6-sgs",
     "vpc",
     "vpc-dns",
     "dhcp-options",
@@ -463,8 +469,8 @@ fn status_all_green_checks_every_part_and_pins_every_call() {
     let vm_enis = calls.iter().position(|l| l.starts_with("ec2 describe-network-interfaces --include-managed-resources ")).unwrap();
     let relay_enis: Vec<usize> = calls.iter().enumerate().filter(|(_, l)| l.starts_with(RELAY_ENIS)).map(|(i, _)| i).collect();
     assert!(relay_enis.len() == 1 && relay_enis[0] > vm_enis, "{calls:?}");
-    assert!(row(&o, "relay-endpoint").contains(&format!("{RELAY_ENI} of {RELAY_INSTANCE}: 10.42.0.20, [{RELAY_SG}], public {RELAY_EIP}")), "{}", stdout(&o));
-    assert!(row(&o, "relay-sg").contains(&format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0, tcp 7443 from {VM_SG}")), "{}", stdout(&o));
+    assert!(row(&o, "relay-endpoint").contains(&format!("{RELAY_ENI} of {RELAY_INSTANCE}: 10.42.0.20, [{RELAY_SG}], public {RELAY_EIP}, IPv6 {RELAY_IPV6}")), "{}", stdout(&o));
+    assert!(row(&o, "relay-sg").contains(&format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0 and ::/0, tcp 7443 from {VM_SG}")), "{}", stdout(&o));
     assert!(row(&o, "vm-sg").contains("and tcp 7443 → 10.42.0.20/32 only") && row(&o, "vm-nacl").contains("and tcp 7443 to 10.42.0.20/32"), "{}", stdout(&o));
     let send: Vec<&String> = calls.iter().filter(|l| l.starts_with("ssm send-command")).collect();
     assert_eq!(send.len(), 1, "{calls:?}");
@@ -590,6 +596,66 @@ fn status_flags_drift_by_name_and_exits_1() {
     assert_eq!(code(&t.run(&["egress", "status"])), 0, "green again");
 }
 
+/// IPv6 belongs to the relay alone: a stack without it is drift in every row that has it, and so is IPv6 at each other
+/// place. What was not read is unknown (exit 7), never ok.
+#[test]
+fn status_flags_any_ipv6_but_the_relays() {
+    let t = Eg::new();
+    t.status_answer(" applied=yes");
+    let drifts = || {
+        let o = t.run(&["egress", "status"]);
+        assert_eq!(code(&o), 1, "{}\n{}", stdout(&o), stderr(&o));
+        stderr(&o).trim_end().rsplit("drift in ").next().unwrap().to_string()
+    };
+    let route = json!({"DestinationIpv6CidrBlock": "::/0", "GatewayId": "igw-0123456789abcdef0", "Origin": "CreateRoute", "State": "active"});
+    // One place at a time: the fixture that holds it, the change, the rows that drift.
+    type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
+    let places: [(&str, Change<'_>, &str); 7] = [
+        ("ec2.describe-route-tables.json", Box::new(|d| d["RouteTables"][2]["Routes"].as_array_mut().unwrap().push(route.clone())), "vm-route-table, ipv6-routes"),
+        ("ec2.describe-route-tables.json", Box::new(|d| d["RouteTables"][0]["Routes"].as_array_mut().unwrap().push(route.clone())), "ipv6-routes"),
+        (
+            "ec2.describe-network-acls.json",
+            Box::new(|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().push(json!({"RuleNumber": 120, "Egress": true, "Protocol": "-1", "RuleAction": "allow", "Ipv6CidrBlock": "::/0"}))),
+            "vm-nacl",
+        ),
+        ("ec2.describe-security-groups.json", Box::new(|d| d["SecurityGroups"][1]["IpPermissionsEgress"][0]["Ipv6Ranges"] = json!([{"CidrIpv6": "::/0"}])), "proxy-sg, ipv6-sgs"),
+        ("ec2.describe-network-interfaces.json", Box::new(|d| d["NetworkInterfaces"][1]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a01::17"}])), "connector-enis"),
+        ("ec2.describe-network-interfaces.2.json", Box::new(|d| d["NetworkInterfaces"][0]["Ipv6Addresses"][0]["Ipv6Address"] = json!("2001:db8:1234:1a00::21")), "relay-endpoint"),
+        ("ec2.describe-instances.json", Box::new(|d| d["Reservations"][0]["Instances"][0]["NetworkInterfaces"][0]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a00::10"}])), "proxy-instance"),
+    ];
+    for (name, change, rows) in &places {
+        t.mutate(name, change);
+        assert_eq!(drifts(), *rows, "{name}");
+        t.restore(name);
+    }
+    // A stack from before this: no IPv6 anywhere.
+    t.mutate("ec2.describe-vpcs.json", |d| d["Vpcs"][0]["Ipv6CidrBlockAssociationSet"] = json!([]));
+    t.mutate("ec2.describe-route-tables.json", |d| {
+        for table in d["RouteTables"].as_array_mut().unwrap() {
+            table["Routes"].as_array_mut().unwrap().retain(|r| r["DestinationIpv6CidrBlock"].is_null());
+        }
+    });
+    t.mutate("ec2.describe-network-acls.json", |d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().retain(|e| e["Ipv6CidrBlock"].is_null()));
+    t.mutate("ec2.describe-security-groups.json", |d| {
+        for group in d["SecurityGroups"].as_array_mut().unwrap() {
+            for rule in group["IpPermissions"].as_array_mut().unwrap() {
+                rule["Ipv6Ranges"] = json!([]);
+            }
+        }
+    });
+    t.mutate("ec2.describe-network-interfaces.2.json", |d| d["NetworkInterfaces"][0]["Ipv6Addresses"] = json!([]));
+    assert_eq!(drifts(), "ipv6-routes, relay-sg, vpc, relay-endpoint");
+    for name in ["vpcs", "route-tables", "network-acls", "security-groups", "network-interfaces.2"] {
+        t.restore(&format!("ec2.describe-{name}.json"));
+    }
+    // Not read: unknown.
+    let o = t.run_env(&["egress", "status"], &[("FAKE_AWS_FAIL_OP", "ec2 describe-vpcs")]);
+    assert_eq!(code(&o), 7, "{}\n{}", stdout(&o), stderr(&o));
+    for check in ["vm-route-table", "ipv6-routes", "relay-endpoint"] {
+        assert!(row(&o, check).starts_with("unknown"), "{check}: {}", stdout(&o));
+    }
+}
+
 /// S13 (I-T42): before the relay's deploy (`state/infra.toml` without its keys, the network as S12 left it: no relay
 /// group, rule or NACL entries) status keeps S12's expectations and skips the relay's rows, shown unknown with I-R57's
 /// text, and reads nothing of the relay's address: exit 0. The S13 network under that state is drift of the VM group's
@@ -629,7 +695,7 @@ fn status_before_the_relay_deploy_keeps_s12s_rules_and_skips_the_relay_rows() {
     t.restore("ec2.describe-network-acls.json");
     let o = t.run(&["egress", "status"]);
     assert_eq!(code(&o), 1, "{}", stdout(&o));
-    assert!(stderr(&o).contains("egress status: drift in vm-nacl, vm-sg\n"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("egress status: drift in vm-nacl, vm-sg, ipv6-sgs\n"), "{}", stderr(&o));
 }
 
 #[test]
@@ -1638,7 +1704,7 @@ fn status_with_the_messenger_expects_its_port_and_its_endpoint() {
     let endpoints: Value = serde_json::from_str(&fs::read_to_string(t.answers.join("ec2.describe-vpc-endpoints.json")).unwrap()).unwrap();
     let port = || {
         t.mutate("ec2.describe-security-groups.json", |d| {
-            d["SecurityGroups"][relay]["IpPermissions"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}));
+            d["SecurityGroups"][relay]["IpPermissions"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}], "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}));
         });
     };
     let endpoint = || {
@@ -1667,7 +1733,7 @@ fn status_with_the_messenger_expects_its_port_and_its_endpoint() {
     fs::write(t.paths().infra_state(), toml::to_string(&s).unwrap()).unwrap();
     let (bad, text) = not_ok();
     assert_eq!(bad, Vec::<String>::new(), "{text}");
-    assert!(text.contains(", tcp 8443 (the messenger) from 0.0.0.0/0;") && text.contains("vpce-0fedcba9876543210: the one DynamoDB gateway endpoint"), "{text}");
+    assert!(text.contains(", tcp 8443 (the messenger) from 0.0.0.0/0 and ::/0;") && text.contains("vpce-0fedcba9876543210: the one DynamoDB gateway endpoint"), "{text}");
     t.restore("ec2.describe-security-groups.json");
     assert_eq!(not_ok().0, ["DRIFT relay-sg"], "the port is gone");
     port();
@@ -1700,4 +1766,100 @@ fn parameters_exempt_only_the_recorded_buckets_host() {
     t.write_state(|s| s.allow_sha256 = Some(value_sha256(&format!("{ALLOW}{BUCKET_HOST}\n"))));
     let line = param_row(&t);
     assert!(line.starts_with("DRIFT") && line.contains(&format!("allow: AWS service host(s) {BUCKET_HOST}")), "{line}");
+}
+
+// ---- the relay over IPv6: the peers list and `relay status` ----
+
+/// The peers list of the Parameter Store.
+const PEERS: &str = "ai-env/relay/peers";
+
+impl Eg {
+    /// `ec2 describe-instances` answers the relay's instance, which has the IPv6 addresses `ipv6`.
+    fn relay_has(&self, ipv6: &[&str]) {
+        let on: Vec<Value> = ipv6.iter().map(|a| json!({"Ipv6Address": a, "IsPrimaryIpv6": false})).collect();
+        self.mutate("ec2.describe-instances.json", |d| {
+            let i = &mut d["Reservations"][0]["Instances"][0];
+            i["InstanceId"] = json!(RELAY_INSTANCE);
+            i["PrivateIpAddress"] = json!("10.42.0.20");
+            i["PublicIpAddress"] = json!("127.0.0.1");
+            i["NetworkInterfaces"][0]["Ipv6Addresses"] = json!(on);
+        });
+    }
+
+    fn peers(&self) -> Option<String> {
+        fs::read_to_string(self.ssm.join(PEERS)).ok()
+    }
+}
+
+/// `allow-ip` writes an IPv6 network once the relay's instance has an IPv6 address: a relay from before it refuses a list
+/// that names one, and admits nobody. Without the address nothing is written (exit 5). An IPv4 network, an entry that is
+/// in the list already and `revoke-ip` ask nothing.
+#[test]
+fn allow_ip_writes_an_ipv6_network_only_for_a_relay_that_has_ipv6() {
+    let t = Eg::new();
+    let asked = || t.has_op("ec2 describe-instances");
+    t.relay_has(&[]);
+    let o = t.run(&["relay", "allow-ip", "192.0.2.7", "--label", "four"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(!asked(), "nothing is asked for IPv4: {:?}", t.calls());
+    let before = t.peers().unwrap();
+    let o = t.run(&["relay", "allow-ip", "2001:db8::7", "--label", "six"]);
+    assert_eq!(code(&o), 5, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("relay allow-ip: the relay has no IPv6 address yet: deploy it first; nothing was written"), "{}", stderr(&o));
+    assert!(asked() && !t.has_op("ssm put-parameter") && t.peers().unwrap() == before, "{:?}", t.calls());
+    let o = t.run_env(&["relay", "allow-ip", "2001:db8::7", "--label", "six"], &[("FAKE_AWS_FAIL_OP", "ec2 describe-instances")]);
+    assert_eq!(code(&o), 7, "AWS did not say: {}\n{}", stdout(&o), stderr(&o));
+    assert!(!t.has_op("ssm put-parameter") && t.peers().unwrap() == before, "{:?}", t.calls());
+
+    // With the address: a bare address is its /128, a network is written as its own first address, in one spelling.
+    t.relay_has(&[RELAY_IPV6]);
+    for (given, label, written) in [("2001:DB8:0::7", "six", "2001:db8::7/128"), ("2001:db8:1::9/48", "office", "2001:db8:1::/48")] {
+        let o = t.run(&["relay", "allow-ip", given, "--label", label]);
+        assert_eq!(code(&o), 0, "{given}: {}\n{}", stdout(&o), stderr(&o));
+        assert!(stdout(&o).contains(&format!("allowed peer {label} {written} until ")) && stdout(&o).contains(&format!("({given} is written as {written})")), "{given}: {}", stdout(&o));
+        assert!(t.peers().unwrap().contains(&format!("\"cidr\":\"{written}\"")), "{given}: {:?}", t.peers());
+    }
+    // Wider than /48 needs --wide, before any call.
+    let o = t.run(&["relay", "allow-ip", "2001:db8::/47", "--label", "wide"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("relay allow-ip: 2001:db8::/47 is wider than /48, which admits much of the internet: pass --wide if that is meant") && t.calls().is_empty(), "{}", stderr(&o));
+    assert_eq!(code(&t.run(&["relay", "allow-ip", "2001:db8::/47", "--label", "wide", "--wide"])), 0);
+    // An IPv4-mapped address or a zone never gets into the list.
+    for given in ["::ffff:192.0.2.7", "fe80::1%eth0", "2001:db8::/129"] {
+        let o = t.run(&["relay", "allow-ip", given, "--label", "x"]);
+        assert_eq!(code(&o), 2, "{given}: {}", stderr(&o));
+        assert!(stderr(&o).contains(&format!("relay allow-ip: {given} is not an IPv6 address or network")) && t.calls().is_empty(), "{given}: {}", stderr(&o));
+    }
+
+    // A relay without the address (an older one deployed again): what is in the list is seen and removed all the same.
+    t.relay_has(&[]);
+    let o = t.run(&["relay", "allow-ip", "2001:db8::7", "--label", "six"]);
+    assert!(code(&o) == 0 && stdout(&o).contains("peer six 2001:db8::7/128 is already allowed until ") && !asked(), "{}\n{}", stdout(&o), stderr(&o));
+    for given in ["2001:db8:0:0::7", "2001:db8:1::/48", "2001:db8::/47"] {
+        let o = t.run(&["relay", "revoke-ip", given]);
+        assert_eq!(code(&o), 0, "{given}: {}\n{}", stdout(&o), stderr(&o));
+        assert!(!asked() && t.has_op("ssm put-parameter"), "{given}: {:?}", t.calls());
+    }
+    assert!(!t.peers().unwrap().contains("2001:") && t.peers().unwrap().contains("192.0.2.7/32"), "{:?}", t.peers());
+    // The audit has each edit's label and prefix length, never an address.
+    let rows: Vec<Value> = ["relay_allow_ip", "relay_revoke_ip"].iter().flat_map(|e| t.audit_rows(e)).collect();
+    let prefix = |label: &str| rows.iter().find(|r| r["detail"]["label"] == label).map(|r| r["detail"]["prefix"].clone());
+    assert_eq!((prefix("six"), prefix("office"), prefix("wide")), (Some(json!("128")), Some(json!("48")), Some(json!("47"))), "{rows:?}");
+    assert!(!t.w.audit().contains("2001:") && !t.w.audit().contains("192.0.2."), "{}", t.w.audit());
+}
+
+/// `relay status` names the relay's IPv6 address beside the public IPv4 one, as a worker's config takes it (ai-env-worker's
+/// tests dial that form); without one the row and the JSON are as they were.
+#[test]
+fn relay_status_names_the_ipv6_address_as_a_worker_dials_it() {
+    let t = Eg::new();
+    let instance = |o: &Output| serde_json::from_str::<Value>(&stdout(o)).unwrap()["instance"].clone();
+    t.relay_has(&[RELAY_IPV6]);
+    let o = t.run(&["relay", "status"]);
+    assert!(stdout(&o).contains(&format!("[ok ] instance {RELAY_INSTANCE}: running (private 10.42.0.20, public 127.0.0.1, IPv6 [{RELAY_IPV6}]:443)\n")), "{}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(instance(&t.run(&["relay", "status", "--json"]))["ipv6"], RELAY_IPV6);
+    t.relay_has(&[]);
+    let o = t.run(&["relay", "status"]);
+    assert!(stdout(&o).contains(&format!("[ok ] instance {RELAY_INSTANCE}: running (private 10.42.0.20, public 127.0.0.1)\n")), "{}\n{}", stdout(&o), stderr(&o));
+    assert!(instance(&t.run(&["relay", "status", "--json"])).get("ipv6").is_none());
 }

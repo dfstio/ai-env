@@ -19,7 +19,7 @@ pub const NAMES: [&str; 7] = [
 /// Where the messenger listens, keeps its records and writes its log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Its port, on every address.
+    /// Its port, on every address: at `[::]` for the callers of both families.
     pub addr: SocketAddr,
     /// The AWS region of the table and the bucket.
     pub region: String,
@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    const GOOD: [&str; 7] = ["0.0.0.0:8443", "eu-central-1", "ai-env-messages", "ai-env-messages-1", "/run/aws/aws.json", "/run/state", "/run/state/messenger.log"];
+    const GOOD: [&str; 7] = ["[::]:8443", "eu-central-1", "ai-env-messages", "ai-env-messages-1", "/run/aws/aws.json", "/run/state", "/run/state/messenger.log"];
 
     /// The environment with these values, `others` first.
     fn from(others: &[(&str, &str)], values: &[(&str, &str)]) -> Wanted {
@@ -121,7 +121,7 @@ mod tests {
         assert_eq!(from(&[], &[]), Wanted::No);
         assert_eq!(from(&[(PUBLIC_ADDR, "10.42.0.20:443"), ("AI_ENV_RELAY_MESSENGER_OTHER", "x")], &[]), Wanted::No);
         let Wanted::Yes(settings) = from(&[], &good()) else { panic!("refused") };
-        assert_eq!(settings.addr, "0.0.0.0:8443".parse().expect("an address"));
+        assert_eq!(settings.addr, "[::]:8443".parse().expect("an address"));
         let texts = [&settings.region, &settings.table, &settings.bucket];
         assert_eq!(texts, [GOOD[1], GOOD[2], GOOD[3]]);
         let paths = [&settings.aws_file, &settings.state_dir, &settings.log];
@@ -140,7 +140,7 @@ mod tests {
     fn a_bad_value_is_refused_by_its_name() {
         let long = |n: usize| "a".repeat(n);
         let bad: [(usize, &[&str]); 7] = [
-            (0, &["", "8443", ":8443", "0.0.0.0", "relay:8443", "0.0.0.0:0", "0.0.0.0:443", "[::]:7443", "0.0.0.0:65536", " 0.0.0.0:8443"]),
+            (0, &["", "8443", ":8443", "0.0.0.0", "relay:8443", "0.0.0.0:0", "0.0.0.0:443", "[::]:443", "[::]:7443", "[::]", "::", "[::]:0", "0.0.0.0:65536", " 0.0.0.0:8443"]),
             (1, &["", "EU-CENTRAL-1", "eu central", "1-eu", "-eu", "eu.central", "eu/central", &long(33)]),
             (2, &["", "ab", "my table", "table/1", "t\u{e4}ble", &long(256)]),
             (3, &["", "ab", "Bucket", "my.bucket", "-bucket", "bucket-", "my_bucket", "bucket/x", &long(64)]),

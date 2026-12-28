@@ -38,6 +38,8 @@ mod identity;
 mod handover;
 #[path = "infra/relay.rs"]
 mod relay;
+#[path = "infra/relay_ipv6.rs"]
+mod relay_ipv6;
 #[path = "infra/relay_mac.rs"]
 mod relay_mac;
 #[path = "infra/relay_agent.rs"]

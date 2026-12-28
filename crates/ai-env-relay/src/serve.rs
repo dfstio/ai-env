@@ -481,7 +481,7 @@ impl RelayApp {
     pub async fn run(&self) -> Result<(), RelayError> {
         let st = Arc::clone(&self.state);
         self.poll_files();
-        let bind = |addr: SocketAddr| async move { tokio::net::TcpListener::bind(addr).await.map_err(|e| RelayError::Bind(format!("{addr}: {e}"))) };
+        let bind = |addr: SocketAddr| async move { crate::net::open(addr, tokio::net::TcpListener::bind).await.map_err(|e| RelayError::Bind(format!("{addr}: {e}"))) };
         let public = bind(st.cfg.public_addr).await?;
         let private = bind(st.cfg.private_addr).await?;
         let addrs = (public.local_addr().map_err(|e| RelayError::Bind(e.to_string()))?, private.local_addr().map_err(|e| RelayError::Bind(e.to_string()))?);

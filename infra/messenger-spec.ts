@@ -11,8 +11,8 @@
 import { MESSENGER_PORT } from "./egress-spec";
 import { MESSENGER_RECORD_PREFIX, MESSENGER_RESOURCE, MESSENGER_UPLOAD_PREFIX, REGION } from "./policies";
 
-/** The resources the messenger adds: the port's rule, the table, the bucket and its six settings, the log group, the role and its policy, the endpoint. */
-export const MESSENGER_RESOURCES = 13;
+/** The resources the messenger adds: the port's two rules (IPv4 and IPv6), the table, the bucket and its six settings, the log group, the role and its policy, the endpoint. */
+export const MESSENGER_RESOURCES = 14;
 
 /** Whether the stack's settings (`env`, read from `file` by loadEnvConfig) turn the messenger on. A misspelled value is refused. */
 export function messengerOn(env: Record<string, string>, file: string): boolean {
@@ -45,10 +45,10 @@ export const MESSENGER_AWS_FILE = "/run/ai-env-relay-aws/aws.json";
 export const MESSENGER_STATE_DIR = "/run/ai-env-relay";
 export const MESSENGER_LOG = `${MESSENGER_STATE_DIR}/messenger.log`;
 
-/** The relay's settings for the messenger (/etc/ai-env-relay/relay.env): all of them, or none and there is no messenger. */
+/** The relay's settings for the messenger (/etc/ai-env-relay/relay.env): all of them, or none and there is no messenger. Its one socket takes IPv6 and IPv4. */
 export function messengerSettings(bucket: string): Record<string, string> {
     return {
-        AI_ENV_RELAY_MESSENGER_ADDR: `0.0.0.0:${MESSENGER_PORT}`,
+        AI_ENV_RELAY_MESSENGER_ADDR: `[::]:${MESSENGER_PORT}`,
         AI_ENV_RELAY_MESSENGER_REGION: REGION,
         AI_ENV_RELAY_MESSENGER_TABLE: MESSENGER_RESOURCE,
         AI_ENV_RELAY_MESSENGER_BUCKET: bucket,

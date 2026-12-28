@@ -1,5 +1,5 @@
 // The relay (S13, plans/s13-contracts.md §I-infra.4.3): a t4g.nano `ai-env-relay` in the proxy subnet at a fixed
-// private address, with an Elastic IP for the workers, its role (relayRolePolicy beside the AWS managed SSM agent
+// private address, with an Elastic IP and a fixed IPv6 address for the workers, its role (relayRolePolicy beside the AWS managed SSM agent
 // policy) and instance profile, its log group, its boot script and its binary in the artifacts bucket and the `artifact`
 // parameter that pins the binary. Its other eight parameters (policies.ts RELAY_PARAMETERS) are `ai-env relay`'s, written as the
 // deployer at their first use (`access` and `agent-revoked` by ops as well, R-147): Pulumi never holds them (LD-I5: the grants name private sources; a
@@ -132,6 +132,8 @@ export function createRelay(
         instanceType: cfg.relayInstanceType,
         subnetId: net.proxySubnet.id,
         privateIp: cfg.relayIp,
+        // Its one IPv6 address, the same after a replacement: workers and agents dial it, and it opens nothing over IPv6.
+        ipv6Addresses: net.relayIpv6,
         // LD-I7: read back as "the primary interface has a public address", which the Elastic IP gives; it boots with
         // internet before the association, and AWS releases the automatic address when the Elastic IP attaches.
         associatePublicIpAddress: true,

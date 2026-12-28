@@ -108,6 +108,11 @@ fn write_agent_lists(dir: &std::path::Path) {
 }
 
 fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> Box_ {
+    relay_at("127.0.0.1:0", limits, peers, with_tls, notifier)
+}
+
+/// The same with its public face at `public`.
+fn relay_at(public: &str, limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> Box_ {
     let dir = tempfile::tempdir().unwrap();
     let ca = Ca::new("test relay CA", key_seed(11));
     write(dir.path(), WORKERS_FILE, policy::render_workers(&workers_under(&ca)).unwrap().as_bytes());
@@ -124,7 +129,7 @@ fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> 
     let sink = Arc::new(MemorySink::default());
     let cfg = Config {
         relay_id: "relay-test".into(),
-        public_addr: "127.0.0.1:0".parse().unwrap(),
+        public_addr: public.parse().unwrap(),
         private_addr: "127.0.0.1:0".parse().unwrap(),
         private_peers: peers.iter().map(|p| p.parse().unwrap()).collect(),
         live_dir: dir.path().to_path_buf(),
@@ -281,6 +286,31 @@ async fn the_relay_speaks_tls13_only() {
         assert_eq!(config.alpn_protocols, vec![b"h2".to_vec()]);
         assert_eq!((config.max_early_data_size, config.send_tls13_tickets), (0, 0));
     }
+    b.app.shutdown();
+    task.await.unwrap().unwrap();
+}
+
+/// One public socket at `[::]`, as production has it, takes the callers of both families. An IPv4 one, which the socket
+/// shows as `::ffff:a.b.c.d`, is its IPv4 address to the peers list and in the logs. The private face stays as it is.
+#[tokio::test]
+async fn the_public_face_takes_both_families_on_one_socket() {
+    let _serial = SERIAL.lock().await;
+    let b = relay_at("[::]:0", limits(), &["127.0.0.0/8"], true, Notifier::disabled());
+    let (task, public, private) = running(&b).await;
+    assert!(public.is_ipv6() && private.is_ipv4());
+    let at = |ip: &str| SocketAddr::from((ip.parse::<IpAddr>().unwrap(), public.port()));
+    let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
+    for (listed, other) in [("127.0.0.1", "::1"), ("::1", "127.0.0.1")] {
+        let own = common::rig::peer_entry(&format!("{listed}/{}", if listed.contains(':') { 128 } else { 32 }), "host");
+        write(b.dir.path(), ai_env_relay::lists::PEERS_FILE, policy::render_peers(&[own]).unwrap().as_bytes());
+        b.app.poll_files();
+        let worker = TestWorker::open_on(channel(at(listed), Arc::clone(&cfg)).await).await.unwrap_or_else(|e| panic!("the Challenge for {listed}: {e:?}"));
+        drop(worker);
+        let refused = TcpStream::connect(at(other)).await.unwrap();
+        assert!(read_to_close(refused, Duration::from_secs(5)).await.is_empty(), "closed with no byte written");
+        assert_eq!(public_refusals(&b).last(), Some(&("not_in_peers".to_string(), other.to_string())));
+    }
+    assert_eq!(public_refusals(&b).len(), 2);
     b.app.shutdown();
     task.await.unwrap().unwrap();
 }
@@ -674,7 +704,7 @@ async fn check_prints_one_line_per_live_file() {
 
     // The messenger's line is the last one, and no fault of its settings changes the exit.
     assert_eq!(lines[8], "messenger: none");
-    std::fs::write(&env, format!("{vars}AI_ENV_RELAY_MESSENGER_ADDR=0.0.0.0:8443\nAI_ENV_RELAY_MESSENGER_REGION=xx\n")).unwrap();
+    std::fs::write(&env, format!("{vars}AI_ENV_RELAY_MESSENGER_ADDR=[::]:8443\nAI_ENV_RELAY_MESSENGER_REGION=xx\n")).unwrap();
     let (code, stdout) = check();
     let line = stdout.lines().last().unwrap();
     assert!(line.starts_with("messenger: off (not set: AI_ENV_RELAY_MESSENGER_TABLE, ") && code == Some(0), "{code:?}: {stdout}");
