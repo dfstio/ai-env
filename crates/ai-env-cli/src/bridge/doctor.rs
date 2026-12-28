@@ -683,10 +683,11 @@ pub fn row_wrapper_setting(settings: Option<&serde_json::Value>, exists_exec: &d
             }
         }
     }
-    match settings.and_then(|s| s.get(PERMISSION_SETTING)).and_then(|v| v.as_str()) {
+    // Cursor reads an empty mode as none.
+    match settings.and_then(|s| s.get(PERMISSION_SETTING)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         Some(BYPASS_MODE) => rows.push(DoctorLine::row(Tag::Warn, format!("{PERMISSION_SETTING} = {BYPASS_MODE}: every chat starts with no permission prompt  <- {WRAPPER_FIX} --permission-mode default"))),
         Some(mode) => rows.push(DoctorLine::row(Tag::Ok, format!("{PERMISSION_SETTING} = {mode}"))),
-        None => rows.push(DoctorLine::row(Tag::Skip, format!("{PERMISSION_SETTING} unset (sessions start in Manual mode)  <- ai-env wrapper install --write"))),
+        None => rows.push(DoctorLine::row(Tag::Skip, format!("{PERMISSION_SETTING} unset (new chats start in the mode picked last, Auto included)  <- ai-env wrapper install --write"))),
     }
     rows
 }
@@ -3673,7 +3674,10 @@ mod tests {
         assert_eq!(t, format!("{WRAPPER_SETTING} not set  <- ai-env wrapper install --write"));
         let (tag, t) = text(&none[1]);
         assert_eq!(tag, Tag::Skip);
-        assert_eq!(t, format!("{PERMISSION_SETTING} unset (sessions start in Manual mode)  <- ai-env wrapper install --write"));
+        let unset = format!("{PERMISSION_SETTING} unset (new chats start in the mode picked last, Auto included)  <- ai-env wrapper install --write");
+        assert_eq!(t, unset);
+        let empty = parse_settings("{\"claudeCode.initialPermissionMode\": \"\"}").unwrap();
+        assert_eq!(text(&row_wrapper_setting(Some(&empty), &|_| (true, true), &sib)[1]), (Tag::Skip, unset));
 
         let ok = parse_settings("{\n  // comment\n  \"claudeCode.claudeProcessWrapper\": \"/Users/mike/.cargo/bin/ai-env-claude\",\n  \"claudeCode.initialPermissionMode\": \"default\",\n}").unwrap();
         let rows = row_wrapper_setting(Some(&ok), &|_| (true, true), &sib);

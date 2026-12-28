@@ -98,8 +98,9 @@ async fn a_tripwire_an_update_carries_is_named_at_the_commit_that_brought_it() {
 /// alike; a symlink at either name is a finding of its own.
 #[test]
 fn each_d8_key_is_refused_naming_the_key() {
-    let cases: [(&str, &str, &str); 12] = [
+    let cases: [(&str, &str, &str); 13] = [
         ("{\n\"permissions\": {\"defaultMode\": \"acceptEdits\"}}", "default-mode", "permissions.defaultMode"),
+        ("{\n\"permissions\": {\"defaultMode\": \"auto\"}}", "default-mode", "permissions.defaultMode"),
         ("{\"permissions\": {\"allow\": [\"Read(./x)\",\n\"Bash(*)\"]}}", "broad-allow", "permissions.allow[1]"),
         ("{\"permissions\": {\"allow\": [\n\"WebFetch\"]}}", "broad-allow", "permissions.allow[0]"),
         ("{\"permissions\": {\"allow\": [\n\"mcp__github\"]}}", "broad-allow", "permissions.allow[0]"),

@@ -39,7 +39,7 @@ fn image_tree(root: &Path) {
     write(
         root,
         "managed-settings.json",
-        "{\n  \"permissions\": {\n    \"disableBypassPermissionsMode\": \"disable\",\n    \"disableAutoMode\": \"disable\"\n  },\n  \"env\": {\n    \"DISABLE_AUTOUPDATER\": \"1\",\n    \"DISABLE_UPDATES\": \"1\"\n  }\n}\n",
+        "{\n  \"permissions\": {\n    \"disableBypassPermissionsMode\": \"disable\"\n  },\n  \"env\": {\n    \"DISABLE_AUTOUPDATER\": \"1\",\n    \"DISABLE_UPDATES\": \"1\"\n  }\n}\n",
     );
 }
 
@@ -94,7 +94,7 @@ fn scan_refuses_weakened_managed_settings() {
     let o = scan(tmp.path(), &[path_str(&tree)]);
     assert_eq!(o.status.code(), Some(9), "{}{}", stdout(&o), stderr(&o));
     assert_eq!(stdout(&o), "managed-settings.json:3: managed-hardening:permissions.disableBypassPermissionsMode\nscan: 1 finding(s) (4 files)\n");
-    // `{}` is valid JSON claude accepts, and carries none of the four values.
+    // `{}` is valid JSON claude accepts, and carries none of the three values.
     write(&tree, "managed-settings.json", "{}\n");
     let o = scan(tmp.path(), &[path_str(&tree), "--json"]);
     assert_eq!(o.status.code(), Some(9), "{}{}", stdout(&o), stderr(&o));

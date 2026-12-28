@@ -601,10 +601,10 @@ async fn validate_fails_when_settings_are_closed_to_the_agent() {
 /// named, and fails the build.
 #[tokio::test]
 async fn validate_fails_on_weakened_managed_settings() {
-    let all = ["permissions.disableBypassPermissionsMode", "permissions.disableAutoMode", "env.DISABLE_AUTOUPDATER", "env.DISABLE_UPDATES"];
+    let all = ["permissions.disableBypassPermissionsMode", "env.DISABLE_AUTOUPDATER", "env.DISABLE_UPDATES"];
     let cases: [(&str, &[&str]); 3] = [
-        (r#"{"permissions":{"disableBypassPermissionsMode":"enable","disableAutoMode":"disable"},"env":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"}}"#, &all[..1]),
-        (r#"{"permissions":{"disableAutoMode":"disable"},"env":{"DISABLE_UPDATES":"1"}}"#, &[all[0], all[2]]),
+        (r#"{"permissions":{"disableBypassPermissionsMode":"enable"},"env":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"}}"#, &all[..1]),
+        (r#"{"permissions":{"disableAutoMode":"disable"},"env":{"DISABLE_UPDATES":"1"}}"#, &all[..2]),
         ("{}", &all),
     ];
     for (text, gaps) in cases {
@@ -617,6 +617,7 @@ async fn validate_fails_on_weakened_managed_settings() {
         for g in all {
             assert_eq!(b.contains(g), gaps.contains(&g), "{g} in {text}: {b}");
         }
+        assert!(!b.contains("disableAutoMode"), "auto mode is allowed in a VM: {text}: {b}");
     }
 }
 

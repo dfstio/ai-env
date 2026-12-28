@@ -52,6 +52,10 @@
 //! [`ChildFrame::Other`]. Phase 4 (§T3 P2 as amended): the `title` of the host's
 //! own `rename_session` request ([`rename_request_title`]), read only to tell the
 //! CLI's echo of it from its startup frame, never kept as a title itself.
+//!
+//! V3 reads the permission mode the CLI names, `permissionMode`: in each turn's `init`, and in the
+//! `{"type":"system","subtype":"status","status":null,"permissionMode":…}` it writes after every change of mode
+//! ([`ChildFrame::ModeChanged`], forwarded as `Other` was; a `status` that names none stays `Other`).
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -71,7 +75,7 @@ use std::borrow::Cow;
 /// `mcp_message`, `stop_task`, …); `remote_control` is session-scoped and is
 /// lost on a respawn (documented residual).
 pub const STATE_SUBTYPES: [&str; 7] = [
-    "set_permission_mode",
+    PERMISSION_MODE_SUBTYPE,
     "set_model",
     "set_max_thinking_tokens",
     "mcp_set_servers",
@@ -105,6 +109,11 @@ pub const CUT_MISS_MARKER: &str = "No message found with message.uuid of:";
 /// S11 (A.5): how the CLI (commander) refuses an option it does not know, on stderr, before it reads stdin:
 /// `error: unknown option '--x'` (or `'--x=value'`), a suggestion sometimes after it.
 pub const UNKNOWN_OPTION_MARKER: &str = "error: unknown option '";
+
+/// The host's request that sets the permission mode (its field `mode`).
+pub const PERMISSION_MODE_SUBTYPE: &str = "set_permission_mode";
+/// The longest name of a permission mode read from the CLI.
+const MODE_NAME_MAX: usize = 32;
 
 /// The longest name [`unknown_option`] takes after `--`.
 const OPTION_NAME_MAX: usize = 64;
@@ -140,9 +149,9 @@ pub struct VMarker {
 }
 
 /// The texts an admitted version must hold (A §1.6): the Dockerfile's strings gate's four, in its order; the
-/// resume miss; the usage limit's two; the four values `wire::managed::MANAGED_HARDENING` sets, by their last keys;
+/// resume miss; the usage limit's two; the three values `wire::managed::MANAGED_HARDENING` sets, by their last keys;
 /// the unknown option. A marker found proves that the build holds the text, not where it uses it.
-pub const V_MARKERS: [VMarker; 12] = [
+pub const V_MARKERS: [VMarker; 11] = [
     VMarker { name: "resume_session_at", text: "--resume-session-at" },
     VMarker { name: "cut_miss", text: CUT_MISS_MARKER },
     VMarker { name: "session_id", text: "--session-id" },
@@ -151,7 +160,6 @@ pub const V_MARKERS: [VMarker; 12] = [
     VMarker { name: "rate_limit_hit", text: crate::wire::ratelimit::HIT },
     VMarker { name: "rate_limit_resets", text: crate::wire::ratelimit::RESETS },
     VMarker { name: "bypass_mode", text: "disableBypassPermissionsMode" },
-    VMarker { name: "auto_mode", text: "disableAutoMode" },
     VMarker { name: "autoupdater", text: "DISABLE_AUTOUPDATER" },
     VMarker { name: "updates", text: "DISABLE_UPDATES" },
     VMarker { name: "unknown_option", text: UNKNOWN_OPTION_MARKER },
@@ -186,8 +194,8 @@ pub enum ChildFrame<'a> {
     /// `transcript_mirror`: never forwarded. A malformed frame has
     /// `file_path: None` or no entries and is counted as a reject.
     Mirror { file_path: Option<Cow<'a, str>>, entries: Vec<&'a RawValue> },
-    /// `system`/`init`.
-    Init { session_id: Option<Cow<'a, str>>, cwd: Option<Cow<'a, str>> },
+    /// `system`/`init`; `mode` the permission mode its turn starts in.
+    Init { session_id: Option<Cow<'a, str>>, cwd: Option<Cow<'a, str>>, mode: Option<Cow<'a, str>> },
     /// An answer to a request (the id is `response.request_id`).
     ControlResponse { request_id: Option<Cow<'a, str>>, subtype: Option<Cow<'a, str>> },
     /// A request from the CLI to the host (`can_use_tool`, `hook_callback`,
@@ -214,6 +222,8 @@ pub enum ChildFrame<'a> {
     RateLimit { info: Option<&'a RawValue> },
     /// S12 (T): `system`/`session_title_changed`, forwarded untouched (the pump reads it).
     TitleChanged { session_id: Option<Cow<'a, str>>, title: Option<Cow<'a, str>> },
+    /// V3: a `system`/`status` that names the permission mode now in force, forwarded untouched.
+    ModeChanged { mode: Cow<'a, str> },
     /// Everything else (`stream_event`, other `system` subtypes, non-JSON
     /// noise): forwarded untouched.
     Other,
@@ -248,7 +258,7 @@ impl PartialEq for ChildFrame<'_> {
         use ChildFrame as F;
         match (self, other) {
             (F::Mirror { file_path: a, entries: x }, F::Mirror { file_path: b, entries: y }) => a == b && same_raw(x, y),
-            (F::Init { session_id: a, cwd: x }, F::Init { session_id: b, cwd: y }) => a == b && x == y,
+            (F::Init { session_id: a, cwd: x, mode: m }, F::Init { session_id: b, cwd: y, mode: n }) => a == b && x == y && m == n,
             (F::ControlResponse { request_id: a, subtype: x }, F::ControlResponse { request_id: b, subtype: y })
             | (F::ControlRequest { request_id: a, subtype: x }, F::ControlRequest { request_id: b, subtype: y }) => a == b && x == y,
             (F::User { uuid: a, is_replay: x }, F::User { uuid: b, is_replay: y }) => a == b && x == y,
@@ -260,6 +270,7 @@ impl PartialEq for ChildFrame<'_> {
             (F::ControlCancel { request_id: a }, F::ControlCancel { request_id: b }) => a == b,
             (F::RateLimit { info: a }, F::RateLimit { info: b }) => a.map(RawValue::get) == b.map(RawValue::get),
             (F::TitleChanged { session_id: a, title: x }, F::TitleChanged { session_id: b, title: y }) => a == b && x == y,
+            (F::ModeChanged { mode: a }, F::ModeChanged { mode: b }) => a == b,
             (F::KeepAlive, F::KeepAlive) | (F::Other, F::Other) => true,
             _ => false,
         }
@@ -321,6 +332,8 @@ struct Peek<'a> {
     rate_limit_info: Option<&'a RawValue>,
     #[serde(borrow, default)]
     title: Option<&'a RawValue>,
+    #[serde(rename = "permissionMode", borrow, default)]
+    permission_mode: Option<&'a RawValue>,
 }
 
 /// The two fields of a nested `request` / `response` object.
@@ -359,6 +372,11 @@ fn text(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
     serde_json::from_str::<Text<'_>>(raw?.get()).ok().map(|t| t.0)
 }
 
+/// A permission mode's name (`default`, `acceptEdits`, `auto`, …): one short word, whatever a VM's CLI writes there.
+fn mode_name(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
+    text(raw).filter(|m| (1..=MODE_NAME_MAX).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
 fn flag(raw: Option<&RawValue>) -> bool {
     raw.and_then(|r| serde_json::from_str::<bool>(r.get()).ok()).unwrap_or(false)
 }
@@ -386,7 +404,8 @@ pub fn classify_child(line: &[u8]) -> ChildFrame<'_> {
     };
     match ty.as_ref() {
         "transcript_mirror" => ChildFrame::Mirror { file_path: text(p.file_path), entries: raw_items(p.entries) },
-        "system" if text(p.subtype).as_deref() == Some("init") => ChildFrame::Init { session_id: text(p.session_id), cwd: text(p.cwd) },
+        "system" if text(p.subtype).as_deref() == Some("init") => ChildFrame::Init { session_id: text(p.session_id), cwd: text(p.cwd), mode: mode_name(p.permission_mode) },
+        "system" if text(p.subtype).as_deref() == Some("status") => mode_name(p.permission_mode).map_or(ChildFrame::Other, |mode| ChildFrame::ModeChanged { mode }),
         "system" if text(p.subtype).as_deref() == Some(SESSION_TITLE_CHANGED) => ChildFrame::TitleChanged { session_id: text(p.session_id), title: text(p.title) },
         "control_response" => {
             let r = inner(p.response);
@@ -754,7 +773,7 @@ mod tests {
 
     /// S11 (A §1.6): the markers' names are unique code words; the first four
     /// are the Dockerfile's strings gate (its `for want in` line, in order),
-    /// the managed four `MANAGED_HARDENING`'s last keys, in order; the
+    /// the managed three `MANAGED_HARDENING`'s last keys, in order; the
     /// others are the code's own constants.
     #[test]
     fn the_markers_hold_the_dockerfile_gate_and_the_code_constants() {
@@ -769,7 +788,7 @@ mod tests {
         let wants: Vec<&str> = gate.split_once("for want in").unwrap().1.split('\'').skip(1).step_by(2).collect();
         assert_eq!(wants, V_MARKERS[..4].iter().map(|m| m.text).collect::<Vec<_>>(), "{gate}");
         let managed: Vec<&str> = crate::wire::managed::MANAGED_HARDENING.iter().map(|(path, _)| *path.last().unwrap()).collect();
-        assert_eq!(managed, V_MARKERS[7..11].iter().map(|m| m.text).collect::<Vec<_>>());
+        assert_eq!(managed, V_MARKERS[7..10].iter().map(|m| m.text).collect::<Vec<_>>());
         let by_name = |n: &str| V_MARKERS.iter().find(|m| m.name == n).unwrap().text;
         assert_eq!(by_name("cut_miss"), CUT_MISS_MARKER);
         assert_eq!(by_name("resume_miss"), RESUME_MISS_MARKER);
@@ -872,14 +891,31 @@ mod tests {
     #[test]
     fn init_and_escaped_strings() {
         match classify_child(br#"{"type":"system","subtype":"init","session_id":"s-1","cwd":"/a\/b","tools":[]}"#) {
-            ChildFrame::Init { session_id, cwd } => {
-                assert_eq!(session_id.as_deref(), Some("s-1"));
+            ChildFrame::Init { session_id, cwd, mode } => {
+                assert_eq!((session_id.as_deref(), mode), (Some("s-1"), None));
                 assert_eq!(cwd.as_deref(), Some("/a/b"));
                 assert!(matches!(cwd, Some(Cow::Owned(_))), "an escaped string is unescaped into an owned value");
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(classify_child(br#"{"type":"system","subtype":"init"}"#), ChildFrame::Init { session_id: None, cwd: None });
+        assert_eq!(classify_child(br#"{"type":"system","subtype":"init"}"#), ChildFrame::Init { session_id: None, cwd: None, mode: None });
+    }
+
+    /// V3: the permission mode the CLI names, in an `init` and in a `status` frame (2.1.358 writes one after each
+    /// change of mode): one short word; anything else reads as none, and a `status` that names none stays `Other`.
+    #[test]
+    fn the_permission_mode_the_cli_names_classifies() {
+        let init = classify_child(br#"{"type":"system","subtype":"init","session_id":"s","permissionMode":"auto"}"#);
+        assert_eq!(init, ChildFrame::Init { session_id: Some("s".into()), cwd: None, mode: Some("auto".into()) });
+        assert_ne!(init, ChildFrame::Init { session_id: Some("s".into()), cwd: None, mode: Some("default".into()) });
+        let changed = classify_child(br#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits","session_id":"s"}"#);
+        assert_eq!(changed, ChildFrame::ModeChanged { mode: "acceptEdits".into() });
+        assert_ne!(changed, ChildFrame::ModeChanged { mode: "auto".into() });
+        assert_eq!(classify_child(br#"{"type":"system","subtype":"status","status":"requesting","session_id":"s"}"#), ChildFrame::Other);
+        for odd in ["", "auto mode", "au\"to", &"a".repeat(MODE_NAME_MAX + 1)].map(|m| serde_json::json!(m)).into_iter().chain([serde_json::json!(7), serde_json::json!(null)]) {
+            assert_eq!(classify_child(format!(r#"{{"type":"system","subtype":"status","permissionMode":{odd}}}"#).as_bytes()), ChildFrame::Other, "{odd}");
+            assert_eq!(classify_child(format!(r#"{{"type":"system","subtype":"init","permissionMode":{odd}}}"#).as_bytes()), ChildFrame::Init { session_id: None, cwd: None, mode: None }, "{odd}");
+        }
     }
 
     #[test]
@@ -1052,7 +1088,7 @@ mod tests {
         assert_eq!(frame, frame.clone());
         assert_eq!(frame, classify_child(line.as_bytes()));
         assert_ne!(frame, ChildFrame::Other);
-        assert_ne!(frame, ChildFrame::Init { session_id: Some(sid.into()), cwd: None });
+        assert_ne!(frame, ChildFrame::Init { session_id: Some(sid.into()), cwd: None, mode: None });
         assert_ne!(frame, ChildFrame::TitleChanged { session_id: Some(sid.into()), title: Some("another".into()) });
         let bidi = classify_child(br#"{"type":"system","subtype":"session_title_changed","title":"a\u202eb","session_id":"s"}"#);
         let ChildFrame::TitleChanged { title: Some(t), .. } = &bidi else { panic!("{bidi:?}") };

@@ -2458,7 +2458,7 @@ impl Pump {
             self.send_synthetic_oauth();
         }
         match &frame {
-            ChildFrame::Init { session_id, cwd } => {
+            ChildFrame::Init { session_id, cwd, .. } => {
                 if let Some(id) = session_id.as_ref().filter(|id| self.out.session_id.as_deref() != Some(id.as_ref())) {
                     if self.may_adopt(id) {
                         if self.out.session_id.is_some() {
