@@ -1112,6 +1112,27 @@ ai-env doctor                                  # the mode, the image's workspace
 ai-env creds status                            # the sealed setup-token and combined.env, without a Touch ID
 ```
 
+**Auto mode.** A chat in a VM may run in Claude's auto mode. You pick it per chat, in the mode menu of
+Cursor's Claude window, which offers it with a model that supports it. The setting for new chats,
+`claudeCode.initialPermissionMode`, has no value for Auto, and `wrapper install` writes `default`
+(Manual). Without that setting, or with it empty, Cursor starts a new chat in the mode you picked last,
+Auto included. In auto mode Claude decides by itself which commands are safe, and asks you far less;
+where auto mode is available, claude may use the same check in plan mode. A wrong decision can touch all
+that a chat in a VM can reach:
+
+- the VM's copy of the project (the files on your Mac change only when you merge its work);
+- the tokens and credentials in the project's `.env`, for whatever they open;
+- the web hosts of the egress allowlist, through the proxy;
+- the data sources and the Docker servers behind the relay.
+
+The mode stays with the chat when it parks and when it moves to a new VM. A repository cannot choose it
+for a chat: the repo settings rules (below) refuse a `defaultMode` of `auto`. But they do not read agent
+files: one in the repository's `.claude/agents` with `permissionMode: auto` can ask for auto mode for
+its own subagent. `bypassPermissions` stays blocked in every VM. Auto mode needs a VM image built from
+this version (`make deploy`): in a VM of an older image claude refuses it, and the menu shows it as
+turned off in Claude Code settings. A refused mode is not tried again when the chat moves to a new VM:
+pick it there again.
+
 **The kill switch.** `AI_ENV_BRIDGE_LOCAL=1` in `claudeCode.environmentVariables` (Cursor's user
 settings: a list of name and value pairs) makes the wrapper exec the bundled claude before it reads
 anything: plain Cursor on this Mac, no AWS call, no census, no Touch ID. Since S9 it reads one thing

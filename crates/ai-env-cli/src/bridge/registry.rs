@@ -56,7 +56,7 @@ pub struct HostStateSnapshot {
     pub initialize_sha256: Option<String>,
     /// Its length in bytes.
     pub initialize_bytes: Option<u64>,
-    /// From the last `set_permission_mode.mode`.
+    /// From the recorded `set_permission_mode.mode`: the mode a replay sets (`HostState::follow_mode`).
     pub permission_mode: Option<String>,
     /// From the last `apply_flag_settings.settings.model` or `set_model.model`
     /// (whichever came last).

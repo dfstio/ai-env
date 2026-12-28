@@ -70,7 +70,12 @@ fn knobs<'a>(more: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
 /// The host's start: `initialize`, `set_permission_mode` and
 /// `apply_flag_settings{model}`, each answered; their ids, in that order.
 fn started(h: &mut Harness) -> [String; 3] {
-    let ids = [h.send_initialize(), h.send_control("set_permission_mode", r#"{"mode":"acceptEdits"}"#), h.send_control("apply_flag_settings", r#"{"settings":{"model":"claude-x"}}"#)];
+    started_in(h, "acceptEdits")
+}
+
+/// [`started`], the chat in permission mode `mode`.
+fn started_in(h: &mut Harness, mode: &str) -> [String; 3] {
+    let ids = [h.send_initialize(), h.send_control("set_permission_mode", &format!(r#"{{"mode":"{mode}"}}"#)), h.send_control("apply_flag_settings", r#"{"settings":{"model":"claude-x"}}"#)];
     for id in &ids {
         h.expect_out(|v| is_response_to(v, id), T);
     }
@@ -2394,9 +2399,12 @@ mod joint {
     /// RunMicrovm, and one Touch ID from before the park: the park, the
     /// unpark and the switch ask none (M1). The old CLI read the host's
     /// lines once, then that one keep_alive; every line is answered once.
-    fn session_migrate_moves_a_chat_parked(suspend: bool) {
-        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[], &knobs(&[WIP, QUICK, PARK]));
-        started(&mut h);
+    /// The chat's permission mode `mode`, picked at the start and named by
+    /// the host's argv too, reaches both CLIs as the host wrote it.
+    fn session_migrate_moves_a_chat_parked(suspend: bool, mode: &str) {
+        let picked = format!("--permission-mode={mode}");
+        let mut h = Harness::prepare().spawn_on(Link::Remote, "", &[&picked], &knobs(&[WIP, QUICK, PARK]));
+        started_in(&mut h, mode);
         let u1 = turn(&mut h, "one");
         let sid = session_of(&mut h);
         synced(&mut h, &sid, 1);
@@ -2459,6 +2467,8 @@ mod joint {
         let argv = h.argv_log();
         assert_eq!(argv.len(), 2, "{argv:?}");
         assert!(argv[1].contains(&format!("--resume={sid}")) && !argv[1].iter().any(|a| a.starts_with("--resume-session-at")), "{:?}", argv[1]);
+        assert!(argv.iter().all(|a| a.contains(&picked)), "the host's {picked} on both VMs: {argv:?}");
+        assert!(gen2[1].contains(&format!(r#""mode":"{mode}""#)), "and its set_permission_mode on the new one: {}", gen2[1]);
         let out = h.out_json();
         for u in [&u1, &u2] {
             assert_eq!(out.iter().filter(|v| is_echo_of(v, u)).count(), 1, "one echo of {u}");
@@ -2476,9 +2486,11 @@ mod joint {
     /// I2 (g): [`session_migrate_moves_a_chat_parked`], the chat parked with
     /// no socket, its VM suspended under the park: the keep_alive's unpark
     /// resumes it (GetMicrovm, the endpoint's auto-resume, a new socket).
+    /// The chat is in auto mode, which survives the park, the resume and the
+    /// move as `acceptEdits` does in the twin.
     #[test]
     fn session_migrate_moves_a_parked_chat() {
-        session_migrate_moves_a_chat_parked(true);
+        session_migrate_moves_a_chat_parked(true, "auto");
     }
 
     /// I2 (g), the twin: [`session_migrate_moves_a_chat_parked`], the chat
@@ -2486,7 +2498,7 @@ mod joint {
     /// goes on that socket.
     #[test]
     fn session_migrate_moves_a_chat_parked_on_its_open_socket() {
-        session_migrate_moves_a_chat_parked(false);
+        session_migrate_moves_a_chat_parked(false, "acceptEdits");
     }
 
     /// S10 §2.7, C-2 (phase 4b V-6): a chat whose VM stops answering it

@@ -49,9 +49,11 @@
 //! * what the swallow rules and a move did is counted ([`DupCounts`]: the
 //!   census's `inits` and `echoes` parts).
 //!
+//! V3: the permission mode a replay sets is the one the CLI named last ([`HostState::follow_mode`]).
+//!
 //! Every line crossing this API is WITHOUT its trailing `\n`.
 use crate::bridge::registry::HostStateSnapshot;
-use crate::wire::claude::{self, ChildFrame, HostFrame, CUMULATIVE_SUBTYPE};
+use crate::wire::claude::{self, ChildFrame, HostFrame, CUMULATIVE_SUBTYPE, PERMISSION_MODE_SUBTYPE};
 use crate::wire::redact::scrub;
 use bytes::Bytes;
 use serde_json::value::RawValue;
@@ -145,6 +147,8 @@ const INTERRUPT_SUBTYPE: &str = "interrupt";
 pub struct HostState {
     initialize: Option<Recorded>,
     state: Vec<Recorded>,
+    /// V3: the permission mode the CLI named last (its `init` and `status` frames).
+    mode: Option<String>,
     /// Host request id → subtype, not yet answered by a child.
     pending: BTreeMap<String, String>,
     outstanding: VecDeque<UserLine>,
@@ -178,6 +182,7 @@ impl Default for HostState {
         HostState {
             initialize: None,
             state: Vec::new(),
+            mode: None,
             pending: BTreeMap::new(),
             outstanding: VecDeque::new(),
             echoed: BTreeSet::new(),
@@ -337,16 +342,53 @@ impl HostState {
         out
     }
 
+    /// V3: the CLI answered the host's request `id`: was the host still waiting for it? A permission mode the CLI
+    /// refused is not replayed.
+    fn answered(&mut self, id: &str, refused: bool) -> bool {
+        let subtype = self.pending.remove(id);
+        if refused && subtype.as_deref() == Some(PERMISSION_MODE_SUBTYPE) {
+            self.follow_mode();
+        }
+        subtype.is_some()
+    }
+
+    /// V3: the CLI runs in permission mode `mode`.
+    fn mode_named(&mut self, mode: &str) {
+        self.mode = Some(mode.to_string());
+        self.follow_mode();
+    }
+
+    /// V3: record the mode the CLI named last as the one a replay sets (none when it has named none). The host's
+    /// last `set_permission_mode` does not always say it: a permission answer's `setMode` and the CLI itself (plan
+    /// mode) change the mode too, and a CLI may refuse one or start in another than its argv's (auto mode in a VM
+    /// of an older image). While the host waits for the answer to such a request, that request stays.
+    fn follow_mode(&mut self) {
+        if self.pending.values().any(|subtype| subtype == PERMISSION_MODE_SUBTYPE) {
+            return;
+        }
+        let recorded = self.state.iter().find(|r| r.subtype == PERMISSION_MODE_SUBTYPE);
+        let asked = recorded.and_then(|r| serde_json::from_str::<serde_json::Value>(r.request.get()).ok());
+        if asked.as_ref().and_then(|r| r["mode"].as_str()) == self.mode.as_deref() {
+            return;
+        }
+        self.state.retain(|r| r.subtype != PERMISSION_MODE_SUBTYPE);
+        let Some(mode) = &self.mode else { return };
+        // The name is letters only (`wire::claude` takes no other): no JSON escape.
+        let Ok(request) = RawValue::from_string(format!(r#"{{"subtype":"{PERMISSION_MODE_SUBTYPE}","mode":"{mode}"}}"#)) else { return };
+        self.state.push(Recorded { subtype: PERMISSION_MODE_SUBTYPE.to_string(), request_id: String::new(), request });
+    }
+
     /// Decide one child → host frame (mirror frames, the local oauth answer
     /// and the held resume-miss result are the pump's, never passed here).
     pub fn on_child_frame(&mut self, frame: &ChildFrame<'_>, line: &[u8]) -> ChildVerdict {
         match frame {
-            ChildFrame::ControlResponse { request_id: Some(id), .. } => {
+            ChildFrame::ControlResponse { request_id: Some(id), subtype } => {
                 let id = id.as_ref();
+                let refused = subtype.as_deref() == Some("error");
                 if let Some(original) = self.fresh.remove(id) {
                     self.window.remove(id);
                     return match original {
-                        Some(orig) if self.pending.remove(&orig).is_some() => match claude::rewrite_response_id(line, id, &orig) {
+                        Some(orig) if self.answered(&orig, refused) => match claude::rewrite_response_id(line, id, &orig) {
                             Some(rewritten) => ChildVerdict::Rewritten(rewritten),
                             None => ChildVerdict::Forward,
                         },
@@ -356,7 +398,7 @@ impl HostState {
                         }
                     };
                 }
-                self.pending.remove(id);
+                self.answered(id, refused);
                 ChildVerdict::Forward
             }
             ChildFrame::ControlRequest { request_id: Some(id), subtype } => {
@@ -367,7 +409,14 @@ impl HostState {
                 self.child_pending.remove(id.as_ref());
                 ChildVerdict::Forward
             }
-            ChildFrame::Init { .. } => {
+            ChildFrame::ModeChanged { mode } => {
+                self.mode_named(mode);
+                ChildVerdict::Forward
+            }
+            ChildFrame::Init { mode, .. } => {
+                if let Some(mode) = mode {
+                    self.mode_named(mode);
+                }
                 let first_of_gen = !self.init_seen_this_gen;
                 self.init_seen_this_gen = true;
                 if first_of_gen && self.gen >= 2 && self.swallow_init {
@@ -588,7 +637,7 @@ impl HostState {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { continue };
             let s = |x: &serde_json::Value| x.as_str().map(|t| scrub(t).into_owned());
             match rec.subtype.as_str() {
-                "set_permission_mode" => snap.permission_mode = s(&v["mode"]),
+                PERMISSION_MODE_SUBTYPE => snap.permission_mode = s(&v["mode"]),
                 "set_model" => snap.model = s(&v["model"]),
                 "set_max_thinking_tokens" => snap.max_thinking_tokens = v["max_thinking_tokens"].as_u64(),
                 "mcp_set_servers" => {
@@ -1072,5 +1121,117 @@ mod p0_tests {
         child(&mut quiet, &answer("i1"));
         quiet.begin_gen(2);
         assert_eq!(texts(&quiet.replay_move(&mut ids())).len(), 1, "initialize alone");
+    }
+
+    fn set_mode(id: &str, mode: &str) -> String {
+        format!(r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"set_permission_mode","mode":"{mode}"}}}}"#)
+    }
+
+    /// The CLI's answer to a mode it does not take (2.1.358, in a VM whose managed settings turn auto mode off).
+    fn refused(id: &str) -> String {
+        format!(r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"Cannot set permission mode to auto: auto mode disabled by settings","error_code":"auto_mode_settings"}}}}"#)
+    }
+
+    /// The CLI's frame after a change of mode, whatever changed it.
+    fn status(mode: &str) -> String {
+        format!(r#"{{"type":"system","subtype":"status","status":null,"permissionMode":"{mode}","session_id":"s"}}"#)
+    }
+
+    fn init_in(mode: &str) -> String {
+        format!(r#"{{"type":"system","subtype":"init","session_id":"s","permissionMode":"{mode}"}}"#)
+    }
+
+    /// The modes a move's replay sets on the new CLI, in order.
+    fn replayed_modes(st: &mut HostState) -> Vec<String> {
+        st.begin_gen(st.gen() + 1);
+        let lines = st.replay_move(&mut ids());
+        let sent: Vec<serde_json::Value> = lines.iter().map(|l| serde_json::from_slice(l).unwrap()).collect();
+        sent.iter().filter(|v| v["request"]["subtype"] == "set_permission_mode").map(|v| v["request"]["mode"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The mode a replay sets is the one the CLI named last, not the last one the host asked for: it changes without
+    /// a `set_permission_mode` too, by a permission answer that carries `setMode` ("Yes, and manually approve edits"
+    /// on a plan) and by the CLI's own plan mode. A chat Cursor started in auto mode by its argv alone is one more.
+    #[test]
+    fn a_replay_sets_the_mode_the_cli_named_last() {
+        let answer_plan = r#"{"type":"control_response","response":{"subtype":"success","request_id":"perm-1","response":{"behavior":"allow","updatedPermissions":[{"type":"setMode","mode":"default","destination":"session"}]}}}"#;
+        for asked in [true, false] {
+            let mut st = HostState::new();
+            host(&mut st, INIT);
+            child(&mut st, &answer("i1"));
+            if asked {
+                host(&mut st, &set_mode("p1", "auto"));
+                child(&mut st, &answer("p1"));
+                assert_eq!(child(&mut st, &status("auto")), ChildVerdict::Forward);
+            }
+            host(&mut st, USER1);
+            assert_eq!(child(&mut st, &init_in("auto")), ChildVerdict::Forward);
+            assert_eq!(child(&mut st, &status("plan")), ChildVerdict::Forward);
+            assert_eq!(st.snapshot().permission_mode.as_deref(), Some("plan"), "asked {asked}: the CLI's own plan mode");
+            child(&mut st, &ask("perm-1", "can_use_tool"));
+            host(&mut st, answer_plan);
+            assert_eq!(child(&mut st, &status("default")), ChildVerdict::Forward);
+            assert_eq!(st.snapshot().permission_mode.as_deref(), Some("default"), "asked {asked}");
+            assert_eq!(replayed_modes(&mut st), ["default"], "asked {asked}: once, and never auto again");
+        }
+        // A status frame that names no mode, and a turn in the mode the host set, leave the host's own request.
+        let mut st = HostState::new();
+        host(&mut st, &set_mode("p1", "auto"));
+        child(&mut st, &answer("p1"));
+        for line in [&status("auto"), r#"{"type":"system","subtype":"status","status":"requesting"}"#, &init_in("auto")] {
+            assert_eq!(child(&mut st, line), ChildVerdict::Forward);
+        }
+        assert_eq!(st.recorded().iter().map(|r| r.request_id.as_str()).collect::<Vec<_>>(), ["p1"]);
+        assert_eq!(replayed_modes(&mut st), ["auto"], "auto mode stays with the chat at a move");
+    }
+
+    /// A mode the CLI refused is never sent to the next one, which might take it (auto mode, from a VM of an older
+    /// image to a new one): the mode in force before it is, or none when the CLI has named none yet. The same for a
+    /// CLI that does not take its argv's or a replay's mode: its `init` names the one it runs in.
+    #[test]
+    fn a_mode_the_cli_refused_is_not_replayed() {
+        let mut st = HostState::new();
+        host(&mut st, &set_mode("p1", "auto"));
+        assert_eq!(child(&mut st, &refused("p1")), ChildVerdict::Forward, "the host is told");
+        assert_eq!(st.snapshot().permission_mode, None);
+        assert_eq!(replayed_modes(&mut st), Vec::<String>::new(), "refused before any turn");
+
+        let mut st = HostState::new();
+        host(&mut st, &set_mode("p1", "acceptEdits"));
+        child(&mut st, &answer("p1"));
+        child(&mut st, &status("acceptEdits"));
+        host(&mut st, &set_mode("p2", "auto"));
+        child(&mut st, &refused("p2"));
+        assert_eq!(replayed_modes(&mut st), ["acceptEdits"], "the mode before the refusal");
+
+        // The first CLI died before its answer; the next one refuses the replayed request.
+        let mut st = HostState::new();
+        host(&mut st, &set_mode("p1", "auto"));
+        assert_eq!(replayed_modes(&mut st), ["auto"]);
+        assert!(matches!(child(&mut st, &refused("fresh-1")), ChildVerdict::Rewritten(_)));
+        assert_eq!(replayed_modes(&mut st), Vec::<String>::new());
+
+        // From a VM that allows auto mode to one that does not: its answer is swallowed, its next init says default.
+        let mut st = HostState::new();
+        host(&mut st, &set_mode("p1", "auto"));
+        child(&mut st, &answer("p1"));
+        child(&mut st, &status("auto"));
+        assert_eq!(replayed_modes(&mut st), ["auto"]);
+        assert_eq!(child(&mut st, &refused("fresh-1")), ChildVerdict::Swallow(Swallowed::ReplayResponse));
+        child(&mut st, &init_in("default"));
+        assert_eq!(replayed_modes(&mut st), ["default"]);
+    }
+
+    /// The host's own switch wins while the CLI has not answered it, whatever mode a frame on its way still names.
+    #[test]
+    fn an_unanswered_switch_is_replayed_as_the_host_asked() {
+        let mut st = HostState::new();
+        child(&mut st, &init_in("auto"));
+        host(&mut st, &set_mode("p1", "default"));
+        child(&mut st, &status("auto"));
+        assert_eq!(st.snapshot().permission_mode.as_deref(), Some("default"));
+        assert_eq!(replayed_modes(&mut st), ["default"]);
+        assert!(st.fail_in_flight().is_empty(), "the replay stands for it");
+        assert!(matches!(child(&mut st, &answer("fresh-1")), ChildVerdict::Rewritten(_)), "the host gets its answer");
     }
 }

@@ -892,7 +892,8 @@ pub(crate) mod tests {
     }
 
     /// A record of `v` in `phase` (`seen`, `signed`, `admitted`, `staged`, `stale`, `absent`, `failed`), its linux
-    /// pin `c` repeated 64 times, 290 bytes.
+    /// pin `c` repeated 64 times, 290 bytes. The failed one misses `auto_mode`, a marker `V_MARKERS` no longer holds:
+    /// a stored record keeps its verdict and its words when the list changes.
     pub(crate) fn put(p: &Paths, v: &str, c: char, phase: &str) -> Record {
         let sha = c.to_string().repeat(64);
         Record::update(p, v, |r| {

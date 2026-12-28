@@ -747,6 +747,12 @@ mod tests {
         assert_eq!((s.add_dirs.clone(), s.model.as_deref(), s.thinking_disabled, s.debug), (v(&["/Users/mike/other"]), None, false, true));
         let remote = sanitise(&chat, SanitiseOpts { mirror: false, ..SanitiseOpts::default() }).unwrap();
         assert_eq!(remote, v(&["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--max-thinking-tokens=31999", "--permission-prompt-tool=stdio", &resume, "--setting-sources=user,project,local", "--permission-mode=acceptEdits", "--include-partial-messages", "--enable-auth-status", "--no-chrome", "--replay-user-messages"]));
+        // Auto mode is passed on as acceptEdits is, in either spelling.
+        for auto in [v(&["--output-format", "stream-json", "--permission-mode=auto"]), v(&["--output-format", "stream-json", "--permission-mode", "auto"])] {
+            let Route::Remote(s) = classify(&auto) else { panic!("not a session: {auto:?}") };
+            assert_eq!(s.permission_mode.as_deref(), Some("auto"));
+            assert_eq!(sanitise(&auto, SanitiseOpts { mirror: false, ..SanitiseOpts::default() }).unwrap(), auto);
+        }
         // The probe's switch, and a model and an effort a launch may still name.
         let probe = v(&["--output-format", "stream-json", "--thinking=disabled", "--model=claude-opus-5-5", "--effort=high"]);
         let Route::Remote(p) = classify(&probe) else { panic!("not a session: {probe:?}") };

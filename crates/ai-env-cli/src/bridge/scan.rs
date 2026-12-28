@@ -703,6 +703,7 @@ fn read_default_list(path: &Path) -> Result<Option<String>, String> {
 
 const SETTINGS_KEYS: [&str; 6] = ["$schema", "permissions", "env", "model", "includeCoAuthoredBy", "cleanupPeriodDays"];
 const MANAGED_KEYS: [&str; 2] = ["permissions", "env"];
+/// `disableAutoMode` is no D6 value any more (auto mode is allowed in a VM), but a file may still carry it.
 const PERMISSIONS_KEYS: [&str; 7] = ["allow", "deny", "ask", "defaultMode", "disableBypassPermissionsMode", "disableAutoMode", "additionalDirectories"];
 const CONFIG_KEYS: [&str; 2] = ["hasCompletedOnboarding", "projects"];
 const DEFAULT_MODES: [&str; 2] = ["default", "plan"];
@@ -737,7 +738,6 @@ fn json_kind(name: &str) -> Option<JsonKind> {
 /// shared list: a D6 value added there does not compile until it has a rule.
 pub const MANAGED_RULES: [&str; MANAGED_HARDENING.len()] = [
     "managed-hardening:permissions.disableBypassPermissionsMode",
-    "managed-hardening:permissions.disableAutoMode",
     "managed-hardening:env.DISABLE_AUTOUPDATER",
     "managed-hardening:env.DISABLE_UPDATES",
 ];
@@ -2217,7 +2217,7 @@ mod tests {
 
     const BYPASS_DOC: &str = "{\n  \"permissions\": {\n    \"defaultMode\": \"bypassPermissions\",\n    \"allow\": []\n  }\n}\n";
 
-    /// A managed-settings document without any D6 key: the four
+    /// A managed-settings document without any D6 key: the three
     /// `managed-hardening` findings at line 0, then `rest`.
     fn unhardened(rest: &[(usize, &'static str)]) -> Vec<(usize, &'static str)> {
         // Findings are reported sorted by line, then rule id.
@@ -2227,8 +2227,8 @@ mod tests {
         v
     }
 
-    /// The D6 managed settings, one key per line (the hardened values sit on lines 3, 4, 7 and 8).
-    const HARDENED: &str = "{\n\"permissions\": {\n\"disableBypassPermissionsMode\": \"disable\",\n\"disableAutoMode\": \"disable\"\n},\n\"env\": {\n\"DISABLE_AUTOUPDATER\": \"1\",\n\"DISABLE_UPDATES\": \"1\"\n}\n}\n";
+    /// The D6 managed settings, one key per line (the hardened values sit on lines 3, 6 and 7).
+    const HARDENED: &str = "{\n\"permissions\": {\n\"disableBypassPermissionsMode\": \"disable\"\n},\n\"env\": {\n\"DISABLE_AUTOUPDATER\": \"1\",\n\"DISABLE_UPDATES\": \"1\"\n}\n}\n";
 
     #[test]
     fn managed_settings_must_carry_the_d6_values() {
@@ -2239,10 +2239,10 @@ mod tests {
         let weak = HARDENED.replace("\"disableBypassPermissionsMode\": \"disable\"", "\"disableBypassPermissionsMode\": \"enable\"");
         assert_eq!(rules_of("managed-settings.json", &weak, &[]), vec![(3, "managed-hardening:permissions.disableBypassPermissionsMode")]);
         let number = HARDENED.replace("\"DISABLE_UPDATES\": \"1\"", "\"DISABLE_UPDATES\": 1");
-        assert_eq!(rules_of("managed-settings.json", &number, &[]), vec![(8, "managed-hardening:env.DISABLE_UPDATES")], "the number 1 is not the string \"1\"");
+        assert_eq!(rules_of("managed-settings.json", &number, &[]), vec![(7, "managed-hardening:env.DISABLE_UPDATES")], "the number 1 is not the string \"1\"");
         // A dropped key has no line of its own: the file as a whole.
-        let dropped = HARDENED.replace(",\n\"disableAutoMode\": \"disable\"", "");
-        assert_eq!(rules_of("managed-settings.json", &dropped, &[]), vec![(0, "managed-hardening:permissions.disableAutoMode")]);
+        let dropped = HARDENED.replace(",\n\"DISABLE_UPDATES\": \"1\"", "");
+        assert_eq!(rules_of("managed-settings.json", &dropped, &[]), vec![(0, "managed-hardening:env.DISABLE_UPDATES")]);
         let no_env = HARDENED.replace("\"DISABLE_AUTOUPDATER\": \"1\",\n\"DISABLE_UPDATES\": \"1\"", "");
         assert_eq!(rules_of("managed-settings.json", &no_env, &[]), vec![(0, "managed-hardening:env.DISABLE_AUTOUPDATER"), (0, "managed-hardening:env.DISABLE_UPDATES")]);
         // The rule ids follow the shared list exactly.
@@ -2272,8 +2272,10 @@ mod tests {
     #[test]
     fn image_settings_and_the_d6_managed_settings_are_clean() {
         assert!(rules_of("settings.json", r#"{"permissions":{"defaultMode":"default","allow":[]}}"#, &[]).is_empty());
-        let managed = r#"{"permissions":{"disableBypassPermissionsMode":"disable","disableAutoMode":"disable"},"env":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"}}"#;
+        let managed = r#"{"permissions":{"disableBypassPermissionsMode":"disable"},"env":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"}}"#;
         assert!(rules_of("managed-settings.json", managed, &[]).is_empty());
+        let older = r#"{"permissions":{"disableBypassPermissionsMode":"disable","disableAutoMode":"disable"},"env":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"}}"#;
+        assert!(rules_of("managed-settings.json", older, &[]).is_empty(), "an older image's file, which turns auto mode off");
         assert!(rules_of("claude.json", r#"{"hasCompletedOnboarding":true}"#, &[]).is_empty());
         assert!(rules_of(".claude.json", r#"{"hasCompletedOnboarding":true,"projects":{}}"#, &[]).is_empty());
         let full = r#"{"$schema":"https://json.schemastore.org/claude-code-settings.json","permissions":{"defaultMode":"plan","allow":[],"deny":["Bash(rm:*)"],"ask":[],"additionalDirectories":[]},"env":{"LANG":"C.UTF-8"},"model":"opus","includeCoAuthoredBy":false,"cleanupPeriodDays":30}"#;
@@ -2301,6 +2303,13 @@ mod tests {
     fn default_mode_and_bypass_name_the_key_line() {
         assert_eq!(rules_of("settings.json", BYPASS_DOC, &[]), vec![(3, "bypass-permissions"), (3, "default-mode")]);
         assert_eq!(rules_of("settings.json", r#"{"permissions":{"defaultMode":"acceptEdits"}}"#, &[]), vec![(1, "default-mode")]);
+        // Auto mode is allowed in a VM, but the user picks it: no baked file and no repository does.
+        let auto = r#"{"permissions":{"defaultMode":"auto"}}"#;
+        assert_eq!(rules_of("settings.json", auto, &[]), vec![(1, "default-mode")]);
+        for name in ["settings.json", "settings.local.json"] {
+            let found = settings_findings_mode(name, auto.as_bytes(), &[], SettingsMode::Repo);
+            assert_eq!(found.iter().map(|f| (f.rule, f.key.as_str())).collect::<Vec<_>>(), vec![("default-mode", "permissions.defaultMode")], "{name}");
+        }
         assert_eq!(rules_of("settings.json", r#"{"permissions":{"defaultMode":1}}"#, &[]), vec![(1, "default-mode")]);
         assert!(rules_of("settings.json", r#"{"permissions":{"defaultMode":"plan"}}"#, &[]).is_empty());
         // Anywhere, as a string VALUE: nested, in an array, in a config file.
