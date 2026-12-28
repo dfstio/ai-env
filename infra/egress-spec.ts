@@ -29,12 +29,16 @@
 //
 // microvm61b: the inventory takes the workers of the stack's WORKERS (workers-spec.ts): their trust anchor, their
 // profile, and each worker's role and inline policy; and neither parameter prefix may reach the workers' configs.
+//
+// The messenger (messenger-spec.ts): with MESSENGER=on the relay's group has one rule more, TCP 8443 in from anywhere, and
+// the inventory the messenger's table, bucket, log group, role and endpoint. Nothing changes for the VMs: their group
+// still allows two rules out, their subnet's NACL two, and their route table has no route.
 import * as fs from "fs";
 import * as path from "path";
 import {
-    BUCKET_PREFIX, BUDGET_NAME, BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, EgressNames, PROXY_PARAMETERS, REGION, RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, RUNTIME_POLICY_NAME,
-    STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE, WORKER_PARAMETER_PREFIX, attachmentName, dnsQueryLogGroupName, transcriptsBucketHost,
-    workerRoleName,
+    BUCKET_PREFIX, BUDGET_NAME, BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, EgressNames, MESSENGER_RESOURCE, MESSENGER_ROLE_NAME, PROXY_PARAMETERS, REGION, RELAY_INSTANCE_PROFILE_NAME,
+    RELAY_ROLE_NAME, RUNTIME_POLICY_NAME, STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE, WORKER_PARAMETER_PREFIX, attachmentName,
+    dnsQueryLogGroupName, transcriptsBucketHost, workerRoleName,
 } from "./policies";
 // A type alone: workers-spec.ts imports this module's cidr() at run time.
 import type { WorkersSpec } from "./workers-spec";
@@ -227,6 +231,8 @@ export interface EgressSpec {
     nacl: { name: string; ingress: NaclRuleSpec[]; egress: NaclRuleSpec[] };
     defaultSecurityGroup: { name: string };
     securityGroups: { vm: SgSpec; proxy: SgSpec; relay: SgSpec };
+    /** The stack has the messenger (messenger-spec.ts). */
+    messenger: boolean;
 }
 
 /** Pulumi names of the network resources (the transform identifies resources by them). */
@@ -252,6 +258,8 @@ export const NET = {
     relayBoot: "relay-boot",
     relayArtifact: "relay-artifact",
     relayArtifactParameter: "ai-env-relay-artifact",
+    /** The messenger's log group (messenger.ts; its table, bucket and endpoint are MESSENGER_RESOURCE's, its role MESSENGER_ROLE_NAME's). */
+    messengerLogGroup: "messenger-log-group",
 } as const;
 
 /**
@@ -287,6 +295,8 @@ export const EC2_DESCRIPTION = /^[A-Za-z0-9 ._:\/()#,@\[\]+=&;{}!$*-]{0,255}$/;
 export const ANYWHERE = "0.0.0.0/0";
 export const HTTPS = 443;
 export const DNS = 53;
+/** The messenger's port on the relay, open to agents anywhere (they show a token, not a certificate). */
+export const MESSENGER_PORT = 8443;
 /** Never open, anywhere: the proxy and the relay are reached through SSM only. */
 export const SSH = 22;
 /** The VM subnet's NACL: the one rule number of each direction, and the client ports the proxy answers to. */
@@ -320,7 +330,7 @@ export function relayCidr(cfg: EgressConfig): string {
  * `make preview-scratch NEGATIVE=vm-sg-open|private-route|dns-support-on-in-none-mode|nacl-open|relay-sg-open|vm-relay-wide|relay-nacl-wide`
  * in a scratch copy.
  */
-export function egressSpec(cfg: EgressConfig): EgressSpec {
+export function egressSpec(cfg: EgressConfig, messenger = false): EgressSpec {
     const dnsRules: RuleSpec[] = cfg.resolvers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => (
         { direction: "egress" as const, protocol, port: DNS, peer: { cidr: `${r}/32` }, description: `DNS to resolver ${r}` })));
     return {
@@ -346,6 +356,7 @@ export function egressSpec(cfg: EgressConfig): EgressSpec {
             ], // scratch:nacl-egress
         },
         defaultSecurityGroup: { name: NET.defaultSecurityGroup },
+        messenger,
         securityGroups: {
             vm: {
                 name: cfg.vmSecurityGroupName, description: VM_SG_DESCRIPTION, rules: [
@@ -369,6 +380,7 @@ export function egressSpec(cfg: EgressConfig): EgressSpec {
                     { direction: "ingress", protocol: "tcp", port: cfg.relayPort, peer: { sg: "vm" }, description: "from the MicroVM egress ENIs (the relay private face)" },
                     { direction: "egress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE }, description: "SSM, CloudWatch Logs, S3 through the gateway endpoint" },
                     ...dnsRules,
+                    ...(messenger ? [{ direction: "ingress" as const, protocol: "tcp" as const, port: MESSENGER_PORT, peer: { cidr: ANYWHERE }, description: "agents (the relay messenger)" }] : []),
                 ], // scratch:relay-rules
             },
         },
@@ -402,10 +414,10 @@ function sgName(cfg: EgressConfig, sg: SgKey): string {
  *   vm SG:    egress TCP <proxyPort> → <proxyIp>/32 and (S13) TCP <relayPort> → <relayIp>/32, nothing else;
  *   proxy SG: ingress TCP <proxyPort> ← the vm SG; egress TCP 443 → 0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32;
  *   relay SG (S13): ingress TCP 443 ← 0.0.0.0/0 (the workers) and TCP <relayPort> ← the vm SG; egress TCP 443 →
- *             0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32.
+ *             0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32; with the messenger also ingress TCP 8443 ← 0.0.0.0/0.
  * Never port 22, never protocol -1. Undefined when the rule is allowed, else why not.
  */
-export function checkRule(cfg: EgressConfig, sg: SgKey, rule: RuleSpec): string | undefined {
+export function checkRule(cfg: EgressConfig, sg: SgKey, rule: RuleSpec, messenger = false): string | undefined {
     const what = `${sgName(cfg, sg)} ${rule.direction} ${rule.protocol} ${rule.port} ${"sg" in rule.peer ? `sg:${rule.peer.sg}` : rule.peer.cidr}`;
     if (rule.protocol !== "tcp" && rule.protocol !== "udp") return `${what}: only tcp or udp (never all protocols)`;
     if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535) return `${what}: not a port`;
@@ -417,11 +429,12 @@ export function checkRule(cfg: EgressConfig, sg: SgKey, rule: RuleSpec): string 
         ? [one("egress", "tcp", cfg.proxyPort, { cidr: proxyCidr(cfg) }), one("egress", "tcp", cfg.relayPort, { cidr: relayCidr(cfg) })]
         : sg === "proxy"
             ? [one("ingress", "tcp", cfg.proxyPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns]
-            : [one("ingress", "tcp", HTTPS, { cidr: ANYWHERE }), one("ingress", "tcp", cfg.relayPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns];
+            : [one("ingress", "tcp", HTTPS, { cidr: ANYWHERE }), one("ingress", "tcp", cfg.relayPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns,
+                ...(messenger ? [one("ingress", "tcp", MESSENGER_PORT, { cidr: ANYWHERE })] : [])];
     if (allowed.some((a) => sameRule(a, rule))) return undefined;
     if (sg === "vm") return `${what}: the VM security group allows exactly two rules, egress TCP ${cfg.proxyPort} to ${proxyCidr(cfg)} and TCP ${cfg.relayPort} to ${relayCidr(cfg)}`;
     if (sg === "proxy") return `${what}: the proxy security group allows only TCP ${cfg.proxyPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
-    return `${what}: the relay security group allows only TCP 443 from ${ANYWHERE}, TCP ${cfg.relayPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
+    return `${what}: the relay security group allows only TCP 443 from ${ANYWHERE}, ${messenger ? `TCP ${MESSENGER_PORT} from ${ANYWHERE}, ` : ""}TCP ${cfg.relayPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
 }
 
 /** A route table's routes: the VM table has none; the proxy table has exactly 0.0.0.0/0 → the IGW. */
@@ -536,6 +549,7 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
     if (!Number.isInteger(cfg.relayPort) || cfg.relayPort < 1024 || cfg.relayPort > 65535 || cfg.relayPort === cfg.proxyPort) {
         err(`relayPort ${cfg.relayPort} must be an unprivileged port (1024–65535) other than proxyPort ${cfg.proxyPort}`);
     }
+    if (spec.messenger && cfg.relayPort === MESSENGER_PORT) err(`relayPort ${cfg.relayPort} is the messenger's port, which is open to anyone: the relay's private port must be another`);
 
     if (cfg.resolvers.length === 0) err("resolvers must name at least one DNS server");
     if (new Set(cfg.resolvers).size !== cfg.resolvers.length) err("resolvers lists a server twice");
@@ -605,7 +619,7 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
             if (!EC2_DESCRIPTION.test(d)) err(`${what}: description ${JSON.stringify(d)} is not EC2's (at most 255 of a-z A-Z 0-9, space and ._-:/()#,@[]+=&;{}!$*)`);
         }
         for (const rule of s.rules) {
-            const r = checkRule(cfg, sg, rule);
+            const r = checkRule(cfg, sg, rule, spec.messenger);
             if (r) err(r);
         }
         const names = s.rules.map((rule) => ruleName(spec, sg, rule));
@@ -620,9 +634,9 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
         err(`the proxy security group must have exactly ${expectedProxy} distinct rules (3128 in, 443 out, UDP/TCP 53 to each resolver), got ${proxyRules.length}`);
     }
     const relayRules = spec.securityGroups.relay.rules;
-    const expectedRelay = 3 + 2 * cfg.resolvers.length;
+    const expectedRelay = 3 + 2 * cfg.resolvers.length + (spec.messenger ? 1 : 0);
     if (distinct(relayRules) !== expectedRelay || relayRules.length !== expectedRelay) {
-        err(`the relay security group must have exactly ${expectedRelay} distinct rules (443 in from anywhere, ${cfg.relayPort} in from the VM security group, 443 out, UDP/TCP 53 to each resolver), got ${relayRules.length}`);
+        err(`the relay security group must have exactly ${expectedRelay} distinct rules (443 in from anywhere, ${spec.messenger ? `${MESSENGER_PORT} in from anywhere, ` : ""}${cfg.relayPort} in from the VM security group, 443 out, UDP/TCP 53 to each resolver), got ${relayRules.length}`);
     }
 
     if (errors.length > 0) throw new Error(`egress spec (infra/egress-spec.ts, infra/egress-config.json) refused:\n  - ${errors.join("\n  - ")}`);
@@ -802,12 +816,19 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
  * gateway endpoint ai-env-s3; before S9, 67 and 72). A resource added to the program must be added here, or the preview
  * fails. microvm61b: with `workers` (the stack's WORKERS, workers-spec.ts; none by default), their IAM Roles Anywhere
  * trust anchor and profile ai-env-workers and each worker's role and inline policy ai-env-worker-<id> (workers.ts): 2
- * more, and 2 per worker (workerResourceCount); without WORKERS, none, and the counts above.
+ * more, and 2 per worker (workerResourceCount); without WORKERS, none, and the counts above. With `messenger` (the
+ * stack's MESSENGER, messenger-spec.ts), 13 more (MESSENGER_RESOURCES): the relay group's rule for its port, its table,
+ * its bucket with the six settings the transcripts bucket has, its log group, its role and inline policy, and the
+ * DynamoDB gateway endpoint (messenger.ts, egress.ts).
  */
-export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pick<WorkersSpec, "workers"> = { workers: [] }): Inventory {
+export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pick<WorkersSpec, "workers"> = { workers: [] }, messenger = false): Inventory {
     const firewall = cfg.dnsMode === "firewall";
     const queryLog = firewall && cfg.enableDnsQueryLog;
-    const spec = egressSpec(cfg);
+    const spec = egressSpec(cfg, messenger);
+    const messengers = messenger ? [MESSENGER_RESOURCE] : [];
+    const messengerRoles = messenger ? [MESSENGER_ROLE_NAME] : [];
+    // S9 (plans/s9-contracts.md §7.1): the transcripts bucket and its settings, each a resource of its own (non-V2 types); the messenger's has the same.
+    const versionedBuckets = [TRANSCRIPTS_RESOURCE, ...messengers];
     const rules = (dir: "ingress" | "egress") => SG_KEYS.flatMap((sg) => spec.securityGroups[sg].rules.filter((r) => r.direction === dir).map((r) => ruleName(spec, sg, r)));
     const workerRoles = workers.workers.map((w) => workerRoleName(w.id));
     const anyWorker = workerRoles.length > 0 ? [WORKERS_RESOURCE] : [];
@@ -815,21 +836,21 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         ["pulumi:providers:aws", [PROVIDERS.aws]],
         ["pulumi:providers:aws-native", [PROVIDERS.awsNative]],
         // S3 (plans/s3-plan.md §8, §9).
-        ["aws:s3/bucket:Bucket", [BUCKET_PREFIX, TRANSCRIPTS_RESOURCE]],
-        ["aws:s3/bucketPublicAccessBlock:BucketPublicAccessBlock", [BUCKET_PREFIX, TRANSCRIPTS_RESOURCE]],
-        // S9 (plans/s9-contracts.md §7.1): the transcripts bucket's settings, each a resource of its own (non-V2 types).
-        ["aws:s3/bucketVersioning:BucketVersioning", [TRANSCRIPTS_RESOURCE]],
-        ["aws:s3/bucketServerSideEncryptionConfiguration:BucketServerSideEncryptionConfiguration", [TRANSCRIPTS_RESOURCE]],
-        ["aws:s3/bucketOwnershipControls:BucketOwnershipControls", [TRANSCRIPTS_RESOURCE]],
-        ["aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration", [TRANSCRIPTS_RESOURCE]],
-        ["aws:s3/bucketPolicy:BucketPolicy", [TRANSCRIPTS_RESOURCE]],
+        ["aws:s3/bucket:Bucket", [BUCKET_PREFIX, ...versionedBuckets]],
+        ["aws:s3/bucketPublicAccessBlock:BucketPublicAccessBlock", [BUCKET_PREFIX, ...versionedBuckets]],
+        ["aws:s3/bucketVersioning:BucketVersioning", versionedBuckets],
+        ["aws:s3/bucketServerSideEncryptionConfiguration:BucketServerSideEncryptionConfiguration", versionedBuckets],
+        ["aws:s3/bucketOwnershipControls:BucketOwnershipControls", versionedBuckets],
+        ["aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration", versionedBuckets],
+        ["aws:s3/bucketPolicy:BucketPolicy", versionedBuckets],
+        ["aws:dynamodb/table:Table", messengers],
         // S13: the relay's binary and (LD-R56) boot script beside the image zip, its log group, its role and inline policy (relay.ts).
         ["aws:s3/bucketObjectv2:BucketObjectv2", ["image-zip", NET.relayArtifact, NET.relayBoot]],
-        ["aws:cloudwatch/logGroup:LogGroup", ["image-log-group", NET.logGroup, ...(queryLog ? [NET.dnsLogGroup] : []), NET.relayLogGroup]],
-        ["aws:iam/role:Role", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...workerRoles]],
+        ["aws:cloudwatch/logGroup:LogGroup", ["image-log-group", NET.logGroup, ...(queryLog ? [NET.dnsLogGroup] : []), NET.relayLogGroup, ...(messenger ? [NET.messengerLogGroup] : [])]],
+        ["aws:iam/role:Role", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...messengerRoles, ...workerRoles]],
         // The operator role's is its Deny (policies.ts operatorRolePolicy): an inline policy on the role itself is
         // refused by the guard and the plan check.
-        ["aws:iam/rolePolicy:RolePolicy", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...workerRoles]],
+        ["aws:iam/rolePolicy:RolePolicy", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...messengerRoles, ...workerRoles]],
         // microvm61b: the workers' IAM Roles Anywhere trust anchor (the relay CA) and profile, with WORKERS only.
         ["aws:rolesanywhere/trustAnchor:TrustAnchor", anyWorker],
         ["aws:rolesanywhere/profile:Profile", anyWorker],
@@ -849,8 +870,8 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         ["aws:ec2/subnet:Subnet", [NET.proxy, NET.vms]],
         ["aws:ec2/routeTable:RouteTable", [NET.proxy, NET.vms]],
         ["aws:ec2/routeTableAssociation:RouteTableAssociation", [NET.proxy, NET.vms]],
-        // S9: the S3 gateway endpoint on the proxy's route table.
-        ["aws:ec2/vpcEndpoint:VpcEndpoint", [NET.s3Endpoint]],
+        // S9: the S3 gateway endpoint on the proxy's route table; the messenger's, for DynamoDB, on the same one.
+        ["aws:ec2/vpcEndpoint:VpcEndpoint", [NET.s3Endpoint, ...messengers]],
         ["aws:ec2/networkAcl:NetworkAcl", [NET.vms]],
         ["aws:ec2/networkAclAssociation:NetworkAclAssociation", [NET.vms]],
         ["aws:ec2/defaultSecurityGroup:DefaultSecurityGroup", [NET.defaultSecurityGroup]],

@@ -2761,6 +2761,37 @@ fn post_deploy_names_the_relays_lag_and_skips_egress_status() {
     }
 }
 
+/// The lag check covers the messenger: the deploy that turns it on, or off, or changes its endpoint's policy leaves
+/// state/infra.toml behind, by which egress status would call the relay's port or the endpoint drift. post-deploy names
+/// the keys and runs no egress status; a current state, with the messenger or without, runs it.
+#[test]
+fn post_deploy_names_the_messengers_lag_and_skips_egress_status() {
+    let off = with_s9(outputs());
+    let on = |policy: &str| {
+        let mut o = off.clone();
+        o["messengerTable"] = json!("ai-env-messenger");
+        o["dynamodbEndpointId"] = json!("vpce-0fedcba9876543210");
+        o["dynamodbEndpointPolicySha256"] = json!(policy.repeat(32));
+        o
+    };
+    let all_three = "messenger_table dynamodb_endpoint_id dynamodb_endpoint_policy_sha256";
+    for (what, recorded, deployed, lag) in [
+        ("turned on", &off, &on("d1"), all_three),
+        ("turned off", &on("d1"), &off, all_three),
+        ("another policy", &on("d0"), &on("d1"), "dynamodb_endpoint_policy_sha256"),
+        ("a current state with it", &on("d1"), &on("d1"), ""),
+        ("a current state without it", &off, &off, ""),
+    ] {
+        let (t, bin) = post_deploy_tree(Some(recorded), "running", "2", "2");
+        write_outputs(t.path(), deployed);
+        let out = ops5(t.path(), &bin, &["post-deploy"]).bounded();
+        let text = all(&out);
+        assert!(out.status.success(), "{what}: {text}");
+        assert_eq!(text.contains(&format!("predates this deploy ({lag} differ from the stack outputs): make infra-status WRITE=1")), !lag.is_empty(), "{what}: {text}");
+        assert_eq!(calls(t.path()).iter().any(|l| l.starts_with("egress status")), lag.is_empty(), "{what}: {text}");
+    }
+}
+
 /// `o` with the proxy documents' names an S8 operators stack exports, as this ai-env sends them.
 fn with_documents(mut o: Value) -> Value {
     o["proxyReloadDocument"] = json!("ai-env-proxy-reload");
@@ -3306,7 +3337,11 @@ fn the_destroy_checklist_names_the_egress_leftovers() {
         "\n     aws ssm delete-parameters --names /ai-env/relay/workers /ai-env/relay/grants /ai-env/relay/token-signers /ai-env/relay/agent-key /ai-env/relay/agent-revoked /ai-env/relay/peers /ai-env/relay/access /ai-env/relay/tls --region eu-central-1 --endpoint-url https://ssm.eu-central-1.amazonaws.com\n",
         " 14. NoSuchEntity for each:\n",
         "\n     aws iam get-role --role-name ai-env-relay --region eu-central-1; aws iam get-instance-profile --instance-profile-name ai-env-relay --region eu-central-1\n",
-        " 17. the account root ran this destroy (BREAKGLASS=1)",
+        // The messenger, where the stack had one.
+        " 15. of the messenger (MESSENGER=on), ResourceNotFoundException for its table, no bucket, no log group, and NoSuchEntity for its role:\n     aws dynamodb describe-table --table-name ai-env-messenger --region eu-central-1\n",
+        "\n     aws s3api list-buckets --query \"Buckets[?starts_with(Name, 'ai-env-messenger-')].Name\" --region eu-central-1\n",
+        "\n     aws logs describe-log-groups --log-group-name-prefix /ai-env/messenger --region eu-central-1 --endpoint-url https://logs.eu-central-1.amazonaws.com\n     aws iam get-role --role-name ai-env-relay-messenger --region eu-central-1\n",
+        " 18. the account root ran this destroy (BREAKGLASS=1)",
     ] {
         assert!(text.contains(want), "want {want}: {text}");
     }
@@ -3345,6 +3380,71 @@ fn the_destroy_checklist_names_the_egress_leftovers() {
         }
     }
     assert_eq!(calls(t.path()), Vec::<String>::new(), "the checklist only prints");
+}
+
+/// A deploy that takes the messenger away, or would replace its table or bucket, says what goes for good before Pulumi
+/// asks; one that adds or keeps them says nothing.
+#[test]
+fn the_replacement_guard_says_when_the_messengers_records_go() {
+    let t = tempfile::tempdir().unwrap();
+    let bin = s5_bin(t.path());
+    let (table, bucket) = ("aws:dynamodb/table:Table", "aws:s3/bucket:Bucket");
+    let m = "ai-env-messenger";
+    let words = "THE PLAN DELETES THE MESSENGER'S RECORDS for good";
+    for (steps, want) in [
+        (vec![("delete", table, m), ("delete", bucket, m), ("delete", "aws:iam/role:Role", "ai-env-relay-messenger")], Some(format!("{table} {m}, {bucket} {m}"))),
+        (vec![("create-replacement", table, m), ("replace", table, m), ("delete-replaced", table, m)], Some(format!("{table} {m}"))),
+        (vec![("create", table, m), ("same", bucket, m), ("update", bucket, m), ("delete", bucket, "ai-env-other")], None),
+    ] {
+        let out = guard(t.path(), &bin, &plan(&steps).to_string(), &[]);
+        let text = all(&out);
+        assert!(out.status.success(), "{text}");
+        match want {
+            Some(what) => assert!(text.contains(&format!("replacement guard: {words}: {what}\n")), "{text}"),
+            None => assert!(!text.contains(words), "{text}"),
+        }
+    }
+}
+
+/// make destroy deletes the messenger's records with the stack: ops.sh messenger-guard names the oldest one and goes on
+/// after `yes` alone. Without the bucket it asks nothing; a call that fails, or no answer at all, stops the destroy.
+#[test]
+fn destroy_names_the_messengers_oldest_record_and_asks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let bin = s5_bin(t);
+    let guard = |answer: &str, envs: &[(&str, &str)]| {
+        let file = t.join("answer");
+        std::fs::write(&file, answer).unwrap();
+        ops5(t, &bin, &["messenger-guard"]).stdin(std::fs::File::open(&file).unwrap()).envs(envs.iter().copied()).bounded()
+    };
+    std::fs::create_dir_all(t.join("aws")).unwrap();
+    std::fs::write(t.join("aws/buckets"), "ai-env-transcripts-123456789012\nai-env-messenger-999999999999\n").unwrap();
+    let out = guard("", &[]);
+    assert!(out.status.success() && stdout(&out) == "messenger-guard: no bucket ai-env-messenger-*, hence no record of the messenger\n", "another account's bucket is not ours: {}", all(&out));
+
+    std::fs::write(t.join("aws/buckets"), "ai-env-messenger-123456789012\n").unwrap();
+    let key = "record/0199a1b2-0000-7000-8000-000000000001/message.json";
+    std::fs::write(t.join("aws/oldest-record"), json!({"Key": key, "LastModified": "2026-12-29T10:00:00+00:00", "Size": 12}).to_string()).unwrap();
+    let named = format!("destroy deletes the messenger's messages, files and records for good. The oldest record: 2026-12-29T10:00:00+00:00 ({key})\n");
+    let out = guard("yes\n", &[]);
+    assert!(out.status.success() && stdout(&out).contains(&named), "{}", all(&out));
+    assert!(stdout(&out).starts_with("messenger-guard: looking for the oldest record of the messenger: this can take minutes\n"), "said before the long listing: {}", all(&out));
+    for answer in ["", "\n", "y\n", "YES\n", "no\n"] {
+        let out = guard(answer, &[]);
+        assert!(out.status.code() == Some(1) && stdout(&out).contains(&named) && stdout(&out).ends_with("not confirmed: nothing deleted\n"), "{answer:?}: {}", all(&out));
+    }
+    std::fs::remove_file(t.join("aws/oldest-record")).unwrap();
+    let out = guard("yes\n", &[]);
+    assert!(out.status.success() && stdout(&out).contains("The oldest record: none\n"), "a bucket without a record is asked about too: its uploads and the table go: {}", all(&out));
+    for (op, said) in [("s3api list-buckets", "the buckets cannot be listed"), ("s3api list-objects-v2", "the records cannot be listed")] {
+        let out = guard("yes\n", &[("FAKE_AWS_FAIL_OP", op)]);
+        assert!(out.status.code() == Some(1) && stdout(&out).contains(&format!("messenger-guard: {said}: nothing deleted")), "{op}: {}", all(&out));
+    }
+    let run = read(&Path::new(REPO).join("infra/infra.mk"));
+    let recipe = &run[run.find("\ndestroy-run:").unwrap()..];
+    let order = ["$(OPS) vm-guard", "$(OPS) messenger-guard", "pulumi destroy"].map(|step| recipe.find(step).unwrap_or_else(|| panic!("destroy-run without {step}")));
+    assert!(order.is_sorted(), "asked before anything is deleted: {order:?}");
 }
 
 /// A planted repo `make deploy` runs whole in, every outside tool a fake:

@@ -40,14 +40,22 @@
 // build it (the Elastic IP, the VM subnet's NACL entries, its parameters, log group, instance profile and role) and
 // ai-env-ops' (start, stop, its non-secret parameters and its log group, `access` and `agent-revoked` alone written, R-147: never
 // the TLS pair, never a command or a session). Its root units read the parameters and ship the logs; the internet-facing relay
-// process holds no credential at all (LD-I2).
+// process holds no credential at all (LD-I2), but for its messenger's short-lived keys, if the stack has one (below).
 //
 // microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own, through IAM Roles Anywhere: each
 // worker's role (workerTrustPolicy: its relay client certificate's CN under the relay CA, through the stack's trust
 // anchor; workerRolePolicy: its own SecureString /ai-env/workers/<id>/env read, decrypted through SSM alone, from its
 // server's egress networks alone), the deployer's rights to the anchor, the profile and those roles (five statements in
 // ai-env-deploy-dns, deployDnsPolicy, the service-linked role the account's first anchor makes among them), and
-// ai-env-ops' write of a worker's config, never its read (WriteWorkerEnv).
+// ai-env-ops' write of a worker's config, never its read (WriteParameters).
+//
+// The messenger (messenger-spec.ts; MESSENGER=on in config/<stack>.env sets Names.messenger) adds a second role that the
+// relay's role alone may take (messengerTrustPolicy, messengerRolePolicy: the messenger's table and bucket, no delete and
+// no list), two resource policies (messengerEndpointPolicy of the DynamoDB gateway endpoint, messengerBucketPolicy), a
+// statement in the S3 endpoint's policy, three in the relay's role, and ai-env-ops' reads and its writes under one key of
+// the table. Without the messenger none of this is there, but the deployer's rights to build and to delete its parts
+// always are (deployDnsPolicy): they must outlive the deploy that takes the messenger away. And ops' document is shorter
+// than before there was a messenger, with the same rights (opsPolicy says how).
 
 import * as crypto from "crypto";
 
@@ -173,6 +181,26 @@ export const ROLES_ANYWHERE_SERVICE = "rolesanywhere.amazonaws.com";
 /** microvm61b: how long a worker's session credentials live (the profile's durationSeconds; its fetch takes one). */
 export const WORKER_SESSION_SECONDS = 900;
 
+/** The messenger's table, bucket (with its settings) and endpoint, in Pulumi; the table's name in AWS too. */
+export const MESSENGER_RESOURCE = "ai-env-messenger";
+/** The messenger's bucket is `ai-env-messenger-<accountId>`: a fixed name, so its policies are exact strings in a preview. */
+export const MESSENGER_BUCKET_PREFIX = "ai-env-messenger-";
+/** The role the relay's messenger works with. The relay's own role takes it; under deployPolicy's Roles (`role/ai-env-*`). */
+export const MESSENGER_ROLE_NAME = "ai-env-relay-messenger";
+export const MESSENGER_LOG_GROUP = "/ai-env/messenger";
+/** The messenger's objects: files before their message (one day), and the records (30 days). */
+export const MESSENGER_UPLOAD_PREFIX = "upload/";
+export const MESSENGER_RECORD_PREFIX = "record/";
+/** The one partition key ai-env-ops writes: the switch, the blocked names and the lifted pauses. */
+export const MESSENGER_CONTROL_KEY = "CONTROL";
+/** The DynamoDB gateway endpoint's service in the region. */
+export const DYNAMODB_ENDPOINT_SERVICE = "com.amazonaws.eu-central-1.dynamodb";
+
+/** The messenger's bucket of `accountId`. */
+export function messengerBucketName(accountId: string): string {
+    return `${MESSENGER_BUCKET_PREFIX}${accountId}`;
+}
+
 /** S9: the transcripts bucket of `accountId`. */
 export function transcriptsBucketName(accountId: string): string {
     return `${TRANSCRIPTS_BUCKET_PREFIX}${accountId}`;
@@ -264,15 +292,17 @@ export interface Names {
      * `aws:SourceVpce` conditions name it. `print-policies` passes a placeholder of the same shape.
      */
     s3EndpointId?: string;
+    /** The stack has the messenger (messenger-spec.ts): the relay's role, ai-env-ops and the S3 endpoint get its statements. */
+    messenger?: boolean;
 }
 
 export interface Statement {
     Sid: string;
     Effect: "Allow" | "Deny";
-    /** A trust policy's service, or `*` in a resource policy (S9: the endpoint's and the bucket's, narrowed by conditions). */
-    Principal?: "*" | { Service: string | string[] };
-    Action: string[];
-    Resource?: string[];
+    /** A trust policy's service or role, or `*` in a resource policy (S9: the endpoint's and the bucket's, narrowed by conditions). */
+    Principal?: "*" | { Service: string | string[] } | { AWS: string };
+    Action: string | string[];
+    Resource?: string | string[];
     NotResource?: string[];
     Condition?: Record<string, Record<string, string | string[]>>;
 }
@@ -341,6 +371,16 @@ export function relayInstanceArn(n: Names): string {
     const id = n.egress.relayInstanceId;
     if (id === undefined) throw new Error("opsPolicy: the relay instance id is required (Instances)");
     return `arn:aws:ec2:${n.region}:${n.accountId}:instance/${id}`;
+}
+
+/** The messenger's table. */
+export function messengerTableArn(n: Pick<Names, "accountId" | "region">): string {
+    return `arn:aws:dynamodb:${n.region}:${n.accountId}:table/${MESSENGER_RESOURCE}`;
+}
+
+/** The messenger's log group and its `:*`. */
+export function messengerLogGroupArns(n: Names): string[] {
+    return groupArns(n, MESSENGER_LOG_GROUP);
 }
 
 /** microvm61b: worker `id`'s role, `ai-env-worker-<id>`. */
@@ -452,7 +492,11 @@ export function relayTrustPolicy(): PolicyDocument {
  * and its log group (the CloudWatch agent).
  * The Deny is what restricts the decryption: aws/ssm's key policy admits every principal of the account through SSM,
  * so an Allow alone would add nothing; the Allow keeps the role working if the key ever becomes a customer managed one.
- * No MicroVM, connector, iam:, ec2:, ssm:PutParameter, ssm:SendCommand or S3 write right (plan §A4: none in Track A).
+ * No MicroVM, connector, iam:, ssm:PutParameter, ssm:SendCommand or S3 write right (plan §A4: none in Track A), and
+ * without the messenger no ec2: right either.
+ * With the messenger, for the root unit infra/relay/messenger-aws.py: the second role, whose keys it hands to the relay,
+ * and the address ranges of S3 and DynamoDB (no resource type: "*"), which the relay's guard lets it connect to; and the
+ * messenger's log group for the CloudWatch agent.
  */
 export function relayRolePolicy(n: Names): PolicyDocument {
     const key = relayParameterArn(n, RELAY_TLS);
@@ -470,6 +514,70 @@ export function relayRolePolicy(n: Names): PolicyDocument {
         {
             Sid: "WriteRelayLogs", Effect: "Allow", Resource: relayLogGroupArns(n),
             Action: ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
+        },
+        ...(n.messenger !== true ? [] : [
+            { Sid: "TakeTheMessengerRole", Effect: "Allow" as const, Action: ["sts:AssumeRole"], Resource: [roleArn(n, MESSENGER_ROLE_NAME)] },
+            { Sid: "ReadAwsAddressRanges", Effect: "Allow" as const, Action: ["ec2:DescribePrefixLists"], Resource: ["*"] },
+            { Sid: "WriteMessengerLogs", Effect: "Allow" as const, Resource: messengerLogGroupArns(n), Action: ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"] },
+        ]),
+    );
+}
+
+/**
+ * Trust of the messenger's role: the relay's role alone. No session of it lives longer than an hour: IAM's limit for a role
+ * taken by a role, whatever the role's own maximum says.
+ */
+export function messengerTrustPolicy(n: Pick<Names, "accountId">): PolicyDocument {
+    return doc({ Sid: "TheRelaysRole", Effect: "Allow", Principal: { AWS: `arn:aws:iam::${n.accountId}:role/${RELAY_ROLE_NAME}` }, Action: ["sts:AssumeRole"] });
+}
+
+/** What the messenger does with its table. A transaction of writes needs no right of its own. */
+export const MESSENGER_TABLE_ACTIONS = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"];
+/** What the messenger does with its objects, links included (a link carries the rights of the role that signed it). */
+export const MESSENGER_OBJECT_ACTIONS = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"];
+
+function messengerObjectArns(accountId: string): string[] {
+    const bucket = `arn:aws:s3:::${messengerBucketName(accountId)}`;
+    return [`${bucket}/${MESSENGER_UPLOAD_PREFIX}*`, `${bucket}/${MESSENGER_RECORD_PREFIX}*`];
+}
+
+/** The messenger's role: its table and its objects, never a delete and never a list. The bucket is our account's, or nothing. */
+export function messengerRolePolicy(n: Pick<Names, "accountId" | "region">): PolicyDocument {
+    return doc(
+        { Sid: "MessengerTable", Effect: "Allow", Action: MESSENGER_TABLE_ACTIONS, Resource: [messengerTableArn(n)] },
+        {
+            Sid: "MessengerObjects", Effect: "Allow", Action: MESSENGER_OBJECT_ACTIONS, Resource: messengerObjectArns(n.accountId),
+            Condition: { StringEquals: { "s3:ResourceAccount": n.accountId } },
+        },
+    );
+}
+
+/** The DynamoDB gateway endpoint's policy: the messenger's role on the messenger's table. Everything else is refused there. */
+export function messengerEndpointPolicy(n: Pick<Names, "accountId" | "region">): PolicyDocument {
+    return doc({
+        Sid: "MessengerTableOfTheMessengerRole", Effect: "Allow", Principal: "*", Action: MESSENGER_TABLE_ACTIONS, Resource: [messengerTableArn(n)],
+        Condition: { ArnEquals: { "aws:PrincipalArn": `arn:aws:iam::${n.accountId}:role/${MESSENGER_ROLE_NAME}` } },
+    });
+}
+
+/**
+ * The messenger's bucket policy, Deny only: nothing without TLS; a write by the messenger's role alone, its signed links
+ * included, from any address (an agent uploads from where it is, so no condition names an endpoint); and an upload only
+ * with `If-None-Match`, so a link used twice never puts a second version. The records have no such statement: S3 answers
+ * 501 to a copy that a policy forces to be conditional, and a file reaches `record/` as a copy. There the relay itself
+ * sends `If-None-Match: *` with every write.
+ */
+export function messengerBucketPolicy(n: Pick<Names, "accountId">): PolicyDocument {
+    const bucket = `arn:aws:s3:::${messengerBucketName(n.accountId)}`;
+    return doc(
+        { Sid: "DenyWithoutTls", Effect: "Deny", Principal: "*", Action: ["s3:*"], Resource: [bucket, `${bucket}/*`], Condition: { Bool: { "aws:SecureTransport": "false" } } },
+        {
+            Sid: "DenyOtherWriters", Effect: "Deny", Principal: "*", Action: ["s3:PutObject"], Resource: [`${bucket}/*`],
+            Condition: { ArnNotEquals: { "aws:PrincipalArn": `arn:aws:iam::${n.accountId}:role/${MESSENGER_ROLE_NAME}` } },
+        },
+        {
+            Sid: "DenyUploadsOverUploads", Effect: "Deny", Principal: "*", Action: ["s3:PutObject"], Resource: [`${bucket}/${MESSENGER_UPLOAD_PREFIX}*`],
+            Condition: { Null: { "s3:if-none-match": "true" } },
         },
     );
 }
@@ -632,9 +740,10 @@ export function runtimePolicy(n: Names): PolicyDocument {
  * style (fronting), our bucket outside `v1/`, the VM's own IMDS role credentials — is denied by the endpoint itself.
  * S13: and the relay role's reads of its binary and boot script, `relay/ai-env-relay-*` of the artifacts bucket (the relay shares the
  * proxy's subnet and route table, so its S3 reads go through the endpoint too); nobody else reads `relay/`, and nobody
- * writes there, through it.
+ * writes there, through it. With the messenger: its role on its own bucket's objects, for the same reason. The agents'
+ * signed links do not come through here, but over the internet.
  */
-export function s3EndpointPolicy(n: Pick<Names, "accountId" | "transcriptsBucket">): PolicyDocument {
+export function s3EndpointPolicy(n: Pick<Names, "accountId" | "transcriptsBucket" | "messenger">): PolicyDocument {
     return doc(
         {
             Sid: "TranscriptsOfTheRuntimeUser", Effect: "Allow", Principal: "*", Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"],
@@ -646,6 +755,10 @@ export function s3EndpointPolicy(n: Pick<Names, "accountId" | "transcriptsBucket
             Sid: "RelayArtifactOfTheRelayRole", Effect: "Allow", Principal: "*", Action: ["s3:GetObject"], Resource: [`arn:aws:s3:::${BUCKET_PREFIX}-*/${RELAY_KEY_PREFIX}*`],
             Condition: { ArnEquals: { "aws:PrincipalArn": `arn:aws:iam::${n.accountId}:role/${RELAY_ROLE_NAME}` }, StringEquals: { "s3:ResourceAccount": n.accountId } },
         },
+        ...(n.messenger !== true ? [] : [{
+            Sid: "MessengerObjectsOfTheMessengerRole", Effect: "Allow" as const, Principal: "*" as const, Action: MESSENGER_OBJECT_ACTIONS, Resource: messengerObjectArns(n.accountId),
+            Condition: { ArnEquals: { "aws:PrincipalArn": `arn:aws:iam::${n.accountId}:role/${MESSENGER_ROLE_NAME}` }, StringEquals: { "s3:ResourceAccount": n.accountId } },
+        }]),
     );
 }
 
@@ -915,6 +1028,11 @@ export function deployEgressPolicy(n: Names): PolicyDocument {
  * which IAM Roles Anywhere creates with the caller's rights at the account's first trust anchor (its user guide, "Using
  * service-linked roles"; AWSRolesAnywhereFullAccess grants it as CreateRolesAnywhereServiceLinkedRole). Never a
  * parameter read: no deployer policy reads a worker's config (ai-env-ops writes it).
+ * The messenger's four statements sit here for the same reason of size: its table, its bucket with its settings (as
+ * TranscriptsBucket), its objects (read to compare the records, deleted by `make destroy`) and its log group. They are
+ * here without the messenger too: the deploy that takes it away changes this policy first and deletes the parts last, and
+ * would lack the right to. Its role and endpoint need nothing new (deployPolicy's Roles, deployEgressPolicy's
+ * Ec2EgressNetwork).
  */
 export function deployDnsPolicy(n: Names): PolicyDocument {
     const acct = n.accountId;
@@ -967,6 +1085,26 @@ export function deployDnsPolicy(n: Names): PolicyDocument {
             Sid: "RolesAnywhereServiceLinkedRole", Effect: "Allow", Action: ["iam:CreateServiceLinkedRole"],
             Resource: [`arn:aws:iam::${acct}:role/aws-service-role/${ROLES_ANYWHERE_SERVICE}/AWSServiceRoleForRolesAnywhere`],
             Condition: { StringEquals: { "iam:AWSServiceName": ROLES_ANYWHERE_SERVICE } },
+        },
+        {
+            Sid: "MessengerTable", Effect: "Allow", Resource: [messengerTableArn(n)],
+            Action: ["dynamodb:CreateTable", "dynamodb:DescribeTable", "dynamodb:UpdateTable", "dynamodb:DeleteTable", "dynamodb:DescribeTimeToLive",
+                "dynamodb:UpdateTimeToLive", "dynamodb:DescribeContinuousBackups", "dynamodb:ListTagsOfResource", "dynamodb:TagResource", "dynamodb:UntagResource"],
+        },
+        {
+            Sid: "MessengerBucket", Effect: "Allow", Resource: [`arn:aws:s3:::${messengerBucketName(acct)}`],
+            Action: ["s3:CreateBucket", "s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucket*", "s3:PutBucket*", "s3:DeleteBucket*",
+                "s3:GetAccelerateConfiguration", "s3:GetLifecycleConfiguration", "s3:GetReplicationConfiguration", "s3:GetEncryptionConfiguration",
+                "s3:PutLifecycleConfiguration", "s3:PutEncryptionConfiguration"],
+        },
+        {
+            Sid: "MessengerObjects", Effect: "Allow", Resource: [`arn:aws:s3:::${messengerBucketName(acct)}/*`],
+            Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+        },
+        {
+            Sid: "MessengerLogGroup", Effect: "Allow", Resource: messengerLogGroupArns(n),
+            Action: ["logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy", "logs:DeleteRetentionPolicy", "logs:TagResource", "logs:UntagResource",
+                "logs:ListTagsForResource"],
         },
     );
 }
@@ -1034,9 +1172,12 @@ export function deployerPolicy(n: Names): PolicyDocument {
  *   - R-147: two relay parameters written, `access` (`ai-env relay access`, one Touch ID per approval in the panel) and
  *     `agent-revoked` (`ai-env relay token revoke`), by name and by no wildcard. Every other relay parameter stays the
  *     deployer's, `agent-key` among them, and no delete or label reaches these two.
- *   - microvm61b: the workers' configs written (`ai-env worker push`, WriteWorkerEnv: ssm:PutParameter on
+ *   - microvm61b: the workers' configs written (`ai-env worker push`: ssm:PutParameter on
  *     `/ai-env/workers/<id>/env`), never read, deleted or labelled: no ssm:GetParameter* reaches them, and a decryption
  *     needs one (aws/ssm's key policy admits only calls through SSM). Ops can overwrite a worker's config, never learn it.
+ *   - The messenger, when the stack has it: its table read, and written under the key CONTROL alone (`ai-env messenger
+ *     on|off|revoke|release|unpause`: dynamodb:LeadingKeys, for an item's key and no other), never deleted; its log
+ *     group read. Never an object of its bucket: the deployer reads those.
  *   - ssm:SendCommand on exactly the three proxy documents plus that instance (SendCommand authorizes the document
  *     and every target separately): never AWS-RunShellScript, another document or instance, nor StartSession.
  *   - The four proxy parameters read; only `suspended` written (O3: widening egress, `extras`, is the deployer's).
@@ -1048,6 +1189,10 @@ export function deployerPolicy(n: Names): PolicyDocument {
  *     and (S11, L8) the stack's one budget, budgets:ViewBudget on its ARN only (doctor's budget row: describe-budget).
  * No IAM write (its own keys included), no iam:PassRole, no image, connector, Cloud Control, S3, budget or logs write.
  * `make check-policies` simulates both sides (its section 6).
+ * The document is close to a managed policy's 6144 characters, and a sixth policy would need the account root to create
+ * it. So statements that differ in their resources only are one (WriteParameters), and so are those whose actions take
+ * different kinds of resource (ReadSettings, ReadPolicies): an action never applies to a resource of another kind, so the
+ * one statement grants what the several granted. A list of one is written as a string.
  */
 export function opsPolicy(n: Names): PolicyDocument {
     const acct = n.accountId;
@@ -1068,41 +1213,50 @@ export function opsPolicy(n: Names): PolicyDocument {
         // The proxy's and (S13, `ai-env relay start|stop`) the relay's: one statement, for the document's 6144 characters.
         { Sid: "Instances", Effect: "Allow", Resource: [instance, relay], Action: ["ec2:StartInstances", "ec2:StopInstances"] },
         // S13: `ai-env relay status`'s reads (never the TLS pair).
-        { Sid: "ReadRelayParameters", Effect: "Allow", Resource: RELAY_PARAMETERS.filter((p) => p !== RELAY_TLS).map((p) => relayParameterArn(n, p)), Action: ["ssm:GetParameters"] },
-        // R-147: `ai-env relay access`, as the panel's approval runs it, and `ai-env relay token revoke`.
-        { Sid: "WriteRelayAccess", Effect: "Allow", Resource: [relayParameterArn(n, "access"), relayParameterArn(n, "agent-revoked")], Action: ["ssm:PutParameter"] },
-        // microvm61b: `ai-env worker push`, a worker's config: written, never read.
-        { Sid: "WriteWorkerEnv", Effect: "Allow", Resource: [workerParameterArn(n, "*")], Action: ["ssm:PutParameter"] },
-        { Sid: "ProxyCommands", Effect: "Allow", Resource: [...proxyDocumentArns(n), instance], Action: ["ssm:SendCommand"] },
+        { Sid: "ReadRelayParameters", Effect: "Allow", Resource: RELAY_PARAMETERS.filter((p) => p !== RELAY_TLS).map((p) => relayParameterArn(n, p)), Action: "ssm:GetParameters" },
+        // R-147: `ai-env relay access`, as the panel's approval runs it, and `ai-env relay token revoke`; microvm61b:
+        // `ai-env worker push`, a worker's config, written and never read; the proxy's suspended list.
+        {
+            Sid: "WriteParameters", Effect: "Allow", Action: "ssm:PutParameter",
+            Resource: [relayParameterArn(n, "access"), relayParameterArn(n, "agent-revoked"), workerParameterArn(n, "*"), proxyParameterArn(n, "suspended")],
+        },
+        { Sid: "ProxyCommands", Effect: "Allow", Resource: [...proxyDocumentArns(n), instance], Action: "ssm:SendCommand" },
         { Sid: "ReadProxyParameters", Effect: "Allow", Resource: PROXY_PARAMETERS.map((p) => proxyParameterArn(n, p)), Action: ["ssm:GetParameters", "ssm:GetParameterHistory"] },
-        { Sid: "WriteSuspendedParameter", Effect: "Allow", Resource: [proxyParameterArn(n, "suspended")], Action: ["ssm:PutParameter"] },
+        // The DNS Firewall; the account's connectors and the image; two quotas; the stack's one budget (S11, L8: doctor's
+        // budget row, describe-budget), never another; S9: the transcripts bucket's settings and policy (`ai-env egress
+        // status`'s row), never an object. No action here writes.
         {
-            Sid: "DnsFirewallReads", Effect: "Allow", Resource: [`arn:aws:route53resolver:${n.region}:${acct}:*`],
-            Action: ["route53resolver:ListFirewallRules", "route53resolver:ListFirewallDomains", "route53resolver:GetFirewallConfig"],
+            Sid: "ReadSettings", Effect: "Allow",
+            Action: ["route53resolver:ListFirewallRules", "route53resolver:ListFirewallDomains", "route53resolver:GetFirewallConfig",
+                GET_CONNECTOR_ACTION, "lambda:GetMicrovmImage", "lambda:GetMicrovmImageVersion", "lambda:ListMicrovmImageVersions", "lambda:ListMicrovmImageBuilds",
+                "servicequotas:GetServiceQuota", "budgets:ViewBudget",
+                "s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetBucketPublicAccessBlock", "s3:GetBucketOwnershipControls", "s3:GetEncryptionConfiguration", "s3:GetLifecycleConfiguration"],
+            Resource: [`arn:aws:route53resolver:${n.region}:${acct}:*`, ...accountConnectorArns(n), imageArn(n),
+                ...[MICROVM_MEMORY_QUOTA, VPC_QUOTA].map((q) => `arn:aws:servicequotas:${n.region}:${acct}:${q}`), `arn:aws:budgets::${acct}:budget/${BUDGET_NAME}`,
+                `arn:aws:s3:::${n.transcriptsBucket}`],
         },
-        { Sid: "ReadConnectors", Effect: "Allow", Resource: accountConnectorArns(n), Action: [GET_CONNECTOR_ACTION] },
         {
-            Sid: "ReadImage", Effect: "Allow", Resource: [imageArn(n)],
-            Action: ["lambda:GetMicrovmImage", "lambda:GetMicrovmImageVersion", "lambda:ListMicrovmImageVersions", "lambda:ListMicrovmImageBuilds"],
+            Sid: "ReadLogs", Effect: "Allow", Action: ["logs:FilterLogEvents", "logs:StartLiveTail"],
+            Resource: [...logGroupArns(n), ...egressLogGroupArns(n), ...dnsQueryLogGroupArns(n), ...relayLogGroupArns(n), ...(n.messenger !== true ? [] : messengerLogGroupArns(n))],
         },
-        { Sid: "ReadLogs", Effect: "Allow", Resource: [...logGroupArns(n), ...egressLogGroupArns(n), ...dnsQueryLogGroupArns(n), ...relayLogGroupArns(n)], Action: ["logs:FilterLogEvents", "logs:StartLiveTail"] },
-        { Sid: "ReadQuotas", Effect: "Allow", Resource: [MICROVM_MEMORY_QUOTA, VPC_QUOTA].map((q) => `arn:aws:servicequotas:${n.region}:${acct}:${q}`), Action: ["servicequotas:GetServiceQuota"] },
-        // S11 (L8): doctor's budget row reads the stack's one budget (describe-budget), never another, never a write.
-        { Sid: "ViewBudget", Effect: "Allow", Resource: [`arn:aws:budgets::${acct}:budget/${BUDGET_NAME}`], Action: ["budgets:ViewBudget"] },
         {
             Sid: "StackUsers", Effect: "Allow", Resource: STACK_USERS.map((u) => userArn(n, u)),
             Action: ["iam:SimulatePrincipalPolicy", "iam:ListAccessKeys", "iam:ListAttachedUserPolicies", "iam:ListUserPolicies", "iam:ListGroupsForUser"],
         },
-        { Sid: "ReadPolicies", Effect: "Allow", Resource: [...MANAGED_POLICY_ARNS, policyArn(n, `${PROJECT}-*`)], Action: ["iam:GetPolicy", "iam:GetPolicyVersion"] },
-        // S9: `ai-env egress status`'s transcripts-bucket row: the bucket's settings and policy, never an object.
+        // The managed policies, and the Lambda service-linked role (P16).
         {
-            Sid: "ReadTranscriptsBucket", Effect: "Allow", Resource: [`arn:aws:s3:::${n.transcriptsBucket}`],
-            Action: ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetBucketPublicAccessBlock", "s3:GetBucketOwnershipControls", "s3:GetEncryptionConfiguration", "s3:GetLifecycleConfiguration"],
+            Sid: "ReadPolicies", Effect: "Allow", Action: ["iam:GetPolicy", "iam:GetPolicyVersion", "iam:GetRole"],
+            Resource: [...MANAGED_POLICY_ARNS, policyArn(n, `${PROJECT}-*`), `arn:aws:iam::${acct}:role/aws-service-role/${LAMBDA_SERVICE}/AWSServiceRoleForLambda`],
         },
-        {
-            Sid: "ReadLambdaServiceLinkedRole", Effect: "Allow", Resource: [`arn:aws:iam::${acct}:role/aws-service-role/${LAMBDA_SERVICE}/AWSServiceRoleForLambda`],
-            Action: ["iam:GetRole"],
-        },
+        // The messenger: its table read (`ai-env messenger status|log`), and written under the partition key CONTROL alone
+        // (the switch, the blocks, the lifted pauses). ForAllValues also holds for a request that names no key: Null refuses one.
+        ...(n.messenger !== true ? [] : [
+            { Sid: "ReadMessenger", Effect: "Allow" as const, Resource: messengerTableArn(n), Action: ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan"] },
+            {
+                Sid: "ControlMessenger", Effect: "Allow" as const, Resource: messengerTableArn(n), Action: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+                Condition: { "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": MESSENGER_CONTROL_KEY }, Null: { "dynamodb:LeadingKeys": "false" } },
+            },
+        ]),
     );
 }
 
@@ -1148,6 +1302,13 @@ export function allPolicies(n: Names, worker?: WorkerDocuments): NamedPolicy[] {
         { name: "relay", kind: "identity", document: relayRolePolicy(n) },
         { name: "s3-endpoint", kind: "resource", document: s3EndpointPolicy(n) },
         { name: "transcripts-bucket", kind: "resource", document: transcriptsBucketPolicy(n) },
+        // The messenger's role, its endpoint's policy and its bucket's.
+        ...(n.messenger !== true ? [] : [
+            { name: "messenger-trust", kind: "trust" as const, document: messengerTrustPolicy(n) },
+            { name: "messenger", kind: "identity" as const, document: messengerRolePolicy(n) },
+            { name: "messenger-endpoint", kind: "resource" as const, document: messengerEndpointPolicy(n) },
+            { name: "messenger-bucket", kind: "resource" as const, document: messengerBucketPolicy(n) },
+        ]),
         // microvm61b: a worker's role (workers.ts).
         ...(worker === undefined ? [] : [
             { name: "worker-trust", kind: "trust" as const, document: workerTrustPolicy(worker.anchorArn, worker.id) },

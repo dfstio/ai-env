@@ -392,7 +392,7 @@ PUBLIC = [(re.compile(path), re.compile(words, re.I)) for path, words, _ in [
     (r"^\.github/.+\.ya?ml$", r"(?:@|sha256\W{1,4}|commit\W{1,4})[0-9a-f]{40,64}\b", "the commits of actions, the checksums of tools"),
     (r"^scripts/ci/check-local\.sh$", r"^\w+_BLOB=[0-9a-f]{40}$", "the git blobs that its steps were written for"),
     (rf"^{re.escape(ALLOWED)}$", r'^(line|file)_sha256 = "[0-9a-f]{64}"$', "the entries"),
-    (r"^crates/ai-env-cli/src/bridge/tls\.rs$", r'"Amazon Root CA \d", "[0-9a-f]{64}"', "the fingerprints of public roots"),
+    (r"^crates/(ai-env-cli/src/bridge/tls|ai-env-relay/src/messenger/aws/mod)\.rs$", r'"Amazon Root CA \d", "[0-9a-f]{64}"', "the fingerprints of public roots"),
     (r"^(README\.md|Makefile|crates/ai-env-cli/src/wire/pin\.rs)$", r"\b31DDDE24[0-9A-F]{32}\b", "Claude Code's release key"),
     (r"", r"@sha256:[0-9a-f]{64}\b", "a container image by its digest"),
     (r"", r"\b(?:e3b0c44298fc1c14|ba7816bf8f01cfea)[0-9a-f]{48}\b|\b47DEQpj8HBSa[\w+/-]{31}=?", "the SHA-256 of nothing and of abc"),

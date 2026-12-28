@@ -323,6 +323,29 @@ cmd_vm_guard() {
     echo "vm-guard: every VM of $name is TERMINATED"
 }
 
+# messenger-guard: make destroy deletes the messenger's table and bucket with the rest of the stack. Where they exist this
+# names the oldest record and asks; anything but `yes` stops the destroy. Without them it asks nothing.
+cmd_messenger_guard() {
+    local acct bucket found oldest answer=""
+    acct=$(account_id) || exit 1
+    bucket="ai-env-messenger-$acct"
+    found=$(aws s3api list-buckets --region "$region" --query "Buckets[?Name=='$bucket'].Name" --output text) \
+        || { echo "messenger-guard: the buckets cannot be listed: nothing deleted"; exit 1; }
+    if [ -z "$(none "$found")" ]; then
+        echo "messenger-guard: no bucket ai-env-messenger-*, hence no record of the messenger"
+        return 0
+    fi
+    echo "messenger-guard: looking for the oldest record of the messenger: this can take minutes"
+    # As JSON: the CLI then joins every page of the listing before it takes the oldest.
+    oldest=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix record/ --region "$region" --query 'min_by(Contents || `[]`, &LastModified)' --output json) \
+        || { echo "messenger-guard: the records cannot be listed: nothing deleted"; exit 1; }
+    oldest=$(printf '%s' "$oldest" | jsq 'j && `${j.LastModified} (${j.Key})`') || { echo "messenger-guard: the oldest record cannot be read: nothing deleted"; exit 1; }
+    echo "messenger-guard: destroy deletes the messenger's messages, files and records for good. The oldest record: ${oldest:-none}"
+    printf 'Delete them? Only yes goes on: '
+    read -r answer || true
+    if [ "$answer" != yes ]; then echo "messenger-guard: not confirmed: nothing deleted"; exit 1; fi
+}
+
 # delete-image: out-of-band delete, the recovery for a first build that left CREATE_FAILED (§13).
 cmd_delete_image() {
     local arn
@@ -389,11 +412,16 @@ operator users are gone): paste each command line on its own; its step's numbere
  14. NoSuchEntity for each:
      aws iam get-role --role-name $(econf operatorRoleName) --region $region; aws iam get-role --role-name $(econf proxyRoleName) --region $region; aws iam get-instance-profile --instance-profile-name $(econf proxyInstanceProfileName) --region $region
      aws iam get-role --role-name ai-env-relay --region $region; aws iam get-instance-profile --instance-profile-name ai-env-relay --region $region
- 15. bridge.toml [aws]: clear image_arn, execution_role_arn and budget_name, and remove egress_connector_arn and proxy_private_ip, by hand; delete state/infra.toml (infra status refuses a stack without outputs, so nothing rewrites it)
+ 15. of the messenger (MESSENGER=on), ResourceNotFoundException for its table, no bucket, no log group, and NoSuchEntity for its role:
+     aws dynamodb describe-table --table-name ai-env-messenger --region $region
+     aws s3api list-buckets --query "Buckets[?starts_with(Name, 'ai-env-messenger-')].Name" --region $region
+     aws logs describe-log-groups --log-group-name-prefix /ai-env/messenger --region $region --endpoint-url https://logs.$region.amazonaws.com
+     aws iam get-role --role-name ai-env-relay-messenger --region $region
+ 16. bridge.toml [aws]: clear image_arn, execution_role_arn and budget_name, and remove egress_connector_arn and proxy_private_ip, by hand; delete state/infra.toml (infra status refuses a stack without outputs, so nothing rewrites it)
      $(verified_note)
- 16. optional, the stack's own record in the Pulumi backend:
+ 17. optional, the stack's own record in the Pulumi backend:
      cd infra && pulumi stack rm $stack
- 17. the account root ran this destroy (BREAKGLASS=1): when done, unset its key and close this terminal (README "Break-glass"); delete the key when nothing else uses it (IAM console as the root, with MFA: Security credentials, Access keys)
+ 18. the account root ran this destroy (BREAKGLASS=1): when done, unset its key and close this terminal (README "Break-glass"); delete the key when nothing else uses it (IAM console as the root, with MFA: Security credentials, Access keys)
 EOF
 }
 
@@ -737,7 +765,8 @@ cmd_connector_delete() {
 # VPC step turning enableDnsSupport or enableDnsHostnames from off (or unknown) to on (dnsMode none -> firewall): the
 # VPC's Amazon DNS answers the VMs before the DNS Firewall exists, so not while a connector exists. S13: a replaced
 # relay instance is allowed and named (its user data, which pins its boot object, LD-R56); a replaced Elastic IP is refused whatever the
-# connectors (every worker's relay URL names its address; the program can no longer plan one, so only drift could).
+# connectors (every worker's relay URL names its address; the program can no longer plan one, so only drift could). The
+# messenger's table or bucket deleted (MESSENGER=on taken away) or replaced is said, with what goes; Pulumi then asks.
 cmd_replace_guard() {
     local plan verdict guarded proxies relays eips dns list
     plan=$(cat)
@@ -760,6 +789,8 @@ for (const s of plan.steps) {
             if (was !== true && (s.newState.inputs || {})[k] === true && !dns.has(k)) { dns.add(k); console.log(`dns\t${k}`); }
         }
     }
+    const records = parts[parts.length - 1] === "ai-env-messenger" && ["aws:dynamodb/table:Table", "aws:s3/bucket:Bucket"].includes(type);
+    if (records && (s.op === "delete" || replacing.has(s.op))) console.log(`messenger\t${what}`);
     if (!replacing.has(s.op) || seen.has(s.urn)) continue;
     seen.add(s.urn);
     if (guarded.has(type)) console.log(`guarded\t${what}`);
@@ -782,6 +813,9 @@ for (const s of plan.steps) {
         while IFS=$'\t' read -r p why; do
             echo "replacement guard: $p will be replaced (${why:-the plan names no reason}): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf on a t4g.nano): workers reconnect, VM relay calls fail meanwhile; the Elastic IP moves to it"
         done <<<"$relays"
+    fi
+    if grep -q '^messenger' <<<"$verdict"; then
+        echo "replacement guard: THE PLAN DELETES THE MESSENGER'S RECORDS for good: $(awk -F'\t' '$1 == "messenger" { print $2 }' <<<"$verdict" | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
     fi
     if [ -n "$eips" ]; then
         echo "replacement guard: $eips would be replaced: every worker's relay URL names its address: refused (a new address is the account root's, after make destroy)"
@@ -879,9 +913,10 @@ for (const d of j.diagnostics || []) if (d.severity === "error") process.stderr.
 # the S3 endpoint's policy is lag, never drift; S10: the connector, which egress status judges by the ARN the file
 # records, compared as egress status compares connectors (a final :N version dropped: the file holds the live read's
 # ARN), and the names of the proxy documents, which every egress command holds to the ones it sends; S13: the relay's
-# instance, addresses and security group, which egress status's relay rows read), space-separated; "-" when the file
-# does not exist. Only keys whose lag egress status would call drift belong here: each one listed skips post-deploy's
-# drift check until make infra-status WRITE=1.
+# instance, addresses and security group, which egress status's relay rows read; the messenger's table and endpoint, by
+# which it expects one more port and one more endpoint), space-separated; "-" when the file does not exist. Only keys
+# whose lag egress status would call drift belong here: each one listed skips post-deploy's drift check until make
+# infra-status WRITE=1.
 infra_state_lag() {
     printf '%s' "$1" | node -e '
 const fs = require("fs");
@@ -897,7 +932,8 @@ const keys = { proxyInstanceId: "proxy_instance_id", proxyPrivateIp: "proxy_priv
     transcriptsBucketPolicySha256: "transcripts_bucket_policy_sha256", proxyRouteTableId: "proxy_route_table_id",
     connectorArn: "connector_arn", proxyReloadDocument: "proxy_reload_document", proxyStatusDocument: "proxy_status_document",
     proxyPatchDocument: "proxy_patch_document", relayInstanceId: "relay_instance_id", relayPrivateIp: "relay_private_ip", relayPublicIp: "relay_public_ip",
-    relaySecurityGroupId: "relay_security_group_id" };
+    relaySecurityGroupId: "relay_security_group_id", messengerTable: "messenger_table", dynamodbEndpointId: "dynamodb_endpoint_id",
+    dynamodbEndpointPolicySha256: "dynamodb_endpoint_policy_sha256" };
 // normalize_connector (src/bridge/egress/mod.rs): trimmed, a final all-digit segment after the resource name dropped.
 const connector = (a) => { const p = a.trim().split(":"); return p.length >= 8 && /^[0-9]+$/.test(p[p.length - 1]) ? p.slice(0, -1).join(":") : a.trim(); };
 const same = (k, a, b) => (k === "connectorArn" ? connector(a) === connector(b) : a === b);
@@ -1368,6 +1404,7 @@ builds) cmd_builds "$@" ;;
 set-status) cmd_set_status "$@" ;;
 prune) cmd_prune "$@" ;;
 vm-guard) cmd_vm_guard ;;
+messenger-guard) cmd_messenger_guard ;;
 delete-image) cmd_delete_image ;;
 checklist) cmd_checklist ;;
 connector-wait) cmd_connector_wait ;;
@@ -1381,5 +1418,5 @@ post-deploy) cmd_post_deploy "$@" ;;
 identity) cmd_identity "$@" ;;
 stack-deployer) cmd_stack_deployer ;;
 key-issue) cmd_key_issue "$@" ;;
-*) echo "usage: ops.sh snapshot <prefix> | wait | status | versions | builds [VERSION] | set-status ACTIVE|INACTIVE VERSION | prune KEEP [1] | vm-guard | delete-image | checklist | connector-wait | connector-status | connector-probe | connector-delete | plan-gate [--known-documents POLICY...] | replace-guard | plan-errors | post-deploy [--after-failure] | identity deployer|ops|root-keys|breakglass [LABEL] | stack-deployer | key-issue LABEL USER sealed|handover [first] (the plan on stdin for plan-gate, replace-guard, plan-errors)" >&2; exit 2 ;;
+*) echo "usage: ops.sh snapshot <prefix> | wait | status | versions | builds [VERSION] | set-status ACTIVE|INACTIVE VERSION | prune KEEP [1] | vm-guard | messenger-guard | delete-image | checklist | connector-wait | connector-status | connector-probe | connector-delete | plan-gate [--known-documents POLICY...] | replace-guard | plan-errors | post-deploy [--after-failure] | identity deployer|ops|root-keys|breakglass [LABEL] | stack-deployer | key-issue LABEL USER sealed|handover [first] (the plan on stdin for plan-gate, replace-guard, plan-errors)" >&2; exit 2 ;;
 esac

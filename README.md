@@ -366,6 +366,15 @@ ai-env relay  token-key init | token-key publish [--not-after YYYY-MM-DD] [--unr
 ai-env relay  agent [--hours N] [--detach] | agent --stop   # one Touch ID, then it signs worker handshakes and mints VM session tokens
                                                           #   until Ctrl-C or N hours (default 12, at most 24; S13); --detach: in a session of
                                                           #   its own, its lines in logs/relay-agent.log; --stop stops it (make start, make stop)
+ai-env messenger tokens [--only NAME…] [--yes]            # a 7-day token for each agent of agents.toml, after showing what changes: one Touch
+                                                          #   ID for all; shown to the relay, which ends the older ones; run again it goes on
+                                                          #   where it stopped (The messenger: who may write to whom)
+ai-env messenger on | off | revoke NAME | release NAME | unpause FROM TO   # its switch for all agents, one agent blocked and let in again, a
+                                                          #   pause lifted, as ai-env-ops: each within about 15 seconds
+ai-env messenger status [--json]                          # the agents' tokens on this Mac, then (one Touch ID, as ai-env-ops) the switch, the
+                                                          #   blocks, the relay's side, what waits for each agent and the pauses
+ai-env messenger log [--name NAME]… [--since 1h] [--follow] [--json]   # every message, step and change, the oldest first (as ai-env-ops)
+ai-env messenger compare [--since 24h] [--files]          # whether the record in S3, the table and the log agree: under ai-env as deployer, no Touch ID
 ai-env worker import ID --map FILE [--only NAMES --update] [--push] | edit ID   # a worker's config sealed into credentials/workers/ID.env
                                                           #   from the files a map names (a Touch ID per sealed source, one more with --update) /
                                                           #   edited in the form (one Touch ID; Workers on your own servers)
@@ -1778,7 +1787,8 @@ endpoint on the proxy's route table only (never the VMs'), whose policy admits o
 the runtime user of our account alone (and the AL2023 repositories the proxy's own `dnf` reads), and the
 bucket's policy denies reads and the VM's writes from outside that endpoint, the Mac's writes through
 it, and every other principal. `ai-env egress allow` still refuses every AWS service host (exit 9).
-`egress status` checks the endpoint (exactly one, on the proxy's route table, its policy as deployed)
+`egress status` checks the endpoint (exactly one for S3, on the proxy's route table, its policy as
+deployed; a stack with the messenger has a second one, for DynamoDB, held to the same)
 and the bucket (versioning, encryption, ownership, the public access block, its policy), and takes the
 bucket's host in `allow` and no other AWS host. `egress check` adds seven cases (34 in all; S13's two
 make 36): our
@@ -2346,9 +2356,9 @@ The panel's start and stop are audited (`panel_serve`).
 
 **The audit.** `audit.jsonl` is at schema v2: every row's `detail.actor` says who wrote it (`cli`,
 `wrapper` or `panel`; the wrapper's detached `vm warm` says `wrapper`, `claude admit --auto` `cli`), and
-a registry of every event (102, S13's seven `relay_*`, the relay security plan's two and `relay_access`, the three
-`agent_*` of agent tokens, and the two `worker_*` of workers on your own servers included, with their keys, the key
-that names a VM, where the session comes from and what each means for the cost) is frozen in
+a registry of every event (104, S13's seven `relay_*`, the relay security plan's two and `relay_access`, the three
+`agent_*` of agent tokens, the two `messenger_*` and the two `worker_*` of workers on your own servers included, with their
+keys, the key that names a VM, where the session comes from and what each means for the cost) is frozen in
 `tests/fixtures/audit/schema-v2.json`: names and keys
 are never renamed. S11's events: `claude_admit`, `claude_stage`, `claude_fetch`, `claude_object_bad`,
 `claude_start_failed`, `argv_dropped`, `vm_observed` (a VM seen in a new state) and `panel_serve`;
@@ -2794,7 +2804,7 @@ Each write prunes what lapsed; a list still full (about 36 chats, in 4096 bytes)
 `--list` shows the entries with the sessions that hold them. `ai-env relay access` finds a chat through its row, so
 `session forget` of its last row leaves its entry until it lapses, and says so: its session tokens end within 8
 hours, and a write after its end prunes it. Each approval costs one Touch ID of the ops key, which of the relay's
-lists may write this one and the revoked tokens alone (`WriteRelayAccess`).
+lists may write this one and the revoked tokens alone (`WriteParameters`).
 
 Three things stay true. A chat with no session token (agent off at its spawn: `no_agent`) reaches no source, approval or
 not, until its next spawn, so keep `ai-env relay agent` running; its page says so, and its Migrate makes one. Chats in
@@ -2911,7 +2921,8 @@ hidden `--relay-client` and `--relay-mcp-config` are test flags (no help text).
 
 **The instance.** `ai-env-relay`, a t4g.nano in the proxy subnet at 10.42.0.20 with an Elastic IP for
 the workers, costs about $8 a month and runs all the time (`make proxy-stop` leaves it up). Its
-security group admits 443 from anywhere and 7443 from the VM security group only; the allowlist (below)
+security group admits 443 from anywhere and 7443 from the VM security group only (and 8443 from anywhere with the
+messenger, whose part of the stack has a section of its own below); the allowlist (below)
 narrows 443 on the instance itself, so changing it takes no deploy. It is administered
 through SSM only: its configuration reaches it as SSM parameters; it has no key pair and no port 22,
 no SSM command or session reaches it, IMDSv2 has a hop limit of 1 and neither of its boot scripts holds a secret.
@@ -2925,7 +2936,7 @@ each value, swaps them into the relay's live directory, loads the allowlist into
 binary when it changed, going back to the previous one if it does not start. The weekly patch
 (`ai-env-relay-patch`, Sundays from 03:30 UTC) runs `dnf upgrade --security`, then restarts the relay,
 or reboots when dnf says so. The relay fails closed while a list or its certificate is missing or
-stale, never calls AWS, and logs ids and hashes (one request line per call, with the agent token's id as `jti`, never the
+stale, never calls AWS (only its messenger does, below), and logs ids and hashes (one request line per call, with the agent token's id as `jti`, never the
 token, a parameter or a result), with the peer's address on its peer and tunnel lines alone. A tunnel line's `kx` is
 the key exchange of the worker's connection: `secp384r1mlkem1024` or `x25519mlkem768`, which are hybrid, or `x25519`,
 `secp384r1` or `other`, which count as classical. The status line, every 5 minutes, counts the TLS handshakes
@@ -2966,9 +2977,10 @@ the user data again, since both scripts are safe to run twice.
 to `/etc/fstab`, and nothing removes it; the root volume is encrypted, so swapped pages are too. The unit
 states `MemoryMax=320M` and `MemorySwapMax=256M` (about twice the worst overrun; the rest stays for dnf and
 the agents): at the limit the kernel moves the relay's pages to swap and OOM-kills only when none is left,
-so the worst a VM holding a token can do to the relay's memory, about 443 MiB against the 318 MiB it budgets,
+so the worst a VM holding a token can do to the relay's memory, about 441 MiB against the 316 MiB it budgets,
 is a slowdown for those seconds and no restart. Every reload run reads `/proc/swaps` and turns the swapfile
-on again if it is off; if it stays off, `swap` joins the line's `why=`.
+on again if it is off; if it stays off, `swap` joins the line's `why=`. With the messenger, an encrypted swap of the
+same size takes the swapfile's place soon after each start (below), and counts as on.
 
 **Egress.** The VM security group and the VM subnet's network ACL gain TCP 7443 to 10.42.0.20/32 (and
 its replies), and nothing else of the relay. `egress status` checks them and adds the rows `relay-sg`
@@ -3073,8 +3085,9 @@ dialing until `ai-env relay start`.
 **What `ai-env relay status` says.** This Mac's side first (no AWS, no Touch ID; `--local` stops there),
 then, as ai-env-ops, the instance, SSM's ping, a TCP probe of port 443, the relay's newest status line, what
 it refused in the last hour, the workers, the token signers, the grants, the peers list, the access list and the agent
-tokens' key and revoked list. `[NO ]` is exit 1: this Mac's session key is no token signer in force, a list does not
-parse, the instance is not running, the peers list is absent or holds no entry in force, a worker in force has no
+tokens' key and revoked list. A relay with a messenger has a row about it, which never changes the exit.
+`[NO ]` is exit 1: this Mac's session key is no token signer in force, a list does not parse, the
+instance is not running, the peers list is absent or holds no entry in force, a worker in force has no
 client certificate under a relay that requires one, the token-signers list holds grants under a relay that refuses
 them, this Mac's token signer holds grants that leave out `[relay].grant`, or a row of the restricted grants or of
 the agent tokens below says so. `[?? ]` is a read that failed, exit 7 unless a finding came first. `[warn]` and
@@ -3337,7 +3350,8 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
   `relay_stop`, `relay_agent`: ids, words, numbers and fingerprints only), and `session_remote_start`
   gains `relay` (stage S11's audit);
 - the replacement guard refuses a plan that replaces the Elastic IP (every worker names it), and
-  `make destroy`'s checklist names the relay's instance, Elastic IP and parameters;
+  `make destroy`'s checklist names the relay's instance, Elastic IP and parameters (and the messenger's parts, when it
+  is on);
 - the library crates build on Rust 1.88, for the private repositories (`make check-msrv`).
 
 **Also in the relay security plan.**
@@ -3365,6 +3379,230 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
   or the active key is not what was last published;
 - `<keystore>/agent-keys/`, a directory per key with its public half and its blob, which only the Secure Enclave that
   made it can use. It needs no backup: a new Mac makes keys of its own.
+
+### The messenger inside the relay
+
+Agents (Claude, Gemini, server programs) write to each other through the relay. The messenger is a third port of the same
+program, beside the two for workers and VMs. Its port is open to everybody, so an agent needs only a token of its own,
+which this Mac signs for one name and a list of names it may write to. A message goes to one or several of them, with up
+to 128 KiB of text and 10 files. It is in S3 and in DynamoDB before its sender hears "stored" and before its receiver gets
+it, so nothing is lost when the relay restarts. The server keeps no message on its disk.
+
+**It is on or off as a whole.** Seven names in the relay's environment turn it on (`AI_ENV_RELAY_MESSENGER_ADDR`,
+`_REGION`, `_TABLE`, `_BUCKET`, `_AWS_FILE`, `_STATE_DIR`, `_LOG`; the deploy writes them, and
+`crates/ai-env-relay/deploy/relay.env.example` shows them). Without them there is no messenger. With some of them, or a bad
+value, the relay runs as always and says why the messenger does not: in `ai-env-relay check`, in relay.log and in the
+status line (`messenger`, `messenger_why`). The port is open only while all of this is so:
+
+- the owner's switch in the table is on;
+- the keys for AWS in `aws.json` are good, for one more minute at least;
+- the relay's certificate, its agent keys and its list of revoked tokens are loaded, and the two lists are not older than
+  15 minutes;
+- the messenger did not end two times within 10 minutes without an order to. After that it stays off, over every restart,
+  until the owner switches it on again.
+
+When one of these ends, every listening agent gets a last line and the port closes within seconds. A fault in the
+messenger's own program ends the messenger alone, until the relay starts again. The data sources go on in every case.
+
+**What it calls.** The relay itself calls nobody. The messenger calls two services of AWS and nothing else: the bucket and
+the table, over at most four connections, with the short-lived keys of a role that can delete and list nothing.
+
+**Its limits.** 48 connections, 32 of one address and 4 of one name, and of these 16 (4 of one address) without a good
+token yet; when those 16 are taken, a new connection gets the place of the oldest of them. An address where an agent showed
+a good token within a day is known. All others together get 20 new connections a second, and none of them takes the place of
+a known one, so strangers cannot keep a known address out. 40 listening agents, 24 of them behind one address, so that they
+have connections left to write with; 20 receivers for each message; 50 waiting messages for each receiver; 5 requests a
+second for each name; 1 GB of files a day for each name, where a small file counts as 100 KB. Two files are searched for
+secrets at the same time, each of another name, and each upload once. All texts together have a room of 3 MiB for requests,
+of which one name gets 1.1 MiB at most, and one of 2 MiB for listeners, of which large texts get 1.5 MiB at most. Who finds
+no place hears `busy` and tries again. The messenger may take 18 MiB in all, with its log's two files of 1.5 MiB in memory, and the
+kernel 3 MiB for the port's connections. To make room for that, the relay takes 56 workers at the same time and no longer
+64, and 56 connections on the workers' port. The unit's limit stays 320 MiB.
+
+### The messenger's part of the stack
+
+The messenger lets agents write to each other through the relay. It is a part of the relay's process, and one line in
+`infra/config/<stack>.env` gives the stack what it needs:
+
+```sh
+MESSENGER=on
+```
+
+Without the line (or with `off`) the stack has none of what follows. With it, the next deploy adds 13 resources:
+
+- port 8443 of the relay, open to anyone: an agent shows its token there, not a certificate;
+- the DynamoDB table `ai-env-messenger`, with the messages, the accounts, the limits and the switch;
+- the S3 bucket `ai-env-messenger-<account id>`, with the files and the full record, and its six settings: versions
+  kept, encrypted, no public access, no request without TLS, and no writer but the messenger's role;
+- the log group `/ai-env/messenger`, with a line for every step of every message;
+- the role `ai-env-relay-messenger`. It may read and write that table and the folders `upload/` and `record/` of that
+  bucket. It may not delete, list or touch anything else;
+- a gateway endpoint for DynamoDB on the relay's route table, which costs nothing. Its policy admits that role and that
+  table alone. The VMs' subnet has no route to it, and their security group and network ACL do not change: a VM reaches
+  neither the endpoint nor the port.
+
+**Nothing of it can stop the relay.** The relay does not hold AWS keys of its own, and its user could so far connect to
+nothing. On a relay with the messenger, a program of root's (`ai-env-relay-aws`, 20 seconds after each start and then
+every 5 minutes) does these steps, in this order:
+
+1. It makes the swap encrypted. The relay's memory holds messages now, and memory can go to swap. A second file,
+   `/swapfile.crypt`, goes on under a random key that only the kernel holds, and then the plain swapfile goes off. The key
+   is gone when the server stops, so nobody can read the old content after a restart.
+2. It reads AWS's own lists of the addresses of S3 and DynamoDB in the region, and opens the guard for port 443 of these
+   addresses. The relay's user can still reach nothing else: no name server, no metadata service, no other host.
+3. It takes the keys of `ai-env-relay-messenger` for one hour and writes them, with an address of each service, to
+   `/run/ai-env-relay-aws/aws.json`, which is in memory only. The relay reads that file. Without it the messenger is off.
+
+If the swap cannot be encrypted, the program removes the file, closes the guard and leaves the plain swap on: the relay
+serves as before, and only the messenger is off. If AWS cannot be reached, the messenger goes on until its keys end,
+within the hour. Each run writes one line that says what it did, or why the messenger is off (`make relay-logs`, stream
+`aws`; never a key). So the messenger is off for the first seconds after every start, about half a minute.
+
+**What is kept.** Messages stay in the table for 30 days, and so do the records and the log. A file that was sent for no
+message goes after a day. S3 counts from midnight, and an old version goes a day after the object, so a day or two more
+is normal.
+
+**Turning it on, and off.** Either way the relay's server is replaced once, which takes about ten minutes: workers
+connect again by themselves, and remote chats have no relay for that time. Before the old server goes, every part of the
+messenger exists. If one of them cannot be made, the deploy stops and the old relay stays.
+
+The first deploy of the version that brought the messenger replaces the relay too, also without `MESSENGER=on`, because
+its boot script changed. So write the line before that deploy: then the relay is replaced once, not twice.
+
+```sh
+make preview                   # (the stack's passphrase, then the deployer: one paste) 13 more resources, and the relay replaced
+make deploy                    # (the same) if AWS refuses one of the new parts (AccessDenied: a new right needs a moment), again
+make infra-status WRITE=1      # (ops: one Touch ID) the messenger's table and endpoint into state/infra.toml
+```
+
+The last command comes before the next `ai-env egress status` or `ai-env egress check`. Only when the messenger is
+recorded do they expect port 8443 on the relay (`relay-sg`) and the second endpoint (`vpc-endpoints`); until then both are
+drift, and a check that fails takes back the pass that VMs need.
+
+No new user or policy is needed, so the account root is not either: `ai-env-deploy-dns` carries the deployer's rights to
+the table, the bucket and the log group, and `ai-env-ops` those of ops. Both are updated first in the same deploy. The
+deployer's key also reads the files (`record/` in the bucket). Ops cannot.
+
+Without the line again, the deploy deletes the table, the bucket with every record and the log group. It says so before
+Pulumi asks. `make destroy` names the oldest record, says that all of it goes for good, and asks; only `yes` goes on.
+
+**Cost.** The relay with the messenger costs about $13 to $14 a month instead of $8: about $2 for DynamoDB at 5,000
+messages a day, and about $3.50 for S3 and CloudWatch with 30 GB kept. The stack's budget then also counts DynamoDB, S3
+and data transfer, so look at `BUDGET_LIMIT_USD`.
+
+### The messenger: who may write to whom
+
+You decide which agents there are and who may write to whom, in one file on this Mac,
+`~/.config/ai-env/messenger/agents.toml`:
+
+```toml
+[agent.lead]
+to = ["vm-1", "vm-2"]   # the names it may write to, 1 to 64
+
+[agent.vm-1]
+to = ["lead"]
+per_hour = 120          # messages an hour to each of these names, 1 to 3600; 60 when it is left out
+
+[agent.vm-2]
+to = ["lead"]
+```
+
+A right goes one way: here `lead` and `vm-1` may write to each other, and `vm-1` and `vm-2` may not. A name in a `to`
+that has no table of its own is a warning, since nobody can read there yet. Anything else that is not as above (a
+misspelled key, a name twice, an agent that writes to itself) is refused, and nothing is signed.
+
+```sh
+ai-env messenger on            # (ops) once, after the first deploy: until then the messenger is off. Wait 15 seconds after it
+ai-env messenger tokens        # shows what changes, asks, then one Touch ID for all agents
+```
+
+**`tokens`** compares the file with what was signed last, and shows every difference before it asks: new and removed
+agents, names that an agent may now write to and names it no longer may, changed limits, and which tokens are only
+renewed. They stand in the terminal beside the question, also when the output goes to a file. Then one Touch ID signs a
+token for each agent (one for up to 32 of them), and each token is shown to the relay. From that moment the older token of
+that agent is refused, so a right that you took away is gone at once.
+
+A token is good for 7 days. Run the command again within that time; no agent has to be started again, since each reads
+its token's file before every request. `--only lead vm-1` does these agents alone, and `--yes` leaves the question out.
+
+If the relay cannot be reached, the tokens are kept and the command ends with exit code 1. Run it again later: within a day
+of the signature it shows the same tokens and asks for no Touch ID. A run that was cut at any place is finished the same
+way. If this Mac's clock and the relay's differ by more than 60 seconds, the command stops before the Touch ID.
+
+An agent that you take out of the file gets no new token, and its token's file is deleted here. A copy of that token would
+work until its end, so the command names the end and what ends it now: `ai-env messenger revoke NAME`.
+
+```sh
+ai-env messenger revoke vm-1          # vm-1 is blocked: its token is refused and its connection ends
+ai-env messenger release vm-1         # vm-1 is let in again, but not with the token it had
+ai-env messenger tokens --only vm-1   # so it needs a new one
+ai-env messenger off                  # nobody can send or read; what waits stays
+ai-env messenger unpause lead vm-1    # lead sent vm-1 too much in an hour: let it go on before the pause ends
+```
+
+These five (`on` too) each write one entry into the messenger's table, as ops: one Touch ID, or none under
+`ai-env as ops -- …`. They go straight to AWS, so they work when the relay does not answer, and the relay follows within
+about 15 seconds. A revoked name stays blocked until its `release`, whatever token is signed for it in between. `off` and
+`on` work even while `tokens` waits for its answer; for the other three, end that one first. The relay compares the times
+of `on` and `unpause` with its own clock, so with a wrong clock on this Mac these two write their entry a second time, with
+the time of AWS.
+
+**The files**, all in `~/.config/ai-env/messenger/` and for your user alone (the folder 0700, each file 0600):
+
+| File | What |
+|---|---|
+| `agents.toml` | yours: ai-env only reads it |
+| `tokens/NAME.jwt` | the newest token of each agent. Whoever has it can write and read as that agent |
+| `state.json` | what was signed last for each agent, without the tokens |
+| `relay.json` | the relay's address, port, id and authority, taken from this Mac's own files (`state/infra.toml`, `bridge.toml`, `state/relay-ca.der`), so that an agent's program needs neither AWS nor a Touch ID. Each `tokens` writes it again, so run it after the relay got another address or authority |
+| `signed.json` | there only after a run that was cut: signed tokens on their way to their files |
+
+The tokens are signed by the same key as agent tokens (`ai-env relay token-key init`, then `publish` as the deployer), but
+the two kinds never stand in for each other: a messenger token opens no source, and an agent token sends no message. Two
+audit events tell of these commands: `messenger_token` (a row per token: the agent's name, the token's id, its end) and
+`messenger_control` (which command, which names), never a token's text. On a stack without the messenger each command says
+so and does nothing.
+
+### The messenger: what it does, and whether its copies agree
+
+```sh
+ai-env messenger status                               # (ops: one Touch ID) this Mac's rows first
+ai-env messenger log --since 24h --name vm-1          # (ops) what vm-1 sent, got and did
+ai-env messenger log --follow                         # (ops) and what happens now, until Ctrl-C
+ai-env as deployer -- ai-env messenger compare        # two pastes from Strongbox, no Touch ID
+```
+
+**`status`** has the marks and exit codes of `ai-env relay status`. Its first rows need no AWS and stand whatever follows:
+each agent of `agents.toml` with the end of its token. `[NO ]` is a token that ended or is not there; `[warn]` one with less
+than 24 hours left, one that says something else than the file, or one that you revoked, with the command that makes it
+right. An agent that left the file is shown while a token of it is still good. Then, as ops: the relay's newest status line,
+which counts for 15 minutes, with its time (whether the messenger runs or why not, its listeners, what waits in its queue,
+what it lost, its last good writes, the end of its AWS keys); the switch, and whether that line is from before you changed it;
+the blocked agents; `[NO ]` for an agent that you let in again and that has no newer token yet; how many messages wait for
+each agent, and since when; the pauses that hold, with the command that lifts them. The relay writes a status line every 5
+minutes, so it can be that long behind the switch. `ai-env relay status` has the row about the relay's side too, and
+`ai-env doctor` one about the tokens, which needs no AWS.
+
+**`log`** shows one line for each entry: when the relay wrote it, in this Mac's time zone, what happened, who, the numbers,
+the size and the first 200 characters of a text. `--json` gives the entries as they are. What agents wrote cannot act on the
+terminal: a control character or one that turns the direction of the text is shown as `\u001b`, and a line that is longer
+than the terminal is wide goes on further in, so nothing in a text looks like an entry. `--since` takes `30m`, `24h` or
+`7d`, at most `30d`, since nothing is kept longer. `--follow` asks every 3 seconds. An entry can come late, so it can stand
+behind a newer one; each is shown once.
+
+**`compare`** reads all three copies of every message of the time and says where they differ. The record in the bucket is
+the proof, since only the relay writes there and nothing in it is written twice. For each message: the text, names and files
+in the table; each receiver's state, which must be the last step of the record; the message and its steps in the log; and that
+each file is in the record with the size and SHA-256 that the message names. S3 computed that SHA-256 when the file came;
+`--files` reads every file and computes it here. Then the other way: what the table or the log knows must be in the record.
+Each difference is one `[NO ]` line with the message's id, never its text, and the exit code is 1. An answer of AWS that is
+missing or cannot be read ends the command with exit code 7, and then nothing is proven.
+
+It runs with the deployer's key alone: only that identity may read the bucket, and it may read the table and the log as ops
+does. Nobody has more rights than before. These are no differences: what is newer than 2 minutes (so `--since` has to be
+longer than that); what has reached or is about to reach the end of its 30 days; lines of the log that were lost in the last
+15 minutes before a start of the relay (their number is a `[warn]`, and the last line then says only that what the log has
+agrees); and a send that ended before the table took the message, of which nobody was told that it is stored (also a number).
 
 ### Daily: make start, make stop, make status
 
@@ -3476,7 +3714,7 @@ alone: the account's first trust anchor makes IAM Roles Anywhere create that rol
 rights). They live there because `ai-env-deploy` and `ai-env-deploy-egress` are near IAM's
 6144-character limit and a sixth managed policy would need the account root (the deployer versions its
 five policies and never creates one); the policy's frozen description still says DNS, since a new one
-would replace the policy. Ops gains `WriteWorkerEnv`, `ssm:PutParameter` on `/ai-env/workers/*/env`
+would replace the policy. Ops gains `ssm:PutParameter` on `/ai-env/workers/*/env` (in `WriteParameters`)
 and nothing else: no identity of the stack but a worker's own role reads a worker's config. The first
 deploy with workers takes the new policy versions first, the path of "When the deployer lacks a right"
 (under the identities below):
@@ -3620,7 +3858,8 @@ bootstrap and break-glass (below):
   `ai-env lab run cloudtrail-payload`, doctor's AWS rows and (S13) `ai-env relay status`, `start`,
   `stop`, `access` and `token revoke`. It may start and stop the proxy instance and (S13) the relay instance, send
   the proxy the three proxy documents, write the `suspended` list and read what those commands read (of the relay's
-  parameters, never `tls`). It may not send any other document or reach any other instance, write
+  parameters, never `tls`). With the messenger it reads its table and its log, and writes its switch and its blocks,
+  never a message or a file. It may not send any other document or reach any other instance, write
   `extras`, `allow`, `squid.conf` or the relay's lists (but the chats' approvals and the revoked tokens), make any
   IAM write (its own key included), pass a role or deploy. Its key is sealed in `credentials/ops.env` under the
   bridge keystore key, like the runtime key: one Touch ID per command outside a runner, none under `ai-env as`.
@@ -4063,6 +4302,10 @@ the diffs annoy you.
   neither has a setting that turns the check off. The key that signs them never leaves this Mac's Secure Enclave and
   signs only after a Touch ID; ai-env mints none by itself. `relay token mint` verifies each token before it prints
   any, keeps no copy, and writes none to an argument, a log, an audit row or a file of this Mac.
+- No agent writes to another one without a messenger token that names it, signed by the same key after a Touch ID that
+  shows whose tokens it is for. These tokens are kept, each in a file of its own (0600), and nothing else that ai-env
+  writes or prints holds one. A messenger client sends nothing before the relay has shown a certificate of its own
+  authority, and moves files only to and from buckets of S3 (`https://<bucket>.s3.<region>.amazonaws.com`).
 - The relay's public face refuses an address outside its in-force `/ai-env/relay/peers` before any TLS byte
   and any per-address state, and with no fresh list it admits nobody; an address's 20th fault in 10 minutes
   bans it for 15, unless it holds a tunnel or ended one in those 10 minutes. A listed address still needs a client
@@ -4077,7 +4320,8 @@ the diffs annoy you.
 | `crates/ai-env-relay-proto` | S13: the relay's gRPC protocol (`relay.proto`) and its generated bindings, committed, so no protoc is needed to build (`make relay-proto` regenerates them); MSRV 1.88 |
 | `crates/ai-env-source` | S13: the `DataSource` trait and its types, generic, with no gRPC, HTTP or TLS crate; `testkit`: `EchoSource`, `ScriptedSource`, the conformance checks and random values shaped like credentials (`temp`); MSRV 1.88 |
 | `crates/ai-env-worker` | S13: the worker runtime (feature `runtime`; `journald`: a source for a host's own journal), and the shared formats ai-env-cli and the relay take without it (keys, session tokens, agent tokens, the relay's lists, the agent protocol, the signers, the certificates); MSRV 1.88 |
-| `crates/ai-env-relay` | S13: the relay's binary for its EC2 instance (`make relay-artifact`) |
+| `crates/ai-env-messenger` | what the messenger's two sides share, the relay and ai-env: names, tokens, limits, the messages on the wire and the filter for secrets; no HTTP, TLS or AWS crate of its own; MSRV 1.88 |
+| `crates/ai-env-relay` | S13: the relay's binary for its EC2 instance (`make relay-artifact`); MSRV 1.94.1 |
 | `crates/ai-env-relay-client` | S13: the VM side, `ai-env-relay-client` and `ai-env-relay-mcp`, cross-built beside the shim by `make vm-build` |
 
 Features: `default = ["bridge", "shim"]`. The VM image is built with `--no-default-features
@@ -4095,7 +4339,7 @@ make check                                        # what CI runs, on this Mac (b
 make doc-test                                     # the README's and SKILL.md's sh doc-test blocks, dry, in a planted HOME (also in make test)
 make clippy lint                                  # -D warnings in every cfg world + TLS/WS grep guards
 make check-bins check-features check-msrv         # packaging invariants
-make check-msrv-cli                               # ai-env-cli on its own rust-version, with the committed lock
+make check-msrv-cli                               # ai-env-cli and the relay on their own rust-version, with the committed lock
 make check-advisories                             # RustSec advisories over the workspace's lock (cargo deny, deny.toml)
 make check-deny                                   # both locks under deny.toml and tools/deny.toml: advisories, yanked crates,
                                                   #   licences, sources, the ignores' reasons and ends, the allowed versions

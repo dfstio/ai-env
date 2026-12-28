@@ -19,20 +19,22 @@ import * as fs from "fs";
 import * as path from "path";
 import * as zlib from "zlib";
 import { EgressConfig, embedded, renderTemplate } from "./egress-spec";
-import { BUCKET_PREFIX, RELAY_KEY_PREFIX } from "./policies";
+import { MESSENGER_LOG, messengerSettings } from "./messenger-spec";
+import { BUCKET_PREFIX, MESSENGER_LOG_GROUP, MESSENGER_ROLE_NAME, RELAY_KEY_PREFIX, messengerBucketName } from "./policies";
 
 /**
- * infra/relay: the relay's user-data.sh and boot.sh, reload.py (and its .gz) and cloudwatch-agent.json. Neither script
- * carries a comment (R-96: user-data.sh's bytes count against EC2's 16 384), so their steps and their reasons are here,
- * in their order. Both are safe to run twice (I-R26).
+ * infra/relay: the relay's user-data.sh and boot.sh, reload.py (and its .gz) and cloudwatch-agent.json, and for the
+ * messenger boot-messenger.sh and messenger-aws.py. No boot script carries a comment (R-96: user-data.sh's bytes count
+ * against EC2's 16 384), so their steps and their reasons are here, in their order. All are safe to run twice (I-R26).
  *
  * user-data.sh, the user data (LD-R56: the first script fetches and runs the second, whose hash it pins):
  * - the 512 MiB swapfile first, on for good and in /etc/fstab, and nothing removes it (LD-R57). dnf and the aws CLI would
  *   be OOM-killed at t4g.nano memory without it, and the relay's memory rests on it for good, not only the setup: at the
  *   unit's MemoryMax=320M the kernel moves the relay's pages to swap and OOM-kills only when none is left (the unit
  *   allows it 256 MiB, MemorySwapMax, about twice the worst overrun; the rest stays for dnf and the agents), so LD-R50's
- *   worst case, about 443 MiB, is a slowdown and not a restart. The root volume is encrypted (LD-I18), so swapped pages
- *   are too. The reload turns it on again if it is ever off (`why=swap` if it stays off);
+ *   worst case, about 441 MiB, is a slowdown and not a restart. The root volume is encrypted (LD-I18), so swapped pages
+ *   are too. The reload turns it on again if it is ever off (`why=swap` if it stays off), unless the messenger's
+ *   encrypted swap of the same size is on in its place (messenger-aws.py below);
  * - the boot object, `aws s3api get-object` in reload.py's form, retried for about 5 minutes (the endpoint and the
  *   instance role's first credentials), each try cut at 60 s;
  * - its SHA-256 against the one rendered in: only the deployer can write the object, and a replaced one runs nothing. A
@@ -65,6 +67,24 @@ import { BUCKET_PREFIX, RELAY_KEY_PREFIX } from "./policies";
  *   (unix.Setgroups) and then execs from whichever thread it runs on, so cwagent's membership alone left the agent, now
  *   and then, without the group: it shipped the 0644 logs and never read requests.log (agent issue 1140; the first
  *   deploy's agent, 8 Nov). With the drop-in every thread holds it, whichever one execs.
+ *
+ * The messenger (MESSENGER=on) adds to this, and nothing of it can stop the relay:
+ * - its settings in relay.env, written with the others since the relay may start right after. A setting the relay does not
+ *   know or cannot use leaves the messenger off;
+ * - two entries in the CloudWatch agent's file: the messenger's own log, which the relay writes in /run, in a log group of
+ *   its own, and the root unit's log (aws.log) beside the relay's other logs;
+ * - boot-messenger.sh, after the last line of boot.sh: messenger-aws.py with its unit and its timer. The relay serves by
+ *   then. A step that fails ends the script, with a line in the journal. cryptsetup is on AL2023's standard image; the
+ *   package of that name brings it if it is not, with three tries as for the packages of boot.sh, since nothing tries
+ *   again later. A failed install is no reason to stop: the unit says what is missing.
+ *
+ * messenger-aws.py, root's, 20 s after each start and every 5 minutes at the 30th second (the reload runs at the full
+ * minute). A second swapfile goes on through dm-crypt with a random key of this start, then the first goes off. So from
+ * the start until its first run the plain swap is on, as it must be (dnf, the reload), and the messenger is off: the
+ * folder with its keys is in /run, which a start empties. It writes aws.json, with the keys of the messenger's role and the
+ * addresses of S3 and DynamoDB, only while all swap in use is encrypted. If the encrypted swap cannot be made, the plain
+ * one stays on, the relay serves as before, and aws.log says why the messenger is off. It also opens the guard for port 443
+ * of AWS's ranges for the two services. guard.nft itself allows no connection, so a start of the guard closes it again.
  */
 export const RELAY_DIR = path.join(__dirname, "relay");
 
@@ -75,9 +95,10 @@ export function relayDeployDir(): string {
 }
 
 /** Every token each template must carry (renderTemplate: a missing one means a value never reaches the instance). */
-export const RELAY_TOKENS: Readonly<Record<"user-data.sh" | "boot.sh" | "cloudwatch-agent.json" | "ai-env-relay.service", readonly string[]>> = {
+export const RELAY_TOKENS: Readonly<Record<"user-data.sh" | "boot.sh" | "boot-messenger.sh" | "cloudwatch-agent.json" | "ai-env-relay.service", readonly string[]>> = {
     "user-data.sh": ["REGION", "BUCKET", "BOOT_KEY", "BOOT_HASH"],
-    "boot.sh": ["PARAM_PREFIX", "REGION", "RELAY_IP", "RELAY_PORT", "VM_SUBNET_CIDR", "RELOAD_PY_GZ", "CW_AGENT_JSON", "RELAY_UNIT", "GUARD_UNIT", "GUARD_NFT"],
+    "boot.sh": ["PARAM_PREFIX", "REGION", "RELAY_IP", "RELAY_PORT", "VM_SUBNET_CIDR", "RELOAD_PY_GZ", "CW_AGENT_JSON", "RELAY_UNIT", "GUARD_UNIT", "GUARD_NFT", "MESSENGER_SETTINGS"],
+    "boot-messenger.sh": ["MESSENGER_AWS_PY", "MESSENGER_ROLE_ARN"],
     "cloudwatch-agent.json": ["LOG_GROUP"],
     // R's file, in relayDeployDir().
     "ai-env-relay.service": ["RELAY_IP", "RELAY_PORT"],
@@ -98,7 +119,7 @@ export const RELAY_REQUIRED_LINES: Readonly<Record<"ai-env-relay.service" | "ai-
         "Requires=ai-env-relay-guard.service", "ConditionPathExists=/var/lib/ai-env-relay/live/tls.pem", "Type=notify", "ExecStart=/usr/local/libexec/ai-env-relay/current",
         "ExecReload=/bin/kill -HUP $MAINPID", "EnvironmentFile=/etc/ai-env-relay/relay.env", "User=ai-env-relay", "Group=ai-env-relay", "NoNewPrivileges=yes",
         "ProtectSystem=strict", "IPAddressDeny=169.254.0.0/16 fd00:ec2::/32", "InaccessiblePaths=/run/dbus", "InaccessiblePaths=-/run/systemd/resolve",
-        "MemorySwapMax=256M", "LogsDirectory=ai-env-relay/requests",
+        "MemorySwapMax=256M", "LogsDirectory=ai-env-relay/requests", "RuntimeDirectory=ai-env-relay", "RuntimeDirectoryMode=0750", "RuntimeDirectoryPreserve=yes",
         "StandardOutput=append:/var/log/ai-env-relay/relay.log", "StandardError=append:/var/log/ai-env-relay/relay.log", "WantedBy=multi-user.target",
     ],
     "ai-env-relay-guard.service": ["ExecStart=/usr/sbin/nft -f /etc/ai-env-relay/guard.nft", "RequiredBy=ai-env-relay.service"],
@@ -139,9 +160,12 @@ const PLACEHOLDER = /@[A-Z_]+@/;
  * does not decompress to reload.py byte for byte; a file of R's missing, carrying a placeholder it should not, or
  * without one of its RELAY_REQUIRED_LINES as a whole line; a GUARD_WEAKENING word in guard.nft; a heredoc delimiter of
  * boot.sh in a file it embeds as text (the heredoc would end early; base64 cannot hold one). The boot object's size has
- * no limit (LD-R56): only the user data is held to EC2's (renderRelayUserData).
+ * no limit (LD-R56): only the user data is held to EC2's (renderRelayUserData). With `messengerAccount`, the account's id,
+ * the relay has the messenger. Without it the texts name nothing of it but two things that are always there, the runtime
+ * directory in the relay's unit and the encrypted swap that reload.py knows: so the first deploy of this version replaces
+ * the relay in every stack.
  */
-export function renderRelayFiles(cfg: EgressConfig, region: string, dir = RELAY_DIR, deployDir = relayDeployDir()): RelayFiles {
+export function renderRelayFiles(cfg: EgressConfig, region: string, dir = RELAY_DIR, deployDir = relayDeployDir(), messengerAccount?: string): RelayFiles {
     const read = (d: string, file: string): string => {
         const p = path.join(d, file);
         if (!fs.existsSync(p)) throw new Error(`${p} not found (the relay's ${d === dir ? "boot files, infra/relay" : "unit and IMDS guard, crates/ai-env-relay/deploy"})`);
@@ -152,9 +176,15 @@ export function renderRelayFiles(cfg: EgressConfig, region: string, dir = RELAY_
         if (hit) throw new Error(`${path.join(d, file)}: holds the placeholder ${hit[0]}, which nothing fills`);
     };
 
-    const cwAgent = renderTemplate(dir, "cloudwatch-agent.json", RELAY_TOKENS["cloudwatch-agent.json"], { LOG_GROUP: cfg.relayLogGroup });
+    let cwAgent = renderTemplate(dir, "cloudwatch-agent.json", RELAY_TOKENS["cloudwatch-agent.json"], { LOG_GROUP: cfg.relayLogGroup });
     try {
-        JSON.parse(cwAgent);
+        const config = JSON.parse(cwAgent);
+        if (messengerAccount !== undefined) {
+            const entry = (file: string, group: string, stream: string) => ({ file_path: file, log_group_name: group, log_stream_name: `{instance_id}/${stream}`, retention_in_days: -1 });
+            config.logs.logs_collected.files.collect_list.push(
+                entry("/var/log/ai-env-relay/aws.log", cfg.relayLogGroup, "aws"), entry(MESSENGER_LOG, MESSENGER_LOG_GROUP, "messenger"));
+            cwAgent = `${JSON.stringify(config, null, 2)}\n`;
+        }
     } catch (e) {
         throw new Error(`${path.join(dir, "cloudwatch-agent.json")}: not JSON after rendering: ${(e as Error).message}`);
     }
@@ -190,17 +220,28 @@ export function renderRelayFiles(cfg: EgressConfig, region: string, dir = RELAY_
         if (hit) throw new Error(`${path.join(deployDir, "guard.nft")}: the line "${line.trim()}" holds "${hit[1]}": the guard takes no verdict but its chain's policy (one before the rules lets the relay's user past them) and no conntrack (§Q.8 F4) (plans/s13-contracts.md §I-infra.4.5)`);
     }
 
-    const template = read(dir, "boot.sh");
+    const messengerAws = read(dir, "messenger-aws.py");
+    noPlaceholder(dir, "messenger-aws.py", messengerAws);
+
+    const template = read(dir, "boot.sh") + read(dir, "boot-messenger.sh");
     const delimiters = [...template.matchAll(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/g)].map((m) => m[2]);
-    for (const [d, file, body] of [[dir, "cloudwatch-agent.json", cwAgent], [deployDir, "ai-env-relay.service", relayUnit], [deployDir, "ai-env-relay-guard.service", guardUnit], [deployDir, "guard.nft", guardNft]]) {
+    for (const [d, file, body] of [[dir, "cloudwatch-agent.json", cwAgent], [dir, "messenger-aws.py", messengerAws], [deployDir, "ai-env-relay.service", relayUnit],
+        [deployDir, "ai-env-relay-guard.service", guardUnit], [deployDir, "guard.nft", guardNft]]) {
         const hit = delimiters.find((x) => body.includes(x));
         if (hit !== undefined) throw new Error(`${path.join(d, file)} contains ${hit}, a heredoc delimiter of boot.sh: the embedded copy would end early`);
     }
     const base64 = gz.toString("base64").replace(/(.{76})/g, "$1\n").replace(/\n$/, "");
-    const boot = renderTemplate(dir, "boot.sh", RELAY_TOKENS["boot.sh"], {
+    const settings = messengerAccount === undefined ? [] : Object.entries(messengerSettings(messengerBucketName(messengerAccount)));
+    let boot = renderTemplate(dir, "boot.sh", RELAY_TOKENS["boot.sh"], {
         PARAM_PREFIX: cfg.relayParameterPrefix, REGION: region, RELAY_IP: cfg.relayIp, RELAY_PORT: String(cfg.relayPort), VM_SUBNET_CIDR: cfg.vmSubnetCidr,
         RELOAD_PY_GZ: base64, CW_AGENT_JSON: embedded(cwAgent), RELAY_UNIT: embedded(relayUnit), GUARD_UNIT: embedded(guardUnit), GUARD_NFT: embedded(guardNft),
+        MESSENGER_SETTINGS: settings.map(([k, v]) => ` \\\n  '${k}=${v}'`).join(""),
     });
+    if (messengerAccount !== undefined) {
+        boot += renderTemplate(dir, "boot-messenger.sh", RELAY_TOKENS["boot-messenger.sh"], {
+            MESSENGER_AWS_PY: embedded(messengerAws), MESSENGER_ROLE_ARN: `arn:aws:iam::${messengerAccount}:role/${MESSENGER_ROLE_NAME}`,
+        });
+    }
     return { boot, ...relayBootPin(boot), reload, cwAgent, relayUnit, guardUnit, guardNft };
 }
 

@@ -289,6 +289,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: WorkerCmd,
     },
+    /// The messenger, through which agents write to each other: who may write to whom, from ~/.config/ai-env/messenger/agents.toml, signed as one token for each agent (tokens: one Touch ID), its switch and blocks (on, off, revoke, release, unpause) and what it does (status, log), as ai-env-ops: the key of ai-env as …, else credentials/ops.env; and whether its three copies agree (compare)
+    #[cfg(feature = "bridge")]
+    Messenger {
+        #[command(subcommand)]
+        cmd: MessengerCmd,
+    },
     /// Run CMD as one AWS operator identity: deployer (its key pasted from Strongbox), ops (credentials/ops.env, one Touch ID), root (the bootstrap and break-glass only) or ambient (the aws CLI's own credentials, never the root)
     #[cfg(feature = "bridge")]
     As {
@@ -1056,6 +1062,87 @@ pub enum RelayTokenCmd {
         #[arg(long, value_name = "KID", allow_hyphen_values = true)]
         kid: Option<String>,
     },
+}
+
+/// `ai-env messenger …` (feature `bridge`).
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum MessengerCmd {
+    /// Sign a token of 7 days for each agent of agents.toml, all with one Touch ID, after showing what changes, and show them to the relay, which ends the older ones; a run that was cut is finished by the next one
+    Tokens {
+        /// These agents only
+        #[arg(long, value_name = "NAME", num_args = 1..)]
+        only: Vec<String>,
+        /// Do not ask before the Touch ID
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Block an agent at once (as ai-env-ops): its token is refused and its connection ends, until release
+    Revoke {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Let a revoked agent in again (as ai-env-ops); it then needs a new token
+    Release {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Switch the messenger on, for all agents (as ai-env-ops)
+    On,
+    /// Switch the messenger off, for all agents (as ai-env-ops): what waits stays
+    Off,
+    /// Lift the pause after too many messages from one agent to another (as ai-env-ops)
+    Unpause {
+        /// Who wrote too much
+        #[arg(value_name = "FROM")]
+        from: String,
+        /// To whom
+        #[arg(value_name = "TO")]
+        to: String,
+    },
+    /// Show how the messenger is (as ai-env-ops, after what this Mac knows alone): the tokens of agents.toml, the switch, the blocked agents, the relay's side, what waits for each agent and the pauses
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what happened (as ai-env-ops): every message with the beginning of its text, every step of it, and what you changed, the oldest first
+    Log {
+        /// Only what has to do with these agents (repeatable)
+        #[arg(long, value_name = "NAME")]
+        name: Vec<String>,
+        /// How far back: 30m, 24h, 7d; at most 30d
+        #[arg(long, value_name = "TIME", default_value = "1h", value_parser = since)]
+        since: u64,
+        /// Go on with what happens now, until Ctrl-C
+        #[arg(long)]
+        follow: bool,
+        /// The entries as they are, one JSON object a line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare the three copies of every message, the table and the log with the record in S3, as ai-env-deployer, who alone may read all of them (ai-env as deployer -- ai-env messenger compare); exit 1 with a difference
+    Compare {
+        /// How far back: 30m, 24h, 7d; at most 30d, and more than the last 2 minutes, which are not compared
+        #[arg(long, value_name = "TIME", default_value = "24h", value_parser = since)]
+        since: u64,
+        /// Read every file from S3 too and compute its SHA-256 here
+        #[arg(long)]
+        files: bool,
+    },
+}
+
+/// `30m`, `24h` or `7d` in seconds, at most the 30 days that the messenger keeps anything.
+#[cfg(feature = "bridge")]
+fn since(text: &str) -> std::result::Result<u64, String> {
+    let (number, unit) = text.split_at_checked(text.len().saturating_sub(1)).unwrap_or_default();
+    let unit = match unit {
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => 0,
+    };
+    let seconds = number.parse::<u32>().ok().filter(|_| number.bytes().all(|b| b.is_ascii_digit())).map(|n| u64::from(n) * unit);
+    seconds.filter(|s| (1..=ai_env_messenger::limits::KEEP_S).contains(s)).ok_or_else(|| "a time such as 30m, 24h or 7d, at most 30d".to_string())
 }
 
 /// An agent token's three lifetimes.
@@ -2110,6 +2197,8 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "bridge")]
         Cmd::Relay { cmd } => crate::bridge::relay::cli::main(&store, cmd),
         #[cfg(feature = "bridge")]
+        Cmd::Messenger { cmd } => crate::bridge::messenger::main(&store, cmd),
+        #[cfg(feature = "bridge")]
         Cmd::Worker { cmd } => crate::bridge::workers::main(&store, cmd),
         #[cfg(feature = "bridge")]
         Cmd::As { identity, account, check, command } => crate::bridge::identity::cmd_as(&store, identity, account.as_deref(), check, &command),
@@ -2147,7 +2236,7 @@ fn doctor(store: &Keystore, file: &std::path::Path, json: bool) -> Result<()> {
 
 #[cfg(all(test, feature = "bridge"))]
 mod tests {
-    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
+    use super::{since, BoxCmd, Cli, Cmd, EgressCmd, MessengerCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
     use clap::{CommandFactory as _, Parser as _};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2156,6 +2245,16 @@ mod tests {
 
     fn cmd(args: &[&str]) -> Cmd {
         parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}")).cmd
+    }
+
+    #[test]
+    fn the_messengers_times_are_minutes_hours_or_days_up_to_30() {
+        for (text, seconds) in [("30m", 1_800), ("24h", 86_400), ("7d", 604_800), ("30d", 2_592_000), ("720h", 2_592_000), ("1m", 60)] {
+            assert_eq!(since(text), Ok(seconds), "{text}");
+        }
+        for bad in ["", "h", "5", "5s", "0m", "31d", "721h", "-1h", "+1h", " 1h", "1.5h", "1 h", "4294967295d", "99999999999d", "1\u{e9}", "\u{e9}"] {
+            assert_eq!(since(bad), Err("a time such as 30m, 24h or 7d, at most 30d".to_string()), "{bad:?}");
+        }
     }
 
     /// S8's commands and flags (C8) parse with their values; what clap
@@ -2387,6 +2486,29 @@ mod tests {
         assert!(relay.contains("as ai-env-deployer") && relay.contains("as ai-env-ops: the key of ai-env as …, else credentials/ops.env") && !relay.contains("aws CLI"), "{relay}");
         let doctor = about("doctor");
         assert!(doctor.ends_with("(exit 1 when any row is [NO ], 5 when AWS refuses the key of the identity ai-env as declared)") && !doctor.contains("credentials are unavailable"), "{doctor}");
+    }
+
+    /// `messenger`: `tokens` for all or for the names after `--only`; the others take what they are about and nothing else.
+    #[test]
+    fn messenger_commands_parse() {
+        let of = |args: &[&str]| match cmd(&[&["messenger"], args].concat()) {
+            Cmd::Messenger { cmd } => cmd,
+            _ => panic!("{args:?}: not messenger"),
+        };
+        let MessengerCmd::Tokens { only, yes: false } = of(&["tokens"]) else { panic!("tokens") };
+        assert!(only.is_empty());
+        let MessengerCmd::Tokens { only, yes: true } = of(&["tokens", "--only", "a", "b", "--yes"]) else { panic!("tokens --only") };
+        assert_eq!(only, ["a", "b"]);
+        let (MessengerCmd::On, MessengerCmd::Off) = (of(&["on"]), of(&["off"])) else { panic!("on, off") };
+        let MessengerCmd::Revoke { name } = of(&["revoke", "vm-1"]) else { panic!("revoke") };
+        assert_eq!(name, "vm-1");
+        let MessengerCmd::Release { name } = of(&["release", "vm-1"]) else { panic!("release") };
+        assert_eq!(name, "vm-1");
+        let MessengerCmd::Unpause { from, to } = of(&["unpause", "lead", "vm-1"]) else { panic!("unpause") };
+        assert_eq!((from.as_str(), to.as_str()), ("lead", "vm-1"));
+        for bad in [&["messenger"][..], &["messenger", "tokens", "--only"], &["messenger", "tokens", "a"], &["messenger", "on", "a"], &["messenger", "revoke"], &["messenger", "release", "a", "b"], &["messenger", "unpause", "a"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// `relay token` and `relay token-key`: `mint` takes 1 or more scopes, a label and one of three lifetimes, none of them by

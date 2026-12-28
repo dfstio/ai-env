@@ -11,6 +11,10 @@
 // the boot's size has no limit. Neither carries a secret, and a change to either, or to what the boot object embeds,
 // changes the user data, which replaces the instance (the Elastic IP moves to the new one). The scratch:relay-imds,
 // scratch:relay-policy and scratch:relay-eip markers are edited by `make preview-scratch NEGATIVE=relay-imds|relay-role-widen|relay-eip-elsewhere`.
+//
+// The messenger runs in the relay's process. With it the boot script also writes its settings and a root unit for its keys
+// (relay-spec.ts), and the instance waits for every one of its parts (messenger.ts): if one cannot be made, the relay that
+// runs is not replaced.
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -19,6 +23,7 @@ import * as aws from "@pulumi/aws";
 import { Egress, EgressGuard, EgressProviders } from "./egress";
 import { AMI_PARAMETER, EgressSpec, NET } from "./egress-spec";
 import { Artifacts, uploadCopy } from "./image";
+import { Messenger, createMessenger } from "./messenger";
 import { Names, REGION, RELAY_INSTANCE_PROFILE_NAME, RELAY_KEY_PREFIX, RELAY_ROLE_NAME, SSM_INSTANCE_POLICY_ARN, relayRolePolicy, relayTrustPolicy } from "./policies";
 import { relayArtifactValue, renderRelayFiles, renderRelayUserData } from "./relay-spec";
 
@@ -74,17 +79,27 @@ export interface Relay {
     boot: aws.s3.BucketObjectv2;
     artifact: aws.s3.BucketObjectv2;
     artifactParameter: aws.ssm.Parameter;
+    messenger?: Messenger;
 }
 
-/** The relay's resources, every one with the Pulumi name the inventory lists, and nothing else. */
+/** What the messenger's parts need beside the relay's: the stack's account, which their names and documents hold, and the deployer's policy. */
+export interface MessengerDeps {
+    accountId: pulumi.Output<string>;
+    deployDnsPolicy: aws.iam.Policy;
+}
+
+/** The relay's resources, every one with the Pulumi name the inventory lists, and nothing else; the messenger's with `messengerDeps`. */
 export function createRelay(
     spec: EgressSpec, guard: EgressGuard, names: pulumi.Output<Names>, net: Egress, artifacts: Artifacts, relayJson: RelayJson, tags: Record<string, string>,
-    providers: EgressProviders,
+    providers: EgressProviders, messengerDeps?: MessengerDeps,
 ): Relay {
     const cfg = spec.cfg;
     const opts = { provider: providers.aws };
     const named = (name: string) => ({ ...tags, Name: name });
-    const files = renderRelayFiles(cfg, REGION);
+    // Known in a preview either way: the account is the caller's.
+    const files = messengerDeps === undefined
+        ? pulumi.output(renderRelayFiles(cfg, REGION))
+        : messengerDeps.accountId.apply((acct) => renderRelayFiles(cfg, REGION, undefined, undefined, acct));
 
     const logGroup = new aws.cloudwatch.LogGroup(NET.relayLogGroup, { name: cfg.relayLogGroup, retentionInDays: cfg.relayLogRetentionDays, tags }, opts);
     // The boot script, the user data's second step (LD-R56). A changed text is a new key, hence a replacement: the new
@@ -109,6 +124,7 @@ export function createRelay(
     const ssmAttachment = new aws.iam.RolePolicyAttachment(`${RELAY_ROLE_NAME}-ssm`, { role: role.name, policyArn: SSM_INSTANCE_POLICY_ARN }, opts);
     const rolePolicy = new aws.iam.RolePolicy(RELAY_ROLE_NAME, { name: RELAY_ROLE_NAME, role: role.id, policy: names.apply((n) => JSON.stringify(relayRolePolicy(n))) }, opts); // scratch:relay-policy
     const profile = new aws.iam.InstanceProfile(RELAY_INSTANCE_PROFILE_NAME, { name: RELAY_INSTANCE_PROFILE_NAME, role: role.name, tags }, opts);
+    const messenger = messengerDeps && createMessenger(guard, net, messengerDeps.accountId, role, messengerDeps.deployDnsPolicy, tags, providers.aws);
 
     const ami = aws.ssm.getParameterOutput({ name: AMI_PARAMETER }, opts).insecureValue;
     const instance = new aws.ec2.Instance(NET.relayInstance, {
@@ -124,7 +140,7 @@ export function createRelay(
         metadataOptions: { httpEndpoint: "enabled", httpTokens: "required", httpPutResponseHopLimit: 1, instanceMetadataTags: "disabled" }, // scratch:relay-imds
         rootBlockDevice: { volumeType: "gp3", volumeSize: 8, encrypted: true, deleteOnTermination: true },
         creditSpecification: { cpuCredits: "standard" },
-        userData: artifacts.bucket.bucket.apply((bucket) => renderRelayUserData(bucket, files, REGION)),
+        userData: pulumi.all([artifacts.bucket.bucket, files]).apply(([bucket, f]) => renderRelayUserData(bucket, f, REGION)),
         userDataReplaceOnChange: true,
         tags: named(NET.relayInstance),
         volumeTags: named(NET.relayInstance),
@@ -135,11 +151,14 @@ export function createRelay(
         // The fixed private IP cannot be held by two instances.
         deleteBeforeReplace: true,
         // Its boot fetches its boot script and packages (the route, DHCP, the S3 endpoint), its parameters and binary, and ships logs.
-        dependsOn: [net.proxyRouteAssociation, net.dhcpAssociation, net.s3Endpoint, ...net.relayRules, logGroup, boot, artifact, artifactParameter, rolePolicy, ssmAttachment],
+        dependsOn: [
+            net.proxyRouteAssociation, net.dhcpAssociation, net.s3Endpoint, ...net.relayRules, logGroup, boot, artifact, artifactParameter, rolePolicy, ssmAttachment,
+            ...(messenger?.resources ?? []),
+        ],
     });
     guard.track("relay-instance", instance.id);
     const eip = new aws.ec2.Eip(NET.relayEip, { domain: "vpc", tags: named(NET.relayEip) }, opts);
     guard.track("relay-eip", eip.id);
     const eipAssociation = new aws.ec2.EipAssociation(NET.relayEip, { allocationId: eip.allocationId, instanceId: instance.id }, opts); // scratch:relay-eip
-    return { instance, eip, eipAssociation, role, rolePolicy, profile, logGroup, boot, artifact, artifactParameter };
+    return { instance, eip, eipAssociation, role, rolePolicy, profile, logGroup, boot, artifact, artifactParameter, messenger };
 }

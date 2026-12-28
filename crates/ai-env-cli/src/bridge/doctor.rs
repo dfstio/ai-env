@@ -2143,6 +2143,8 @@ pub fn rows(store: &Keystore) -> BridgeDoctor {
             let relay_described = op.and_then(|op| relay_call(true, recorded).map(|id| aws_cmd_as("ec2", &relay_describe_args(id), op).and_then(|cmd| run_capture_cmd(cmd, None, Duration::from_secs(15)))));
             lines.push(row_relay(&state, relay_described.as_ref().map(|r| r.as_deref().map_err(String::as_str))));
             lines.extend(rows_agent_tokens(&cfg, store, unix_now()));
+            let has_messenger = recorded.and_then(|s| s.messenger_table.as_deref()).is_some_and(|table| !table.trim().is_empty());
+            lines.push(crate::bridge::messenger::status::doctor_row(has_messenger, store, unix_now()));
             lines.push(match &vms {
                 Ok(vms) => row_vm_registry(vms, unix_now()),
                 Err(e) => DoctorLine::row(Tag::Warn, format!("vm registry unreadable: {e}")),

@@ -173,6 +173,7 @@ async fn start() -> Relay {
         private_peers: vec!["10.42.1.0/24".parse().unwrap()],
         live_dir: dir.path().to_path_buf(),
         request_log: dir.path().join("requests.log"),
+        messenger: Default::default(),
         limits: limits(),
     };
     let sink = Arc::new(MemorySink::default());

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use ai_env_relay::files::{FETCHED_FILE, TLS_FILE};
 use ai_env_relay::lists::{Grant, SignerEntry, WorkerEntry, AGENT_KEY_FILE, AGENT_REVOKED_FILE, GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
+use ai_env_relay::messenger::settings::Wanted;
 use ai_env_relay::reqlog::MemorySink;
 use ai_env_relay::{Config, Deps, Limits, Peered, RelayApp, RelayError};
 use ai_env_relay_proto::v1::relay_client::RelayClient;
@@ -352,6 +353,11 @@ impl Rig {
 
     /// The rig with these limits and every live file but `skip` written, then polled once.
     pub async fn start_without(limits: Limits, skip: &[&str]) -> Rig {
+        Rig::start_all(limits, skip, Wanted::No).await
+    }
+
+    /// The same with a messenger, which only `app.run()` starts.
+    pub async fn start_all(limits: Limits, skip: &[&str], messenger: Wanted) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::at(T0);
         let sink = Arc::new(MemorySink::default());
@@ -362,6 +368,7 @@ impl Rig {
             private_peers: vec!["10.42.1.0/24".parse().unwrap()],
             live_dir: dir.path().to_path_buf(),
             request_log: dir.path().join("requests.log"),
+            messenger,
             limits,
         };
         let deps = Deps { clock: clock.clone(), sink: sink.clone(), params_key: key_seed(9), notifier: ai_env_relay::notify::Notifier::disabled() };

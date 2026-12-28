@@ -488,9 +488,9 @@ operator-keys-run:
 # under the deployer's runner (which the wrapper's root tier would refuse) never reaches pulumi destroy either. pulumi
 # destroy needs the stack's passphrase: TIER unseals it (A39) when it is not set and the sealed file exists, else
 # Pulumi asks for it on the terminal.
-DESTROY_CONFIRM      = test "$(call cmdline,CONFIRM)" = "destroy-$(STACK)" || { echo "destroy: removes the image and its versions, roles, the deployer, ops and runtime users and their keys, the stack's policies, bucket, log group and budget, the egress VPC, proxy and connector of stack $(STACK); set CONFIRM=destroy-$(STACK) on the command line"; exit 1; }
+DESTROY_CONFIRM      = test "$(call cmdline,CONFIRM)" = "destroy-$(STACK)" || { echo "destroy: removes the image and its versions, roles, the deployer, ops and runtime users and their keys, the stack's policies, bucket, log group and budget, the egress VPC, proxy and connector of stack $(STACK), and the messenger's messages and records; set CONFIRM=destroy-$(STACK) on the command line"; exit 1; }
 DESTROY_BREAKGLASS   = test -n "$(BREAKGLASS_ON)" || { echo "destroy: it deletes the operator users themselves: as the account root only: make destroy CONFIRM=destroy-$(STACK) BREAKGLASS=1 (README \"Break-glass\")"; exit 1; }
-destroy: ## (root, BREAKGLASS=1 only: the account root's own credentials, after the stack's passphrase: one Touch ID unless set; README "Break-glass") S3 part B: pulumi destroy of $(STACK) (CONFIRM=destroy-$(STACK) BREAKGLASS=1; refuses while a VM of the image is not TERMINATED or a connector other than the stack's exists), then the post-destroy checklist
+destroy: ## (root, BREAKGLASS=1 only: the account root's own credentials, after the stack's passphrase: one Touch ID unless set; README "Break-glass") S3 part B: pulumi destroy of $(STACK) (CONFIRM=destroy-$(STACK) BREAKGLASS=1; refuses while a VM of the image is not TERMINATED or a connector other than the stack's exists; with the messenger, names its oldest record and asks), then the post-destroy checklist
 	@$(DESTROY_CONFIRM)
 	@$(DESTROY_BREAKGLASS)
 	@$(call NOT_UNDER_I_OR_P,destroy)
@@ -502,6 +502,7 @@ destroy-run:
 	@$(IDENTITY) breakglass destroy
 	@$(call NOT_UNDER_I_OR_P,destroy)
 	@$(OPS) vm-guard
+	@$(OPS) messenger-guard
 	cd $(INFRA) && $(PULUMI_ENV) pulumi destroy --stack $(STACK)
 	@$(OPS) checklist
 
@@ -561,7 +562,7 @@ egress-logs-run:
 
 # ---- S13: the relay (plans/s13-contracts.md §I-infra.4.7) ----
 
-relay-logs: ## (ops: one Touch ID) S13 part B: tail the relay's log group $(RELAY_LOG_GROUP) (its request log, the reload unit's lines, its diagnostics: ids and hashes only; SINCE=1h, FOLLOW=1)
+relay-logs: ## (ops: one Touch ID) S13 part B: tail the relay's log group $(RELAY_LOG_GROUP) (its request log, the reload unit's lines, the messenger's key and address lines, its diagnostics: ids and hashes only; SINCE=1h, FOLLOW=1)
 	@test -n "$(RELAY_LOG_GROUP)" || { echo "relay-logs: no relayLogGroup in $(EGRESS_CONFIG)"; exit 1; }
 	@$(call NOT_UNDER_I_OR_P,relay-logs)
 	@$(call TIER,ops,relay-logs) $(MAKE) --no-print-directory relay-logs-run

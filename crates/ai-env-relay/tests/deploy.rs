@@ -102,6 +102,12 @@ fn the_relay_unit_is_notify_with_watchdog_and_hardening() {
         ("UMask", "0077"),
         ("LogsDirectory", "ai-env-relay/requests"),
         ("LogsDirectoryMode", "0750"),
+        // The messenger's log lives in /run, whose pages are memory and never reach the disk but through the encrypted
+        // swap. Kept over a restart of the relay, for the CloudWatch agent to read its end; 0750 lets the agent in,
+        // which has the relay's group.
+        ("RuntimeDirectory", "ai-env-relay"),
+        ("RuntimeDirectoryMode", "0750"),
+        ("RuntimeDirectoryPreserve", "yes"),
         ("StandardOutput", "append:/var/log/ai-env-relay/relay.log"),
         ("StandardError", "append:/var/log/ai-env-relay/relay.log"),
         ("MemoryMax", "320M"),

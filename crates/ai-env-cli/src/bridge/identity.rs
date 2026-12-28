@@ -300,7 +300,7 @@ impl EnvKey {
         &self.id[self.id.len() - 4..]
     }
 
-    /// The secret access key: its only read, for a child's environment.
+    /// The secret access key: its only read, for a child's environment and for a request signed here ([`Operator::key`]).
     #[must_use]
     pub fn expose_secret(&self) -> &str {
         &self.secret
@@ -331,6 +331,19 @@ impl Operator {
         match self {
             Operator::Runner { role, .. } => Some(*role),
             Operator::Sealed { .. } => Some(Role::Ops),
+            Operator::Ambient { .. } => None,
+        }
+    }
+
+    /// The key itself, for a request that this process signs: a runner's or the sealed one. `root` and `ambient` have
+    /// none here: the aws CLI finds theirs by its own chain.
+    pub(crate) fn key(&self) -> Option<EnvKey> {
+        match self {
+            Operator::Runner { .. } => match key_variables() {
+                (Some(id), Some(secret)) => EnvKey::new(id, Zeroizing::new(secret)).ok(),
+                _ => None,
+            },
+            Operator::Sealed { key } => EnvKey::new(key.id().to_string(), Zeroizing::new(key.expose_secret().to_string())).ok(),
             Operator::Ambient { .. } => None,
         }
     }
@@ -1019,6 +1032,16 @@ mod foundation_tests {
         assert_eq!(sealed.describe(), "ai-env-ops (key ...T002, credentials/ops.env)");
         assert_eq!(Operator::Ambient { root: true }.describe(), "the account ROOT (ai-env as root)");
         assert_eq!(Operator::Ambient { root: false }.describe(), "the ambient aws CLI identity (ai-env as ambient)");
+    }
+
+    /// Only an operator that holds a key gives one to a request signed here, and `root` and `ambient` hold none. A runner's
+    /// is the pair that its child was given, which another test's process has not.
+    #[test]
+    fn a_request_signed_here_takes_the_sealed_key() {
+        let AwsKey { id, secret } = aws_key("T004");
+        let key = Operator::Sealed { key: env_key("T004") }.key().unwrap();
+        assert!(key.id() == id && key.expose_secret() == secret);
+        assert!([true, false].iter().all(|root| Operator::Ambient { root: *root }.key().is_none()));
     }
 
     /// D13 (recheck): a command printed for a person to run starts with the

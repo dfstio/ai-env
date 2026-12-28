@@ -654,7 +654,7 @@ impl Also {
     }
 }
 
-fn typed_yes(question: &str) -> Result<bool> {
+pub(crate) fn typed_yes(question: &str) -> Result<bool> {
     let mut answer = read_from_tty(&format!("{question} Type yes: "), true)?;
     trim_in_place(&mut answer);
     Ok(answer.eq_ignore_ascii_case("yes"))

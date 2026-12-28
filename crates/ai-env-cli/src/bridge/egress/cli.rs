@@ -27,7 +27,9 @@
 //!   [`RelayState`]: a state without the relay keeps S12's expectations and
 //!   skips the relay rows (shown unknown, so `egress check` cannot pass on
 //!   it); a partial record expects the relay's VM rules and leaves its rows
-//!   unknown.
+//!   unknown. With the messenger recorded ([`MessengerState`]) `relay-sg`
+//!   expects its port and `vpc-endpoints` its endpoint for DynamoDB; without
+//!   it both are drift.
 //! - `egress allow|suspend` edit the `extras`/`suspended` parameters under
 //!   `state/egress.lock`: the three lists are read in one call (a value that
 //!   does not parse is never overwritten), the effective set ((allow ∪
@@ -55,7 +57,7 @@
 use super::ops::{self, arr, text, Invocation, Param, ProxyDoc, Wait};
 use super::{
     effective_hosts, fits_parameter, is_aws_service_host, is_valid_slug, normalize_connector, normalize_host, param_name, parse_extras, parse_hosts, parse_reload_status, proxy_env, render_extras, render_suspended, value_sha256, Extra,
-    PARAMETER_PREFIX, PARAMS, PARAM_MAX_BYTES, PROXY_PORT, RELAY_IP, RELAY_PORT, RESOLVERS,
+    MESSENGER_PORT, PARAMETER_PREFIX, PARAMS, PARAM_MAX_BYTES, PROXY_PORT, RELAY_IP, RELAY_PORT, RESOLVERS,
 };
 use crate::bridge::audit::{self, AuditRow};
 use crate::bridge::awscli::require_operator_account;
@@ -1348,6 +1350,32 @@ impl<'a> RelayState<'a> {
     }
 }
 
+/// The messenger's part of the network as `state/infra.toml` records it. The relay and the proxy's route table are
+/// recorded by themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MessengerState<'a> {
+    /// None of its three keys: a stack without `MESSENGER=on`, where its port and its endpoint are drift.
+    Absent,
+    /// Its gateway endpoint for DynamoDB and the canonical hash of that endpoint's policy.
+    Recorded { endpoint: &'a str, policy: &'a str },
+    /// A partial or malformed record, and why: the rows that depend on it are unknown.
+    Malformed(String),
+}
+
+impl MessengerState<'_> {
+    /// `Recorded` when `messenger_table`, `dynamodb_endpoint_id` (a `vpce-` id) and `dynamodb_endpoint_policy_sha256`
+    /// (64 hex digits) are all set, `Absent` when none is, anything else `Malformed`.
+    fn of(state: &InfraState) -> MessengerState<'_> {
+        match (state.messenger_table.as_deref(), state.dynamodb_endpoint_id.as_deref(), state.dynamodb_endpoint_policy_sha256.as_deref()) {
+            (None, None, None) => MessengerState::Absent,
+            (Some(_), Some(endpoint), Some(policy)) if is_aws_id(endpoint, "vpce-") && is_sha256_hex(policy) => MessengerState::Recorded { endpoint, policy },
+            _ => MessengerState::Malformed(format!(
+                "state/infra.toml records the messenger partially or malformed (messenger_table, dynamodb_endpoint_id and a 64-hex dynamodb_endpoint_policy_sha256: all three or none): {HINT}"
+            )),
+        }
+    }
+}
+
 /// S13: who answers on the relay's address (I-R59): no interface is `ok` (the
 /// relay instance is gone or being replaced: doctor's row is about
 /// availability, LD-I9); else exactly one, the relay instance's, holding
@@ -1469,8 +1497,9 @@ fn proxy_egress_rules() -> Vec<String> {
 /// that group would be a second, unfiltered proxy — and, S13, TCP
 /// [`RELAY_PORT`] to [`RELAY_IP`] unless the state records no relay), the
 /// proxy's, the relay's (skipped without the relay, unknown on a partial
-/// record) and the VPC's default one, exactly as designed.
-fn judge_security_groups(doc: &Value, vm_sg: &str, proxy_sg: &str, proxy_ip: &str, relay: &RelayState<'_>) -> Vec<(&'static str, Judged)> {
+/// record; with the messenger recorded also TCP [`MESSENGER_PORT`] in from
+/// anywhere) and the VPC's default one, exactly as designed.
+fn judge_security_groups(doc: &Value, vm_sg: &str, proxy_sg: &str, proxy_ip: &str, relay: &RelayState<'_>, messenger: &MessengerState<'_>) -> Vec<(&'static str, Judged)> {
     let groups = arr(doc, "SecurityGroups");
     let judge = |found: Option<&Value>, what: String, ingress: Vec<String>, egress: Vec<String>, detail: String| -> Judged {
         let Some(g) = found else { return (Verdict::Drift, format!("{what} is not a security group of the VPC")) };
@@ -1488,16 +1517,24 @@ fn judge_security_groups(doc: &Value, vm_sg: &str, proxy_sg: &str, proxy_ip: &st
             format!("{vm_sg}: no ingress; egress tcp 3128 → {proxy_ip}/32 and tcp {RELAY_PORT} → {RELAY_IP}/32 only"),
         ),
     };
-    let relay_sg = match relay {
-        RelayState::Absent => (Verdict::Skipped, RELAY_ABSENT.to_string()),
-        RelayState::Malformed(why) => unknown(why.clone()),
-        RelayState::Recorded(r) => judge(
-            by_id(r.sg),
-            r.sg.to_string(),
-            vec!["tcp 443 cidr:0.0.0.0/0".to_string(), format!("tcp {RELAY_PORT} sg:{vm_sg}")],
-            proxy_egress_rules(),
-            format!("{}: ingress tcp 443 from 0.0.0.0/0, tcp {RELAY_PORT} from {vm_sg}; egress tcp 443 0.0.0.0/0, udp+tcp 53 to {}", r.sg, RESOLVERS.join(", ")),
-        ),
+    let relay_sg = match (relay, messenger) {
+        (RelayState::Absent, _) => (Verdict::Skipped, RELAY_ABSENT.to_string()),
+        (RelayState::Malformed(why), _) | (_, MessengerState::Malformed(why)) => unknown(why.clone()),
+        (RelayState::Recorded(r), _) => {
+            let mut ingress = vec!["tcp 443 cidr:0.0.0.0/0".to_string(), format!("tcp {RELAY_PORT} sg:{vm_sg}")];
+            let mut port = String::new();
+            if *messenger != MessengerState::Absent {
+                ingress.push(format!("tcp {MESSENGER_PORT} cidr:0.0.0.0/0"));
+                port = format!(", tcp {MESSENGER_PORT} (the messenger) from 0.0.0.0/0");
+            }
+            judge(
+                by_id(r.sg),
+                r.sg.to_string(),
+                ingress,
+                proxy_egress_rules(),
+                format!("{}: ingress tcp 443 from 0.0.0.0/0, tcp {RELAY_PORT} from {vm_sg}{port}; egress tcp 443 0.0.0.0/0, udp+tcp 53 to {}", r.sg, RESOLVERS.join(", ")),
+            )
+        }
     };
     vec![
         ("vm-sg", vm),
@@ -1682,20 +1719,30 @@ impl S9Store<'_> {
     }
 }
 
-/// The S3 gateway endpoint's service (eu-central-1).
+/// A gateway endpoint of the stack: its service's name in the rows, that service in eu-central-1, its id and its
+/// policy's canonical hash.
+struct Gateway<'a> {
+    name: &'static str,
+    service: &'static str,
+    id: &'a str,
+    policy: &'a str,
+}
+
 const S3_SERVICE: &str = "com.amazonaws.eu-central-1.s3";
+const DYNAMODB_SERVICE: &str = "com.amazonaws.eu-central-1.dynamodb";
 /// The states of an endpoint that is history, not a resource.
 const ENDPOINT_GONE: [&str; 4] = ["deleted", "rejected", "failed", "expired"];
 
 /// The VPC's endpoints. Before the S9 deploy (`store` none: S8's rule) none
-/// may exist. With the S9 store recorded, exactly one: an available Gateway
-/// endpoint of `com.amazonaws.eu-central-1.s3` with the recorded id, on
-/// exactly the recorded proxy route table (never the VM table: squid stays
-/// the only way out), its policy's canonical hash the recorded one
-/// (`infra::canonical_policy_sha256`); any other endpoint, or none, is
-/// drift. A store recorded without the endpoint's id, table or hash is
-/// unknown (`make infra-status WRITE=1`).
-fn judge_endpoints(doc: &Value, store: Option<&S9Store<'_>>) -> Judged {
+/// may exist. With the S9 store recorded, exactly one, S3's, and with the
+/// messenger recorded a second, DynamoDB's: each an available Gateway
+/// endpoint of its service with the recorded id, on exactly the recorded
+/// proxy route table (never the VM table: squid stays the only way out), its
+/// policy's canonical hash the recorded one
+/// (`infra::canonical_policy_sha256`); any other endpoint, or one missing,
+/// is drift. A store recorded without the endpoint's id, table or hash is
+/// unknown (`make infra-status WRITE=1`), and so is a partial messenger.
+fn judge_endpoints(doc: &Value, store: Option<&S9Store<'_>>, messenger: &MessengerState<'_>) -> Judged {
     let describe = |e: &Value| (format!("{} {}", text(e, "VpcEndpointId"), text(e, "ServiceName")), text(e, "State").to_string());
     let Some(store) = store else {
         return judge_none(arr(doc, "VpcEndpoints"), describe, &ENDPOINT_GONE, "VPC endpoints");
@@ -1703,14 +1750,34 @@ fn judge_endpoints(doc: &Value, store: Option<&S9Store<'_>>) -> Judged {
     let (Some(id), Some(table), Some(hash)) = (store.endpoint_id, store.route_table, store.endpoint_policy.filter(|h| is_sha256_hex(h))) else {
         return unknown(format!("state/infra.toml records the transcript store without s3_endpoint_id, proxy_route_table_id or a 64-hex s3_endpoint_policy_sha256: {HINT}"));
     };
+    let mut stack = vec![Gateway { name: "S3", service: S3_SERVICE, id, policy: hash }];
+    match messenger {
+        MessengerState::Absent => {}
+        MessengerState::Recorded { endpoint, policy } => stack.push(Gateway { name: "DynamoDB", service: DYNAMODB_SERVICE, id: endpoint, policy }),
+        MessengerState::Malformed(why) => return unknown(why.clone()),
+    }
     let live: Vec<&Value> = arr(doc, "VpcEndpoints").iter().filter(|e| !ENDPOINT_GONE.contains(&text(e, "State").to_ascii_lowercase().as_str())).collect();
-    let mut p: Vec<String> = live.iter().filter(|e| text(e, "VpcEndpointId") != id).map(|e| format!("{} {} ({}) is not the stack's S3 endpoint {id}", text(e, "VpcEndpointId"), text(e, "ServiceName"), text(e, "State"))).collect();
-    let Some(e) = live.iter().find(|e| text(e, "VpcEndpointId") == id) else {
-        p.push(format!("the S3 gateway endpoint {id} does not exist"));
-        return verdict(&p, String::new());
-    };
-    if text(e, "VpcEndpointType") != "Gateway" || text(e, "ServiceName") != S3_SERVICE {
-        p.push(format!("{id} is a {} endpoint of {}, not a Gateway endpoint of {S3_SERVICE}", text(e, "VpcEndpointType"), text(e, "ServiceName")));
+    let names = stack.iter().map(|g| format!("{} endpoint {}", g.name, g.id)).collect::<Vec<_>>().join(" or ");
+    let mut p: Vec<String> = live
+        .iter()
+        .filter(|e| stack.iter().all(|g| text(e, "VpcEndpointId") != g.id))
+        .map(|e| format!("{} {} ({}) is not the stack's {names}", text(e, "VpcEndpointId"), text(e, "ServiceName"), text(e, "State")))
+        .collect();
+    for g in &stack {
+        match live.iter().find(|e| text(e, "VpcEndpointId") == g.id) {
+            Some(e) => p.extend(gateway_problems(e, g, table)),
+            None => p.push(format!("the {} gateway endpoint {} does not exist", g.name, g.id)),
+        }
+    }
+    verdict(&p, stack.iter().map(|g| format!("{}: the one {} gateway endpoint, on {table} only, its policy the stack's", g.id, g.name)).collect::<Vec<_>>().join("; "))
+}
+
+/// What of the live endpoint `e` is not the stack's `g` on exactly the route table `table`.
+fn gateway_problems(e: &Value, g: &Gateway<'_>, table: &str) -> Vec<String> {
+    let Gateway { service, id, policy, .. } = g;
+    let mut p = Vec::new();
+    if text(e, "VpcEndpointType") != "Gateway" || text(e, "ServiceName") != *service {
+        p.push(format!("{id} is a {} endpoint of {}, not a Gateway endpoint of {service}", text(e, "VpcEndpointType"), text(e, "ServiceName")));
     }
     if !text(e, "State").eq_ignore_ascii_case("available") {
         p.push(format!("{id} is {}, not available", text(e, "State")));
@@ -1720,12 +1787,12 @@ fn judge_endpoints(doc: &Value, store: Option<&S9Store<'_>>) -> Judged {
         p.push(format!("{id} is on the route tables {}, not exactly the proxy's [{table}] (the VM table never)", list(&tables)));
     }
     match e.get("PolicyDocument").and_then(Value::as_str).map(crate::bridge::infra::canonical_policy_sha256) {
-        Some(Ok(got)) if got == hash => {}
-        Some(Ok(got)) => p.push(format!("{id}'s policy is not the stack's (canonical sha256 {}…, recorded {}…)", &got[..12], &hash[..12])),
+        Some(Ok(got)) if got == *policy => {}
+        Some(Ok(got)) => p.push(format!("{id}'s policy is not the stack's (canonical sha256 {}…, recorded {}…)", &got[..12], &policy[..12])),
         Some(Err(why)) => p.push(format!("{id}'s policy: {why}")),
         None => p.push(format!("{id} carries no policy document")),
     }
-    verdict(&p, format!("{id}: the one S3 gateway endpoint, on {table} only, its policy the stack's"))
+    p
 }
 
 /// The transcripts bucket (S9), from its five reads (`ops::bucket_reads`:
@@ -2021,6 +2088,7 @@ fn verify(ctx: &Ctx, what: &str) -> Result<(String, Report)> {
     }
     // S13: what the relay rows and the VM rules expect, from the state alone.
     let relay = RelayState::of(&ctx.state);
+    let messenger = MessengerState::of(&ctx.state);
     ctx.operator(what)?;
 
     let mut r = Report::default();
@@ -2047,7 +2115,7 @@ fn verify(ctx: &Ctx, what: &str) -> Result<(String, Report)> {
     r.call("vm-nacl", ops::subnet_network_acls(subnet), |doc| judge_nacl(&doc, subnet, proxy_addr, relay != RelayState::Absent));
     match ops::security_groups(vpc) {
         Ok(doc) => {
-            for (check, judged) in judge_security_groups(&doc, vm_sg, proxy_sg, proxy_addr, &relay) {
+            for (check, judged) in judge_security_groups(&doc, vm_sg, proxy_sg, proxy_addr, &relay, &messenger) {
                 r.push(check, judged);
             }
         }
@@ -2082,7 +2150,7 @@ fn verify(ctx: &Ctx, what: &str) -> Result<(String, Report)> {
     }
     // S9: once state/infra.toml records the transcript store, its endpoint is expected and its bucket gets a row.
     let store = S9Store::of(&ctx.state);
-    r.call("vpc-endpoints", ops::vpc_endpoints(vpc), |doc| judge_endpoints(&doc, store.as_ref()));
+    r.call("vpc-endpoints", ops::vpc_endpoints(vpc), |doc| judge_endpoints(&doc, store.as_ref(), &messenger));
     if let Some(s) = &store {
         let judged = match (s.bucket.filter(|b| crate::wire::s3::is_bucket_name(b)), s.owner.filter(|o| crate::wire::s3::is_account_id(o))) {
             (Some(bucket), Some(owner)) => judge_bucket(bucket, ops::bucket_reads(bucket, owner), s.bucket_policy),
@@ -2319,13 +2387,13 @@ mod tests {
     fn security_groups_are_exactly_as_designed() {
         // S12's rows on a state without the relay (the relay row skipped): the S5 cases below.
         let doc = green_sgs();
-        for (check, (v, d)) in judge_security_groups(&doc, VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent) {
+        for (check, (v, d)) in judge_security_groups(&doc, VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent, &MessengerState::Absent) {
             assert!(v == Verdict::Ok || (check == "relay-sg" && v == Verdict::Skipped), "{check}: {d}");
         }
         let flip = |f: &dyn Fn(&mut Value)| {
             let mut d = green_sgs();
             f(&mut d);
-            judge_security_groups(&d, VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent).into_iter().filter(|(_, (v, _))| *v == Verdict::Drift).map(|(c, (_, d))| format!("{c}: {d}")).collect::<Vec<_>>()
+            judge_security_groups(&d, VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent, &MessengerState::Absent).into_iter().filter(|(_, (v, _))| *v == Verdict::Drift).map(|(c, (_, d))| format!("{c}: {d}")).collect::<Vec<_>>()
         };
         let cidr = flip(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"][0]["IpRanges"] = json!([{"CidrIp": "10.42.0.10/32"}, {"CidrIp": "0.0.0.0/0"}]));
         assert_eq!(cidr.len(), 1);
@@ -2352,7 +2420,7 @@ mod tests {
         assert!(gone[0].contains("is not a security group of the VPC"), "{gone:?}");
 
         // S13 (I-T28): with a recorded relay the deployed answer is green on all four rows, in order.
-        let rows = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &recorded());
+        let rows = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &recorded(), &MessengerState::Absent);
         assert_eq!(rows.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ["vm-sg", "proxy-sg", "relay-sg", "default-sg"]);
         for (check, (v, d)) in &rows {
             assert_eq!(*v, Verdict::Ok, "{check}: {d}");
@@ -2362,7 +2430,7 @@ mod tests {
         let flip13 = |f: &dyn Fn(&mut Value)| {
             let mut d = green_s13_sgs();
             f(&mut d);
-            judge_security_groups(&d, VM_SG, PROXY_SG, PROXY_IP, &recorded()).into_iter().filter(|(_, (v, _))| *v == Verdict::Drift).map(|(c, (_, d))| format!("{c}: {d}")).collect::<Vec<_>>()
+            judge_security_groups(&d, VM_SG, PROXY_SG, PROXY_IP, &recorded(), &MessengerState::Absent).into_iter().filter(|(_, (v, _))| *v == Verdict::Drift).map(|(c, (_, d))| format!("{c}: {d}")).collect::<Vec<_>>()
         };
         let wide = flip13(&|d| d["SecurityGroups"][0]["IpPermissionsEgress"][1]["IpRanges"] = json!([{"CidrIp": "10.42.0.0/24"}]));
         assert!(wide.len() == 1 && wide[0].starts_with("vm-sg: egress: unexpected tcp 7443 cidr:10.42.0.0/24; missing tcp 7443 cidr:10.42.0.20/32"), "{wide:?}");
@@ -2378,16 +2446,80 @@ mod tests {
         assert_eq!(missing, [format!("relay-sg: {RELAY_SG} is not a security group of the VPC")]);
         // Absent (a stack before S13): S12's answer is green with S12's text and the relay row skipped; S13's answer
         // is drift in vm-sg (its relay rule unexpected).
-        let absent = judge_security_groups(&green_sgs(), VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent);
+        let absent = judge_security_groups(&green_sgs(), VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent, &MessengerState::Absent);
         assert_eq!(absent[0].1, (Verdict::Ok, format!("{VM_SG}: no ingress; egress tcp 3128 → 10.42.0.10/32 only")));
         assert_eq!(absent[2], ("relay-sg", (Verdict::Skipped, RELAY_ABSENT.to_string())));
-        let early = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent);
+        let early = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &RelayState::Absent, &MessengerState::Absent);
         assert!(early[0].1 .0 == Verdict::Drift && early[0].1 .1.contains("unexpected tcp 7443 cidr:10.42.0.20/32"), "{early:?}");
         // Malformed: the relay row unknown, the VM group judged with the relay's rule (fail closed).
         let partial = RelayState::Malformed("partial record".into());
-        let m = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &partial);
+        let m = judge_security_groups(&green_s13_sgs(), VM_SG, PROXY_SG, PROXY_IP, &partial, &MessengerState::Absent);
         assert_eq!((m[0].1 .0, m[2].1.clone()), (Verdict::Ok, (Verdict::Unknown, "partial record".to_string())));
-        assert_eq!(judge_security_groups(&green_sgs(), VM_SG, PROXY_SG, PROXY_IP, &partial)[0].1 .0, Verdict::Drift, "a partial record still expects the VM group's relay rule");
+        assert_eq!(judge_security_groups(&green_sgs(), VM_SG, PROXY_SG, PROXY_IP, &partial, &MessengerState::Absent)[0].1 .0, Verdict::Drift, "a partial record still expects the VM group's relay rule");
+    }
+
+    /// The messenger's gateway endpoint for DynamoDB and the hash of its policy, as the state records them.
+    const DYNAMODB_VPCE: &str = "vpce-0fedcba9876543210";
+    fn messenger(policy: &str) -> MessengerState<'_> {
+        MessengerState::Recorded { endpoint: DYNAMODB_VPCE, policy }
+    }
+
+    /// With the messenger recorded the relay's group has its port, open to anywhere, and no other row changes; without
+    /// the port it drifts, and so does the port without the record, from other addresses than anywhere, or beside
+    /// another one. A partial record leaves the row unknown.
+    #[test]
+    fn the_relays_group_has_the_messengers_port_when_it_is_recorded() {
+        let policy = "a".repeat(64);
+        let rows = |doc: &Value, messenger: &MessengerState<'_>| judge_security_groups(doc, VM_SG, PROXY_SG, PROXY_IP, &recorded(), messenger);
+        let with_port = |port: u16, cidr: &str| {
+            let mut d = green_s13_sgs();
+            d["SecurityGroups"][2]["IpPermissions"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": port, "ToPort": port, "IpRanges": [{"CidrIp": cidr}]}));
+            d
+        };
+        let live = with_port(8443, "0.0.0.0/0");
+        let on = rows(&live, &messenger(&policy));
+        assert!(on.iter().all(|(_, (v, _))| *v == Verdict::Ok), "{on:?}");
+        assert_eq!(on[2].1 .1, format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0, tcp 7443 from {VM_SG}, tcp 8443 (the messenger) from 0.0.0.0/0; egress tcp 443 0.0.0.0/0, udp+tcp 53 to 1.1.1.1, 9.9.9.9"));
+        let others = |rows: &[(&'static str, Judged)]| rows.iter().filter(|(c, _)| *c != "relay-sg").cloned().collect::<Vec<_>>();
+        for (doc, messenger, want) in [
+            (&live, &MessengerState::Absent, "ingress: unexpected tcp 8443 cidr:0.0.0.0/0"),
+            (&green_s13_sgs(), &messenger(&policy), "ingress: missing tcp 8443 cidr:0.0.0.0/0"),
+            (&with_port(8443, "10.42.0.0/16"), &messenger(&policy), "ingress: unexpected tcp 8443 cidr:10.42.0.0/16; missing tcp 8443 cidr:0.0.0.0/0"),
+            (&with_port(8444, "0.0.0.0/0"), &messenger(&policy), "ingress: unexpected tcp 8444 cidr:0.0.0.0/0; missing tcp 8443 cidr:0.0.0.0/0"),
+        ] {
+            let got = rows(doc, messenger);
+            assert_eq!(got[2], ("relay-sg", (Verdict::Drift, want.to_string())));
+            assert_eq!(others(&got), others(&on), "the messenger is no matter of another group");
+        }
+        let got = rows(&live, &MessengerState::Malformed("partial record".into()));
+        assert_eq!(got[2].1, (Verdict::Unknown, "partial record".to_string()));
+        assert_eq!(others(&got), others(&on));
+    }
+
+    /// The messenger's three keys are all recorded, or none.
+    #[test]
+    fn the_messengers_record_is_all_three_keys_or_none() {
+        let policy = "a".repeat(64);
+        let state = |table: Option<&str>, endpoint: Option<&str>, policy: Option<&str>| InfraState {
+            messenger_table: table.map(str::to_string),
+            dynamodb_endpoint_id: endpoint.map(str::to_string),
+            dynamodb_endpoint_policy_sha256: policy.map(str::to_string),
+            ..InfraState::default()
+        };
+        let (table, id) = (Some("ai-env-messenger"), Some(DYNAMODB_VPCE));
+        assert_eq!(MessengerState::of(&InfraState::default()), MessengerState::Absent);
+        assert_eq!(MessengerState::of(&state(table, id, Some(&policy))), messenger(&policy));
+        let why = format!("state/infra.toml records the messenger partially or malformed (messenger_table, dynamodb_endpoint_id and a 64-hex dynamodb_endpoint_policy_sha256: all three or none): {HINT}");
+        for bad in [
+            state(table, None, None),
+            state(None, id, Some(&policy)),
+            state(table, None, Some(&policy)),
+            state(table, id, None),
+            state(table, Some("rtb-0a1b2c3d4e5f60002"), Some(&policy)),
+            state(table, id, Some("a")),
+        ] {
+            assert_eq!(MessengerState::of(&bad), MessengerState::Malformed(why.clone()), "{bad:?}");
+        }
     }
 
     /// S13 (I-T30): the relay's three keys are all recorded, or none.
@@ -2493,8 +2625,8 @@ mod tests {
         assert_eq!(judge_dhcp(&dhcp(json!([{"Value": "1.1.1.1"}, {"Value": "9.9.9.9"}])), "dopt-1").0, Verdict::Ok);
         assert_eq!(judge_dhcp(&dhcp(json!([{"Value": "AmazonProvidedDNS"}])), "dopt-1").0, Verdict::Drift);
         assert_eq!(judge_dhcp(&dhcp(json!([{"Value": "1.1.1.1"}, {"Value": "9.9.9.9"}, {"Value": "8.8.8.8"}])), "dopt-1").0, Verdict::Drift);
-        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [{"VpcEndpointId": "vpce-1", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "deleted"}]}), None).0, Verdict::Ok);
-        assert!(judge_endpoints(&json!({"VpcEndpoints": [{"VpcEndpointId": "vpce-1", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "available"}]}), None).1.contains("vpce-1 com.amazonaws.eu-central-1.s3 (available)"));
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [{"VpcEndpointId": "vpce-1", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "deleted"}]}), None, &MessengerState::Absent).0, Verdict::Ok);
+        assert!(judge_endpoints(&json!({"VpcEndpoints": [{"VpcEndpointId": "vpce-1", "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "available"}]}), None, &MessengerState::Absent).1.contains("vpce-1 com.amazonaws.eu-central-1.s3 (available)"));
         assert_eq!(judge_nat(&json!({"NatGateways": [{"NatGatewayId": "nat-1", "State": "available"}]})).0, Verdict::Drift);
         let peer = json!({"VpcPeeringConnections": [{"VpcPeeringConnectionId": "pcx-1", "AccepterVpcInfo": {"VpcId": "vpc-0123456789abcdef0"}, "RequesterVpcInfo": {"VpcId": "vpc-9"}, "Status": {"Code": "active"}}, {"VpcPeeringConnectionId": "pcx-2", "AccepterVpcInfo": {"VpcId": "vpc-7"}, "RequesterVpcInfo": {"VpcId": "vpc-8"}, "Status": {"Code": "active"}}]});
         let (v, d) = judge_peering(&peer, "vpc-0123456789abcdef0");
@@ -3073,7 +3205,7 @@ exec "$@""#,
     fn judge_endpoints_holds_the_one_gateway_endpoint() {
         let state = s9_state(&hash(ENDPOINT_POLICY));
         let store = S9Store::of(&state);
-        let judge = |eps: Vec<Value>| judge_endpoints(&json!({"VpcEndpoints": eps}), store.as_ref());
+        let judge = |eps: Vec<Value>| judge_endpoints(&json!({"VpcEndpoints": eps}), store.as_ref(), &MessengerState::Absent);
         let (v, d) = judge(vec![endpoint()]);
         assert_eq!(v, Verdict::Ok, "{d}");
         assert!(d.contains("the one S3 gateway endpoint"), "{d}");
@@ -3111,15 +3243,55 @@ exec "$@""#,
         drift(vec![pending], "is pending, not available");
         // The recorded hash is the stack's; a state recording another one drifts on the very same endpoint.
         let other_hash = s9_state(&"c".repeat(64));
-        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), S9Store::of(&other_hash).as_ref()).0, Verdict::Drift);
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), S9Store::of(&other_hash).as_ref(), &MessengerState::Absent).0, Verdict::Drift);
         // The store half recorded: unknown, naming make infra-status WRITE=1.
         let half = InfraState { s3_endpoint_id: None, ..s9_state(&hash(ENDPOINT_POLICY)) };
-        let (v, d) = judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), S9Store::of(&half).as_ref());
+        let (v, d) = judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), S9Store::of(&half).as_ref(), &MessengerState::Absent);
         assert!(v == Verdict::Unknown && d.contains(HINT), "{d}");
         // Before the S9 deploy: S8's rule.
         assert!(S9Store::of(&InfraState::default()).is_none());
-        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": []}), None).0, Verdict::Ok);
-        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), None).0, Verdict::Drift);
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": []}), None, &MessengerState::Absent).0, Verdict::Ok);
+        assert_eq!(judge_endpoints(&json!({"VpcEndpoints": [endpoint()]}), None, &MessengerState::Absent).0, Verdict::Drift);
+    }
+
+    /// With the messenger recorded `vpc-endpoints` holds two endpoints, S3's and DynamoDB's, and the second to all that
+    /// the first is held to; without the record the second drifts. A partial record is unknown.
+    #[test]
+    fn judge_endpoints_holds_the_messengers_endpoint_when_it_is_recorded() {
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["dynamodb:GetItem"],"Resource":["arn:aws:dynamodb:eu-central-1:123456789012:table/ai-env-messenger"]}]}"#;
+        let policy_hash = hash(policy);
+        let state = s9_state(&hash(ENDPOINT_POLICY));
+        let store = S9Store::of(&state);
+        let judge = |eps: Vec<Value>, messenger: &MessengerState<'_>| judge_endpoints(&json!({"VpcEndpoints": eps}), store.as_ref(), messenger);
+        let dynamodb = |key: &str, value: Value| {
+            let mut e = endpoint();
+            e["VpcEndpointId"] = json!(DYNAMODB_VPCE);
+            e["ServiceName"] = json!("com.amazonaws.eu-central-1.dynamodb");
+            e["PolicyDocument"] = json!(policy);
+            e[key] = value;
+            e
+        };
+        let live = || dynamodb("VpcEndpointType", json!("Gateway"));
+        let (v, d) = judge(vec![endpoint(), live()], &messenger(&policy_hash));
+        assert_eq!((v, d), (Verdict::Ok, format!("{VPCE}: the one S3 gateway endpoint, on {PROXY_RTB} only, its policy the stack's; {DYNAMODB_VPCE}: the one DynamoDB gateway endpoint, on {PROXY_RTB} only, its policy the stack's")));
+
+        let (v, d) = judge(vec![endpoint(), live()], &MessengerState::Absent);
+        assert_eq!((v, d), (Verdict::Drift, format!("{DYNAMODB_VPCE} com.amazonaws.eu-central-1.dynamodb (available) is not the stack's S3 endpoint {VPCE}")));
+        let mut third = live();
+        third["VpcEndpointId"] = json!("vpce-00000000000000001");
+        for (eps, want) in [
+            (vec![endpoint()], format!("the DynamoDB gateway endpoint {DYNAMODB_VPCE} does not exist")),
+            (vec![endpoint(), dynamodb("State", json!("deleted"))], format!("the DynamoDB gateway endpoint {DYNAMODB_VPCE} does not exist")),
+            (vec![live()], format!("the S3 gateway endpoint {VPCE} does not exist")),
+            (vec![endpoint(), live(), third], format!("vpce-00000000000000001 com.amazonaws.eu-central-1.dynamodb (available) is not the stack's S3 endpoint {VPCE} or DynamoDB endpoint {DYNAMODB_VPCE}")),
+            (vec![endpoint(), dynamodb("RouteTableIds", json!([PROXY_RTB, VM_RTB]))], format!("{DYNAMODB_VPCE} is on the route tables [{PROXY_RTB}, {VM_RTB}], not exactly the proxy's [{PROXY_RTB}] (the VM table never)")),
+            (vec![endpoint(), dynamodb("PolicyDocument", json!(ENDPOINT_POLICY))], format!("{DYNAMODB_VPCE}'s policy is not the stack's (canonical sha256 {}…, recorded {}…)", &hash(ENDPOINT_POLICY)[..12], &policy_hash[..12])),
+            (vec![endpoint(), dynamodb("ServiceName", json!(S3_SERVICE))], format!("{DYNAMODB_VPCE} is a Gateway endpoint of {S3_SERVICE}, not a Gateway endpoint of com.amazonaws.eu-central-1.dynamodb")),
+            (vec![endpoint(), dynamodb("State", json!("pending"))], format!("{DYNAMODB_VPCE} is pending, not available")),
+        ] {
+            assert_eq!(judge(eps, &messenger(&policy_hash)), (Verdict::Drift, want));
+        }
+        assert_eq!(judge(vec![endpoint(), live()], &MessengerState::Malformed("partial record".into())), (Verdict::Unknown, "partial record".to_string()));
     }
 
     /// The transcripts bucket's row: versioning enabled, one SSE-S3 rule,

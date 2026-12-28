@@ -231,6 +231,11 @@ fn ca_certificate(paths: &Paths, what: &str) -> Result<Vec<u8>> {
     cert.ok_or_else(|| CliError::AuthUnavailable(format!("relay {what}: state/relay-ca.der does not exist: make the relay CA with ai-env relay tls init")))
 }
 
+/// The CA's certificate as PEM, for the messenger's `relay.json`.
+pub(crate) fn ca_pem(paths: &Paths) -> Result<String> {
+    Ok(certs::pem("CERTIFICATE", &ca_certificate(paths, "ca")?))
+}
+
 /// The CA again, for `relay <what>`: one unseal (one Touch ID), its key and `cert` as one (a mismatch is exit 9).
 fn unsealed_ca(store: &Keystore, paths: &Paths, cert: &[u8], what: &str) -> Result<Issued> {
     let key = unseal_ca(store, paths)?;

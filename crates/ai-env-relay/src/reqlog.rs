@@ -95,11 +95,13 @@ pub const RELOAD_KEYS: [&str; 7] = ["ts", "ev", "file", "outcome", "version", "e
 pub const PEER_KEYS: [&str; 6] = ["ts", "ev", "face", "peer", "reason", "suppressed"];
 /// The status line's keys (R-67; `log_suppressed`, F23; `peers_version`, `peers_age_s` and `client_certs`, §RS.3.1;
 /// `access_version` and `access_age_s`, R-146; the agent key's and the revoked list's; `kx_hybrid` and `kx_classic`, the
-/// handshakes of each key exchange).
-pub const STATUS_KEYS: [&str; 31] = [
+/// handshakes of each key exchange; the messenger's at the end, which a reader of before them skips).
+pub const STATUS_KEYS: [&str; 40] = [
     "ts", "ev", "relay_version", "protocol", "uptime_s", "tunnels", "sources_live", "sources_offline", "calls_in_flight", "sessions", "workers_version",
     "workers_age_s", "signers_version", "signers_age_s", "grants_version", "grants_age_s", "peers_version", "peers_age_s", "access_version", "access_age_s",
     "agent_keys_version", "agent_keys_age_s", "revoked_version", "revoked_age_s", "tls_loaded", "client_certs", "kx_hybrid", "kx_classic", "unknown_frames", "log_dropped", "log_suppressed",
+    "messenger", "messenger_why", "messenger_listeners", "messenger_waiting", "messenger_lost", "messenger_log_dropped", "messenger_bucket_good",
+    "messenger_table_good", "messenger_keys_until",
 ];
 
 /// R-63: the first 16 hex characters of HMAC-SHA256(key, params).
@@ -170,6 +172,24 @@ pub struct StatusLine {
     pub log_dropped: u64,
     /// relay.log lines its cap suppressed (F23, `LogCap`).
     pub log_suppressed: u64,
+    /// The messenger: `none` without its settings, `on` while its port is open, else `off`.
+    pub messenger: &'static str,
+    /// Why it is off: a text of its own that shows no value of a setting; empty otherwise.
+    pub messenger_why: String,
+    /// Who listens there.
+    pub messenger_listeners: u64,
+    /// Entries of its record that wait for S3.
+    pub messenger_waiting: u64,
+    /// Entries of its record that were given up.
+    pub messenger_lost: u64,
+    /// Lines that its own log lost.
+    pub messenger_log_dropped: u64,
+    /// The last write that S3 took from it, unix seconds; 0 for none since the start.
+    pub messenger_bucket_good: u64,
+    /// The same of DynamoDB.
+    pub messenger_table_good: u64,
+    /// Until when its keys for AWS are good, unix seconds; 0 without any.
+    pub messenger_keys_until: u64,
 }
 
 /// The kinds R-66 limits, each to its own `log_refusals_per_min` with its own `suppressed` count. The peer lines are
@@ -509,6 +529,15 @@ impl RequestLog {
             .num("unknown_frames", s.unknown_frames)
             .num("log_dropped", s.log_dropped)
             .num("log_suppressed", s.log_suppressed)
+            .str("messenger", s.messenger)
+            .str("messenger_why", &s.messenger_why)
+            .num("messenger_listeners", s.messenger_listeners)
+            .num("messenger_waiting", s.messenger_waiting)
+            .num("messenger_lost", s.messenger_lost)
+            .num("messenger_log_dropped", s.messenger_log_dropped)
+            .num("messenger_bucket_good", s.messenger_bucket_good)
+            .num("messenger_table_good", s.messenger_table_good)
+            .num("messenger_keys_until", s.messenger_keys_until)
             .done();
         self.sink.write_line(&line);
     }
@@ -524,8 +553,9 @@ static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
 /// The transport crates relay.log holds at `error` (F23): none of their `warn` lines is operator-actionable, and h2
 /// writes one for every PING ACK a peer sends that answers no ping of its own. A directive's target is a prefix, so
-/// `hyper` holds hyper-util too.
-pub const TRANSPORT_TARGETS: [&str; 5] = ["h2", "hyper", "rustls", "tonic", "tower"];
+/// `hyper` holds hyper-util too. `aws_sigv4` is held for another reason: its trace lines show the requests it signs, a
+/// link's signature among them.
+pub const TRANSPORT_TARGETS: [&str; 6] = ["aws_sigv4", "h2", "hyper", "rustls", "tonic", "tower"];
 
 /// relay.log's level filter: `spec` (`RUST_LOG`; `info` when absent or unreadable), then each of `TRANSPORT_TARGETS`
 /// at `error`, which replaces what `spec` said of that same target. A directive for a module inside one is more
@@ -720,11 +750,20 @@ mod tests {
             unknown_frames: 0,
             log_dropped: 0,
             log_suppressed: 0,
+            messenger: "off",
+            messenger_why: "switched off".into(),
+            messenger_listeners: 21,
+            messenger_waiting: 22,
+            messenger_lost: 23,
+            messenger_log_dropped: 24,
+            messenger_bucket_good: 25,
+            messenger_table_good: 26,
+            messenger_keys_until: 27,
         });
         let lines = sink.lines();
         assert_eq!(lines.len(), 6);
         assert_eq!((CALL_KEYS.len(), LIST_KEYS.len()), (21, 13), "jti in both");
-        assert_eq!(STATUS_KEYS.len(), 31, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic; four of the agent lists");
+        assert_eq!(STATUS_KEYS.len(), 40, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic; four of the agent lists; nine of the messenger");
         assert_eq!(STATUS_KEYS[16..20], ["peers_version", "peers_age_s", "access_version", "access_age_s"], "R-146: right after peers_age_s");
         // The peers, access, agent list, client_certs and kx keys in their place, each with its own value.
         assert!(
@@ -732,6 +771,13 @@ mod tests {
                 r#""grants_age_s":0,"peers_version":"0123456789abcdef","peers_age_s":7,"access_version":"fedcba9876543210","access_age_s":9,"agent_keys_version":"0011223344556677","agent_keys_age_s":11,"revoked_version":"7766554433221100","revoked_age_s":13,"tls_loaded":false,"client_certs":true,"kx_hybrid":3,"kx_classic":4,"unknown_frames":0"#
             ),
             "{}",
+            lines[5]
+        );
+        assert!(
+            lines[5].ends_with(
+                r#""log_suppressed":0,"messenger":"off","messenger_why":"switched off","messenger_listeners":21,"messenger_waiting":22,"messenger_lost":23,"messenger_log_dropped":24,"messenger_bucket_good":25,"messenger_table_good":26,"messenger_keys_until":27}"#
+            ),
+            "the messenger's after all others: {}",
             lines[5]
         );
         assert!(lines[2].contains(r#""sdk":"0.1.0","kx":"x25519","phase":"auth""#), "kx right after sdk: {}", lines[2]);
@@ -897,12 +943,14 @@ mod tests {
     /// then holds it to its budget; the relay's own lines all pass.
     #[test]
     fn relay_log_holds_the_transport_crates() {
-        assert_eq!(TRANSPORT_TARGETS, ["h2", "hyper", "rustls", "tonic", "tower"], "each crate's warn line below");
+        assert_eq!(TRANSPORT_TARGETS, ["aws_sigv4", "h2", "hyper", "rustls", "tonic", "tower"], "each crate's warn line below");
         let written = Written::default();
         let w = written.clone();
-        let spec = "info,h2=warn,hyper=debug,rustls=warn,tonic=warn,tower=warn";
+        let spec = "trace,aws_sigv4=trace,h2=warn,hyper=debug,rustls=warn,tonic=warn,tower=warn";
         tracing::subscriber::with_default(log_subscriber(Some(spec), 2, move || w.clone()), || {
             for _ in 0..10 {
+                // Such a line shows a request with its signature.
+                tracing::trace!(target: "aws_sigv4::http_request::sign", "a transport warning");
                 tracing::warn!(target: "h2::proto::ping_pong", "recv PING ack that we never sent");
                 tracing::warn!(target: "hyper::proto", "a transport warning");
                 tracing::warn!(target: "hyper_util::server::conn", "a transport warning");

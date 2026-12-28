@@ -336,6 +336,7 @@ async fn serve_both_faces(w: &World, live: &Path, client: &ClientCert, point: &c
         private_peers: vec!["127.0.0.0/8".parse().unwrap()],
         live_dir: live.to_path_buf(),
         request_log: live.join("requests.log"),
+        messenger: Default::default(),
         // A Ping each second, so a worker's `check` hears the relay at once; no HTTP/2 keepalive (R's own tests').
         limits: Limits { h2_keepalive_s: 0, ping_interval_ms: 1000, ..Limits::default() },
     };
@@ -519,6 +520,7 @@ async fn split_catalog(w: &World, live: &Path, client: &ClientCert, ring: AgentR
         private_peers: vec!["127.0.0.0/8".parse().unwrap()],
         live_dir: live.to_path_buf(),
         request_log: live.join("requests.log"),
+        messenger: Default::default(),
         limits: Limits { h2_keepalive_s: 0, ping_interval_ms: 1000, ..Limits::default() },
     };
     let deps = Deps { clock: Arc::new(SystemClock), sink: Arc::new(MemorySink::default()), params_key: key_seed(9), notifier: Notifier::disabled() };

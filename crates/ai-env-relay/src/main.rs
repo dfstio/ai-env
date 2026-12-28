@@ -4,8 +4,8 @@
 //! Exit codes: run 0 after a clean stop, 1 on a runtime failure (a bind, a server error), 2 when the config is
 //! refused; `check` 0 when the five files the relay needs are loaded, their four JSON lists fresh, and the access list
 //! missing or loaded and fresh (R-144: no chat holds more than its token until the first approval), 1 otherwise, 2 when
-//! the config is refused. `check` binds nothing and writes nothing, and never prints a key, a glob, a source name or a
-//! chat.
+//! the config is refused; what is wrong with the messenger's settings is its last line and changes no exit code. `check`
+//! binds nothing and writes nothing, and never prints a key, a glob, a source name or a chat.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 use ai_env_relay::config::{Config, DEFAULT_ENV_FILE};
 use ai_env_relay::files::{Live, Loaded, Poll, TLS_FILE};
 use ai_env_relay::lists::{GRANTS_FILE, SIGNERS_FILE, WORKERS_FILE};
+use ai_env_relay::messenger::settings::Wanted;
 use ai_env_relay::{Deps, RelayApp, RELAY_VERSION};
 use clap::{Parser, Subcommand};
 
@@ -237,6 +238,12 @@ fn check(env_file: &Path) -> ExitCode {
             }
             (_, None) => println!("{file}: missing"),
         }
+    }
+    // The last line, which no exit code follows: a fault here keeps the messenger off and the relay as it is.
+    match &cfg.messenger {
+        Wanted::No => println!("messenger: none"),
+        Wanted::Yes(_) => println!("messenger: its settings are good"),
+        Wanted::Broken(why) => println!("messenger: off ({why})"),
     }
     if ok {
         ExitCode::SUCCESS

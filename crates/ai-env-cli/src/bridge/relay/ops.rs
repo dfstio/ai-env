@@ -32,6 +32,7 @@ use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
 use crate::bridge::egress::ops::{self, arr, text, Wait};
 use crate::bridge::egress::{local_pass, EgressVerified, LocalPass, RELAY_LOG_GROUP};
 use crate::bridge::infra::read_infra_state;
+use crate::bridge::messenger::status::messenger_row;
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
 use crate::wire::time::{rfc3339_utc, unix_now, unix_now_ms};
@@ -81,7 +82,7 @@ const AGENT_KEY_DUE_S: u64 = 30 * 86_400;
 
 /// What a row says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
+pub(crate) enum Mark {
     Ok,
     /// A finding: exit 1.
     No,
@@ -117,18 +118,27 @@ impl Mark {
 /// The rows of one `status` run, and its JSON (WM-R47, §RS.3.2, R-146): always the eight keys `instance`, `workers`,
 /// `token_signers`, `grants`, `peers`, `access`, `status` and `mac`, `null` for what was not read (`--local`, a failed
 /// read, a list that does not parse). `status` is the verdict and the rows; the relay's newest status line (B-12) rides in
-/// `instance.status_line`, the refused hour in `instance.refused`, the disk in `instance.disk_full`.
+/// `instance.status_line`, the refused hour in `instance.refused`, the disk in `instance.disk_full`. `ai-env messenger
+/// status` has rows, marks and exits of the same kind, and keys of its own.
 #[derive(Default)]
-struct Report {
-    rows: Vec<(Mark, String)>,
-    doc: serde_json::Map<String, Value>,
+pub(crate) struct Report {
+    /// The command, for its error.
+    what: &'static str,
+    /// The keys that `--json`'s object always has.
+    keys: &'static [&'static str],
+    pub(crate) rows: Vec<(Mark, String)>,
+    pub(crate) doc: serde_json::Map<String, Value>,
 }
 
 /// The keys of `--json`'s object.
 const JSON_KEYS: [&str; 8] = ["instance", "workers", "token_signers", "grants", "peers", "access", "status", "mac"];
 
 impl Report {
-    fn row(&mut self, mark: Mark, line: impl Into<String>) {
+    pub(crate) fn of(what: &'static str, keys: &'static [&'static str]) -> Report {
+        Report { what, keys, ..Report::default() }
+    }
+
+    pub(crate) fn row(&mut self, mark: Mark, line: impl Into<String>) {
         self.rows.push((mark, line.into()));
     }
 
@@ -148,27 +158,27 @@ impl Report {
     }
 
     /// The rows, one per line.
-    fn print_rows(&self) {
+    pub(crate) fn print_rows(&self) {
         for (mark, line) in &self.rows {
             say(&format!("{} {line}", mark.bracket()));
         }
     }
 
     /// The rows (or the JSON), then the exit: 1 for a finding, else 7 for a failed read, else 0.
-    fn finish(mut self, json: bool) -> Result<()> {
+    pub(crate) fn finish(mut self, json: bool) -> Result<()> {
         let verdict = self.verdict();
         if json {
             self.doc.insert("status".into(), json!({"verdict": verdict, "rows": self.rows.iter().map(|(m, l)| json!({"mark": m.word(), "text": l})).collect::<Vec<_>>()}));
-            for key in JSON_KEYS {
-                self.doc.entry(key).or_insert(Value::Null);
+            for key in self.keys {
+                self.doc.entry(*key).or_insert(Value::Null);
             }
             say(&serde_json::to_string_pretty(&Value::Object(std::mem::take(&mut self.doc))).unwrap_or_default());
         } else {
             self.print_rows();
         }
         match verdict {
-            "findings" => Err(CliError::Msg("relay status: see the [NO ] rows".into())),
-            "unknown" => Err(CliError::Aws("relay status: some reads failed (the [?? ] rows)".into())),
+            "findings" => Err(CliError::Msg(format!("{}: see the [NO ] rows", self.what))),
+            "unknown" => Err(CliError::Aws(format!("{}: some reads failed (the [?? ] rows)", self.what))),
             _ => Ok(()),
         }
     }
@@ -273,7 +283,7 @@ pub(crate) fn agent_status(paths: &Paths) -> Option<AgentStatus> {
 pub fn cmd_status(store: &Keystore, json: bool, local: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     let cfg = BridgeConfig::load(&paths)?.unwrap_or_default();
-    let mut report = Report::default();
+    let mut report = Report::of("relay status", &JSON_KEYS);
     let notes = mac_rows(&paths, &mut report);
     if local {
         return report.finish(json);
@@ -492,6 +502,9 @@ fn status_line(instance: &str, report: &mut Report) -> Option<Value> {
     // the file gone (R-4).
     if line.get("tls_loaded").and_then(Value::as_bool) == Some(false) {
         report.row(Mark::Warn, "relay: it holds no TLS config: it serves nobody (make relay-logs: a live file was refused, or relay=waiting-for-tls)".to_string());
+    }
+    if let Some((mark, text)) = messenger_row(&line, unix_now()) {
+        report.row(mark, text);
     }
     Some(line)
 }

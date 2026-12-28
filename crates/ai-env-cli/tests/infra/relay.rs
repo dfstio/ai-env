@@ -22,23 +22,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// The account every printed and planned document is built for (the documentation one).
-const ACCOUNT: &str = "123456789012";
+pub(super) const ACCOUNT: &str = "123456789012";
 
-fn infra() -> PathBuf {
+pub(super) fn infra() -> PathBuf {
     Path::new(REPO).join("infra")
 }
 
 /// `cmd` to the end, its output captured, under common's deadline ([`RUN_LIMIT`]); its stdin is the caller's to set.
-fn bounded(cmd: &mut Command, what: &str) -> Output {
+pub(super) fn bounded(cmd: &mut Command, what: &str) -> Output {
     let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("{what}: {e}"));
     finish(child, RUN_LIMIT, what)
 }
 
-fn all(o: &Output) -> String {
+pub(super) fn all(o: &Output) -> String {
     format!("{}{}", stdout(o), stderr(o))
 }
 
-fn text(p: &Path) -> String {
+pub(super) fn text(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
 
@@ -46,7 +46,7 @@ fn mode(p: &Path) -> u32 {
     std::fs::symlink_metadata(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).permissions().mode() & 0o777
 }
 
-fn executable(p: &Path, body: &str) {
+pub(super) fn executable(p: &Path, body: &str) {
     std::fs::write(p, body).unwrap();
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -55,7 +55,7 @@ fn executable(p: &Path, body: &str) {
 
 /// The tsc output of scripts/print-policies.ts and relay-spec.ts, compiled once per test run with check-policies.sh's
 /// flags into a directory of this process under cargo's test tmpdir.
-fn compiled() -> &'static Path {
+pub(super) fn compiled() -> &'static Path {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     OUT.get_or_init(|| {
         let infra = infra();
@@ -77,7 +77,7 @@ fn compiled() -> &'static Path {
 
 /// `node -e`: a prelude loads the compiled modules as `spec` (egress-spec), `pol` (policies) and `rs` (relay-spec), and
 /// infra/egress-config.json as `cfg`; `body` prints one JSON value on stdout, which is returned.
-fn node(body: &str, envs: &[(&str, &str)]) -> Value {
+pub(super) fn node(body: &str, envs: &[(&str, &str)]) -> Value {
     let prelude = format!(
         "const path = require('path'); const fs = require('fs'); const out = {:?}; const infra = {:?};\n\
          const spec = require(path.join(out, 'egress-spec.js')), pol = require(path.join(out, 'policies.js')), rs = require(path.join(out, 'relay-spec.js'));\n\
@@ -93,7 +93,7 @@ fn node(body: &str, envs: &[(&str, &str)]) -> Value {
 }
 
 /// print-policies.js for [`ACCOUNT`] and infra/'s parameter files (every stack id the printer's placeholder), `args` added.
-fn pp(args: &[&str]) -> String {
+pub(super) fn pp(args: &[&str]) -> String {
     let infra = infra();
     let mut cmd = Command::new("node");
     cmd.arg(compiled().join("scripts/print-policies.js"))
@@ -109,17 +109,17 @@ fn pp(args: &[&str]) -> String {
 }
 
 /// The printed document `name`, parsed.
-fn document(name: &str) -> Value {
+pub(super) fn document(name: &str) -> Value {
     serde_json::from_str(pp(&["--name", name]).trim()).unwrap()
 }
 
 /// `d`'s statement `sid`.
-fn statement<'a>(d: &'a Value, sid: &str) -> &'a Value {
+pub(super) fn statement<'a>(d: &'a Value, sid: &str) -> &'a Value {
     d["Statement"].as_array().unwrap().iter().find(|s| s["Sid"] == sid).unwrap_or_else(|| panic!("no statement {sid}: {d}"))
 }
 
 /// A policy element (`Action`, `Resource`) as a list: an array, or one string.
-fn list(v: &Value) -> Vec<String> {
+pub(super) fn list(v: &Value) -> Vec<String> {
     match v {
         Value::Array(a) => a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
         Value::String(s) => vec![s.clone()],
@@ -280,37 +280,42 @@ fn the_relay_documents_of_policies_ts_are_the_pinned_ones() {
     }
 }
 
-/// The ops policy's size, as `every_document_fits_its_quota_offline` counts it: 6 144 is its quota. microvm61b's
-/// WriteWorkerEnv took it from R-147's 5 752 to 5 908; the two agent lists, with one statement for both instances, to 6 025.
-const OPS_SIZE: usize = 6025;
+/// The ops policy's size, as `every_document_fits_its_quota_offline` counts it, without and with the messenger: 6 144 is
+/// its quota. It was 6 025; the messenger needs 615 more, so statements that differ in one element only became one.
+const OPS_SIZE: [usize; 2] = [5432, 6047];
 
 /// I-T4: every document the printer lists is within its IAM quota, counted as check-policies.sh counts it (managed and
-/// inline 6 144, trust policies and `runtime` 2 048, the endpoint's and the bucket's 20 480): a statement too many fails
-/// here, offline, before part B. `ops`, with R-147's statement, at its measured size: what room is left is a decision.
+/// inline 6 144, trust policies and `runtime` 2 048, the endpoints' and the buckets' 20 480), without the messenger and
+/// with it: a statement too many fails here, offline, before part B. `ops` at its measured size: what room is left is a
+/// decision.
 #[test]
 fn every_document_fits_its_quota_offline() {
-    let listed = pp(&[]);
-    for line in listed.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let (name, kind) = (fields[0], fields[1]);
-        let max = if name == "s3-endpoint" || name == "transcripts-bucket" {
-            20_480
-        } else if name == "runtime" || kind == "RESOURCE_POLICY" {
-            2_048
-        } else {
-            6_144
-        };
-        let size = pp(&["--name", name]).trim().chars().count();
-        assert!(size <= max, "{name}: {size} characters, over its {max}");
-        if name == "ops" {
-            assert_eq!(size, OPS_SIZE, "ops: {size} characters of its {max}");
+    for (messenger, ops_size) in ["off", "on"].into_iter().zip(OPS_SIZE) {
+        let listed = pp(&["--messenger", messenger]);
+        for line in listed.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let (name, kind) = (fields[0], fields[1]);
+            let max = if ["s3-endpoint", "transcripts-bucket", "messenger-endpoint", "messenger-bucket"].contains(&name) {
+                20_480
+            } else if name == "runtime" || kind == "RESOURCE_POLICY" {
+                2_048
+            } else {
+                6_144
+            };
+            let size = pp(&["--messenger", messenger, "--name", name]).trim().chars().count();
+            assert!(size <= max, "{name}: {size} characters, over its {max}");
+            if name == "ops" {
+                assert_eq!(size, ops_size, "ops: {size} characters of its {max}");
+            }
         }
+        assert!(listed.contains("\nrelay-trust\tRESOURCE_POLICY\t") && listed.contains("\nrelay\tIDENTITY_POLICY\t"), "{listed}");
+        assert_eq!(listed.contains("\nmessenger\tIDENTITY_POLICY\t"), messenger == "on", "{listed}");
     }
-    assert!(listed.contains("\nrelay-trust\tRESOURCE_POLICY\t") && listed.contains("\nrelay\tIDENTITY_POLICY\t"), "{listed}");
 }
 
 /// I-T5: ai-env-ops starts and stops the relay instance and reads its eight non-secret parameters (for `ai-env relay
-/// status`), writes `access` and `agent-revoked` alone of them with `ssm:PutParameter` alone (R-147, `WriteRelayAccess`; `suspended` and, since microvm61b, the workers' configs are the only others it writes), and
+/// status`), writes `access` and `agent-revoked` alone of them with `ssm:PutParameter` alone (`WriteParameters`, whose
+/// other two are the proxy's `suspended` and, since microvm61b, the workers' configs), and
 /// nothing more of it: never the TLS pair, never a relay parameter by a wildcard, never a command or a session on the
 /// relay instance; it reads the relay's log group and lists the account's addresses.
 #[test]
@@ -323,13 +328,14 @@ fn ops_starts_the_relay_and_reads_its_parameters_but_the_tls_pair() {
     let read = statement(&ops, "ReadRelayParameters");
     assert_eq!(list(&read["Action"]), ["ssm:GetParameters"]);
     assert_eq!(list(&read["Resource"]), ["artifact", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access"].map(parameter));
-    let write = statement(&ops, "WriteRelayAccess");
+    let write = statement(&ops, "WriteParameters");
     assert_eq!((write["Effect"].as_str(), list(&write["Action"])), (Some("Allow"), vec!["ssm:PutParameter".to_string()]));
-    assert_eq!(list(&write["Resource"]), ["access", "agent-revoked"].map(parameter));
+    let elsewhere = ["workers/*/env", "proxy/suspended"].map(|p| format!("arn:aws:ssm:eu-central-1:{ACCOUNT}:parameter/ai-env/{p}"));
+    assert_eq!(list(&write["Resource"]), [["access", "agent-revoked"].map(parameter), elsewhere].concat());
     assert_eq!(write.as_object().unwrap().len(), 4, "no condition: {write}");
     let writes_parameters = |s: &&Value| list(&s["Action"]).iter().any(|a| a.starts_with("ssm:") && !a.contains("Get") && !a.contains("Describe") && !a.contains("SendCommand"));
     let writers: Vec<&str> = ops["Statement"].as_array().unwrap().iter().filter(writes_parameters).map(|s| s["Sid"].as_str().unwrap()).collect();
-    assert_eq!(writers, ["WriteRelayAccess", "WriteWorkerEnv", "WriteSuspendedParameter"], "no other statement writes a parameter");
+    assert_eq!(writers, ["WriteParameters"], "no other statement writes a parameter");
     for s in ops["Statement"].as_array().unwrap() {
         let sid = s["Sid"].as_str().unwrap_or("(no Sid)");
         let actions = list(&s["Action"]);
@@ -449,7 +455,7 @@ fn split_reload_block(boot: &str) -> (Vec<String>, String) {
 }
 
 /// The first `@[A-Z_]+@` of `text`.
-fn placeholder_in(text: &str) -> Option<String> {
+pub(super) fn placeholder_in(text: &str) -> Option<String> {
     text.match_indices('@').find_map(|(i, _)| {
         let rest = &text[i + 1..];
         let n = rest.bytes().take_while(|c| c.is_ascii_uppercase() || *c == b'_').count();
@@ -469,7 +475,7 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// `dir`'s files copied into `to` (flat: the relay's directories have no subdirectory).
-fn copy_dir(dir: &Path, to: &Path) {
+pub(super) fn copy_dir(dir: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
@@ -482,12 +488,12 @@ fn drop_lines(file: &Path, what: &str) {
     std::fs::write(file, kept).unwrap();
 }
 
-fn append(file: &Path, more: &str) {
+pub(super) fn append(file: &Path, more: &str) {
     std::fs::write(file, format!("{}{more}", text(file))).unwrap();
 }
 
 /// `/bin/bash -n` of `script`, written under `dir` as `name`.
-fn parses(dir: &Path, name: &str, script: &str) {
+pub(super) fn parses(dir: &Path, name: &str, script: &str) {
     std::fs::write(dir.join(name), script).unwrap();
     let mut cmd = Command::new("/bin/bash");
     cmd.arg("-n").arg(dir.join(name)).stdin(Stdio::null());
@@ -908,17 +914,17 @@ console.log(JSON.stringify({
 }
 
 /// The stack's URN in the synthetic plans.
-const STACK_URN: &str = "urn:pulumi:dev::ai-env::pulumi:pulumi:Stack::ai-env-dev";
+pub(super) const STACK_URN: &str = "urn:pulumi:dev::ai-env::pulumi:pulumi:Stack::ai-env-dev";
 /// How a preview spells a value it does not know yet (check-plan.ts UNKNOWN).
-const UNKNOWN: &str = "04da6b54-80e4-46f7-96ec-b56ff0331ba9";
+pub(super) const UNKNOWN: &str = "04da6b54-80e4-46f7-96ec-b56ff0331ba9";
 
-fn urn(ty: &str, name: &str) -> String {
+pub(super) fn urn(ty: &str, name: &str) -> String {
     format!("urn:pulumi:dev::ai-env::{ty}::{name}")
 }
 
 /// A create step of `ty` `name`: its inputs empty (a provider's: its region), a child of the stack under its package's
 /// pinned provider.
-fn create(ty: &str, name: &str) -> Value {
+pub(super) fn create(ty: &str, name: &str) -> Value {
     let u = urn(ty, name);
     let mut state = json!({"urn": u, "type": ty, "custom": true, "parent": STACK_URN, "inputs": {}, "propertyDependencies": {}});
     if ty.starts_with("pulumi:providers:") {
@@ -942,7 +948,7 @@ fn inventory_plan() -> Vec<Value> {
 }
 
 /// The new state of `ty` `name`'s step, its inputs and property dependencies replaced.
-fn set_state(steps: &mut [Value], ty: &str, name: &str, inputs: Value, deps: Value) {
+pub(super) fn set_state(steps: &mut [Value], ty: &str, name: &str, inputs: Value, deps: Value) {
     let u = urn(ty, name);
     let step = steps.iter_mut().find(|s| s["urn"] == u.as_str()).unwrap_or_else(|| panic!("no step {u}"));
     step["newState"]["inputs"] = inputs;
@@ -1189,9 +1195,10 @@ console.log(JSON.stringify({
     assert_eq!(r["kept"], json!({"ok": "x=a @DIR@\n"}));
 }
 
-/// The tsc output of egress.ts (the guard), image.ts and relay.ts, compiled once per test run beside [`compiled`]'s: its
-/// own directory, so only the tests of those pay for the Pulumi SDK's types. relay.ts finds infra/relay beside it.
-fn compiled_guard() -> &'static Path {
+/// The tsc output of egress.ts (the guard), image.ts, relay.ts and budget.ts, compiled once per test run beside
+/// [`compiled`]'s: its own directory, so only the tests of those pay for the Pulumi SDK's types. relay.ts finds
+/// infra/relay beside it.
+pub(super) fn compiled_guard() -> &'static Path {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
     OUT.get_or_init(|| {
         let infra = infra();
@@ -1200,7 +1207,7 @@ fn compiled_guard() -> &'static Path {
         let mut cmd = Command::new(infra.join("node_modules/.bin/tsc"));
         cmd.args(["--strict", "--target", "es2022", "--module", "commonjs", "--moduleResolution", "node", "--types", "node", "--rootDir", ".", "--outDir"])
             .arg(&out)
-            .args(["egress.ts", "image.ts", "relay.ts"])
+            .args(["egress.ts", "image.ts", "relay.ts", "budget.ts"])
             .current_dir(&infra)
             .stdin(Stdio::null());
         let o = bounded(&mut cmd, "tsc");
@@ -1213,7 +1220,7 @@ fn compiled_guard() -> &'static Path {
 /// The egress guard as the engine calls the transform (I-T56, I-T58): `transform`, the spec (`spec`, `pol`, `cfg`,
 /// `egress`), the existing resources' ids tracked known and the relay's three unknown (creates a targeted run skips),
 /// `tags`, and `run(cases)`, which prints each case's refusal ('' when it passed) as one JSON object.
-const GUARD_PRELUDE: &str = r#"const path = require('path');
+pub(super) const GUARD_PRELUDE: &str = r#"const path = require('path');
 const out = process.env.RT_OUT, infra = process.env.RT_INFRA;
 const pulumi = require('@pulumi/pulumi');
 let transform;
@@ -1411,7 +1418,7 @@ run([
 // ---- the reload unit (§I-infra.6.2) ----
 
 /// The bucket the tests' artifact names (the printer's placeholder suffix).
-const BUCKET: &str = "ai-env-artifacts-0000000";
+pub(super) const BUCKET: &str = "ai-env-artifacts-0000000";
 /// The one `get-parameters` of every run (I-R30), as the fake aws logs it.
 const GET_PARAMETERS: &str = "ssm get-parameters --names /ai-env/relay/artifact /ai-env/relay/workers /ai-env/relay/grants /ai-env/relay/token-signers /ai-env/relay/agent-key /ai-env/relay/agent-revoked /ai-env/relay/peers /ai-env/relay/access /ai-env/relay/tls --with-decryption --region eu-central-1 --endpoint-url https://ssm.eu-central-1.amazonaws.com --output json";
 /// The parameters published into live/, and their files.
@@ -1453,7 +1460,7 @@ fn peer_list(entries: &[(&str, &str)]) -> String {
 }
 
 /// /proc/swaps's first line.
-const SWAPS_HEADER: &str = "Filename                                Type            Size            Used            Priority\n";
+pub(super) const SWAPS_HEADER: &str = "Filename                                Type            Size            Used            Priority\n";
 
 /// A PEM block of random bytes (I-R78: no key block in any file), its body one base64 line.
 fn random_pem(label: &str) -> String {
@@ -1469,7 +1476,7 @@ fn binary_name(sha16: &str) -> String {
     format!("ai-env-relay-{sha16}")
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
@@ -2564,7 +2571,7 @@ fn the_peers_kernel_set_renders_fail_closed() {
 /// I-T63 (LD-R57): every run reads /proc/swaps. /swapfile listed: nothing more. Not listed: `swapon /swapfile`, and with
 /// that nothing more is said. Still off: `swap` joins `why=` after `disk`, before the failures: no failure, no exit code,
 /// the prune goes on. The run whose fetch fails reads it too; a /proc/swaps that cannot be read counts as off; another
-/// file listed is not /swapfile.
+/// file listed is not /swapfile. The messenger's encrypted swap counts as on.
 #[test]
 fn the_reload_keeps_the_swap_on() {
     let mut w = World::new();
@@ -2621,6 +2628,22 @@ fn the_reload_keeps_the_swap_on() {
     let ran = w.run(&[("FAKE_SWAPON_FAIL", "1")]);
     assert_eq!(ran.swapon.len(), 1, "{}", ran.line);
     assert!(ran.line.ends_with(" why=swap"), "{}", ran.line);
+
+    // The messenger's encrypted swap (relay/messenger-aws.py) is swap enough, and its keys stay. Another device mapper
+    // volume is none; and before the swapfile goes on, which is not encrypted, the messenger loses its keys.
+    let (uuid, keys) = (w.root().join("sys/block/dm-0/dm/uuid"), w.root().join("run/ai-env-relay-aws/aws.json"));
+    for file in [&uuid, &keys] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    std::fs::write(&keys, "{}").unwrap();
+    std::fs::write(&uuid, "CRYPT-PLAIN-ai-env-swap\n").unwrap();
+    std::fs::write(&swaps, format!("{SWAPS_HEADER}/dev/dm-0 partition 524284 0 -3\n")).unwrap();
+    let ran = w.run(&[]);
+    assert!(ran.swapon.is_empty() && !ran.line.contains(" why=") && keys.exists(), "{:?} {}", ran.swapon, ran.line);
+    std::fs::write(&uuid, "LVM-x\n").unwrap();
+    let ran = w.run(&[]);
+    assert_eq!(ran.swapon, std::slice::from_ref(&swapfile), "{}", ran.line);
+    assert!(!keys.exists(), "no messages in memory while plain swap is on");
 }
 
 /// Every absolute path `script` names outside `sys`: a `/` that no path character precedes (so at any boundary, a `^` or a
@@ -2812,7 +2835,7 @@ fn the_bootstrap_runs_only_the_object_it_pinned() {
 /// relay.ts's createRelay under the SDK's mocks (`pulumi.runtime.setMocks`): the boot object's inputs, the instance's user
 /// data and which of its dependencies is that object, as one JSON object. Its other resources are what createRelay needs of
 /// the egress side and the artifacts bucket (`ai-env-artifacts-…`, the mock's name for it, `RT_BUCKET`).
-const RELAY_TS_UNDER_MOCKS: &str = r#"const path = require('path');
+pub(super) const RELAY_TS_UNDER_MOCKS: &str = r#"const path = require('path');
 const out = process.env.RT_OUT, infra = process.env.RT_INFRA;
 const pulumi = require('@pulumi/pulumi');
 const seen = new Map(), deps = new Map();
@@ -3182,8 +3205,9 @@ fn the_wycheproof_file_is_checked_with_the_hash_tool_at_hand() {
 const WORKER_ANCHOR_ID: &str = "0199a1b2-0000-7000-8000-0000000012a3";
 const TRUST_ANCHOR: &str = "aws:rolesanywhere/trustAnchor:TrustAnchor";
 const WORKERS_PROFILE: &str = "aws:rolesanywhere/profile:Profile";
-/// The deploy-dns policy's size (6 144 its quota): microvm61b's five statements took it from 2 173 to 3 848.
-const DEPLOY_DNS_SIZE: usize = 3848;
+/// The deploy-dns policy's size (6 144 its quota): microvm61b's five statements took it from 2 173 to 3 848, the
+/// messenger's four to 5 231.
+const DEPLOY_DNS_SIZE: usize = 5231;
 
 /// A worker role's trust as policies.ts workerTrustPolicy must write it, for the trust anchor `anchor` and the worker `id`.
 fn worker_trust(anchor: &str, id: &str) -> Value {
@@ -3210,7 +3234,7 @@ fn worker_policy(id: &str, cidrs: &[&str]) -> Value {
 }
 
 /// IAM's wildcard match of `pattern` (`*` any run, `?` one character) against `value`, as a Resource or an Action matches.
-fn iam_match(pattern: &str, value: &str) -> bool {
+pub(super) fn iam_match(pattern: &str, value: &str) -> bool {
     let (p, v) = (pattern.as_bytes(), value.as_bytes());
     let mut row = vec![false; v.len() + 1];
     row[0] = true;
@@ -3260,17 +3284,18 @@ fn a_workers_role_reads_its_own_config_alone() {
 }
 
 /// microvm61b: ai-env-deploy-dns carries the deployer's rights to the workers' IAM Roles Anywhere resources, after its
-/// three DNS statements: the creates, the lists and ListTagsForResource on "*" (AWS gives them no resource type), the
+/// three DNS statements and before the messenger's four (tests/infra/messenger.rs): the creates, the lists and ListTagsForResource on "*" (AWS gives them no resource type), the
 /// rest of the anchor's and the profile's lifecycle and a subject's read on this account's ARNs, PassRole of the workers'
 /// roles to Roles Anywhere alone, the deletion of a worker's config, and the creation of Roles Anywhere's service-linked
 /// role alone, which the account's first trust anchor makes with the deployer's rights; its description is the
-/// bootstrap's. ai-env-ops writes the workers' configs (WriteWorkerEnv, PutParameter alone, no condition), and no
+/// bootstrap's. ai-env-ops writes the workers' configs (WriteParameters, PutParameter alone, no condition), and no
 /// statement of the deployer's five policies reads one.
 #[test]
 fn the_deployer_manages_the_workers_trust_and_ops_writes_their_configs_alone() {
     let dns = document("deploy-dns");
     let sids: Vec<&str> = dns["Statement"].as_array().unwrap().iter().map(|s| s["Sid"].as_str().unwrap()).collect();
-    assert_eq!(sids, ["DnsFirewall", "DnsFirewallUnscoped", "DnsQueryLogGroup", "WorkerTrustUnscoped", "WorkerTrust", "PassWorkerRoles", "WorkerParameters", "RolesAnywhereServiceLinkedRole"]);
+    assert_eq!(sids, ["DnsFirewall", "DnsFirewallUnscoped", "DnsQueryLogGroup", "WorkerTrustUnscoped", "WorkerTrust", "PassWorkerRoles", "WorkerParameters", "RolesAnywhereServiceLinkedRole",
+        "MessengerTable", "MessengerBucket", "MessengerObjects", "MessengerLogGroup"]);
     let unscoped = statement(&dns, "WorkerTrustUnscoped");
     assert_eq!(list(&unscoped["Resource"]), ["*"]);
     assert_eq!(
@@ -3306,8 +3331,9 @@ fn the_deployer_manages_the_workers_trust_and_ops_writes_their_configs_alone() {
     let described = node("console.log(JSON.stringify(pol.policyDescription('ai-env-deploy-dns')));", &[]);
     assert_eq!(described, "ai-env deploy/destroy, egress dnsMode firewall (held by ai-env-deployer): DNS Firewall and query logging", "frozen: a new one replaces the policy");
     let ops = document("ops");
-    let write = statement(&ops, "WriteWorkerEnv");
-    assert_eq!((write["Effect"].as_str(), list(&write["Action"]), list(&write["Resource"])), (Some("Allow"), vec!["ssm:PutParameter".to_string()], vec![every_config]));
+    let write = statement(&ops, "WriteParameters");
+    assert_eq!((write["Effect"].as_str(), list(&write["Action"])), (Some("Allow"), vec!["ssm:PutParameter".to_string()]));
+    assert!(list(&write["Resource"]).contains(&every_config), "{write}");
     assert_eq!(write.as_object().unwrap().len(), 4, "no condition: {write}");
     // No read of a worker's config, nor a list of them, anywhere the deployer or ops holds a right.
     let config = format!("arn:aws:ssm:eu-central-1:{ACCOUNT}:parameter/ai-env/workers/worker-a/env");
@@ -3697,7 +3723,7 @@ run([
 }
 
 /// [`check_plan_compiling`] with `--stack-env env`, as ops.sh plan-gate runs it: its compile in `out`.
-fn worker_plan_compiling(steps: &[Value], env: &Path, out: &Path) -> Output {
+pub(super) fn worker_plan_compiling(steps: &[Value], env: &Path, out: &Path) -> Output {
     let t = tempfile::tempdir().unwrap();
     let file = t.path().join("plan.json");
     std::fs::write(&file, json!({"steps": steps, "diagnostics": []}).to_string()).unwrap();
@@ -3713,7 +3739,7 @@ fn worker_plan_compiling(steps: &[Value], env: &Path, out: &Path) -> Output {
 
 /// A later plan over [`worker_plan_compiling`]'s compile in `out`, as [`check_plan_again`] runs one, `--stack-env env`
 /// added when given.
-fn worker_plan_again(steps: &[Value], env: Option<&Path>, out: &Path) -> Output {
+pub(super) fn worker_plan_again(steps: &[Value], env: Option<&Path>, out: &Path) -> Output {
     let t = tempfile::tempdir().unwrap();
     let file = t.path().join("plan.json");
     std::fs::write(&file, json!({"steps": steps, "diagnostics": []}).to_string()).unwrap();

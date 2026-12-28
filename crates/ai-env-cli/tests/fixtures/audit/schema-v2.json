@@ -1874,6 +1874,35 @@
       ],
       "session": "none",
       "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "messenger_token",
+      "optional": [],
+      "required": [
+        "outcome",
+        "agent",
+        "jti",
+        "kid",
+        "to",
+        "exp",
+        "batch"
+      ],
+      "session": "none",
+      "vm_keys": []
+    },
+    {
+      "effects": [],
+      "name": "messenger_control",
+      "optional": [
+        "agents"
+      ],
+      "required": [
+        "op",
+        "outcome"
+      ],
+      "session": "none",
+      "vm_keys": []
     }
   ],
   "v": 2

@@ -25,6 +25,7 @@
 //! agent, the relay's lists and TLS, the relay instance, and the VM session
 //! token minted at each remote spawn. The go-live's `make start`: a process started detached (`detach`), the relay
 //! agent's first.
+//! The messenger's Mac side (`messenger`): who may write to whom, the tokens, the switch, and the client of an agent.
 //! microvm61b: a worker's config sealed on this Mac and pushed to its SecureString (`workers`).
 //! Nothing here is compiled into the VM image.
 pub mod accounts;
@@ -55,6 +56,7 @@ pub mod imagepin;
 pub mod infra;
 pub mod lab;
 pub mod logging;
+pub mod messenger;
 pub mod migrate;
 pub mod mirror;
 pub mod panel;

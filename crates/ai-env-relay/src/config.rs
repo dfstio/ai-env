@@ -1,13 +1,16 @@
 //! `Config`, `Limits`, the env file's parser and checks (§R-relay.3.2, §R-relay.4, D-1 to D-3).
 //!
 //! The config is the environment systemd builds from I's `/etc/ai-env-relay/relay.env` (`EnvironmentFile=`):
-//! five required `AI_ENV_RELAY_*` names and the optional `AI_ENV_RELAY_ID`. The limits are compiled in (D-3):
-//! production runs §R-relay.4's defaults, and a test builds `Config` in code.
+//! five required `AI_ENV_RELAY_*` names, the optional `AI_ENV_RELAY_ID`, and the messenger's seven, all or none, whose
+//! faults never stop the relay (`messenger::settings`). The limits are compiled in (D-3): production runs §R-relay.4's
+//! defaults, and a test builds `Config` in code.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::messenger::settings::{Wanted, NAMES as MESSENGER_NAMES};
 
 /// The public face's address (D-1).
 pub const PUBLIC_ADDR: &str = "AI_ENV_RELAY_PUBLIC_ADDR";
@@ -46,6 +49,8 @@ pub struct Config {
     pub live_dir: PathBuf,
     /// The request log's file.
     pub request_log: PathBuf,
+    /// The messenger: none, its settings, or what is wrong with them, which is no fault of the relay's.
+    pub messenger: Wanted,
     /// The limits.
     pub limits: Limits,
 }
@@ -163,7 +168,7 @@ impl Default for Limits {
             handshake_timeout_ms: 5000,
             catalog_timeout_ms: 5000,
             tls_handshake_timeout_ms: 3000,
-            public_conns_max: 64,
+            public_conns_max: 56,
             public_conns_per_ip: 8,
             public_accepts_burst: 20,
             public_accepts_per_min: 20,
@@ -175,7 +180,7 @@ impl Default for Limits {
             private_accepts_per_min: 120,
             private_idle_s: 600,
             private_faults_max: 8,
-            tunnels_max: 64,
+            tunnels_max: 56,
             tunnel_queue: 16,
             tunnel_frames_per_min: 600,
             tunnel_bytes_per_min: 33_554_432,
@@ -315,8 +320,14 @@ impl Config {
     pub fn from_vars(vars: impl IntoIterator<Item = (String, String)>) -> Result<(Config, Vec<String>), String> {
         let mut warnings = Vec::new();
         let mut got: BTreeMap<&'static str, String> = BTreeMap::new();
+        let mut messenger: BTreeMap<String, String> = BTreeMap::new();
         for (name, value) in vars {
             if !name.starts_with(PREFIX) {
+                continue;
+            }
+            if MESSENGER_NAMES.contains(&name.as_str()) {
+                // Of two the last counts, as systemd reads them: nothing here refuses the relay.
+                messenger.insert(name, value);
                 continue;
             }
             match KNOWN.iter().find(|k| **k == name) {
@@ -348,7 +359,9 @@ impl Config {
         let live_dir = path(LIVE_DIR)?;
         let request_log = path(REQUEST_LOG)?;
         let relay_id = got.get(RELAY_ID).cloned().unwrap_or_else(|| DEFAULT_RELAY_ID.to_string());
-        let cfg = Config { relay_id, public_addr, private_addr, private_peers, live_dir, request_log, limits: Limits::default() };
+        // The two addresses too: its port is none of theirs.
+        let messenger = Wanted::from(|name| messenger.get(name).or_else(|| got.get(name)).cloned());
+        let cfg = Config { relay_id, public_addr, private_addr, private_peers, live_dir, request_log, messenger, limits: Limits::default() };
         cfg.validate()?;
         Ok((cfg, warnings))
     }
@@ -535,17 +548,49 @@ mod tests {
         assert!(!format!("{:?}", Limits::default()).contains("handoff"));
     }
 
+    /// The messenger's settings are the example's commented lines. Whatever is wrong with them, the relay's own are as good as
+    /// before and it starts.
+    #[test]
+    fn no_fault_of_the_messengers_settings_refuses_the_relay() {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/relay.env.example")).expect("the example");
+        let lines: Vec<(String, String)> =
+            text.lines().filter_map(|l| l.strip_prefix('#')?.split_once('=')).filter(|(n, _)| n.starts_with(PREFIX)).map(|(n, v)| (n.into(), v.into())).collect();
+        assert_eq!(lines.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), MESSENGER_NAMES);
+        let of = |vars: Vec<(String, String)>| Config::from_vars(vars).expect("the relay starts");
+        let (alone, _) = of(example());
+        assert_eq!(alone.messenger, Wanted::No);
+        let all = [example(), lines.clone()].concat();
+        let (cfg, warnings) = of(all.clone());
+        let Wanted::Yes(settings) = &cfg.messenger else { panic!("{:?}", cfg.messenger) };
+        assert!(settings.addr.port() == ai_env_messenger::limits::PORT && settings.log.starts_with(&settings.state_dir) && warnings.is_empty(), "{settings:?} {warnings:?}");
+        assert_eq!(format!("{:?}", Config { messenger: Wanted::No, ..cfg }), format!("{alone:?}"), "nothing else of the relay changes");
+
+        for (name, _) in &lines {
+            for faulty in [with(all.clone(), name, None), with(all.clone(), name, Some("")), with(all.clone(), name, Some("a value that is none"))] {
+                let (cfg, warnings) = of(faulty);
+                assert!(matches!(&cfg.messenger, Wanted::Broken(why) if why.contains(name.as_str()) && !why.contains("that is none")), "{name}: {:?}", cfg.messenger);
+                assert!(warnings.is_empty(), "{warnings:?}");
+            }
+        }
+        // Its port is one of the relay's own; and a name given twice, of which the last counts.
+        assert!(matches!(of(with(all.clone(), PRIVATE_ADDR, Some("10.42.0.20:8443"))).0.messenger, Wanted::Broken(_)));
+        let twice = [all, vec![(MESSENGER_NAMES[0].to_string(), "0.0.0.0:443".to_string())]].concat();
+        assert!(matches!(of(twice).0.messenger, Wanted::Broken(_)));
+    }
+
     /// Unit 28: the faces' defaults, and what a peer with no token or handshake pins with them (R-5, R-2a, R-9 and
     /// §R-relay.4's budget). tonic reserves a request message's announced length at its 5-byte prefix; one DATA frame
     /// past the message doubles that buffer, and the decoded message waits beside it for the stream's end; and each
     /// connection parks at most its HTTP/2 flow-control window of DATA unread, its streams' windows within it (F28:
     /// the face's largest message and 16 KiB). Private: 32 connections of 16 streams, each a message of up to
     /// `params_max_bytes` + 16 KiB and a 4096-byte header list, for at most the 10 s request timeout, which a call's
-    /// one wait (`enqueue_timeout_ms`) stays within half of. Public: 64 connections of one stream, each a message of
+    /// one wait (`enqueue_timeout_ms`) stays within half of. Public: 56 connections of one stream, each a message of
     /// up to `catalog_max_bytes` (a `Hello` decoded from one) and a 16 KiB header list, until its handshake ends, at
-    /// most 3 + 5 + 1 s from its accept (F24). Both at most: about 191 MiB beside the relay's own 127 MiB (§RS.2: its
-    /// queues, `calls_in_flight_max` calls of five chunks each, its catalogs), about 1.7 MiB under the unit's
-    /// `MemoryMax=320M` (Q-R19). hyper and h2 hold part of a stream's answer too: the frame hyper took (up to 96 KiB:
+    /// most 3 + 5 + 1 s from its accept (F24). Both at most: about 183 MiB beside the relay's own 115 MiB (§RS.2: its
+    /// queues, `calls_in_flight_max` calls of five chunks each, its catalogs) and the messenger's 18 MiB
+    /// (`messenger::MEMORY_MAX`, its two log files in /run included) and 3 MiB (the sockets of its port, which the kernel
+    /// counts to the unit), about 1 MiB under the unit's `MemoryMax=320M`
+    /// (Q-R19). hyper and h2 hold part of a stream's answer too: the frame hyper took (up to 96 KiB:
     /// tonic packs chunks up to 32 KiB) and h2's unsent tail, up to the client's window and at most its 400 KiB send
     /// buffer. They come after the stream's request buffers went, so the stream's share above (about 244 KiB) holds
     /// them for a client that reads and grants little. One that stops reading passes that share until the keepalive
@@ -560,7 +605,7 @@ mod tests {
     fn the_private_face_bounds_a_caller_without_a_token() {
         use crate::serve::{PRIVATE_HEADER_LIST, PRIVATE_STREAMS, PUBLIC_HEADER_LIST};
         let l = Limits::default();
-        assert_eq!((l.private_conns_max, l.public_conns_max), (32, 64));
+        assert_eq!((l.private_conns_max, l.public_conns_max), (32, 56));
         assert_eq!((l.tls_handshake_timeout_ms, l.handshake_timeout_ms), (3000, 5000), "F24: 3 s of TLS, then one 5 s budget from the accept");
         assert_eq!(crate::serve::TUNNEL_END_GRACE, Duration::from_secs(1), "R-81: an unauthenticated slot lives 3 + 5 + 1 = 9 s at most");
         let streams = u64::from(l.private_conns_max) * u64::from(PRIVATE_STREAMS);
@@ -575,32 +620,44 @@ mod tests {
         assert_eq!(private, 131_077_120, "125 MiB at most with the windows");
         let conns = u64::from(l.public_conns_max);
         let frame = u64::from(l.catalog_max_bytes);
-        assert_eq!(conns * (frame + u64::from(PUBLIC_HEADER_LIST)), 17_825_792, "17 MiB for a 5-byte prefix a connection");
-        assert_eq!(conns * (2 * (frame + 5) + frame + u64::from(PUBLIC_HEADER_LIST)), 51_380_864, "49 MiB at most");
+        assert_eq!(conns * (frame + u64::from(PUBLIC_HEADER_LIST)), 15_597_568, "15 MiB for a 5-byte prefix a connection");
+        assert_eq!(conns * (2 * (frame + 5) + frame + u64::from(PUBLIC_HEADER_LIST)), 44_958_256, "43 MiB at most");
         assert_eq!(l.public_window(), 278_528, "the public face's windows: catalog_max_bytes and 16 KiB");
         let public_windows = conns * u64::from(l.public_window());
-        assert_eq!(public_windows, 17_825_792, "17 MiB parked in the public face's windows (64 MiB at 1 MiB each)");
+        assert_eq!(public_windows, 15_597_568, "15 MiB parked in the public face's windows (56 MiB at 1 MiB each)");
         assert_eq!(2 * l.public_window(), 557_056, "LD-R60: a public connection's read budget before its AuthOk, its burst");
         assert!(2 * frame + u64::from(PUBLIC_HEADER_LIST) + 16_384 <= 2 * u64::from(l.public_window()), "two frames of the decode cap, a header list and their framing fit it");
         let public = conns * (2 * (frame + 5) + frame + u64::from(PUBLIC_HEADER_LIST)) + public_windows;
-        assert_eq!(public, 69_206_656, "66 MiB at most with the windows");
-        // The relay's own buffers (§RS.2): 64 tunnels of 16 queued frames, each up to an Invoke of `params_max_bytes`
+        assert_eq!(public, 60_555_824, "58 MiB at most with the windows");
+        // The relay's own buffers (§RS.2): 56 tunnels of 16 queued frames, each up to an Invoke of `params_max_bytes`
         // and its envelope (80 KiB); `calls_in_flight_max` calls of five chunks of 64 KiB each (four buffered and R-42's
         // kept last), bounded because a call's relay permit stays with its stream until hyper drops the stream, and
-        // R-103's undrained cut drops it 10 s after its call ended (R-106); 64 catalogs of 256 KiB.
+        // R-103's undrained cut drops it 10 s after its call ended (R-106); 56 catalogs of 256 KiB.
         assert_eq!(l.calls_in_flight_max, 100, "R-106: the permit outlives the call until its stream is dropped");
         let queued = u64::from(l.tunnels_max) * u64::from(l.tunnel_queue) * (u64::from(l.params_max_bytes) + 16_384);
         let calls = u64::from(l.calls_in_flight_max) * (u64::from(l.call_buffer_chunks) + 1) * crate::calls::CHUNK_MAX as u64;
         let catalogs = u64::from(l.tunnels_max) * u64::from(l.catalog_max_bytes);
-        assert_eq!((queued, calls, catalogs), (83_886_080, 32_768_000, 16_777_216));
+        assert_eq!((queued, calls, catalogs), (73_400_320, 32_768_000, 14_680_064));
         let own = queued + calls + catalogs;
-        assert_eq!(own, 133_431_296, "127 MiB of the relay's own");
-        assert_eq!(private + public, 200_283_776, "191 MiB beside it");
-        let all = private + public + own;
-        assert_eq!(all, 333_715_072, "318.3 MiB in all");
+        assert_eq!(own, 120_848_384, "115 MiB of the relay's own");
+        assert_eq!(private + public, 191_632_944, "183 MiB beside it");
+        // The messenger's, term by term. Its port has slots of its own, so all of this can come at once with the above.
+        use crate::messenger::{aws, face, log, record, service, LINES_ROOM, MEMORY_MAX, REQUESTS_ROOM};
+        assert_eq!((REQUESTS_ROOM, LINES_ROOM), (3 * 1_048_576, 2 * 1_048_576), "every text, body, answer and line");
+        assert_eq!(face::MEMORY_MAX, 48 * 73_728 + 1_024 * 700, "48 connections with 72 KiB of buffers each, and the addresses that it remembers");
+        assert_eq!(record::QUEUE_BYTES, 327_680, "128 entries that wait for S3");
+        assert_eq!(service::MEMORY_MAX, 2_099_200, "that queue, two files and two texts that are searched, four sends at work in the table");
+        assert_eq!(log::MEMORY_MAX, 2 * 1_572_864 + 524_288 + 2 * 245_760, "two files in /run, the lines that wait and the one at work");
+        assert_eq!(aws::CONNS_MAX * (aws::CONN_MEMORY + aws::dynamo::ANSWER_MAX), 2_883_584, "four connections to AWS with an answer each");
+        assert_eq!(MEMORY_MAX, 18_642_944, "17.8 MiB for the messenger");
+        const { assert!(MEMORY_MAX <= 18 * 1_048_576, "its share") };
+        assert_eq!(face::SOCKETS_MAX, 3_145_728, "3 MiB of the kernel's for its port: an answer that has left the room can be there");
+        let all = private + public + own + (MEMORY_MAX + face::SOCKETS_MAX) as u64;
+        assert_eq!(all, 334_270_000, "318.8 MiB in all");
         assert!(all <= 320 * 1_048_576, "under MemoryMax=320M");
-        // The process's baseline (binary, allocator, runtime, lists) is not counted: a later budget re-sums here.
-        assert_eq!(320 * 1_048_576 - all, 1_829_248, "about 1.7 MiB of headroom left");
+        // The process's baseline (binary, allocator, runtime, lists) is not counted, nor are the kernel's buffers of the
+        // other two faces: a later budget re-sums here.
+        assert_eq!(320 * 1_048_576 - all, 1_274_320, "about 1.2 MiB of headroom left");
         // A list's parked frame (R-49), a stream's share of LD-R50's residual, and the range stops there.
         assert!(l.list_max_bytes <= 496 * 1024, "{}", l.list_max_bytes);
         assert_eq!(l.list_max_bytes, 507_904);

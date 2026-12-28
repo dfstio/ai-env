@@ -31,7 +31,7 @@ const SCOPES: &str = "[agent_scope.app-logs]\nlogs = [{ source = \"app-logs\", o
 
 /// How the fake answers `sign`.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Touch {
+pub(crate) enum Touch {
     #[default]
     Given,
     /// The owner cancels the dialog.
@@ -119,12 +119,12 @@ impl Enclave {
         Enclave { state, stop, thread: Some(thread) }
     }
 
-    fn touch(&self, touch: Touch) {
+    pub(crate) fn touch(&self, touch: Touch) {
         self.state.lock().unwrap().touch = touch;
     }
 
     /// The requests of `op` so far.
-    fn asked(&self, op: &str) -> Vec<Value> {
+    pub(crate) fn asked(&self, op: &str) -> Vec<Value> {
         self.state.lock().unwrap().asked.iter().filter(|a| a["op"] == op).cloned().collect()
     }
 
@@ -160,7 +160,7 @@ fn grants(list: &[(&str, &[&str])]) -> String {
 }
 
 /// A world with both keys made and the active one published, `vault` restricted.
-fn published() -> (World, Enclave) {
+pub(crate) fn published() -> (World, Enclave) {
     let w = World::new();
     let enclave = Enclave::of(&w);
     w.config(&config(&["vault"]));
@@ -177,7 +177,7 @@ fn ok(o: &Output) -> String {
 }
 
 /// Exit `want` with `text` on stderr and nothing on stdout.
-fn refused(o: &Output, want: i32, text: &str) {
+pub(crate) fn refused(o: &Output, want: i32, text: &str) {
     assert_eq!((code(o), stdout(o)), (want, String::new()), "{}", stderr(o));
     assert!(stderr(o).contains(text), "{text}\n{}", stderr(o));
 }

@@ -92,6 +92,8 @@
 #       --query Quota.Value --output text   $S/vpc-quota (default 5.0)
 #   iam get-role --role-name AWSServiceRoleForLambda --query Role.Arn --output text
 #       its ARN when $S/slr exists, else NoSuchEntity (254)
+#   s3api list-buckets --query "Buckets[?Name=='N'].Name"   N when $S/buckets lists it
+#   s3api list-objects-v2 --bucket B --prefix record/ --query 'min_by(...)'   the object in $S/oldest-record (JSON), or null
 #   logs tail <group> ...      two hostname-only squid lines
 #   FAKE_AWS_FAIL_OP="<service> <operation>"   that call fails (AccessDenied, 254)
 #   FAKE_AWS_NO_LAMBDA_CORE=1  lambda-core is an invalid choice (an aws CLI
@@ -512,6 +514,15 @@ case "${1:-} ${2:-}" in
       Role.Arn) echo "arn:aws:iam::$acct:role/aws-service-role/lambda.amazonaws.com/AWSServiceRoleForLambda" ;;
       *) unsupported_query "$@" ;;
     esac ;;
+  "s3api list-buckets")
+    want=${query#"Buckets[?Name=='"}
+    want=${want%"'].Name"}
+    case "$query" in "Buckets[?Name=='$want'].Name") ;; *) unsupported_query "$@" ;; esac
+    grep -x "$want" "$S/buckets" 2>/dev/null || true ;;
+  "s3api list-objects-v2")
+    case "$*" in *" --prefix record/ "*) ;; *) echo "fake aws: list-objects-v2 without --prefix record/" >&2; exit 2 ;; esac
+    case "$query" in 'min_by(Contents || `[]`, &LastModified)') ;; *) unsupported_query "$@" ;; esac
+    cat "$S/oldest-record" 2>/dev/null || echo null ;;
   "logs tail")
     printf '2026-10-01T10:00:00.123000+00:00 aienv 1790000000.123     41 10.42.1.17 TCP_TUNNEL/200 5120 CONNECT api.anthropic.com:443\n'
     printf '2026-10-01T10:00:01.456000+00:00 aienv 1790000001.456      0 10.42.1.17 TCP_DENIED/403 3900 CONNECT example.com:443\n' ;;

@@ -60,7 +60,8 @@ class Run:
         self.trying, self.refused = self.state + "/trying", self.state + "/refused"
         self.log = root + "/var/log/ai-env-relay/reload.log"
         self.peers_nft = root + "/etc/ai-env-relay/peers.nft"
-        self.proc_swaps, self.swapfile = root + "/proc/swaps", root + "/swapfile"
+        self.proc_swaps, self.swapfile, self.sys_block = root + "/proc/swaps", root + "/swapfile", root + "/sys/block"
+        self.messenger_keys = root + "/run/ai-env-relay-aws/aws.json"
         self.root = os.geteuid() == 0
         self.why, self.changed, self.absent = [], [], []
         self.fetched, self.artifact, self.relay, self.rollback = "none", "none", "unknown", None
@@ -263,12 +264,19 @@ def kernel_set(run, value):
 
 
 def swap_on(run):
-    """LD-R57: whether the swapfile is on (/proc/swaps), after one swapon when it is not."""
+    """LD-R57: whether swap is on (/proc/swaps): the swapfile, or the encrypted swap that messenger-aws.py puts in its
+    place on a relay with the messenger. With neither, one swapon of the swapfile, which is not encrypted: the messenger
+    loses its keys first, so it stops."""
     def listed():
-        swaps = (read(run.proc_swaps) or b"").decode("utf-8", "replace")
-        return any(line.split()[:1] == [run.swapfile] for line in swaps.split("\n"))
+        swaps = [line.split()[0] for line in (read(run.proc_swaps) or b"").decode("utf-8", "replace").split("\n") if line.strip()]
+        crypt = lambda s: (read("%s/%s/dm/uuid" % (run.sys_block, os.path.basename(s))) or b"").startswith(b"CRYPT-PLAIN-")
+        return any(s == run.swapfile or crypt(s) for s in swaps)
     if listed():
         return True
+    try:
+        drop(run.messenger_keys)
+    except OSError:
+        pass
     call([run.swapon, run.swapfile], 60)
     return listed()
 

@@ -2,7 +2,9 @@
 name = "ai-env-relay"
 version.workspace = true
 edition = "2021"
-rust-version = "1.88"
+# Literal on purpose: aws-sigv4, with which the messenger signs its requests, needs 1.94.1. No other repository builds
+# this crate; the ones that they build stay on 1.88.
+rust-version = "1.94.1"
 license = "Apache-2.0"
 repository.workspace = true
 description = "The ai-env relay: the always-on gRPC rendezvous between data-source workers and MicroVM agents."
@@ -40,6 +42,21 @@ path = "tests/joint.rs"
 name = "agent_tokens"
 path = "tests/agent_tokens.rs"
 
+# The tests' own stand-ins for S3 and DynamoDB (tests/common/aws.rs), held against `aws-sigv4` and infra/policies.ts.
+[[test]]
+name = "standins"
+path = "tests/standins.rs"
+
+# The messenger as production runs it: the relay's `run`, real TLS, the stand-ins for S3 and DynamoDB.
+[[test]]
+name = "messenger"
+path = "tests/messenger.rs"
+
+# What the messenger takes of memory at most, with an allocator that counts: a program of its own.
+[[test]]
+name = "messenger_memory"
+path = "tests/messenger_memory.rs"
+
 [[example]]
 name = "dashmap_lint_negative"
 path = "examples/dashmap_lint_negative.rs"
@@ -50,16 +67,27 @@ required-features = ["lint-negative"]
 lint-negative = []
 
 [dependencies]
+# The messenger: names, tokens, the wire and the filter for secrets, shared with `ai-env`.
+ai-env-messenger = { workspace = true }
 ai-env-relay-proto = { workspace = true }
 # The protocol's constants and the handshake transcript (review A-M13: ai_env_source::wire).
 ai-env-source = { workspace = true }
 # W/M's shared formats (globs, keys, session, policy) and the links' key exchange (`tls`) only: no runtime, no tonic
 # channel (WM-I1, WM-I2).
 ai-env-worker = { workspace = true, default-features = false, features = ["tls"] }
+# The messenger's calls to S3 and DynamoDB: the signature alone, no client of the AWS SDK (it brings TLS 1.2).
+aws-credential-types = { workspace = true }
 aws-lc-rs = { workspace = true }
+aws-sigv4 = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 dashmap = { workspace = true }
 hex = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { workspace = true }
 ipnet = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
@@ -74,13 +102,14 @@ tonic = { workspace = true, features = ["server", "codegen"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+# Amazon's four roots, found by their keys' hashes, as ai-env-cli's tls.rs does.
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 # WM-J2 (tests/joint.rs): W's runtime, V's client and P's testkit beside the real relay, in the tests' graph only.
 ai-env-relay-client = { workspace = true }
 ai-env-source = { workspace = true, features = ["testkit"] }
 ai-env-worker = { workspace = true, features = ["runtime"] }
-hyper-util = { workspace = true }
 rustls = { workspace = true, features = ["tls12"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

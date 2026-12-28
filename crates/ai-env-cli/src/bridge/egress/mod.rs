@@ -120,6 +120,9 @@ pub fn param_name(param: &str) -> String {
 pub const RELAY_IP: &str = "10.42.0.20";
 /// S13: the relay's private port: the VM security group's second egress rule.
 pub const RELAY_PORT: u16 = 7443;
+/// The messenger's port on the relay, open to agents anywhere in a stack with MESSENGER=on (infra/egress-spec.ts
+/// `MESSENGER_PORT`; a test keeps both in step). No VM reaches it.
+pub const MESSENGER_PORT: u16 = 8443;
 /// S13: the relay's SSM parameters `<prefix>/<name>` (`ai-env relay` writes them as the deployer; the relay's reload unit reads them).
 pub const RELAY_PARAMETER_PREFIX: &str = "/ai-env/relay";
 /// S13: the relay's log group (its request log, its reload unit's lines, its diagnostics, its patch log).
@@ -1214,6 +1217,8 @@ mod tests {
         assert_eq!(RESOLVERS.join(","), EGRESS_CONSTS.iter().find(|(k, _)| *k == "resolvers").unwrap().1);
         assert_eq!(PROXY_PORT.to_string(), "3128");
         assert_eq!(RELAY_PORT.to_string(), "7443");
+        let spec = std::fs::read_to_string(path.with_file_name("egress-spec.ts")).unwrap();
+        assert!(spec.contains(&format!("\nexport const MESSENGER_PORT = {MESSENGER_PORT};\n")), "the messenger's port is the program's");
         assert_eq!(relay_param_name("workers"), "/ai-env/relay/workers");
         // One scalar key per line: the Makefile reads it with sed.
         let text = std::fs::read_to_string(&path).unwrap();

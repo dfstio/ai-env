@@ -256,21 +256,19 @@ fn line_names(names: &[String]) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// What mints now: this Mac's active key, and what the relay last got of it. No key is exit 4; a key the relay does not
-/// have, or has revoked, exit 1, and so are `[relay].restricted` ids that changed since.
-fn signing_key<'a>(cfg: &BridgeConfig, keys: &'a AgentKeys, record: &Record) -> Result<(&'a super::token_key::AgentKey, &'a Published)> {
-    const WHAT: &str = "relay token mint";
-    const PUBLISH: &str = "ai-env as deployer -- ai-env relay token-key publish";
-    let key = keys.active.as_ref().ok_or_else(|| CliError::NoKey(format!("{WHAT}: this Mac has no signing key: ai-env relay token-key init, then {PUBLISH}")))?;
-    let refuse = |why: String| Err(CliError::Msg(format!("{WHAT}: {why}")));
+/// What puts the active key's public half and its rules at the relay.
+const PUBLISH: &str = "ai-env as deployer -- ai-env relay token-key publish";
+
+/// What signs tokens now, for the command `what`: this Mac's active key, and what the relay last got of it. No key is exit 4;
+/// a key the relay does not have, or has revoked, exit 1.
+pub(crate) fn signing_key<'a>(what: &str, keys: &'a AgentKeys, record: &Record) -> Result<(&'a super::token_key::AgentKey, &'a Published)> {
+    let key = keys.active.as_ref().ok_or_else(|| CliError::NoKey(format!("{what}: this Mac has no signing key: ai-env relay token-key init, then {PUBLISH}")))?;
+    let refuse = |why: String| Err(CliError::Msg(format!("{what}: {why}")));
     let Some(published) = keys.published.as_ref().filter(|p| p.kid == key.kid) else {
         return refuse(format!("the relay does not have the active key {}: {PUBLISH}", key.kid));
     };
     if record.kid_revoked(&key.kid) {
         return refuse(format!("the active key {} is revoked: ai-env as deployer -- ai-env relay token-key promote", key.kid));
-    }
-    if published.restricted_grants != restricted_ids(cfg) {
-        return refuse(format!("[relay].restricted changed since the key was published, so the relay asks for other approvals than bridge.toml says: {PUBLISH}"));
     }
     Ok((key, published))
 }
@@ -352,7 +350,10 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
     let now = unix_now();
     let chat = chat.map(|sid| chat_target(&paths, sid, now, false, "relay token mint --chat", "mint without --chat", "open the chat first, or mint without --chat")).transpose()?;
     let keys = AgentKeys::load(store.root())?;
-    let (key, published) = signing_key(&cfg, &keys, &Record::load(&paths)?)?;
+    let (key, published) = signing_key(WHAT, &keys, &Record::load(&paths)?)?;
+    if published.restricted_grants != restricted_ids(&cfg) {
+        return Err(CliError::Msg(format!("{WHAT}: [relay].restricted changed since the key was published, so the relay asks for other approvals than bridge.toml says: {PUBLISH}")));
+    }
     let planned = plan(&cfg, published, &key.iss, &scopes, agent, ttl, now)?;
     let helper = Helper::find().map_err(|e| e.into_cli(WHAT))?;
     usable(&helper, key, ACTIVE, WHAT)?;

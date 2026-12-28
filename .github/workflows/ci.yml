@@ -138,8 +138,8 @@ jobs:
         run: cargo fetch --locked
       - name: cargo test
         run: |
-          cargo test --locked --no-fail-fast -p ai-env-relay-proto -p ai-env-source -p ai-env-worker -p ai-env-relay \
-            -p ai-env-relay-client -p ai-env-age
+          cargo test --locked --no-fail-fast -p ai-env-relay-proto -p ai-env-source -p ai-env-worker -p ai-env-messenger \
+            -p ai-env-relay -p ai-env-relay-client -p ai-env-age
       - name: The locks are unchanged
         run: git diff --exit-code -- Cargo.lock tools/relay-protogen/Cargo.lock
 

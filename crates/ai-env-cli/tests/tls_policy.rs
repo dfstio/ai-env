@@ -295,8 +295,23 @@ async fn sdk_call(port: u16) -> rustls::Error {
     tls_failure("the SDK call", &sdk_error(tls::sdk_http_client(), port).await)
 }
 
+/// The messenger's two clients: the one for S3 and DynamoDB, and the one for
+/// the relay, which looks for its name at the listener.
+async fn messenger_gets(port: u16) -> [rustls::Error; 2] {
+    let ca = ai_env_worker::certs::relay_ca(ai_env_cli::wire::time::unix_now()).unwrap();
+    let relay = tls::messenger_client(ca.cert_der.clone().into(), ([127, 0, 0, 1], port).into(), LIMIT).unwrap();
+    let mut out = Vec::new();
+    for (what, client, host) in [("the messenger's GET from AWS", tls::aws_client(LIMIT).unwrap(), "localhost"), ("the messenger's GET from the relay", relay, "ai-env-relay")] {
+        match tokio::time::timeout(LIMIT, client.get(format!("https://{host}:{port}/")).send()).await.expect("the messenger's GET ends in time") {
+            Ok(r) => panic!("{what} got {} from the listener on {port}", r.status()),
+            Err(e) => out.push(tls_failure(what, &e)),
+        }
+    }
+    out.try_into().unwrap()
+}
+
 /// Every client against both listeners: the self-signed one is refused by
-/// all three; the 1.2-only one gets the alert from the 1.3-only paths, and
+/// all three and by the messenger's two; the 1.2-only one gets the alert from the 1.3-only paths, and
 /// the SDK path (1.2 allowed) refuses its certificate.
 async fn dial_all(self_signed: u16, tls12: u16) {
     assert_eq!(ws_dial(self_signed).await, unknown_issuer(), "WebSocket, self-signed");
@@ -305,6 +320,8 @@ async fn dial_all(self_signed: u16, tls12: u16) {
     assert_eq!(reqwest_get(tls12).await, protocol_version_alert(), "reqwest, TLS 1.2 only");
     assert_eq!(sdk_call(self_signed).await, unknown_issuer(), "SDK, self-signed");
     assert_eq!(sdk_call(tls12).await, unknown_issuer(), "SDK, TLS 1.2 only: negotiated, then the certificate refused");
+    assert_eq!(messenger_gets(self_signed).await, [unknown_issuer(), unknown_issuer()], "the messenger, self-signed");
+    assert_eq!(messenger_gets(tls12).await, [protocol_version_alert(), protocol_version_alert()], "the messenger, TLS 1.2 only");
 }
 
 #[tokio::test]
@@ -312,6 +329,13 @@ async fn the_ws_connector_refuses_self_signed_and_tls12_listeners() {
     let (ss, t12) = (Server::start("-tls1_3"), Server::start("-tls1_2"));
     assert_eq!(ws_dial(ss.port).await, unknown_issuer());
     assert_eq!(ws_dial(t12.port).await, protocol_version_alert());
+}
+
+#[tokio::test]
+async fn the_messengers_clients_refuse_self_signed_and_tls12_listeners() {
+    let (ss, t12) = (Server::start("-tls1_3"), Server::start("-tls1_2"));
+    assert_eq!(messenger_gets(ss.port).await, [unknown_issuer(), unknown_issuer()]);
+    assert_eq!(messenger_gets(t12.port).await, [protocol_version_alert(), protocol_version_alert()]);
 }
 
 #[tokio::test]

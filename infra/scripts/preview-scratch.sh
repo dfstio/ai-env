@@ -13,19 +13,20 @@
 # microvm61b: the scratch's settings (config/scratch.env) name two placeholder workers of the documentation ranges, one
 # with an IPv6 network, and a relay CA of the scratch's own (openssl, its key deleted at once: only the certificate is
 # the anchor's), so every run holds the workers' trust anchor, roles and profile too, and the plan check reads that file
-# (--stack-env) as `make deploy` reads the stack's.
+# (--stack-env) as `make deploy` reads the stack's. They also turn the messenger on (MESSENGER=on), so its parts are in
+# every plan as well; a stack without it is the smaller one that the offline tests hold (crates/ai-env-cli/tests/infra).
 #
 # The normal run must succeed, then the plan check (scripts/check-plan.sh, the same one `make deploy` runs; always
 # the repo's copy, never the edited scratch copy) must accept the --json plan: exactly the stack inventory per type
 # and name (95 in dnsMode none: S3's 16, S5's 38 with the operator role's Deny, S8 operators' 13, the users
 # ai-env-deployer and ai-env-ops, the policies ai-env-deployer and ai-env-ops, the six user policy attachments and
 # the proxy's three SSM documents, S9's 8, the transcripts bucket with its six settings and the S3 gateway
-# endpoint, S13's 19, the relay, and LD-R56's boot object; microvm61b's 6 of the scratch's two workers, 101 in all;
-# EGRESS_MODE=firewall previews the copy with dnsMode firewall: 106), the pinned providers, every egress input and
+# endpoint, S13's 19, the relay, and LD-R56's boot object; microvm61b's 6 of the scratch's two workers; the messenger's 13,
+# 114 in all; EGRESS_MODE=firewall previews the copy with dnsMode firewall: 119), the pinned providers, every egress input and
 # reference, every IAM document (for the caller's account, read once from `aws sts
 # get-caller-identity` into a shell variable), who holds which policy, the documents' content (the files) and no
-# update of the parameters `ai-env egress` owns. A --json plan has no stack outputs, so the 44 outputs `ai-env infra
-# status` reads (S5's 14 egress outputs, S8 operators' 11, S9's 5, S13's 10, microvm61b's 4) are checked in the text preview,
+# update of the parameters `ai-env egress` owns. A --json plan has no stack outputs, so the 51 outputs `ai-env infra
+# status` reads (S5's 14 egress outputs, S8 operators' 11, S9's 5, S13's 10, microvm61b's 4, the messenger's 7) are checked in the text preview,
 # squidConfSha256 and allowSha256 against the SHA-256 of the planned parameter values, s3EndpointPolicySha256 against
 # the canonical hash of the planned endpoint policy, relayPrivateIp and relayPort against the constants, and
 # relayArtifactSha256 against the binary previewed (S13: unless RELAY_JSON names an existing relay.json, a planted
@@ -174,7 +175,7 @@ scratch_ca() {
 }
 scratch_ca "$scratch/infra/config/scratch.relay-ca.pem"
 scratch_ca "$scratch/infra/config/scratch.other-ca.pem"
-printf 'BUDGET_EMAIL=example@example.com\nBUDGET_LIMIT_USD=40\nWORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.0/24,2001:db8::/64\nRELAY_CA_PEM=config/scratch.relay-ca.pem\n' \
+printf 'BUDGET_EMAIL=example@example.com\nBUDGET_LIMIT_USD=40\nWORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.0/24,2001:db8::/64\nRELAY_CA_PEM=config/scratch.relay-ca.pem\nMESSENGER=on\n' \
     >"$scratch/infra/config/scratch.env"
 
 (umask 077 && openssl rand -hex 32 >"$scratch/passphrase")
@@ -325,7 +326,9 @@ const [out, egressConfig, imageConfig, variant, stackEnv] = process.argv.slice(1
 const pol = require(`${out}/policies.js`);
 const spec = require(`${out}/egress-spec.js`);
 const relaySpec = require(`${out}/relay-spec.js`);
-const workers = require(`${out}/workers-spec.js`).loadWorkersSpec(stackEnv).workers;
+const workersSpec = require(`${out}/workers-spec.js`);
+const workers = workersSpec.loadWorkersSpec(stackEnv).workers;
+const messenger = require(`${out}/messenger-spec.js`).messengerOn(workersSpec.loadEnvConfig(stackEnv), stackEnv);
 const relayJson = JSON.parse(fs.readFileSync(process.env.RELAY_JSON, "utf-8"));
 const cfg = spec.loadEgressConfig(egressConfig);
 const img = JSON.parse(fs.readFileSync(imageConfig, "utf-8"));
@@ -364,18 +367,19 @@ const proxyInstanceId = ids.get(byName("aws:ec2/instance:Instance", "ai-env-egre
 const relayInstanceId = ids.get(byName("aws:ec2/instance:Instance", spec.NET.relayInstance).urn);
 const names = (subnet) => ({ accountId: acct, region: pol.REGION, bucket, imageName: img.imageName, logGroup: img.logGroup,
     egress: { ...spec.egressNames(cfg), vmSubnetId: subnet, vmSecurityGroupId: vmSg, connectorArn, proxyInstanceId, relayInstanceId },
-    transcriptsBucket: pol.transcriptsBucketName(acct), s3EndpointId });
+    transcriptsBucket: pol.transcriptsBucketName(acct), s3EndpointId, messenger });
 const docs = (subnet) => new Map(pol.allPolicies(names(subnet)).map((d) => [d.name, JSON.stringify(d.document)]));
 const good = docs(vmSubnet), bad = docs(proxySubnet);
 // Which document each IAM input is (print-policies names).
 const doc = { "aws:iam/role:Role": { "ai-env-image-build": "build-trust", "ai-env-vm-exec": "execution-trust", [cfg.proxyRoleName]: "proxy-trust", [cfg.operatorRoleName]: "operator-trust",
-        [pol.RELAY_ROLE_NAME]: "relay-trust" },
+        [pol.RELAY_ROLE_NAME]: "relay-trust", [pol.MESSENGER_ROLE_NAME]: "messenger-trust" },
     "aws:iam/rolePolicy:RolePolicy": { "ai-env-image-build": "build", "ai-env-vm-exec": "execution", [cfg.proxyRoleName]: "proxy", [cfg.operatorRoleName]: "operator",
-        [pol.RELAY_ROLE_NAME]: "relay" },
+        [pol.RELAY_ROLE_NAME]: "relay", [pol.MESSENGER_ROLE_NAME]: "messenger" },
     "aws:iam/userPolicy:UserPolicy": { MacRuntimePolicy: "runtime" },
     "aws:iam/policy:Policy": { "ai-env-deploy": "deploy", "ai-env-deploy-egress": "deploy-egress", "ai-env-deploy-dns": "deploy-dns", "ai-env-deployer": "deployer", "ai-env-ops": "ops" },
-    // S9: the two resource policies (their `policy` input, as for a role policy).
-    "aws:ec2/vpcEndpoint:VpcEndpoint": { [spec.NET.s3Endpoint]: "s3-endpoint" }, "aws:s3/bucketPolicy:BucketPolicy": { [pol.TRANSCRIPTS_RESOURCE]: "transcripts-bucket" } };
+    // S9: the two resource policies (their `policy` input, as for a role policy); and the two of the messenger.
+    "aws:ec2/vpcEndpoint:VpcEndpoint": { [spec.NET.s3Endpoint]: "s3-endpoint", [pol.MESSENGER_RESOURCE]: "messenger-endpoint" },
+    "aws:s3/bucketPolicy:BucketPolicy": { [pol.TRANSCRIPTS_RESOURCE]: "transcripts-bucket", [pol.MESSENGER_RESOURCE]: "messenger-bucket" } };
 // microvm61b: the trust of each worker role, for the id of the anchor above, and its policy, for WORKERS of the scratch.
 const anchorStep = byName("aws:rolesanywhere/trustAnchor:TrustAnchor", pol.WORKERS_RESOURCE);
 for (const w of workers) {
@@ -392,7 +396,7 @@ for (const w of workers) {
 const statement = (d, sid) => d.Statement.find((x) => x.Sid === sid);
 const edits = {
     "ops-runshell": ["ops", (d) => statement(d, "ProxyCommands").Resource.push(`arn:aws:ssm:${pol.REGION}::document/AWS-RunShellScript`)],
-    "ops-extras": ["ops", (d) => { statement(d, "WriteSuspendedParameter").Resource = [pol.proxyParameterArn(names(vmSubnet))]; }],
+    "ops-extras": ["ops", (d) => { statement(d, "WriteParameters").Resource = [pol.proxyParameterArn(names(vmSubnet))]; }],
     "ops-any-instance": ["ops", (d) => { statement(d, "Instances").Resource = [`arn:aws:ec2:${pol.REGION}:${acct}:instance/*`]; }],
     "runtime-widen": ["runtime", (d) => d.Statement.push({ Sid: "Widen", Effect: "Allow", Action: ["*"], Resource: ["*"] })],
     "ops-relay-commands": ["ops", (d) => statement(d, "ProxyCommands").Resource.push(pol.relayInstanceArn(names(vmSubnet)))],
@@ -566,7 +570,8 @@ case "$negative" in
         proxyReloadDocument proxyStatusDocument proxyPatchDocument \
         transcriptsBucket s3EndpointId s3EndpointPolicySha256 transcriptsBucketPolicySha256 proxyRouteTableId \
         relayInstanceId relayPrivateIp relayPublicIp relaySecurityGroupId relayRoleArn relayLogGroup relayParameterPrefix relayPort relayArtifactSha256 relayVersion \
-        workerTrustAnchorArn workerProfileArn workerRoleArns workerParameterPrefix; do
+        workerTrustAnchorArn workerProfileArn workerRoleArns workerParameterPrefix \
+        messengerTable messengerBucket messengerBucketPolicySha256 messengerLogGroup messengerRoleArn dynamodbEndpointId dynamodbEndpointPolicySha256; do
         grep -qE "^ +$k +: " <<<"$outputs" || fail "the preview plans no stack output $k"
     done
     # microvm61b: the workers' parameters' prefix is the one `ai-env worker push` writes under.
@@ -585,7 +590,7 @@ case "$negative" in
     want=$(node -e '
 const pol = require(process.argv[1] + "/policies.js");
 const plan = JSON.parse(require("fs").readFileSync(0, "utf-8"));
-const s = plan.steps.find((x) => x.newState && x.newState.type === "aws:ec2/vpcEndpoint:VpcEndpoint");
+const s = plan.steps.find((x) => x.newState && x.newState.type === "aws:ec2/vpcEndpoint:VpcEndpoint" && x.urn.endsWith("::ai-env-s3"));
 process.stdout.write(s ? pol.canonicalPolicySha256(s.newState.inputs.policy) : "");
 ' "$scratch/plan-check" <<<"$plan")
     test -n "$got" && test "$got" = "$want" || fail "output s3EndpointPolicySha256 (${got:-none}) is not the canonical hash of the planned S3 endpoint policy (${want:-none})"

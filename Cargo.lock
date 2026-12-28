@@ -40,8 +40,11 @@ name = "ai-env-cli"
 version = "0.12.0"
 dependencies = [
  "ai-env-age",
+ "ai-env-messenger",
  "ai-env-relay",
  "ai-env-relay-client",
+ "ai-env-relay-proto",
+ "ai-env-source",
  "ai-env-worker",
  "aws-config",
  "aws-lc-rs",
@@ -58,6 +61,7 @@ dependencies = [
  "hex",
  "hkdf",
  "http",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
@@ -74,8 +78,12 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tokio-stream",
  "tokio-tungstenite",
  "toml",
+ "tonic",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
@@ -85,17 +93,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-env-messenger"
+version = "0.12.0"
+dependencies = [
+ "ai-env-source",
+ "ai-env-worker",
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ai-env-relay"
 version = "0.12.0"
 dependencies = [
+ "ai-env-messenger",
  "ai-env-relay-client",
  "ai-env-relay-proto",
  "ai-env-source",
  "ai-env-worker",
+ "aws-credential-types",
  "aws-lc-rs",
+ "aws-sigv4",
+ "base64 0.22.1",
+ "bytes",
  "clap",
  "dashmap",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "ipnet",
  "rustls",
@@ -113,6 +140,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

@@ -56,6 +56,12 @@
 // replaced, and then never known) and inline policy (workerRolePolicy), the profile (900 s, exactly the workers' roles by
 // URN and by value where known, nothing else), each created after ai-env-deploy-dns and ai-env-ops.
 //
+// The messenger (messenger-spec.ts), with MESSENGER=on in the same file: its table (two string keys, `ttl`, paid per
+// request, nothing else), its bucket held as the transcripts bucket is (its own lifecycle and policy), its log group, its
+// role (messengerTrustPolicy, messengerRolePolicy), its DynamoDB gateway endpoint held as the S3 one is, the relay group's
+// rule for its port and the budget's three more services; its parts after ai-env-deploy-dns, and the relay instance after
+// all of them. Without that line any of these is outside the inventory.
+//
 // Exit: 0 the plan matches; 1 it does not (each violation on stderr); 2 bad arguments or not a JSON plan.
 import * as fs from "fs";
 import * as path from "path";
@@ -65,16 +71,19 @@ import {
     VM_SG_DESCRIPTION, allowValue, assertEgressSpec, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, dnsQueryLogGroup, documentFile, documentNames, egressSpec,
     loadEgressConfig, readAllowText, readProxyDocuments, ruleOwner, stackInventory,
 } from "../egress-spec";
+import { MESSENGER_RESOURCES, messengerOn } from "../messenger-spec";
 import {
     BUCKET_PREFIX, BUILD_ROLE_NAME, CONNECTOR_OPERATOR_POLICY_ARN, DEPLOYER_POLICY_NAME, DEPLOYER_USER_NAME, DEPLOY_DNS_POLICY_NAME, DEPLOY_EGRESS_POLICY_NAME,
-    DEPLOY_POLICY_NAME, EGRESS_CHECK_PREFIX, EXECUTION_ROLE_NAME, Names, OPS_POLICY_NAME, POLICY_DESCRIPTIONS, PolicyDocument, REGION, RUNTIME_POLICY_NAME, RUNTIME_USER_NAME,
+    DEPLOY_POLICY_NAME, DYNAMODB_ENDPOINT_SERVICE, EGRESS_CHECK_PREFIX, EXECUTION_ROLE_NAME, MESSENGER_LOG_GROUP, MESSENGER_RECORD_PREFIX, MESSENGER_RESOURCE,
+    MESSENGER_ROLE_NAME, MESSENGER_UPLOAD_PREFIX, Names, OPS_POLICY_NAME, POLICY_DESCRIPTIONS, PolicyDocument, REGION, RUNTIME_POLICY_NAME, RUNTIME_USER_NAME,
     S3_ENDPOINT_SERVICE, SSM_INSTANCE_POLICY_ARN, STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, attachmentName, buildRolePolicy, deployDnsPolicy,
     deployEgressPolicy, deployPolicy, deployerPolicy, executionRolePolicy, lambdaTrustPolicy, operatorRolePolicy, operatorTrustPolicy, opsPolicy, policyArn, proxyRolePolicy,
     proxyTrustPolicy, RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, relayRolePolicy, relayTrustPolicy, roleArn, runtimePolicy, s3EndpointPolicy, transcriptsBucketName,
-    transcriptsBucketPolicy, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, rolesAnywhereArn, workerRoleName, workerRolePolicy, workerTrustPolicy,
+    transcriptsBucketPolicy, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, messengerBucketName, messengerBucketPolicy, messengerEndpointPolicy, messengerRolePolicy,
+    messengerTrustPolicy, rolesAnywhereArn, workerRoleName, workerRolePolicy, workerTrustPolicy,
 } from "../policies";
 import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, renderRelayUserData } from "../relay-spec";
-import { NO_WORKERS, WorkersSpec, loadWorkersSpec, workerResourceCount } from "../workers-spec";
+import { NO_WORKERS, WorkersSpec, loadEnvConfig, loadWorkersSpec, workerResourceCount } from "../workers-spec";
 
 /**
  * S9: the transcripts bucket's lifecycle (contracts §7.2), written out again (not imported from transcripts.ts, a Pulumi
@@ -85,8 +94,17 @@ const TRANSCRIPTS_LIFECYCLE = [
     { id: "noncurrent-30-days", status: "Enabled", prefix: null, abortDays: null, noncurrentDays: 30, expirationDays: null, expiredObjectDeleteMarker: true },
     { id: "egress-check-1-day", status: "Enabled", prefix: EGRESS_CHECK_PREFIX, abortDays: null, noncurrentDays: null, expirationDays: 1, expiredObjectDeleteMarker: null },
 ];
+/** The messenger's bucket's (messenger-spec.ts), written out again likewise: a file before its message a day, a record 30 days, an old version a day more. */
+const MESSENGER_LIFECYCLE = [
+    { id: "abort-multipart", status: "Enabled", prefix: null, abortDays: 1, noncurrentDays: null, expirationDays: null, expiredObjectDeleteMarker: null },
+    { id: "noncurrent-1-day", status: "Enabled", prefix: null, abortDays: null, noncurrentDays: 1, expirationDays: null, expiredObjectDeleteMarker: true },
+    { id: "uploads-1-day", status: "Enabled", prefix: MESSENGER_UPLOAD_PREFIX, abortDays: null, noncurrentDays: null, expirationDays: 1, expiredObjectDeleteMarker: null },
+    { id: "records-30-days", status: "Enabled", prefix: MESSENGER_RECORD_PREFIX, abortDays: null, noncurrentDays: null, expirationDays: 30, expiredObjectDeleteMarker: null },
+];
 /** The budget's services, written out again (not imported from budget.ts): an edit there must show up here. */
 const BUDGET_SERVICES = ["AWS Lambda", "Amazon Elastic Compute Cloud - Compute", "EC2 - Other", "Amazon Virtual Private Cloud", "AmazonCloudWatch", "Amazon Route 53"];
+/** And the messenger's. */
+const MESSENGER_BUDGET_SERVICES = ["Amazon DynamoDB", "Amazon Simple Storage Service", "AWS Data Transfer"];
 /**
  * Who holds which managed policy, the stack's users and its managed policies (contracts §1.1), written out again (not
  * imported from policies.ts, whose USER_POLICY_ATTACHMENTS, STACK_USERS and STACK_POLICIES iam.ts, the inventory and the
@@ -188,21 +206,25 @@ try {
 } catch (e) {
     bad(`allow.txt next to ${egressConfigFile}: ${(e as Error).message}`);
 }
-try {
-    assertEgressSpec(egressSpec(cfg), allowText);
-} catch (e) {
-    bad((e as Error).message);
-}
-// microvm61b: the stack's workers, from its settings file as the program reads it (workers-spec.ts). Without --stack-env
-// the stack has none; a file that cannot be read or judged is refused, and then the plan holds none either.
+// microvm61b: the stack's workers, and whether it has the messenger, from its settings file as the program reads it
+// (workers-spec.ts, messenger-spec.ts). Without --stack-env the stack has neither; a file that cannot be read or judged is
+// refused, and then the plan holds neither.
 const stackEnvFile = args.get("stack-env");
 let workers: WorkersSpec = NO_WORKERS;
+let messenger = false;
 if (stackEnvFile !== undefined) {
     try {
         workers = loadWorkersSpec(stackEnvFile);
+        messenger = messengerOn(loadEnvConfig(stackEnvFile), stackEnvFile);
     } catch (e) {
         bad(`--stack-env: ${(e as Error).message}`);
     }
+}
+const spec = egressSpec(cfg, messenger);
+try {
+    assertEgressSpec(spec, allowText);
+} catch (e) {
+    bad((e as Error).message);
 }
 for (const d of plan.diagnostics ?? []) if (d.severity === "error") bad(`the preview reported an error: ${String(d.message).trim().split("\n")[0]}`);
 
@@ -263,7 +285,7 @@ if (stacks.length !== 1) bad(`${stacks.length} ${STACK_TYPE} resources, expected
 const stackUrn = stacks[0]?.urn ?? "";
 
 // ---- inventory: every type and name exactly ----
-const inventory = stackInventory(cfg, image, workers);
+const inventory = stackInventory(cfg, image, workers, messenger);
 const found = new Map<string, Res[]>();
 for (const r of all) if (r.type !== STACK_TYPE) found.set(r.type, [...(found.get(r.type) ?? []), r]);
 const types = [...new Set([...inventory.keys(), ...found.keys()])].sort();
@@ -283,10 +305,10 @@ console.log(`  ${String(all.length).padStart(3)}  resources in total, the stack 
 if (all.length !== expectedTotal) bad(`${all.length} resources, expected ${expectedTotal}`);
 // The inventory's own size is pinned (contracts §7.1: S9 took it from 67 and 72 to 75 and 80; S13 took it from 75, 80
 // and 83 to 94, 99 and 102, the relay's nineteen; LD-R56 to 95, 100 and 103, its boot object; microvm61b adds the
-// workers' 2 and 2 per worker, none without WORKERS): a resource added to the stack changes this pin too, where review
-// sees it.
-const pinnedTotal = (cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 103 : 100) : 95) + workerResourceCount(workers);
-if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (95 in none, 100 in firewall, 103 with the query log; with WORKERS 2 more and 2 per worker)`);
+// workers' 2 and 2 per worker, none without WORKERS; the messenger 13, none without it): a resource added to the stack
+// changes this pin too, where review sees it.
+const pinnedTotal = (cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 103 : 100) : 95) + workerResourceCount(workers) + (messenger ? MESSENGER_RESOURCES : 0);
+if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (95 in none, 100 in firewall, 103 with the query log; with WORKERS 2 more and 2 per worker; with MESSENGER=on ${MESSENGER_RESOURCES} more)`);
 
 // ---- every resource: a child of the stack, the pinned provider of its package, unprotected, in the region ----
 const providerUrn = (name: string) => all.find((r) => r.type.startsWith("pulumi:providers:") && r.name === name)?.urn;
@@ -351,6 +373,8 @@ const T = {
     eip: "aws:ec2/eip:Eip", eipAssoc: "aws:ec2/eipAssociation:EipAssociation", object: "aws:s3/bucketObjectv2:BucketObjectv2",
     // microvm61b.
     trustAnchor: "aws:rolesanywhere/trustAnchor:TrustAnchor", workersProfile: "aws:rolesanywhere/profile:Profile",
+    // The messenger.
+    table: "aws:dynamodb/table:Table",
 };
 
 // ---- IAM: role-level policy inputs refused, every document exactly the policies.ts function's output ----
@@ -395,6 +419,7 @@ const names: Names = {
     // oldState id on an existing stack, unknown only while the endpoint is created (then so is the bucket policy).
     transcriptsBucket: transcriptsBucketName(accountId),
     s3EndpointId: idOf(one(T.endpoint, NET.s3Endpoint)) ?? UNKNOWN,
+    messenger,
 };
 /**
  * `prop` of `r` is the document `fn` builds. An unknown value is accepted only while a resource the value depends on
@@ -424,16 +449,16 @@ const iamDoc = (r: Res, prop: string, fn: string, want: () => PolicyDocument) =>
     const gone = sids(expected).filter((x) => !sids(got).includes(x));
     bad(`${r.type} ${r.name}: ${prop} is not policies.ts ${fn}()${extra.length > 0 ? `; extra statements ${extra.join(", ")}` : ""}${gone.length > 0 ? `; missing ${gone.join(", ")}` : ""}${extra.length + gone.length === 0 ? "; a statement differs" : ""}`);
 };
-const roles = new Map<string, () => PolicyDocument>([
+const roles = new Map<string, (n: Names) => PolicyDocument>([
     [BUILD_ROLE_NAME, lambdaTrustPolicy], [EXECUTION_ROLE_NAME, lambdaTrustPolicy], [cfg.proxyRoleName, proxyTrustPolicy], [cfg.operatorRoleName, operatorTrustPolicy],
-    [RELAY_ROLE_NAME, relayTrustPolicy],
+    [RELAY_ROLE_NAME, relayTrustPolicy], [MESSENGER_ROLE_NAME, messengerTrustPolicy],
 ]);
 for (const r of found.get("aws:iam/role:Role") ?? []) {
     for (const k of ["managedPolicyArns", "inlinePolicies", "permissionsBoundary"]) {
         if (r.i[k] !== undefined && r.i[k] !== null) bad(`aws:iam/role:Role ${r.name}: ${k} must be unset (grants come only from the policies.ts documents), got ${json(r.i[k]).slice(0, 200)}`);
     }
     const trustFn = roles.get(r.name);
-    if (trustFn !== undefined) iamDoc(r, "assumeRolePolicy", trustFn.name, trustFn);
+    if (trustFn !== undefined) iamDoc(r, "assumeRolePolicy", trustFn.name, () => trustFn(names));
 }
 const roleRes = (n: string) => (found.get("aws:iam/role:Role") ?? []).find((r) => r.name === n) ?? EMPTY;
 // The operator role's Deny names the VM subnet and security group: on an existing stack their ids come from oldState
@@ -443,6 +468,7 @@ const roleRes = (n: string) => (found.get("aws:iam/role:Role") ?? []).find((r) =
 const inline = new Map<string, [string, (n: Names) => PolicyDocument]>([
     [BUILD_ROLE_NAME, [BUILD_ROLE_NAME, buildRolePolicy]], [EXECUTION_ROLE_NAME, [EXECUTION_ROLE_NAME, executionRolePolicy]], [cfg.proxyRoleName, [cfg.proxyRoleName, proxyRolePolicy]],
     [cfg.operatorRoleName, [cfg.operatorRoleName, operatorRolePolicy]], [RELAY_ROLE_NAME, [RELAY_ROLE_NAME, relayRolePolicy]],
+    [MESSENGER_ROLE_NAME, [MESSENGER_ROLE_NAME, messengerRolePolicy]],
 ]);
 for (const r of found.get("aws:iam/rolePolicy:RolePolicy") ?? []) {
     const entry = inline.get(r.name);
@@ -558,7 +584,7 @@ if (workers.workers.length > 0) {
         }
     }
     // Their rights first (the critic's finding 4): each created or replaced after ai-env-deploy-dns (the deployer's Roles
-    // Anywhere rights and PassWorkerRoles) and ai-env-ops (WriteWorkerEnv), as workers.ts's dependsOn says.
+    // Anywhere rights and PassWorkerRoles) and ai-env-ops (WriteParameters), as workers.ts's dependsOn says.
     const rights = [one(T.policy, DEPLOY_DNS_POLICY_NAME), one(T.policy, OPS_POLICY_NAME)].filter((p) => p !== EMPTY);
     for (const r of [anchor, profile, ...roles]) {
         if (r === EMPTY || !CREATING.has(r.op)) continue;
@@ -571,7 +597,7 @@ if (workers.workers.length > 0) {
 const budget = (found.get(T.budget) ?? [])[0] ?? EMPTY;
 const filters = (budget.i.costFilters ?? []) as { name?: string; values?: string[] }[];
 eq("budget cost filters", filters.map((f) => f.name), ["Service", "Region"]);
-eq("budget Service values", (filters.find((f) => f.name === "Service") ?? {}).values, BUDGET_SERVICES);
+eq("budget Service values", (filters.find((f) => f.name === "Service") ?? {}).values, messenger ? [...BUDGET_SERVICES, ...MESSENGER_BUDGET_SERVICES] : BUDGET_SERVICES);
 eq("budget Region values", (filters.find((f) => f.name === "Region") ?? {}).values, [REGION]);
 
 // ---- the network ----
@@ -650,7 +676,6 @@ for (const k of SG_KEYS) {
     absent(g, ["ingress", "egress", "namePrefix"]);
     ref(g, "vpcId", [vpc]);
 }
-const spec = egressSpec(cfg);
 for (const r of [...(found.get(T.ingress) ?? []), ...(found.get(T.egress) ?? [])]) {
     const owner = ruleOwner(spec, r.name);
     if (owner === undefined) { bad(`${r.type} ${r.name}: belongs to no security group of the spec`); continue; }
@@ -665,7 +690,7 @@ for (const r of [...(found.get(T.ingress) ?? []), ...(found.get(T.egress) ?? [])
         direction: r.type === T.ingress ? "ingress" : "egress", protocol: r.i.ipProtocol as RuleSpec["protocol"], port: r.i.fromPort as number,
         peer: set(r.i.cidrIpv4) ? { cidr: String(r.i.cidrIpv4) } : { sg: "vm" }, description: "",
     };
-    const p = checkRule(cfg, owner, rule);
+    const p = checkRule(cfg, owner, rule, messenger);
     if (p) bad(`${r.type} ${r.name}: ${p}`);
 }
 
@@ -866,32 +891,37 @@ if (cfg.dnsMode === "firewall") {
 
 // ---- S9: the S3 gateway endpoint, the transcripts bucket and its settings, the bucket policy, the allow value ----
 const endpoint = one(T.endpoint, NET.s3Endpoint);
-if (endpoint !== EMPTY) {
-    eq("S3 endpoint vpcEndpointType", endpoint.i.vpcEndpointType, "Gateway");
-    eq("S3 endpoint serviceName", endpoint.i.serviceName, S3_ENDPOINT_SERVICE);
-    ref(endpoint, "vpcId", [vpc]);
-    // Exactly the proxy's route table, by URN and by value: on the VM table the VMs would reach S3 past squid.
-    ref(endpoint, "routeTableIds", [tables.proxy]);
-    eq("S3 endpoint routeTableIds count (the proxy's table only)", (Array.isArray(endpoint.i.routeTableIds) ? endpoint.i.routeTableIds : []).length, 1);
-    absent(endpoint, ["subnetIds", "securityGroupIds", "subnetConfigurations", "privateDnsEnabled", "serviceNetworkArn", "resourceConfigurationArn", "serviceRegion"]);
-    iamDoc(endpoint, "policy", "s3EndpointPolicy", () => s3EndpointPolicy(names));
-}
-const tBucket = one(T.bucket, TRANSCRIPTS_RESOURCE);
-if (tBucket !== EMPTY) {
-    eq("transcripts bucket name", tBucket.i.bucket, names.transcriptsBucket);
-    eq("transcripts bucket forceDestroy", tBucket.i.forceDestroy, true);
-    const setting = (t: string) => one(t, TRANSCRIPTS_RESOURCE);
-    for (const t of [T.versioning, T.encryption, T.ownership, T.publicAccess, T.lifecycle, T.bucketPolicy]) if (setting(t) !== EMPTY) ref(setting(t), "bucket", [tBucket]);
-    const obj = (v: unknown) => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+/** A gateway endpoint of the stack: `what` in the report, its service, its policy. */
+const checkEndpoint = (what: string, r: Res, service: string, fn: string, want: () => PolicyDocument) => {
+    if (r === EMPTY) return;
+    eq(`${what} endpoint vpcEndpointType`, r.i.vpcEndpointType, "Gateway");
+    eq(`${what} endpoint serviceName`, r.i.serviceName, service);
+    ref(r, "vpcId", [vpc]);
+    // Exactly the proxy's route table, by URN and by value: on the VM table the VMs would reach the service past squid.
+    ref(r, "routeTableIds", [tables.proxy]);
+    eq(`${what} endpoint routeTableIds count (the proxy's table only)`, (Array.isArray(r.i.routeTableIds) ? r.i.routeTableIds : []).length, 1);
+    absent(r, ["subnetIds", "securityGroupIds", "subnetConfigurations", "privateDnsEnabled", "serviceNetworkArn", "resourceConfigurationArn", "serviceRegion"]);
+    iamDoc(r, "policy", fn, want);
+};
+checkEndpoint("S3", endpoint, S3_ENDPOINT_SERVICE, "s3EndpointPolicy", () => s3EndpointPolicy(names));
+const obj = (v: unknown) => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+/** One of the stack's two versioned buckets with its settings: `what` in the report, its Pulumi name, its name in S3, its lifecycle. */
+const checkBucket = (what: string, resource: string, bucket: string | undefined, wantLifecycle: unknown) => {
+    const b = one(T.bucket, resource);
+    if (b === EMPTY) return;
+    eq(`${what} bucket name`, b.i.bucket, bucket);
+    eq(`${what} bucket forceDestroy`, b.i.forceDestroy, true);
+    const setting = (t: string) => one(t, resource);
+    for (const t of [T.versioning, T.encryption, T.ownership, T.publicAccess, T.lifecycle, T.bucketPolicy]) if (setting(t) !== EMPTY) ref(setting(t), "bucket", [b]);
     const versioning = setting(T.versioning);
-    eq("transcripts versioning status", obj(versioning.i.versioningConfiguration).status, "Enabled");
+    eq(`${what} versioning status`, obj(versioning.i.versioningConfiguration).status, "Enabled");
     absent(versioning, ["mfa"]);
     const sse = Array.isArray(setting(T.encryption).i.rules) ? (setting(T.encryption).i.rules as unknown[]) : [];
     const sseDefault = obj(obj(sse[0]).applyServerSideEncryptionByDefault);
-    eq("transcripts encryption (one SSE-S3 rule)", [sse.length, sseDefault.sseAlgorithm, set(sseDefault.kmsMasterKeyId)], [1, "AES256", false]);
-    eq("transcripts object ownership", obj(setting(T.ownership).i.rule).objectOwnership, "BucketOwnerEnforced");
+    eq(`${what} encryption (one SSE-S3 rule)`, [sse.length, sseDefault.sseAlgorithm, set(sseDefault.kmsMasterKeyId)], [1, "AES256", false]);
+    eq(`${what} object ownership`, obj(setting(T.ownership).i.rule).objectOwnership, "BucketOwnerEnforced");
     const pab = setting(T.publicAccess);
-    eq("transcripts public access block", [pab.i.blockPublicAcls, pab.i.blockPublicPolicy, pab.i.ignorePublicAcls, pab.i.restrictPublicBuckets], [true, true, true, true]);
+    eq(`${what} public access block`, [pab.i.blockPublicAcls, pab.i.blockPublicPolicy, pab.i.ignorePublicAcls, pab.i.restrictPublicBuckets], [true, true, true, true]);
     const days = (v: unknown, k: string) => (obj(v)[k] === undefined || obj(v)[k] === null ? null : obj(v)[k]);
     const lifecycle = (Array.isArray(setting(T.lifecycle).i.rules) ? (setting(T.lifecycle).i.rules as unknown[]) : []).map((r) => {
         const rule = obj(r);
@@ -902,18 +932,49 @@ if (tBucket !== EMPTY) {
             expiredObjectDeleteMarker: obj(rule.expiration).expiredObjectDeleteMarker === true ? true : null,
         };
     });
-    eq("transcripts lifecycle rules", lifecycle, TRANSCRIPTS_LIFECYCLE);
-    // The bucket policy names the endpoint (aws:SourceVpce), so it must be built from that resource: a program naming any
-    // other endpoint, or none, would not depend on it (a fresh stack's preview leaves the document unknown).
-    const policy = setting(T.bucketPolicy);
-    iamDoc(policy, "policy", "transcriptsBucketPolicy", () => transcriptsBucketPolicy(names));
-    if (policy !== EMPTY && endpoint !== EMPTY && !(policy.deps.policy ?? []).includes(endpoint.urn)) {
-        bad(`${policy.type} ${policy.name}: policy does not depend on ${endpoint.urn.split("::").slice(-2).join("::")} (transcriptsBucketPolicy's aws:SourceVpce names the S3 gateway endpoint)`);
-    }
+    eq(`${what} lifecycle rules`, lifecycle, wantLifecycle);
+};
+checkBucket("transcripts", TRANSCRIPTS_RESOURCE, names.transcriptsBucket, TRANSCRIPTS_LIFECYCLE);
+// The bucket policy names the endpoint (aws:SourceVpce), so it must be built from that resource: a program naming any
+// other endpoint, or none, would not depend on it (a fresh stack's preview leaves the document unknown).
+const tPolicy = one(T.bucketPolicy, TRANSCRIPTS_RESOURCE);
+iamDoc(tPolicy, "policy", "transcriptsBucketPolicy", () => transcriptsBucketPolicy(names));
+if (tPolicy !== EMPTY && endpoint !== EMPTY && !(tPolicy.deps.policy ?? []).includes(endpoint.urn)) {
+    bad(`${tPolicy.type} ${tPolicy.name}: policy does not depend on ${endpoint.urn.split("::").slice(-2).join("::")} (transcriptsBucketPolicy's aws:SourceVpce names the S3 gateway endpoint)`);
 }
 // The exact allow value: allow.txt, then the transcripts bucket's host (squid serves its virtual-hosted name only).
 const allowParam = one(T.parameter, "ai-env-proxy-allow");
 if (allowParam !== EMPTY && allowText !== undefined) eq("parameter allow (allow.txt, then the transcripts bucket's host)", allowParam.i.insecureValue, allowValue(allowText, names.transcriptsBucket));
+
+// ---- the messenger: its table, bucket, log group and endpoint (its role and the relay group's rule are above) ----
+if (messenger) {
+    const short = (x: Res) => x.urn.split("::").slice(-2).join("::");
+    const table = one(T.table, MESSENGER_RESOURCE);
+    if (table !== EMPTY) {
+        // No stream, index, replica, policy of its own or deletion protection (it would stop `make destroy`). tableClass is
+        // the provider's: a real preview holds its default, STANDARD, which the program does not set.
+        for (const k of userKeys(table.i)) {
+            if (!["name", "billingMode", "hashKey", "rangeKey", "attributes", "ttl", "tags", "region", "tableClass"].includes(k)) bad(`${table.type} ${table.name}: input ${k} must be unset (two keys, a ttl, paid per request, nothing else)`);
+        }
+        eq("messenger table", [table.i.name, table.i.billingMode, table.i.hashKey, table.i.rangeKey], [MESSENGER_RESOURCE, "PAY_PER_REQUEST", "pk", "sk"]);
+        eq("messenger table attributes", (Array.isArray(table.i.attributes) ? table.i.attributes : []).map((a) => [obj(a).name, obj(a).type]), [["pk", "S"], ["sk", "S"]]);
+        eq("messenger table ttl", [obj(table.i.ttl).enabled, obj(table.i.ttl).attributeName], [true, "ttl"]);
+        if (set(table.i.tableClass)) eq("messenger table class", table.i.tableClass, "STANDARD");
+    }
+    checkBucket("messenger", MESSENGER_RESOURCE, messengerBucketName(accountId), MESSENGER_LIFECYCLE);
+    iamDoc(one(T.bucketPolicy, MESSENGER_RESOURCE), "policy", "messengerBucketPolicy", () => messengerBucketPolicy(names));
+    checkEndpoint("DynamoDB", one(T.endpoint, MESSENGER_RESOURCE), DYNAMODB_ENDPOINT_SERVICE, "messengerEndpointPolicy", () => messengerEndpointPolicy(names));
+    const group = one(T.logGroup, NET.messengerLogGroup);
+    eq("messenger log group", [group.i.name, group.i.retentionInDays], [MESSENGER_LOG_GROUP, 30]);
+    // The deployer's rights to them first, and the relay last: if a part cannot be made, the relay that runs is not replaced.
+    const rights = one(T.policy, DEPLOY_DNS_POLICY_NAME);
+    for (const r of [table, one(T.bucket, MESSENGER_RESOURCE), group]) {
+        if (r !== EMPTY && rights !== EMPTY && CREATING.has(r.op) && !r.dependencies.includes(rights.urn)) bad(`${r.type} ${r.name}: a ${r.op} step that does not depend on ${short(rights)} (the deployer's rights to it)`);
+    }
+    const settings = [T.versioning, T.encryption, T.ownership, T.publicAccess, T.lifecycle, T.bucketPolicy, T.bucket, T.endpoint, T.table].map((t) => one(t, MESSENGER_RESOURCE));
+    const late = [...settings, group, one(T.role, MESSENGER_ROLE_NAME), one(T.rolePolicy, MESSENGER_ROLE_NAME)].filter((r) => r !== EMPTY && !relayInst.dependencies.includes(r.urn));
+    if (relayInst !== EMPTY && late.length > 0) bad(`${relayInst.type} ${relayInst.name}: does not depend on ${late.map(short).join(", ")} (without a part of the messenger the relay must stay as it is)`);
+}
 
 // ---- S8 operators: the users, the stack's managed policies, who holds which, the proxy's documents ----
 // policies.ts's lists, which the program, the inventory and the guard follow, against the ones written out above.

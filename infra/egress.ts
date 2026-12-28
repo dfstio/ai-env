@@ -33,6 +33,10 @@
 // microvm61b: the guard takes the stack's workers (workers-spec.ts, index.ts passes them): their trust anchor and profile
 // join the inventory and its cases (the anchor exactly the RELAY_CA_PEM certificate, the profile exactly the workers'
 // roles), their roles and inline policies the IAM cases every role has.
+//
+// The messenger (messenger.ts, with EgressSpec.messenger only): the guard checks its bucket and its DynamoDB endpoint with
+// the cases of the transcripts bucket and of the S3 endpoint, each against its own names and documents, and its table; the
+// S3 endpoint's policy also admits the messenger's role.
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -45,10 +49,12 @@ import {
     RuleSpec, SG_KEYS, SgKey, VM_SG_DESCRIPTION, allowValue, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, dnsQueryLogGroup, documentFile, documentNames,
     embedded, inInventory, renderTemplate, ruleName, ruleOwner, stackInventory,
 } from "./egress-spec";
+import { MESSENGER_LIFECYCLE, MESSENGER_TABLE } from "./messenger-spec";
 import {
-    CONNECTOR_OPERATOR_POLICY_ARN, Names, POLICY_DESCRIPTIONS, PolicyDocument, REGION, RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, RUNTIME_USER_NAME, S3_ENDPOINT_SERVICE,
-    SSM_INSTANCE_POLICY_ARN, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, attachmentName, canonicalPolicyText, operatorRolePolicy,
-    operatorTrustPolicy, proxyRolePolicy, proxyTrustPolicy, s3EndpointPolicy, transcriptsBucketName, transcriptsBucketPolicy, workerRoleName,
+    BUCKET_PREFIX, CONNECTOR_OPERATOR_POLICY_ARN, DYNAMODB_ENDPOINT_SERVICE, MESSENGER_LOG_GROUP, MESSENGER_RESOURCE, Names, POLICY_DESCRIPTIONS, PolicyDocument, REGION,
+    RELAY_INSTANCE_PROFILE_NAME, RELAY_ROLE_NAME, RUNTIME_USER_NAME, S3_ENDPOINT_SERVICE, SSM_INSTANCE_POLICY_ARN, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE,
+    WORKER_SESSION_SECONDS, attachmentName, canonicalPolicyText, messengerBucketName, messengerBucketPolicy, messengerEndpointPolicy, operatorRolePolicy, operatorTrustPolicy,
+    proxyRolePolicy, proxyTrustPolicy, s3EndpointPolicy, transcriptsBucketName, transcriptsBucketPolicy, workerRoleName,
 } from "./policies";
 import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, relayBootPin } from "./relay-spec";
 import { TRANSCRIPTS_LIFECYCLE } from "./transcripts";
@@ -168,6 +174,8 @@ const T = {
     publicAccess: "aws:s3/bucketPublicAccessBlock:BucketPublicAccessBlock",
     lifecycle: "aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration",
     bucketPolicy: "aws:s3/bucketPolicy:BucketPolicy",
+    // The messenger's table (messenger.ts).
+    table: "aws:dynamodb/table:Table",
     // microvm61b: the workers' IAM Roles Anywhere trust anchor and profile (workers.ts).
     trustAnchor: "aws:rolesanywhere/trustAnchor:TrustAnchor",
     workersProfile: "aws:rolesanywhere/profile:Profile",
@@ -177,10 +185,10 @@ const T = {
  * Ids the guard compares references against (tracked right after each resource is created). S9 adds the stack's
  * account (the policies the guard compares are built for it), the S3 gateway endpoint and the transcripts bucket; S13
  * the relay instance and its Elastic IP (a VPC address's id is its allocation id), and `sg:relay` through SgKey;
- * microvm61b each worker's role by its id, its ARN tracked (the profile's roleArns name them).
+ * microvm61b each worker's role by its id, its ARN tracked (the profile's roleArns name them); the messenger its bucket.
  */
 type IdKey = "vpc" | "dhcp" | "igw" | "nacl" | "fw-list" | "fw-group" | "query-log" | `subnet:${"proxy" | "vms"}` | `rt:${"proxy" | "vms"}` | `sg:${SgKey}`
-    | "account" | "s3-endpoint" | "transcripts" | "relay-instance" | "relay-eip" | `worker-role:${string}`;
+    | "account" | "s3-endpoint" | "transcripts" | "messenger" | "relay-instance" | "relay-eip" | `worker-role:${string}`;
 
 export interface EgressGuard {
     /** Records a resource's id for the guard's reference checks (call right after creating the resource). */
@@ -270,7 +278,7 @@ function sealTransforms(): void {
  */
 export function guardEgress(spec: EgressSpec, image: ImageNames, documents: ProxyDocuments, workers: WorkersSpec = NO_WORKERS): EgressGuard {
     const cfg = spec.cfg;
-    const inventory = stackInventory(cfg, image, workers);
+    const inventory = stackInventory(cfg, image, workers, spec.messenger);
     const ids = new Map<IdKey, Promise<string>>();
     // Whether each tracked id is known: false for a create a targeted run skips (`ref`).
     const known = new Map<IdKey, Promise<boolean>>();
@@ -285,6 +293,7 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
     ]);
     const logGroups = new Map<string, string>([
         ["image-log-group", image.logGroup], [NET.logGroup, cfg.logGroup], [NET.dnsLogGroup, dnsQueryLogGroup(cfg)], [NET.relayLogGroup, cfg.relayLogGroup],
+        [NET.messengerLogGroup, MESSENGER_LOG_GROUP],
     ]);
     const attachments = new Map<string, string>([
         [`${cfg.proxyRoleName}-ssm`, SSM_INSTANCE_POLICY_ARN], [cfg.operatorRoleName, CONNECTOR_OPERATOR_POLICY_ARN], [`${RELAY_ROLE_NAME}-ssm`, SSM_INSTANCE_POLICY_ARN],
@@ -313,6 +322,9 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
         const eq = (k: string, want: unknown) => {
             if (props[k] !== want) bad(`${k} must be ${JSON.stringify(want)}, got ${show(props[k])}`);
         };
+        // The table, the endpoint and the bucket settings of the messenger; else the S3 endpoint's and the transcripts bucket's.
+        const messenger = name === MESSENGER_RESOURCE;
+        const bucketKey = messenger ? "messenger" : "transcripts";
         // A reference to another egress resource: unknown (a preview of a new resource), or exactly the id the
         // resource got. A literal id or another resource's id is refused. During an update the id is known by the time
         // a dependent registers; a preview of an existing stack knows it too, else (replaced) the reference is unknown.
@@ -476,11 +488,11 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
                 direction, protocol: props.ipProtocol as RuleSpec["protocol"], port: props.fromPort as number,
                 peer: isSet(props.cidrIpv4) ? { cidr: String(props.cidrIpv4) } : { sg: "vm" }, description: "",
             };
-            const r = checkRule(cfg, sg, rule);
+            const r = checkRule(cfg, sg, rule, spec.messenger);
             if (r) bad(r);
             if (sg === "vm") once(`rules of ${cfg.vmSecurityGroupName}`, 2);
             if (sg === "proxy" && direction === "ingress") once(`ingress rules of ${cfg.proxySecurityGroupName}`, 1);
-            if (sg === "relay" && direction === "ingress") once(`ingress rules of ${cfg.relaySecurityGroupName}`, 2);
+            if (sg === "relay" && direction === "ingress") once(`ingress rules of ${cfg.relaySecurityGroupName}`, spec.messenger ? 3 : 2);
             break;
         }
         // The proxy, and (S13) the relay by its name: both in the proxy subnet, each with its own group, address and profile.
@@ -659,39 +671,44 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             ref("resolverQueryLogConfigId", "query-log", props.resolverQueryLogConfigId);
             ref("resourceId", "vpc", props.resourceId);
             break;
-        // S9: the S3 gateway endpoint: Gateway, S3 of the region, exactly the proxy's route table, policies.ts's policy.
+        // S9: the S3 gateway endpoint: Gateway, S3 of the region, exactly the proxy's route table, policies.ts's policy. The
+        // messenger's: the same for DynamoDB.
         case T.endpoint: {
             only("vpcId", "serviceName", "vpcEndpointType", "routeTableIds", "policy", "tags", "region");
             ref("vpcId", "vpc", props.vpcId);
-            eq("serviceName", S3_ENDPOINT_SERVICE);
+            eq("serviceName", messenger ? DYNAMODB_ENDPOINT_SERVICE : S3_ENDPOINT_SERVICE);
             eq("vpcEndpointType", "Gateway");
             const tables = props.routeTableIds;
             if (!Array.isArray(tables) || tables.length !== 1) bad("routeTableIds must be exactly the proxy's route table (never the VM table: squid stays the only way out)");
             else ref("routeTableIds[0]", "rt:proxy", tables[0]);
-            policyIs(props.policy, (acct) => s3EndpointPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct) }), false);
+            if (messenger) policyIs(props.policy, (acct) => messengerEndpointPolicy({ accountId: acct, region: REGION }), false);
+            else policyIs(props.policy, (acct) => s3EndpointPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct), messenger: spec.messenger }), false);
             break;
         }
-        // S9: the transcripts bucket (the artifacts bucket, auto-named, stays S3's unchecked one) and its settings.
-        case T.bucket:
-            if (name !== TRANSCRIPTS_RESOURCE) break;
+        // S9: the transcripts bucket (the artifacts bucket, auto-named, stays S3's unchecked one) and its settings; the
+        // messenger's bucket and settings likewise.
+        case T.bucket: {
+            if (name === BUCKET_PREFIX) break;
             only("bucket", "forceDestroy", "tags", "region");
             eq("forceDestroy", true);
+            const bucketName = messenger ? messengerBucketName : transcriptsBucketName;
             if (props.bucket !== UNKNOWN) {
                 waits.push(within(ids.get("account"), wait).then((acct) => {
-                    if (acct === undefined || props.bucket !== transcriptsBucketName(acct)) bad(`bucket must be ${acct === undefined ? "ai-env-transcripts-<the stack's account>" : transcriptsBucketName(acct)}, got ${show(props.bucket)}`);
+                    if (acct === undefined || props.bucket !== bucketName(acct)) bad(`bucket must be ${bucketName(acct ?? "<the stack's account>")}, got ${show(props.bucket)}`);
                 }));
             }
             break;
+        }
         case T.versioning: {
             only("bucket", "versioningConfiguration", "region");
-            ref("bucket", "transcripts", props.bucket);
+            ref("bucket", bucketKey, props.bucket);
             const v = (props.versioningConfiguration ?? {}) as Props;
             if (v.status !== "Enabled" || isSet(v.mfaDelete)) bad(`versioningConfiguration must be exactly { status: "Enabled" }, got ${show(props.versioningConfiguration)}`);
             break;
         }
         case T.encryption: {
             only("bucket", "rules", "region");
-            ref("bucket", "transcripts", props.bucket);
+            ref("bucket", bucketKey, props.bucket);
             const rules = props.rules;
             const rule = Array.isArray(rules) && rules.length === 1 ? (rules[0] as Props) : undefined;
             const sse = (rule?.applyServerSideEncryptionByDefault ?? {}) as Props;
@@ -700,25 +717,42 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
         }
         case T.ownership:
             only("bucket", "rule", "region");
-            ref("bucket", "transcripts", props.bucket);
+            ref("bucket", bucketKey, props.bucket);
             if (((props.rule ?? {}) as Props).objectOwnership !== "BucketOwnerEnforced") bad(`rule must be { objectOwnership: "BucketOwnerEnforced" }, got ${show(props.rule)}`);
             break;
         case T.publicAccess:
-            if (name !== TRANSCRIPTS_RESOURCE) break;
+            if (name === BUCKET_PREFIX) break;
             only("bucket", "blockPublicAcls", "blockPublicPolicy", "ignorePublicAcls", "restrictPublicBuckets", "region");
-            ref("bucket", "transcripts", props.bucket);
+            ref("bucket", bucketKey, props.bucket);
             for (const k of ["blockPublicAcls", "blockPublicPolicy", "ignorePublicAcls", "restrictPublicBuckets"]) eq(k, true);
             break;
-        case T.lifecycle:
+        case T.lifecycle: {
             only("bucket", "rules", "region");
-            ref("bucket", "transcripts", props.bucket);
-            if (canonicalPolicyText(props.rules ?? null) !== canonicalPolicyText(TRANSCRIPTS_LIFECYCLE)) bad(`rules must be exactly transcripts.ts TRANSCRIPTS_LIFECYCLE, got ${show(props.rules)}`);
+            ref("bucket", bucketKey, props.bucket);
+            const [want, where] = messenger ? [MESSENGER_LIFECYCLE, "messenger-spec.ts MESSENGER_LIFECYCLE"] : [TRANSCRIPTS_LIFECYCLE, "transcripts.ts TRANSCRIPTS_LIFECYCLE"];
+            if (canonicalPolicyText(props.rules ?? null) !== canonicalPolicyText(want)) bad(`rules must be exactly ${where}, got ${show(props.rules)}`);
             break;
+        }
         case T.bucketPolicy:
             only("bucket", "policy", "region");
-            ref("bucket", "transcripts", props.bucket);
-            policyIs(props.policy, (acct, endpoint) => transcriptsBucketPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct), s3EndpointId: endpoint }), true);
+            ref("bucket", bucketKey, props.bucket);
+            if (messenger) policyIs(props.policy, (acct) => messengerBucketPolicy({ accountId: acct }), false);
+            else policyIs(props.policy, (acct, endpoint) => transcriptsBucketPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct), s3EndpointId: endpoint }), true);
             break;
+        // The messenger's table: its two keys and its `ttl`, paid per request, and nothing else (no stream, replica, index,
+        // policy of its own or deletion protection, which would stop `make destroy`).
+        case T.table: {
+            only("name", "billingMode", "hashKey", "rangeKey", "attributes", "ttl", "tags", "region");
+            eq("name", MESSENGER_RESOURCE);
+            eq("billingMode", "PAY_PER_REQUEST");
+            eq("hashKey", MESSENGER_TABLE.hashKey);
+            eq("rangeKey", MESSENGER_TABLE.rangeKey);
+            const keys = [{ name: MESSENGER_TABLE.hashKey, type: "S" }, { name: MESSENGER_TABLE.rangeKey, type: "S" }];
+            if (canonicalPolicyText(props.attributes ?? null) !== canonicalPolicyText(keys)) bad(`attributes must be exactly the two keys as strings, got ${show(props.attributes)}`);
+            const ttl = (props.ttl ?? {}) as Props;
+            if (ttl.enabled !== true || ttl.attributeName !== MESSENGER_TABLE.ttl) bad(`ttl must be on for the attribute ${MESSENGER_TABLE.ttl}, got ${show(props.ttl)}`);
+            break;
+        }
         // microvm61b: the workers' trust anchor: the relay CA's certificate bundle, exactly the RELAY_CA_PEM file (a
         // literal, never computed), enabled; no notification settings but AWS's own.
         case T.trustAnchor: {
@@ -886,8 +920,9 @@ export function createEgress(
 
     // S9: the S3 gateway endpoint, on the proxy's route table only. The proxy reaches S3 through it from now on (its
     // dnf, the AL2023 repositories its policy allows); the VMs reach S3 only through squid, which serves our bucket's
-    // virtual-hosted name alone, and the endpoint's policy admits nothing but the runtime user's `v1/*` of that bucket.
-    const s3EndpointPolicyJson = accountId.apply((acct) => JSON.stringify(s3EndpointPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct) })));
+    // virtual-hosted name alone, and the endpoint's policy admits nothing but the runtime user's `v1/*` of that bucket. The
+    // messenger reaches its bucket through it too: the relay sits in the proxy's subnet, and the policy admits its role alone.
+    const s3EndpointPolicyJson = accountId.apply((acct) => JSON.stringify(s3EndpointPolicy({ accountId: acct, transcriptsBucket: transcriptsBucketName(acct), messenger: spec.messenger })));
     const s3Endpoint = new aws.ec2.VpcEndpoint(NET.s3Endpoint, {
         vpcId: vpc.id,
         serviceName: S3_ENDPOINT_SERVICE,

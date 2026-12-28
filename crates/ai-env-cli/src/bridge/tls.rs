@@ -14,8 +14,10 @@
 use aws_sdk_lambdamicrovms::config::SharedHttpClient;
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::TrustAnchor;
+use rustls_pki_types::{CertificateDer, TrustAnchor};
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// Amazon's four roots, each with the SHA-256 of its public key (the whole
 /// SubjectPublicKeyInfo) as https://www.amazontrust.com/repository/ publishes
@@ -38,7 +40,7 @@ const SEQUENCE: u8 = 0x30;
 const EXPLICIT_0: u8 = 0xa0;
 
 /// One DER element: `tag`, the length of `content` in as few octets as it takes, `content`.
-fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+pub(crate) fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     match u16::try_from(content.len()).expect("a trust anchor's parts are under 64 KiB").to_be_bytes() {
         [0, n] if n < 0x80 => out.push(n),
@@ -103,16 +105,16 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
 #[must_use]
 pub fn client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let cfg = ClientConfig::builder_with_provider(crypto_provider())
-                .with_protocol_versions(PROTOCOL_VERSIONS)
-                .expect("aws-lc-rs supports TLS 1.3")
-                .with_root_certificates(root_store())
-                .with_no_client_auth();
-            Arc::new(cfg)
-        })
-        .clone()
+    CONFIG.get_or_init(|| Arc::new(config(crypto_provider(), root_store()))).clone()
+}
+
+/// TLS 1.3 with `provider`, trusting `roots` alone.
+fn config(provider: Arc<CryptoProvider>, roots: RootCertStore) -> ClientConfig {
+    ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(PROTOCOL_VERSIONS)
+        .expect("aws-lc-rs supports TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 /// The connector every WebSocket dial must pass (never the plain variant).
@@ -133,7 +135,53 @@ pub fn reqwest_client() -> Result<reqwest::Client, reqwest::Error> {
 /// Everything of [`reqwest_client`] but `https_only`, so the redirect policy
 /// is testable over loopback http.
 fn reqwest_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().use_preconfigured_tls((*client_config()).clone()).no_proxy().redirect(reqwest::redirect::Policy::none())
+    builder_with((*client_config()).clone())
+}
+
+/// `config`, no proxy, no redirect: what every HTTP client of this file has.
+fn builder_with(config: ClientConfig) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().use_preconfigured_tls(config).no_proxy().redirect(reqwest::redirect::Policy::none())
+}
+
+/// The messenger's client for its relay. It trusts `authority`, the relay's own, and nothing else, not even Amazon's roots;
+/// takes the relay's hybrid key exchange only (`ai_env_worker::tls::relay_provider`); and finds
+/// [`RELAY_DNS`](ai_env_worker::certs::RELAY_DNS), the name in the relay's certificate, at `address` without asking any name
+/// service. The relay ends a connection that asked nothing for 5 s, so none is kept that long.
+pub fn messenger_client(authority: CertificateDer<'static>, address: SocketAddr, connect: Duration) -> Result<reqwest::Client, String> {
+    let mut roots = RootCertStore::empty();
+    roots.add(authority).map_err(|e| format!("the relay's authority is no certificate to trust: {e}"))?;
+    builder_with(config(Arc::new(ai_env_worker::tls::relay_provider()), roots))
+        .https_only(true)
+        .resolve(ai_env_worker::certs::RELAY_DNS, address)
+        .connect_timeout(connect)
+        .pool_idle_timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| format!("cannot build the HTTPS client: {e}"))
+}
+
+/// [`reqwest_client`] with a limit for a connection: the messenger's for S3 and DynamoDB. Its other time limits are its
+/// caller's, who knows how much there is to move.
+pub fn aws_client(connect: Duration) -> Result<reqwest::Client, String> {
+    aws_builder((*client_config()).clone(), connect).build().map_err(|e| format!("cannot build the HTTPS client: {e}"))
+}
+
+fn aws_builder(config: ClientConfig, connect: Duration) -> reqwest::ClientBuilder {
+    builder_with(config).https_only(true).connect_timeout(connect)
+}
+
+/// [`aws_client`] for a stand-in: `authority` in the place of Amazon's roots, and `host` at `address`. For the tests alone:
+/// no setting leads here, and a release build does not have it.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn aws_client_at(authority: CertificateDer<'static>, host: &str, address: SocketAddr) -> reqwest::Client {
+    let mut roots = RootCertStore::empty();
+    roots.add(authority).unwrap();
+    aws_builder(config(crypto_provider(), roots), Duration::from_secs(10)).resolve(host, address).build().unwrap()
+}
+
+/// [`aws_client`] itself, but for `host`, which it finds at `address`: to show that it trusts no stand-in.
+#[cfg(test)]
+pub(crate) fn aws_client_of_amazon_at(host: &str, address: SocketAddr) -> reqwest::Client {
+    aws_builder((*client_config()).clone(), Duration::from_secs(10)).resolve(host, address).build().unwrap()
 }
 
 /// The data plane's client under the lab's agent address (S8 C4; debug

@@ -1624,6 +1624,57 @@ fn status_with_the_transcript_store_expects_its_endpoint_and_bucket() {
     drift("transcripts-bucket", "versioning \"Suspended\"");
 }
 
+/// A stack with the messenger (MESSENGER=on): once `state/infra.toml` records its table and its endpoint, `egress
+/// status` is green with its port on the relay and its DynamoDB endpoint beside S3's. Before `make infra-status WRITE=1`
+/// the same answers are drift in both rows, and so is a stack that lost one of the two.
+#[test]
+fn status_with_the_messenger_expects_its_port_and_its_endpoint() {
+    const MESSENGER_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["dynamodb:GetItem","dynamodb:PutItem"],"Resource":["arn:aws:dynamodb:eu-central-1:123456789012:table/ai-env-messenger"]}]}"#;
+    let t = Eg::new();
+    t.s9();
+    t.status_answer(" applied=yes");
+    let groups = t.fixture("ec2.describe-security-groups.json");
+    let relay = groups["SecurityGroups"].as_array().unwrap().iter().position(|g| g["GroupId"] == RELAY_SG).unwrap();
+    let endpoints: Value = serde_json::from_str(&fs::read_to_string(t.answers.join("ec2.describe-vpc-endpoints.json")).unwrap()).unwrap();
+    let port = || {
+        t.mutate("ec2.describe-security-groups.json", |d| {
+            d["SecurityGroups"][relay]["IpPermissions"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}));
+        });
+    };
+    let endpoint = || {
+        let mut both = endpoints.clone();
+        let mut dynamodb = both["VpcEndpoints"][0].clone();
+        dynamodb["VpcEndpointId"] = json!("vpce-0fedcba9876543210");
+        dynamodb["ServiceName"] = json!("com.amazonaws.eu-central-1.dynamodb");
+        dynamodb["PolicyDocument"] = json!(MESSENGER_POLICY);
+        both["VpcEndpoints"].as_array_mut().unwrap().push(dynamodb);
+        t.answer("ec2.describe-vpc-endpoints.json", &both);
+    };
+    let not_ok = || {
+        let o = t.run(&["egress", "status"]);
+        let bad: Vec<String> = rows(&o).into_iter().filter(|(s, _)| s != "ok").map(|(s, c)| format!("{s} {c}")).collect();
+        assert_eq!(code(&o), i32::from(!bad.is_empty()), "{}\n{}", stdout(&o), stderr(&o));
+        (bad, stdout(&o))
+    };
+    port();
+    endpoint();
+    let (bad, text) = not_ok();
+    assert_eq!(bad, ["DRIFT relay-sg", "DRIFT vpc-endpoints"], "the record does not know the messenger yet: {text}");
+    let mut s = ai_env_cli::bridge::infra::read_infra_state(&t.paths()).unwrap().unwrap();
+    s.messenger_table = Some("ai-env-messenger".into());
+    s.dynamodb_endpoint_id = Some("vpce-0fedcba9876543210".into());
+    s.dynamodb_endpoint_policy_sha256 = Some(ai_env_cli::bridge::infra::canonical_policy_sha256(MESSENGER_POLICY).unwrap());
+    fs::write(t.paths().infra_state(), toml::to_string(&s).unwrap()).unwrap();
+    let (bad, text) = not_ok();
+    assert_eq!(bad, Vec::<String>::new(), "{text}");
+    assert!(text.contains(", tcp 8443 (the messenger) from 0.0.0.0/0;") && text.contains("vpce-0fedcba9876543210: the one DynamoDB gateway endpoint"), "{text}");
+    t.restore("ec2.describe-security-groups.json");
+    assert_eq!(not_ok().0, ["DRIFT relay-sg"], "the port is gone");
+    port();
+    t.answer("ec2.describe-vpc-endpoints.json", &endpoints);
+    assert_eq!(not_ok().0, ["DRIFT vpc-endpoints"], "the endpoint is gone");
+}
+
 /// S7 D2 with S9's one exception (`judge_parameters`): exactly the recorded
 /// transcripts bucket's host may be in `allow`. `sts.amazonaws.com` beside
 /// it, the bucket's host in `extras`, and the bucket's host while no bucket

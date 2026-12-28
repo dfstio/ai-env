@@ -45,14 +45,23 @@ function render(names: pulumi.Output<Names>, build: (n: Names) => PolicyDocument
     return names.apply((n) => JSON.stringify(build(n)));
 }
 
+function managedPolicy(name: string, policy: pulumi.Output<string>, tags: Record<string, string>, provider: aws.Provider): aws.iam.Policy {
+    return new aws.iam.Policy(name, { name, description: policyDescription(name), policy, tags }, { provider });
+}
+
+/** ai-env-deploy-dns, apart from the others: the messenger's parts wait for it, and the relay for them, before createIam runs. */
+export function createDeployDnsPolicy(names: pulumi.Output<Names>, tags: Record<string, string>, provider: aws.Provider): aws.iam.Policy {
+    return managedPolicy(DEPLOY_DNS_POLICY_NAME, render(names, deployDnsPolicy), tags, provider);
+}
+
 /**
  * Three names objects carry what exists only once the egress stack created it, so each document waits for exactly the
  * resources it names: `deployNames` the VM subnet and security group ids (the deploy policy's CreateNetworkConnector
  * condition, S5), `runtimeNames` the connector's ARN (the runtime policy's ReadTheEgressConnector, S7 D5), `opsNames`
- * the proxy instance's id (the ops policy's Instances and ProxyCommands, S8 operators).
+ * the proxy instance's id (the ops policy's Instances and ProxyCommands, S8 operators). `deployDns` is createDeployDnsPolicy's.
  */
 export function createIam(
-    names: pulumi.Output<Names>, deployNames: pulumi.Output<Names>, runtimeNames: pulumi.Output<Names>, opsNames: pulumi.Output<Names>,
+    names: pulumi.Output<Names>, deployNames: pulumi.Output<Names>, runtimeNames: pulumi.Output<Names>, opsNames: pulumi.Output<Names>, deployDns: aws.iam.Policy,
     tags: Record<string, string>, provider: aws.Provider,
 ): Iam {
     const opts = { provider };
@@ -75,10 +84,9 @@ export function createIam(
     const opsUser = user(OPS_USER_NAME);
     const runtime = new aws.iam.UserPolicy(RUNTIME_POLICY_NAME, { name: RUNTIME_POLICY_NAME, user: runtimeUser.name, policy: render(runtimeNames, runtimePolicy) }, opts); // scratch:runtime-user
 
-    const managed = (name: string, policy: pulumi.Output<string>) => new aws.iam.Policy(name, { name, description: policyDescription(name), policy, tags }, opts);
+    const managed = (name: string, policy: pulumi.Output<string>) => managedPolicy(name, policy, tags, provider);
     const deploy = managed(DEPLOY_POLICY_NAME, render(deployNames, deployPolicy));
     const deployEgress = managed(DEPLOY_EGRESS_POLICY_NAME, render(names, deployEgressPolicy));
-    const deployDns = managed(DEPLOY_DNS_POLICY_NAME, render(names, deployDnsPolicy));
     const deployer = managed(DEPLOYER_POLICY_NAME, render(names, deployerPolicy));
     const ops = managed(OPS_POLICY_NAME, render(opsNames, opsPolicy));
     // ai-env-deployer comes into being only once its five policies exist, with their frozen descriptions: check-plan

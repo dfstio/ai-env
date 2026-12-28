@@ -37,7 +37,7 @@
 //!   by label. A prefix under 16 needs `--wide`: a typo such as `/0` must not lift the allowlist (Q-R22). `--mine`
 //!   asks checkip.amazonaws.com for this Mac's address and writes it as the `/32` of the label `mac`.
 //! - One chat's access (§RS.13, R-150): `access` names no marker of its own, so no gate: IAM decides, and of the relay's
-//!   lists ops writes this one alone (`WriteRelayAccess`). A Touch ID approves a chat the row of a session on this Mac names, for
+//!   lists ops writes this one alone (`WriteParameters`). A Touch ID approves a chat the row of a session on this Mac names, for
 //!   a grant `[relay].offer` names and `/ai-env/relay/grants` holds; every write prunes the lapsed entries. `state/relay-access.json`
 //!   keeps what was last read for the panel to show (R-152): the relay alone is the gate, and a write that reports failure,
 //!   which may have landed, leaves no cache.

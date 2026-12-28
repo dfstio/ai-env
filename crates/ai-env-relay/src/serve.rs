@@ -5,6 +5,9 @@
 //! (R-5). `run` binds both, polls the live files, keeps the housekeeping going and speaks to systemd; the tests and
 //! the lead's integration test serve in-process streams through `serve_public` and `serve_private` instead.
 //!
+//! The messenger is a third face with a listener and tasks of its own (`crate::messenger`). `run` starts it beside the
+//! two and ends it with them; whatever becomes of it, they go on.
+//!
 //! Every public connection is watched from its accept to its close (R-2a): no `Open` within
 //! `handshake_timeout_ms` of its TLS accept, or its tunnel's end and a second's grace, and the watch cuts it, so it
 //! holds no admission slot. The same budget from the same accept bounds its handshake (R-9, F24): an unauthenticated
@@ -33,6 +36,8 @@ use crate::limits::{IpSlots, Sessions, TokenBucket};
 use crate::lists::{WorkerEntry, Workers};
 use crate::private::PrivateSvc;
 use crate::registry::{holds_key, Registry, TunnelHandle};
+use crate::lists::{AgentKey, AgentRevoked};
+use crate::messenger::{face::House, Messenger};
 use crate::reqlog::{RequestLog, StatusLine};
 use crate::tls::{meter_unauthenticated, unmeter, ConnUse, Conns, Face, KxCounts, PeerInfo, Peered, PrivateBudget, PrivateConn, PrivateConns};
 use crate::tunnel::{close, TunnelSvc};
@@ -140,6 +145,8 @@ pub(crate) struct RelayState {
     pub(crate) private_conns: PrivateConns,
     /// Calls to `Registry::install` (R-110; `RelayApp::catalog_installs`, for the tests).
     pub(crate) catalog_installs: AtomicU64,
+    /// The third face, which shares nothing with the calls but this process.
+    messenger: Arc<Messenger>,
     started: Instant,
     bound: Mutex<Option<(SocketAddr, SocketAddr)>>,
     housekeeping: AtomicBool,
@@ -165,6 +172,26 @@ impl RelayState {
     /// The age of a loaded file's last confirmed fetch, in seconds (0 when unknown).
     fn age_s<T>(&self, loaded: &Loaded<T>) -> u64 {
         loaded.fresh_at.and_then(|t| self.now().duration_since(t).ok()).map_or(0, |d| d.as_secs())
+    }
+}
+
+/// What the messenger takes of the relay: the certificate, the agent keys and the revoked tokens, all from the live files.
+impl House for RelayState {
+    fn tls(&self) -> Option<Arc<rustls::ServerConfig>> {
+        self.live.tls.loaded().map(|tls| Arc::clone(&tls.value.messenger))
+    }
+
+    fn keys(&self) -> Option<(Arc<AgentKey>, Arc<AgentRevoked>)> {
+        let (now, max_stale) = (self.now(), self.max_stale());
+        Some((self.live.agent_key.fresh(now, max_stale)?, self.live.agent_revoked.fresh(now, max_stale)?))
+    }
+
+    fn relay_id(&self) -> &str {
+        &self.cfg.relay_id
+    }
+
+    fn now(&self) -> SystemTime {
+        self.clock.now()
     }
 }
 
@@ -201,6 +228,7 @@ impl RelayApp {
             agent_fault_log: Mutex::new(TokenBucket::new(l.log_refusals_per_min, l.log_refusals_per_min, Instant::now())),
             private_conns: PrivateConns::default(),
             catalog_installs: AtomicU64::new(0),
+            messenger: Arc::new(Messenger::new(cfg.messenger.clone())),
             started: Instant::now(),
             bound: Mutex::new(None),
             housekeeping: AtomicBool::new(false),
@@ -448,7 +476,8 @@ impl RelayApp {
         });
     }
 
-    /// Production: binds both faces, admits every connection through `admit`, polls, sweeps, notifies (R-69 to R-71).
+    /// Production: binds both faces, admits every connection through `admit`, polls, sweeps, notifies (R-69 to R-71), and
+    /// starts the messenger, which it never waits for before its own end.
     pub async fn run(&self) -> Result<(), RelayError> {
         let st = Arc::clone(&self.state);
         self.poll_files();
@@ -470,9 +499,10 @@ impl RelayApp {
         };
         tokio::pin!(servers);
         self.start_ticks();
+        let messenger = st.messenger.start(Arc::clone(&st) as Arc<dyn House>, Arc::clone(&st.clock), st.shutdown.child_token());
         st.notifier.ready("tunnels=0");
         tracing::info!(public = %addrs.0, private = %addrs.1, "the relay is ready");
-        tokio::select! {
+        let ended = tokio::select! {
             r = &mut servers => r,
             () = st.shutdown.cancelled() => {
                 // R-71: at most five seconds for both servers, then out.
@@ -481,7 +511,10 @@ impl RelayApp {
                 }
                 Ok(())
             }
-        }
+        };
+        // It began its end with the stop, so these are the same five seconds.
+        messenger.end().await;
+        ended
     }
 
     /// One face's accepts: each connection admitted in its own task, so a slow TLS client blocks no other.
@@ -568,6 +601,12 @@ impl RelayApp {
         self.state.catalog_installs.load(Ordering::SeqCst)
     }
 
+    /// Before `run`: the messenger's AWS is somebody else, on another port; for the tests.
+    #[doc(hidden)]
+    pub fn messenger_trusts(&self, roots: rustls::RootCertStore, port: u16) {
+        self.state.messenger.trusts(roots, port);
+    }
+
     /// The chunks dropped so far, `Late` or `Unknown` (R-37, R-109); for the tests.
     #[doc(hidden)]
     pub fn dropped_chunks(&self) -> u64 {
@@ -602,6 +641,7 @@ impl RelayApp {
         let (agent_keys_version, _, agent_keys_age_s) = described(st, &st.live.agent_key.loaded());
         let (revoked_version, _, revoked_age_s) = described(st, &st.live.agent_revoked.loaded());
         let kx = *st.kx.lock().unwrap_or_else(PoisonError::into_inner);
+        let messenger = st.messenger.status();
         StatusLine {
             relay_version: crate::RELAY_VERSION.to_string(),
             protocol: ai_env_relay_proto::PROTOCOL,
@@ -634,6 +674,15 @@ impl RelayApp {
             unknown_frames: st.unknown_frames.load(Ordering::SeqCst),
             log_dropped: reqlog::dropped(),
             log_suppressed: reqlog::log_suppressed(),
+            messenger: messenger.word,
+            messenger_why: messenger.why,
+            messenger_listeners: messenger.numbers.listeners as u64,
+            messenger_waiting: messenger.numbers.waiting as u64,
+            messenger_lost: messenger.numbers.lost,
+            messenger_log_dropped: messenger.log_dropped,
+            messenger_bucket_good: messenger.numbers.bucket_good,
+            messenger_table_good: messenger.numbers.table_good,
+            messenger_keys_until: messenger.keys_until,
         }
     }
 }

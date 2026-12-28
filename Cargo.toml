@@ -7,6 +7,7 @@ members = [
     "crates/ai-env-relay-proto",
     "crates/ai-env-source",
     "crates/ai-env-worker",
+    "crates/ai-env-messenger",
     "crates/ai-env-relay",
     "crates/ai-env-relay-client",
 ]
@@ -16,7 +17,7 @@ exclude = ["tools/relay-protogen", "templates/worker"]
 [workspace.package]
 version = "0.12.0"
 edition = "2021"
-rust-version = "1.88" # ai-env-age and ai-env-relay-client inherit it, the other relay crates name it; ai-env-cli names 1.94.1
+rust-version = "1.88" # ai-env-age and ai-env-relay-client inherit it, the relay's library crates name it; ai-env-cli and ai-env-relay name 1.94.1
 license = "Apache-2.0"
 repository = "https://github.com/dfstio/ai-env"
 
@@ -72,12 +73,15 @@ aws-smithy-http-client = { version = "1.5.2", default-features = false, features
 # operation covers: GetNetworkConnector, signed by hand in vm/client.rs (S7 D5). `sign-http`
 # is the http_request module; `http1` the http 1.x types the crate already uses.
 aws-sigv4 = { version = "1.6.4", default-features = false, features = ["sign-http", "http1"] }
+aws-credential-types = "1.4.0" # the keys that aws-sigv4 signs with
+http-body-util = "0.1.5"
 # --- relay (S13): ai-env's own binaries (ai-env-relay, ai-env-relay-client). Every entry turns its defaults off
 # and adds no feature: each crate names its own. The library crates (ai-env-relay-proto, ai-env-source,
 # ai-env-worker) declare caret requirements themselves and never inherit these minimums (s13-plan.md:78) ---
 ai-env-relay-proto = { path = "crates/ai-env-relay-proto" }
 ai-env-source = { path = "crates/ai-env-source" }
 ai-env-worker = { path = "crates/ai-env-worker", default-features = false }
+ai-env-messenger = { path = "crates/ai-env-messenger" }
 # The joint tests' dev-dependencies only (I2: ai-env-cli's WM-J3 and WM-J4, ai-env-relay's WM-J2).
 ai-env-relay = { path = "crates/ai-env-relay" }
 ai-env-relay-client = { path = "crates/ai-env-relay-client" }
@@ -95,3 +99,7 @@ tower = { version = "0.5.3", default-features = false }
 [profile.release]
 lto = true
 strip = "debuginfo"
+
+# Its filter for secrets has a test that reads 100 MB and is timed.
+[profile.test.package.ai-env-messenger]
+opt-level = 2

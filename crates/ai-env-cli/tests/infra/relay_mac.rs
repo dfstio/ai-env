@@ -172,7 +172,7 @@ impl World {
     }
 
     /// The age calls of the last run that encrypted (`-e`) or decrypted (`-d`).
-    fn age_calls(&self, mode: &str) -> usize {
+    pub(crate) fn age_calls(&self, mode: &str) -> usize {
         fs::read_to_string(self.age_log()).unwrap_or_default().lines().filter(|l| l.starts_with("age ") && l.split_whitespace().any(|w| w == mode)).count()
     }
 
@@ -1763,6 +1763,34 @@ impl StatusWorld {
         let o = self.w.run(&["status", "--json"], Who::Ops);
         let doc: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout(&o), stderr(&o)));
         (code(&o), doc)
+    }
+}
+
+/// The messenger is one row of the relay's own status line, and none when the relay is older than it. It is never a finding
+/// here: `ai-env messenger status` says more.
+#[test]
+fn relay_status_has_one_row_of_the_messenger() {
+    let s = StatusWorld::new();
+    let (rc, out) = s.status();
+    assert!(rc == 0 && !out.contains("messenger"), "an older relay: {out}");
+    let with = |messenger: &str, why: &str, keys_until: u64| {
+        let mut line = status_of(Some(true), true);
+        for (field, value) in [("messenger", messenger.into()), ("messenger_why", why.into()), ("messenger_listeners", 2.into()), ("messenger_waiting", 0.into()), ("messenger_lost", 0.into()), ("messenger_log_dropped", 0.into()), ("messenger_bucket_good", 1_793_268_000u64.into()), ("messenger_table_good", 1_793_268_000u64.into()), ("messenger_keys_until", keys_until.into())] {
+            line[field] = value;
+        }
+        line
+    };
+    // The line's own time, and how long ago that is.
+    let of = "as of 2026-10-29T10:00:00Z (";
+    for (line, row, numbers) in [
+        (with("on", "", 9_999_999_999), format!("[ok ] messenger: it runs, {of}"), " ago); 2 listener(s), 0 in its queue, 0 entries lost, 0 log lines dropped; last good write to S3 2026-10-29T10:00:00Z, to the table 2026-10-29T10:00:00Z; its AWS keys good until 2286-11-20T17:46:39Z\n"),
+        (with("on", "", 5), format!("[warn] messenger: it runs, {of}"), " ago); 2 listener(s), "),
+        (with("off", "switched off", 5), format!("[warn] messenger: it does not run (switched off), {of}"), " ago); 2 listener(s), "),
+        (with("none", "", 0), "[-  ] messenger: this relay runs without one\n".to_string(), ""),
+    ] {
+        s.logs(line, &[], &[]);
+        let (rc, out) = s.status();
+        assert!(rc == 0 && out.contains(&row) && out.contains(numbers) && out.matches("messenger: ").count() == 1, "{row}\n{out}");
     }
 }
 

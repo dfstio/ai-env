@@ -239,6 +239,14 @@ pub struct StackOutputs {
     pub relay_artifact_sha256: Option<String>,
     #[serde(default, deserialize_with = "scalar")]
     pub relay_version: Option<String>,
+    // The messenger (infra/messenger.ts), in a stack with MESSENGER=on: its table, and its gateway endpoint for DynamoDB
+    // with the canonical hash of that endpoint's policy.
+    #[serde(default, deserialize_with = "scalar")]
+    pub messenger_table: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub dynamodb_endpoint_id: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub dynamodb_endpoint_policy_sha256: Option<String>,
     // microvm61b (infra/workers.ts): the workers on your own servers, through IAM Roles Anywhere: the trust anchor (the
     // relay CA), the profile, each worker's role by its id, and the prefix of the parameters they read.
     #[serde(default, deserialize_with = "scalar")]
@@ -752,6 +760,15 @@ pub struct InfraState {
     pub relay_artifact_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_version: Option<String>,
+    /// The messenger's table and its gateway endpoint for DynamoDB (outputs `messengerTable`, `dynamodbEndpointId`,
+    /// `dynamodbEndpointPolicySha256`), all three or none: with them `egress status` expects its port on the relay and
+    /// its endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messenger_table: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamodb_endpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamodb_endpoint_policy_sha256: Option<String>,
     /// microvm61b: the workers' IAM Roles Anywhere trust anchor (the relay CA) and profile, the prefix of their
     /// parameters, and each worker's role by its id (outputs `workerTrustAnchorArn`, `workerProfileArn`,
     /// `workerParameterPrefix`, `workerRoleArns`): what `ai-env worker server-config` prints for a server.
@@ -845,6 +862,9 @@ impl InfraState {
             relay_port: o.relay_port.clone(),
             relay_artifact_sha256: o.relay_artifact_sha256.clone(),
             relay_version: o.relay_version.clone(),
+            messenger_table: o.messenger_table.clone(),
+            dynamodb_endpoint_id: o.dynamodb_endpoint_id.clone(),
+            dynamodb_endpoint_policy_sha256: o.dynamodb_endpoint_policy_sha256.clone(),
             worker_trust_anchor_arn: o.worker_trust_anchor_arn.clone(),
             worker_profile_arn: o.worker_profile_arn.clone(),
             worker_parameter_prefix: o.worker_parameter_prefix.clone(),
@@ -2032,6 +2052,26 @@ mod tests {
         assert_eq!(toml::from_str::<InfraState>(&text).unwrap(), st);
         let old = InfraState::from_outputs(&parse_outputs(&base.to_string()).unwrap(), "dev", "2026-10-18T00:00:00Z".into());
         assert!(old.transcripts_bucket.is_none() && !toml::to_string(&old).unwrap().contains("transcripts_bucket"), "left out while none");
+    }
+
+    /// The messenger's table, endpoint and policy hash reach state/infra.toml, where `egress status` reads them; a stack
+    /// without MESSENGER=on has none of the outputs, and the file none of the keys.
+    #[test]
+    fn the_messengers_outputs_reach_the_infra_state() {
+        let base = serde_json::json!({"region": "eu-central-1", "imageArn": "arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent"});
+        let mut with = base.clone();
+        let hash = "0".repeat(64);
+        for (k, v) in [("messengerTable", "ai-env-messenger"), ("dynamodbEndpointId", "vpce-0fedcba9876543210"), ("dynamodbEndpointPolicySha256", hash.as_str())] {
+            with[k] = serde_json::Value::String(v.to_string());
+        }
+        let st = InfraState::from_outputs(&parse_outputs(&with.to_string()).unwrap(), "dev", "2026-12-28T00:00:00Z".into());
+        assert_eq!(
+            (st.messenger_table.as_deref(), st.dynamodb_endpoint_id.as_deref(), st.dynamodb_endpoint_policy_sha256.as_deref()),
+            (Some("ai-env-messenger"), Some("vpce-0fedcba9876543210"), Some(hash.as_str()))
+        );
+        assert_eq!(toml::from_str::<InfraState>(&toml::to_string(&st).unwrap()).unwrap(), st);
+        let without = toml::to_string(&InfraState::from_outputs(&parse_outputs(&base.to_string()).unwrap(), "dev", "2026-12-28T00:00:00Z".into())).unwrap();
+        assert!(!without.contains("messenger") && !without.contains("dynamodb"), "{without}");
     }
 
     #[test]

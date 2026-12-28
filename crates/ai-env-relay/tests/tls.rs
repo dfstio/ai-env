@@ -129,6 +129,7 @@ fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> 
         private_peers: peers.iter().map(|p| p.parse().unwrap()).collect(),
         live_dir: dir.path().to_path_buf(),
         request_log: dir.path().join("requests.log"),
+        messenger: Default::default(),
         limits,
     };
     let app = RelayApp::new(cfg, Deps { clock: clock.clone(), sink: sink.clone(), params_key: key_seed(9), notifier }).unwrap();
@@ -612,7 +613,7 @@ async fn the_public_face_admits_listed_peers_only() {
 }
 
 /// TLS 13 (R-91, R-144): `ai-env-relay check`, the built binary, on a temporary env file and live directory: eight lines in
-/// poll order, the fifth `peers.json: loaded version=<16 hex> entries=1 age_s=<n>`, the sixth `access.json: loaded
+/// poll order and one for the messenger, the fifth `peers.json: loaded version=<16 hex> entries=1 age_s=<n>`, the sixth `access.json: loaded
 /// version=<16 hex> entries=1 age_s=<n>`, exit 0 with every file loaded and every list fresh. access.json, agent-key.json
 /// or agent-revoked.json refused: its line says so, the other seven stand, and the exit is 1; removed: `FILE: missing` and
 /// the exit is 0, the state of each until its first write. Every list stale, those among them: the exit is 1. peers.json
@@ -642,7 +643,7 @@ async fn check_prints_one_line_per_live_file() {
         live.display(),
         dir.path().join("requests.log").display()
     );
-    std::fs::write(&env, vars).unwrap();
+    std::fs::write(&env, &vars).unwrap();
     let check = || {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ai-env-relay")).arg("check").arg("--env-file").arg(&env).output().expect("the built binary runs");
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
@@ -655,7 +656,7 @@ async fn check_prints_one_line_per_live_file() {
 
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 8, "{stdout}");
+    assert_eq!(lines.len(), 9, "{stdout}");
     assert!(others_stand(&lines, 8), "poll order: {stdout}");
     let version = ai_env_relay::files::content_version(peers.as_bytes());
     let fifth = lines[4].strip_prefix(&format!("peers.json: loaded version={version:016x} entries=1 age_s=")).unwrap_or_else(|| panic!("{stdout}"));
@@ -671,6 +672,14 @@ async fn check_prints_one_line_per_live_file() {
     assert!(values.iter().all(|v| !stdout.contains(v)), "no value of a list: {stdout}");
     assert_eq!(code, Some(0), "{stdout}");
 
+    // The messenger's line is the last one, and no fault of its settings changes the exit.
+    assert_eq!(lines[8], "messenger: none");
+    std::fs::write(&env, format!("{vars}AI_ENV_RELAY_MESSENGER_ADDR=0.0.0.0:8443\nAI_ENV_RELAY_MESSENGER_REGION=xx\n")).unwrap();
+    let (code, stdout) = check();
+    let line = stdout.lines().last().unwrap();
+    assert!(line.starts_with("messenger: off (not set: AI_ENV_RELAY_MESSENGER_TABLE, ") && code == Some(0), "{code:?}: {stdout}");
+    std::fs::write(&env, &vars).unwrap();
+
     // An agent list: refused, exit 1; missing, exit 0.
     for (at, file) in [(6, agent_files[0]), (7, agent_files[1])] {
         let good = std::fs::read(live.join(file)).unwrap();
@@ -678,12 +687,12 @@ async fn check_prints_one_line_per_live_file() {
         let (code, stdout) = check();
         let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(lines[at], format!("{file}: refused ({}: not a JSON array (line 1, column 1))", file.trim_end_matches(".json")));
-        assert!(lines.len() == 8 && others_stand(&lines, at) && code == Some(1), "{code:?}: {stdout}");
+        assert!(lines.len() == 9 && others_stand(&lines, at) && code == Some(1), "{code:?}: {stdout}");
         std::fs::remove_file(live.join(file)).unwrap();
         let (code, stdout) = check();
         let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(lines[at], format!("{file}: missing"));
-        assert!(lines.len() == 8 && others_stand(&lines, at) && code == Some(0), "{code:?}: {stdout}");
+        assert!(lines.len() == 9 && others_stand(&lines, at) && code == Some(0), "{code:?}: {stdout}");
         write(&live, file, &good);
     }
 
@@ -691,7 +700,7 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, access_file, b"[");
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 8, "{stdout}");
+    assert_eq!(lines.len(), 9, "{stdout}");
     assert_eq!(lines[5], "access.json: refused (access: not a JSON array (line 1, column 1))");
     assert!(others_stand(&lines, 5), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
@@ -700,7 +709,7 @@ async fn check_prints_one_line_per_live_file() {
     std::fs::remove_file(live.join(access_file)).unwrap();
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 8, "{stdout}");
+    assert_eq!(lines.len(), 9, "{stdout}");
     assert_eq!(lines[5], "access.json: missing");
     assert!(others_stand(&lines, 5), "{stdout}");
     assert_eq!(code, Some(0), "{stdout}");
@@ -716,7 +725,7 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, ai_env_relay::lists::PEERS_FILE, b"[");
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 8, "{stdout}");
+    assert_eq!(lines.len(), 9, "{stdout}");
     assert_eq!(lines[4], "peers.json: refused (peers: not a JSON array (line 1, column 1))");
     assert!(others_stand(&lines, 4), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
@@ -724,7 +733,7 @@ async fn check_prints_one_line_per_live_file() {
     std::fs::remove_file(live.join(ai_env_relay::lists::PEERS_FILE)).unwrap();
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 8, "{stdout}");
+    assert_eq!(lines.len(), 9, "{stdout}");
     assert_eq!(lines[4], "peers.json: missing");
     assert!(others_stand(&lines, 4), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");

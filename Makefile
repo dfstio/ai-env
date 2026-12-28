@@ -33,7 +33,7 @@ PKG          := ai-env-cli
 # S13 (plans/s13-contracts.md §P): the relay crates. RELAY_LIBS are what private repos depend on (they build on
 # MSRV_OLD); RELAY_PINNED trust the pinned relay CA alone.
 RELAY_LIBS   := ai-env-relay-proto ai-env-source ai-env-worker
-RELAY_CRATES := $(RELAY_LIBS) ai-env-relay
+RELAY_CRATES := $(RELAY_LIBS) ai-env-messenger ai-env-relay
 RELAY_PINNED := ai-env-worker ai-env-relay-client
 # S13: the relay's VM side (crates/ai-env-relay-client), cross-built beside the shim into image/.
 RELAY_PKG    := ai-env-relay-client
@@ -560,14 +560,14 @@ check-deny: ## The dependency policies: deny.toml and tools/deny.toml agree, eac
 	RUSTUP_TOOLCHAIN=$(TOOLCHAIN) sh scripts/ci/run-deny.sh $(subst :, ,$(CRATES_TOOLS)) $(DENY_CHECK)
 	$(CRATES_PY) check --no-age $(CRATES_ARGS)
 
-check-msrv: ## T0.2: ai-env-age builds on $(MSRV_OLD); ai-env-cli refuses (requires rustc 1.94.1); everything builds on $(TOOLCHAIN); S13: the relay crates and the relay client build on $(MSRV_OLD) too
+check-msrv: ## T0.2: ai-env-age builds on $(MSRV_OLD); ai-env-cli refuses (requires rustc 1.94.1); everything builds on $(TOOLCHAIN); S13: the relay's library crates and the relay client build on $(MSRV_OLD) too
 	@rustup run $(MSRV_OLD) rustc --version >/dev/null 2>&1 || { echo "toolchain $(MSRV_OLD) not installed: rustup toolchain install $(MSRV_OLD)"; exit 1; }
 	cargo +$(MSRV_OLD) build -p ai-env-age
 	cargo +$(MSRV_OLD) build $(addprefix -p ,$(RELAY_LIBS))
 	cargo +$(MSRV_OLD) build -p ai-env-worker --no-default-features
 	cargo +$(MSRV_OLD) build -p ai-env-worker --features journald
 	cargo +$(MSRV_OLD) build -p ai-env-source --features testkit
-	cargo +$(MSRV_OLD) build -p ai-env-relay
+	cargo +$(MSRV_OLD) build -p ai-env-messenger
 	cargo +$(MSRV_OLD) build -p $(RELAY_PKG)
 	@out=$$(cargo +$(MSRV_OLD) build -p $(PKG) 2>&1); rc=$$?; \
 	  test $$rc -ne 0 || { echo "ai-env-cli unexpectedly builds on $(MSRV_OLD)"; exit 1; }; \
@@ -576,10 +576,12 @@ check-msrv: ## T0.2: ai-env-age builds on $(MSRV_OLD); ai-env-cli refuses (requi
 	$(CARGO) build --workspace --all-targets
 	@head -3 Cargo.lock | grep -q '^version = 4$$' || { echo "Cargo.lock version changed; cargo $(MSRV_OLD) may not read it"; exit 1; }
 
-check-msrv-cli: ## ai-env-cli checks on the rust-version its Cargo.toml declares, with the committed lock
-	@v=$$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' crates/$(PKG)/Cargo.toml); test -n "$$v" || { echo "check-msrv-cli: no rust-version in crates/$(PKG)/Cargo.toml"; exit 1; }; \
+check-msrv-cli: ## ai-env-cli and ai-env-relay each check on the rust-version that their Cargo.toml declares, with the committed lock
+	@for p in $(PKG) ai-env-relay; do \
+	  v=$$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' crates/$$p/Cargo.toml); test -n "$$v" || { echo "check-msrv-cli: no rust-version in crates/$$p/Cargo.toml"; exit 1; }; \
 	  rustup run "$$v" rustc --version >/dev/null 2>&1 || { echo "toolchain $$v not installed: rustup toolchain install $$v"; exit 1; }; \
-	  echo "cargo +$$v check -p $(PKG) --locked"; cargo "+$$v" check -p $(PKG) --locked
+	  echo "cargo +$$v check -p $$p --locked"; cargo "+$$v" check -p $$p --locked || exit 1; \
+	done
 
 relay-proto: ## S13: regenerate crates/ai-env-relay-proto/src/gen from relay.proto (needs protoc on PATH); review the diff before committing
 	@command -v protoc >/dev/null || { echo "relay-proto: protoc not on PATH"; exit 1; }
