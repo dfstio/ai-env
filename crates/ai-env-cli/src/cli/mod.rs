@@ -295,6 +295,15 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: MessengerCmd,
     },
+    /// The messenger for an agent whose program runs on this computer: send, read, get, status, wait until a message comes, and the same as a tool server (mcp). It uses the token that `ai-env messenger tokens` made for NAME: no AWS call, no Touch ID
+    #[cfg(feature = "bridge")]
+    Msg {
+        /// The agent's own name
+        #[arg(long = "as", global = true, env = "AI_ENV_MESSENGER_NAME", value_name = "NAME")]
+        name: Option<String>,
+        #[command(subcommand)]
+        cmd: MsgCmd,
+    },
     /// Run CMD as one AWS operator identity: deployer (its key pasted from Strongbox), ops (credentials/ops.env, one Touch ID), root (the bootstrap and break-glass only) or ambient (the aws CLI's own credentials, never the root)
     #[cfg(feature = "bridge")]
     As {
@@ -1143,6 +1152,70 @@ fn since(text: &str) -> std::result::Result<u64, String> {
     };
     let seconds = number.parse::<u32>().ok().filter(|_| number.bytes().all(|b| b.is_ascii_digit())).map(|n| u64::from(n) * unit);
     seconds.filter(|s| (1..=ai_env_messenger::limits::KEEP_S).contains(s)).ok_or_else(|| "a time such as 30m, 24h or 7d, at most 30d".to_string())
+}
+
+/// `ai-env msg --as NAME …` (feature `bridge`). Each prints one JSON object; exit 0, 1 for a refusal, 2 for wrong arguments.
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum MsgCmd {
+    /// Send a message to other agents, with files if needed
+    Send {
+        /// A receiver; once for each
+        #[arg(long, value_name = "NAME", required_unless_present = "again")]
+        to: Vec<String>,
+        /// What the text is (default: text)
+        #[arg(long, value_parser = ["text", "markdown", "json"])]
+        kind: Option<String>,
+        /// A file that goes with it, from the project folder or the messenger's download folder; once for each
+        #[arg(long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+        /// The number of the message that this one answers
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        reply_to: Option<u64>,
+        /// Repeat a send of which it was not known whether the message was stored; its answer named the ID
+        #[arg(long, value_name = "ID", conflicts_with_all = ["to", "kind", "file", "reply_to", "text"])]
+        again: Option<String>,
+        /// The text; - reads it from standard input
+        #[arg(value_name = "TEXT")]
+        text: Option<String>,
+    },
+    /// The messages that wait, the oldest first, or message N
+    Read {
+        #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        number: Option<u64>,
+        /// First report that the work on message N has ended; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        done: Vec<u64>,
+        /// First report that message N could not be done; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        failed: Vec<u64>,
+    },
+    /// Save the files of message N, or file K alone, and its text in ~/.ai-env-messages/NAME/N/
+    Get {
+        #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        number: u64,
+        #[arg(value_name = "K", value_parser = clap::value_parser!(u64).range(1..))]
+        file: Option<u64>,
+    },
+    /// Where the sent message N stands at each receiver; without N, this agent's name, whom it may write to and when its token ends
+    Status {
+        #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        number: Option<u64>,
+    },
+    /// Wait until a message comes, print it and end: for hours, without a word; exit 3 when another program listens for NAME
+    Wait {
+        /// First report that the work on message N has ended; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        done: Vec<u64>,
+        /// First report that message N could not be done; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        failed: Vec<u64>,
+        /// End without a message after so many seconds
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
+    /// The tools as a tool server (MCP) on standard input and output
+    Mcp,
 }
 
 /// An agent token's three lifetimes.
@@ -2199,6 +2272,8 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "bridge")]
         Cmd::Messenger { cmd } => crate::bridge::messenger::main(&store, cmd),
         #[cfg(feature = "bridge")]
+        Cmd::Msg { name, cmd } => crate::bridge::messenger::msg::main(&store, name.as_deref(), cmd),
+        #[cfg(feature = "bridge")]
         Cmd::Worker { cmd } => crate::bridge::workers::main(&store, cmd),
         #[cfg(feature = "bridge")]
         Cmd::As { identity, account, check, command } => crate::bridge::identity::cmd_as(&store, identity, account.as_deref(), check, &command),
@@ -2236,7 +2311,7 @@ fn doctor(store: &Keystore, file: &std::path::Path, json: bool) -> Result<()> {
 
 #[cfg(all(test, feature = "bridge"))]
 mod tests {
-    use super::{since, BoxCmd, Cli, Cmd, EgressCmd, MessengerCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
+    use super::{since, BoxCmd, Cli, Cmd, EgressCmd, MessengerCmd, MsgCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
     use clap::{CommandFactory as _, Parser as _};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2507,6 +2582,45 @@ mod tests {
         let MessengerCmd::Unpause { from, to } = of(&["unpause", "lead", "vm-1"]) else { panic!("unpause") };
         assert_eq!((from.as_str(), to.as_str()), ("lead", "vm-1"));
         for bad in [&["messenger"][..], &["messenger", "tokens", "--only"], &["messenger", "tokens", "a"], &["messenger", "on", "a"], &["messenger", "revoke"], &["messenger", "release", "a", "b"], &["messenger", "unpause", "a"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `msg`: the name before or after the command, the numbers from 1 on, and nothing beside `--again`.
+    #[test]
+    fn msg_commands_parse() {
+        let of = |args: &[&str]| match cmd(&[&["msg"], args].concat()) {
+            Cmd::Msg { name, cmd } => (name, cmd),
+            _ => panic!("{args:?}: not msg"),
+        };
+        for args in [&["--as", "lead", "mcp"][..], &["mcp", "--as", "lead"]] {
+            assert!(matches!(of(args), (Some(name), MsgCmd::Mcp) if name == "lead"), "{args:?}");
+        }
+        let (_, MsgCmd::Send { to, kind, file, reply_to, again: None, text }) = of(&["send", "--to", "a", "--to", "b", "--kind", "json", "--file", "x", "--file", "y", "--reply-to", "3", "-"]) else { panic!("send") };
+        assert_eq!((to, kind.as_deref(), file.len(), reply_to, text.as_deref()), (vec!["a".to_string(), "b".to_string()], Some("json"), 2, Some(3), Some("-")));
+        let (_, MsgCmd::Send { again: Some(id), .. }) = of(&["send", "--again", "id"]) else { panic!("send --again") };
+        assert_eq!(id, "id");
+        let (_, MsgCmd::Read { number: None, done, failed }) = of(&["read", "--done", "1", "--done", "2", "--failed", "3"]) else { panic!("read") };
+        assert_eq!((done, failed), (vec![1, 2], vec![3]));
+        assert!(matches!(of(&["read", "4"]).1, MsgCmd::Read { number: Some(4), .. }) && matches!(of(&["get", "4", "2"]).1, MsgCmd::Get { number: 4, file: Some(2) }));
+        assert!(matches!(of(&["status"]).1, MsgCmd::Status { number: None }) && matches!(of(&["status", "9"]).1, MsgCmd::Status { number: Some(9) }));
+        assert!(matches!(of(&["wait", "--done", "5", "--timeout", "60"]).1, MsgCmd::Wait { done, timeout: Some(60), .. } if done == [5]));
+        for bad in [
+            &["msg"][..],
+            &["msg", "send", "x"],
+            &["msg", "send", "--to", "a", "--kind", "html", "x"],
+            &["msg", "send", "--again", "id", "--to", "a"],
+            &["msg", "send", "--again", "id", "x"],
+            &["msg", "send", "--to", "a", "--reply-to", "0", "x"],
+            &["msg", "read", "0"],
+            &["msg", "read", "--done"],
+            &["msg", "get"],
+            &["msg", "get", "1", "0"],
+            &["msg", "status", "-1"],
+            &["msg", "wait", "5"],
+            &["msg", "wait", "--timeout", "soon"],
+            &["msg", "mcp", "x"],
+        ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }

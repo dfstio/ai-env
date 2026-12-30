@@ -208,6 +208,10 @@ pub struct FaceLimits {
     pub accepts_burst: u32,
     /// And a minute.
     pub accepts_per_min: u32,
+    /// The same of an address that is known. All agents of a computer share it, and each command of theirs is a connection.
+    /// It still has an end: a stranger behind the same address costs handshakes too.
+    pub known_accepts_burst: u32,
+    pub known_accepts_per_min: u32,
     /// New connections at once of all addresses together that are not known.
     pub strangers_burst: u32,
     /// And a minute. Each costs a handshake. And it gives a stranger's place its time: when the first ones are through, 16
@@ -244,6 +248,8 @@ impl Default for FaceLimits {
             unproven_per_ip: 4,
             accepts_burst: 20,
             accepts_per_min: 60,
+            known_accepts_burst: 100,
+            known_accepts_per_min: 600,
             strangers_burst: 40,
             strangers_per_min: 1_200,
             handshake_ms: 3_000,
@@ -792,6 +798,8 @@ impl Inside {
 struct Peer {
     /// Its new connections.
     bucket: TokenBucket,
+    /// The bucket is a known address's.
+    wide: bool,
     /// When its forged tokens came, those that count still.
     forged: Vec<Instant>,
     /// It is shut out until then.
@@ -848,6 +856,9 @@ impl Door {
             site.seen = now;
         }
         let peer = self.peer(&mut inside, ip, now);
+        if peer.wide != known {
+            (peer.bucket, peer.wide) = (self.bucket(known, now), known);
+        }
         // A good connection of this address stands: it is not the attacker's alone.
         let shut = peer.is_shut(now) && live == unproven;
         if shut || !peer.bucket.take(now) {
@@ -872,8 +883,14 @@ impl Door {
         if inside.peers.len() >= PEERS_MAX && !inside.peers.contains_key(&ip) {
             self.forget(inside, now);
         }
-        let bucket = || TokenBucket::new(self.limits.accepts_burst, self.limits.accepts_per_min, now);
-        inside.peers.entry(ip).or_insert_with(|| Peer { bucket: bucket(), forged: Vec::new(), shut_until: None, seen: now, good: None })
+        let new = || Peer { bucket: self.bucket(false, now), wide: false, forged: Vec::new(), shut_until: None, seen: now, good: None };
+        inside.peers.entry(ip).or_insert_with(new)
+    }
+
+    fn bucket(&self, known: bool, now: Instant) -> TokenBucket {
+        let l = &self.limits;
+        let (burst, per_min) = if known { (l.known_accepts_burst, l.known_accepts_per_min) } else { (l.accepts_burst, l.accepts_per_min) };
+        TokenBucket::new(burst, per_min, now)
     }
 
     /// Forgets the addresses of which nothing matters any more: no connection, no rest, not known, and quiet for so long that
@@ -2195,7 +2212,7 @@ mod tests {
         assert!(friend.prove("a"));
         assert_eq!(come(0), 39, "40 with the friend");
         assert!(door.enter(ip(2), Instant::now()).is_none());
-        assert_eq!((0..100).filter(|_| door.enter(ip(1), Instant::now()).is_some()).count(), 19, "its own bucket");
+        assert_eq!((0..1_000).filter(|_| door.enter(ip(1), Instant::now()).is_some()).count(), 100, "its own bucket");
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(come(1), 20);
         // One address that hammers uses up its own bucket and no more.
@@ -2298,6 +2315,23 @@ mod tests {
         assert_eq!((0..100).filter(|_| door.enter(ip(1), now).is_some()).count(), 16, "20 with the 4");
         assert!(door.enter(ip(2), now).is_some(), "another address has its own");
         assert_eq!((0..100).filter(|_| door.enter(ip(1), now + Duration::from_secs(3)).is_some()).count(), 3);
+    }
+
+    /// All agents of a computer share its address, and each command of theirs is a connection. With the first good token the
+    /// address gets 100 at once and 10 a second, however often it is known anew, and a day after the last one a stranger's again.
+    #[tokio::test(start_paused = true)]
+    async fn a_known_address_has_a_larger_bucket() {
+        let door = Door::new(FaceLimits::default());
+        let come = || (0..1_000).filter(|_| door.enter(ip(1), Instant::now()).is_some()).count();
+        assert_eq!(come(), 20);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(door.enter(ip(1), Instant::now()).expect("a place").prove("a"));
+        assert_eq!(come(), 100);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(door.enter(ip(1), Instant::now()).expect("a place").prove("b"));
+        assert_eq!(come(), 9, "a good token fills no bucket");
+        tokio::time::advance(KNOWN).await;
+        assert_eq!(come(), 20);
     }
 
     /// 20 forged tokens within 10 minutes: 15 minutes without a new connection, unless one with a good token stands.

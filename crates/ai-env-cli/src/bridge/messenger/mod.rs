@@ -9,18 +9,33 @@
 //! - [`compare`]: `ai-env messenger compare`, the table and the log against the record in the bucket.
 //! - [`aws`]: the requests of these commands.
 //! - [`client`]: what an agent's program asks the relay.
+//! - [`tools`], [`mcp`]: what an agent can do with it, as a tool server too; [`envelope`]: a message as an agent gets it.
+//! - [`place`]: where an agent's files are, and which of them may be sent; [`here`]: those on this computer; [`vm_place`]:
+//!   those in the VM of its chat.
+//! - [`msg`]: `ai-env msg`, the tools as commands and as a tool server, and `wait`.
+//! - [`chat`]: a chat in a VM as an agent.
 //! - [`paths`]: the folder where all of it is.
 pub mod agents;
 mod aws;
+pub mod chat;
 pub mod client;
 pub mod compare;
 pub mod control;
+pub mod envelope;
+pub mod here;
 pub mod log;
+pub mod mcp;
+pub mod msg;
 pub mod paths;
+pub mod place;
 #[cfg(test)]
-mod stand_in;
+pub(crate) mod stand_in;
+#[cfg(test)]
+mod stand_in_aws;
 pub mod status;
 pub mod tokens;
+pub mod tools;
+pub mod vm_place;
 
 use crate::bridge::relay::cli::{RelayCtx, HINT};
 use crate::cli::MessengerCmd;

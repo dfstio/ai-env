@@ -40,7 +40,8 @@ const SEQUENCE: u8 = 0x30;
 const EXPLICIT_0: u8 = 0xa0;
 
 /// One DER element: `tag`, the length of `content` in as few octets as it takes, `content`.
-pub(crate) fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+#[doc(hidden)] // public for the stand-in of the messenger's relay in tests/infra
+pub fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     match u16::try_from(content.len()).expect("a trust anchor's parts are under 64 KiB").to_be_bytes() {
         [0, n] if n < 0x80 => out.push(n),

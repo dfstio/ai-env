@@ -14,7 +14,7 @@ use crate::wire::redact::{scrub, Secret};
 use crate::wire::time::parse_rfc3339_utc;
 use ai_env_messenger::limits::{BODY_MAX, FILE_BYTES_MAX, SEND_S, TICK_DEAD_S, VERSION, VERSION_HEADER};
 use ai_env_messenger::secrets::{self, Scan};
-use ai_env_messenger::token::{looks_like, TOKEN_MAX};
+use ai_env_messenger::token::{looks_like, peek, Claims, TOKEN_MAX};
 use ai_env_messenger::wire::{
     valid_file_name, valid_sha256, Code, Delivery, Download, ErrorBody, Event, FileInfo, FileToUpload, Head, NewMessage, Present, Presented, Report, Reported, State, Status, Stored, Upload,
     UploadRequest, Uploads, Waiting,
@@ -199,7 +199,10 @@ impl Miss {
     /// No answer. Nothing leaves before the connection stands: only after that the request may have come in.
     fn lost(e: reqwest::Error) -> Miss {
         let (no_connection, out_of_date) = (e.is_connect(), out_of_date(&e));
-        Miss { failure: Failure { unsure: !no_connection, ..Failure::here(format!("no answer from the relay: {}", why(e))) }, again: true, no_connection, out_of_date }
+        // It answers `off` for a moment only, then its port is shut until it is switched on.
+        let shut = causes(&e).filter_map(|e| e.downcast_ref::<std::io::Error>()).any(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+        let shut = if shut { ". It starts anew, or the messenger is off: try again later. Only the owner can switch it on: ai-env messenger on" } else { "" };
+        Miss { failure: Failure { unsure: !no_connection, ..Failure::here(format!("no answer from the relay: {}{shut}", why(e))) }, again: true, no_connection, out_of_date }
     }
 
     /// An answer that does not say what became of the request.
@@ -281,21 +284,21 @@ pub(super) fn why(e: reqwest::Error) -> String {
     clean(text.split(": https://").next().unwrap_or_default())
 }
 
+/// `e` and every reason behind it.
+fn causes(e: &reqwest::Error) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(e as &(dyn std::error::Error + 'static)), |e| {
+        // An `io::Error` does not name what it holds as its source.
+        match e.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref) {
+            Some(held) => Some(held),
+            None => e.source(),
+        }
+    })
+}
+
 /// Whether a certificate was refused for its dates: the one thing in it that this Mac's clock decides.
 fn out_of_date(e: &reqwest::Error) -> bool {
     use rustls::CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
-    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(e) = next {
-        if let Some(rustls::Error::InvalidCertificate(why)) = e.downcast_ref() {
-            return matches!(why, Expired | ExpiredContext { .. } | NotValidYet | NotValidYetContext { .. });
-        }
-        // An `io::Error` does not name what it holds as its source.
-        next = match e.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref) {
-            Some(held) => Some(held),
-            None => e.source(),
-        };
-    }
-    false
+    causes(e).any(|e| matches!(e.downcast_ref(), Some(rustls::Error::InvalidCertificate(Expired | ExpiredContext { .. } | NotValidYet | NotValidYetContext { .. }))))
 }
 
 /// The body of `reply`, or `None` when it is longer than `max`.
@@ -371,9 +374,21 @@ impl Client {
         Client { s3: tls::aws_client_at(authority, host, address), ..self }
     }
 
+    /// For the tests of the tools: the same one with another S3.
+    #[cfg(test)]
+    pub(super) fn with_s3(self, s3: reqwest::Client) -> Client {
+        Client { s3, ..self }
+    }
+
     /// The same relay for the holder of another token, over the same connection.
     pub fn holder(&self, token: Arc<dyn TokenSource>) -> Client {
         Client { token, ..self.clone() }
+    }
+
+    /// What this agent's own token says, unverified: its name, whom it may write to, its end. No request.
+    pub fn claims(&self) -> Result<Claims, Failure> {
+        let token = self.token.token()?;
+        peek(token.expose()).map_err(|_| Failure::here("the token's file holds something else than a messenger token: the owner makes a new one with ai-env messenger tokens"))
     }
 
     // ---- requests -------------------------------------------------------------------------------
@@ -425,7 +440,9 @@ impl Client {
             // A name that asks too often may go on after the first pause. The time that the relay says for it is not compared
             // with this Mac's clock, which can be another.
             if !renewed {
-                sleep(self.times.pause(failed)).await;
+                let pause = self.times.pause(failed);
+                // The last try without a connection comes when the time for it is over, not up to half a minute later.
+                sleep(if miss.no_connection { pause.min(self.times.knock.saturating_sub(began.elapsed())) } else { pause }).await;
             }
         }
     }
@@ -477,17 +494,7 @@ impl Client {
     /// Sends a message. After an `unsure` failure it may be stored: the same [`NewMessage`], with the same `id`, gets the first
     /// answer again and is never sent twice; a new one would be. After any other failure this call stored nothing.
     pub async fn send(&self, message: &NewMessage) -> Result<Stored, Failure> {
-        message.check().map_err(|code| {
-            let text = match code {
-                Code::TooLarge => "the text is too long, or there are too many receivers or files",
-                Code::BadJson => "the text is not one JSON value",
-                _ => "this is no message: it needs an id, receivers (each once), a text or a file, and an answer goes to one receiver",
-            };
-            Failure::of(code, text)
-        })?;
-        if let Some(found) = secret_in(&message.text) {
-            return Err(Failure::of(Code::SecretFound, format!("the text holds {found}: it was not sent")));
-        }
+        check(message)?;
         let limit = if message.files.is_empty() { self.times.answer } else { self.times.files };
         let sent = self.post("/v1/messages", message, limit).await;
         sent.map_err(|failure| if failure.unsure { Failure { text: format!("{failure} (it is not known whether the message was stored)"), ..failure } } else { failure })
@@ -614,6 +621,22 @@ impl Client {
             Some(code) => format!("S3 answered HTTP {status} ({code})"),
             None => format!("S3 answered HTTP {status}"),
         }
+    }
+}
+
+/// What the relay would refuse in `message`, whoever sends it: its form, and a secret in its text.
+pub fn check(message: &NewMessage) -> Result<(), Failure> {
+    message.check().map_err(|code| {
+        let text = match code {
+            Code::TooLarge => "the text is too long, or there are too many receivers or files",
+            Code::BadJson => "the text is not one JSON value",
+            _ => "this is no message: it needs an id, receivers (each once), a text or a file, and an answer goes to one receiver",
+        };
+        Failure::of(code, text)
+    })?;
+    match secret_in(&message.text) {
+        Some(found) => Err(Failure::of(Code::SecretFound, format!("the text holds {found}: it was not sent"))),
+        None => Ok(()),
     }
 }
 
@@ -1255,6 +1278,27 @@ mod tests {
         let (server, client, _) = client_of(move |n, _| if n == 0 { busy() } else { json(200, &json!({"messages": [], "more": false})) }).await;
         assert!(client.waiting().await.unwrap().is_empty());
         assert_eq!(server.asked().len(), 2);
+    }
+
+    /// The relay's port is shut while it starts anew, and as long as the messenger is off.
+    #[tokio::test]
+    async fn a_shut_port_is_tried_for_its_time_and_named_as_what_it_can_be() {
+        // Nobody listens there any more, and the open connection keeps the port from every other test.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let shut = listener.local_addr().unwrap();
+        let _open = (std::net::TcpStream::connect(shut).unwrap(), listener.accept().unwrap());
+        drop(listener);
+        let relay = Relay { address: shut.ip(), port: shut.port(), relay_id: "ai-env-relay".to_string(), authority: pem("CERTIFICATE", &relays_own().authority) };
+        let knock = Duration::from_millis(300);
+        let client = Client::with(&relay, Held::new(), Times { pause: Duration::from_secs(30), pause_max: Duration::from_secs(30), knock, ..quick() }).unwrap();
+        let started = Instant::now();
+        let failure = client.send(&new_message()).await.unwrap_err();
+        assert!(!failure.unsure && failure.code.is_none(), "{failure:?}");
+        assert!(failure.text.starts_with("no answer from the relay: ") && failure.text.contains("the messenger is off") && failure.text.ends_with("ai-env messenger on"), "{failure}");
+        assert!((knock..Duration::from_secs(20)).contains(&started.elapsed()), "{:?}: no pause of half a minute before the last try", started.elapsed());
+        // One that is there and says nothing is not off.
+        let (_server, client, _) = client_of(|_, _| Answer::Raw(Vec::new())).await;
+        assert!(!client.waiting().await.unwrap_err().text.contains("messenger is off"));
     }
 
     #[tokio::test]

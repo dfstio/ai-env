@@ -168,7 +168,12 @@ impl World {
 
     /// The same as [`World::closed`] whose one clock only [`World::follow_real_time`] moves.
     pub async fn on_real_time() -> World {
-        World::at(T0).await
+        World::on_real_time_at(T0).await
+    }
+
+    /// The same whose clock begins at `now`.
+    pub async fn on_real_time_at(now: u64) -> World {
+        World::at(now).await
     }
 
     async fn at(now: u64) -> World {

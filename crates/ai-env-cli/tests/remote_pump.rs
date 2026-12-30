@@ -15,6 +15,8 @@
 //! (W10): the design's remote_pump list (plans/s8-design-tests.md §2.5)
 //! and the offline column of T8.2 to T8.6 (§2.1).
 mod common;
+#[path = "common/agent_tokens.rs"]
+mod agent_tokens;
 
 use common::remote::{Reply, Req};
 use common::temp_values::{anthropic_token, aws_key_id, aws_secret, github_token, sts_key_id, temp_secret};
@@ -1068,6 +1070,38 @@ fn the_vm_argv_has_no_session_mirror_add_dir_or_debug_and_one_touch_id() {
     assert_eq!(select.len(), 1, "{select:?}");
     assert_eq!((select[0]["detail"]["how"].as_str(), select[0]["detail"]["choice"].as_str()), (Some("started"), Some("workspace")), "{select:?}");
     assert!(h.audit_events("vm_run").iter().all(|r| r["detail"]["purpose"] == "session"), "the S4 rows carry the session's purpose");
+}
+
+/// The messenger's start option is in the VM's argv only on a Mac that has the messenger, and stands before what Cursor
+/// gives; without it the argv is the same but for this one. It names the tools and the download folder in the VM's home.
+/// A messenger token in a message never gets into the VM, with the messenger or without.
+#[test]
+fn a_chat_with_the_messenger_starts_with_its_tools_allowed() {
+    let token = agent_tokens::messenger_token("lead", 7);
+    let run = |has_it: bool| {
+        let mut p = Harness::prepare();
+        if has_it {
+            let folder = p.rig().root().join("keys/messenger");
+            std::fs::create_dir_all(&folder).expect("the messenger's folder");
+            std::fs::write(folder.join("relay.json"), "{}").expect("write relay.json");
+        }
+        let mut h = p.spawn_on(common::Link::Remote, "", &["--allowedTools=Read"], &[]);
+        started(&mut h);
+        turn(&mut h, &format!("Use {token} for it"));
+        let shown = h.transcript();
+        closed(&mut h);
+        assert!(shown.contains("ai-env took a messenger token out of your message (of lead)"), "{shown}");
+        let sent: String = h.stdin_log().into_iter().map(|(_, line)| line).collect();
+        assert!(sent.contains("Use [messenger token: taken out of this message and stored nowhere] for it"), "{sent}");
+        assert!(token.split('.').all(|part| !sent.contains(&part[..24]) && !h.err_text().contains(&part[..24])), "a piece of the token");
+        let home = h.root().display().to_string();
+        let args: Vec<String> = read(&h.root().join("argv.log")).lines().filter(|l| !l.starts_with("--- gen")).map(|l| l.replace(&home, "HOME")).collect();
+        args
+    };
+    let (without, mut with) = (run(false), run(true));
+    assert_eq!(with.remove(0), "--allowedTools=mcp__ai-env-messenger__send,mcp__ai-env-messenger__read,mcp__ai-env-messenger__get,mcp__ai-env-messenger__status,Read(/HOME/.ai-env-messages/**)");
+    assert_eq!(with, without);
+    assert!(without.iter().any(|arg| arg == "--allowedTools=Read"), "{without:?}");
 }
 
 /// Plan §2, D1 and L8: a `--resume` whose transcript the VM lacks

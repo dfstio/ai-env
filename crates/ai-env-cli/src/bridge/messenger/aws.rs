@@ -355,7 +355,7 @@ fn hex_of(checksum: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::stand_in::cloud::{Cloud, Copies};
+    use super::super::stand_in_aws::{Cloud, Copies};
     use super::super::stand_in::server::Answer;
     use super::*;
 

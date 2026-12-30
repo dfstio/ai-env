@@ -164,6 +164,18 @@ name = "remote_pump"
 path = "tests/remote_pump.rs"
 required-features = ["bridge", "shim"]
 
+# M3: the messenger in a chat whose program runs in a VM, over the same in-process shim and a stand-in relay.
+[[test]]
+name = "messenger_chat"
+path = "tests/messenger_chat.rs"
+required-features = ["bridge", "shim"]
+
+# The messenger's programs, `ai-env msg` and the wrapper of a chat in a VM, against the real relay of ai-env-relay.
+[[test]]
+name = "messenger_joint"
+path = "tests/messenger_joint.rs"
+required-features = ["bridge", "shim"]
+
 # S8 (wave 1, W4): the Mac's workspace data plane (resolve, the WIP, the shallow pack, the scans, box seed and
 # box fetch) against the native shim; the areas will live in tests/workspace/*.rs.
 [[test]]
@@ -367,6 +379,7 @@ ai-env-source = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client"] }
 hyper-util = { workspace = true }
+# A clock that a test can stop (`start_paused`), for what waits a minute or for hours
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["server", "codegen", "channel"] }

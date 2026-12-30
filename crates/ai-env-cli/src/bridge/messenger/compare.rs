@@ -607,7 +607,7 @@ fn stands(steps: &[(&str, u64)], state: &str, since: u64, stored: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::stand_in::cloud::{head_of, item, number, text, Cloud, Copies};
+    use super::super::stand_in_aws::{head_of, item, number, text, Cloud, Copies};
     use super::super::stand_in::server::{assert_signed, Answer, Asked};
     use super::*;
     use ai_env_messenger::wire::State;

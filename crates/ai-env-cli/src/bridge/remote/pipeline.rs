@@ -134,6 +134,9 @@ use crate::bridge::creds::{aws_env_state, AwsEnvState};
 use crate::bridge::dataplane::{DataPlane, HttpsEndpoint, MintingTokens, TokenSource};
 use crate::bridge::errors::BridgeError;
 use crate::bridge::lab::VmKnobs;
+use crate::bridge::messenger::chat::offer::allowed_tools;
+use crate::bridge::messenger::paths::Folder;
+use crate::bridge::messenger::vm_place::VmFiles;
 use crate::bridge::pump::Session;
 use crate::bridge::relay::vm_env::{self, EnvChannel, TokenKeeper, VmEnv};
 use crate::bridge::remote::link::{Carried, MoveWhy, SpawnFailure, StartStep, StartWhy};
@@ -328,6 +331,8 @@ pub struct SessionPlan {
     live_session: RefCell<Option<LiveSession>>,
     /// The chat's agent tokens, over its generations and VMs.
     pub(crate) env_tokens: Rc<TokenKeeper>,
+    /// The messenger's way to the chat's files in the VM of its latest spawn (`link::LinkFactory::place`).
+    pub(crate) files: Rc<RefCell<Option<VmFiles>>>,
 }
 
 /// S10 §B: a migration's prepared VM ([`prepare_move`]): its row (its caps
@@ -387,6 +392,11 @@ struct Current {
 }
 
 impl SessionPlan {
+    /// The chat as an agent of the messenger, where this Mac has one. It can have a name when it runs alone in its VM.
+    pub fn messenger(&self) -> Option<crate::bridge::messenger::chat::Chat> {
+        crate::bridge::messenger::chat::Chat::of(crate::bridge::messenger::paths::Folder::of(&self.store), self.access_id.clone(), self.run.sole.is_some())
+    }
+
     /// S11 (A.5, L1): P0's argv with every flag start-up respawns dropped removed, in drop order
     /// (`argv::drop_option`; one that no longer occurs is skipped). Every generation spawns with it.
     #[must_use]
@@ -675,6 +685,7 @@ impl SessionPlan {
             close_by_changed: tokio::sync::Notify::new(),
             live_session: RefCell::new(None),
             env_tokens: Rc::default(),
+            files: Rc::default(),
             cfg,
         }
     }
@@ -1050,6 +1061,7 @@ pub(crate) fn precheck_with(sess: &Session, env: &dyn Fn(&str) -> Option<OsStrin
     let store = Keystore::resolve(env("AI_ENV_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)).map_err(|e| precheck(BridgeError::Cli(e)))?;
     let argv = vm_argv(cfg, &sess.args)?;
     let access_id = access_id_of(&sess.paths, resume.as_deref(), &argv, sess.session.no_session_persistence);
+    let argv = with_messenger(argv, &store, access_id.is_some(), env("HOME"))?;
     let access_foreign = resume.clone().filter(|_| !keeps_chat(&argv));
     let mac_projects = mac_config_dir(env).map(|d| d.join("projects"));
     let registry_slug = resume.as_deref().and_then(|id| crate::bridge::registry::read(&sess.paths, id).ok().flatten()).and_then(|r| r.slug);
@@ -1132,6 +1144,7 @@ pub(crate) fn precheck_with(sess: &Session, env: &dyn Fn(&str) -> Option<OsStrin
         close_by_changed: tokio::sync::Notify::new(),
         live_session: RefCell::new(None),
         env_tokens: Rc::default(),
+        files: Rc::default(),
     })
 }
 
@@ -1436,6 +1449,19 @@ fn vm_argv(cfg: &BridgeConfig, args: &[String]) -> Result<Vec<String>, Failure> 
     let sanitised = argv::sanitise(args, opts).map_err(|e| Failure::Refused { what: format!("the session's arguments: {e}") })?;
     let argv: Vec<String> = std::iter::once("claude".to_string()).chain(sanitised).collect();
     argv_fits(&argv)?;
+    Ok(argv)
+}
+
+/// The messenger's start option (`messenger::chat::offer::allowed_tools`) in `argv`, when this Mac has the messenger and the
+/// chat can be an agent of it (`kept`: a row keeps it); otherwise `argv` as it is. It stands first, before whatever the host
+/// says of its own, and a move keeps it ([`move_argv`]). `home` is this Mac's `HOME`: the agent's in the VM is the same path
+/// (Design A, `pump::child_plan`).
+fn with_messenger(mut argv: Vec<String>, store: &Keystore, kept: bool, home: Option<OsString>) -> Result<Vec<String>, Failure> {
+    let home = home.and_then(|h| h.into_string().ok()).filter(|h| h.starts_with('/'));
+    if let Some(home) = home.filter(|_| kept && Folder::of(store).relay().exists()) {
+        argv.insert(1, allowed_tools(&home));
+        argv_fits(&argv)?;
+    }
     Ok(argv)
 }
 
@@ -2278,6 +2304,8 @@ async fn spawn<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: EndpointC
     if let Some(line) = untold {
         plan.env_tokens.keep_line(line);
     }
+    let files = VmFiles::new(plan.ctx(), Arc::clone(&api), Arc::clone(&ep), row.clone(), vm.clone(), plan.ws.vm_root.clone(), plan.ws.vm_cwd.clone());
+    *plan.files.borrow_mut() = Some(files);
     let relay_word = relay.word();
     let delivery = delivery.with_relay(relay.into_spawn());
     // S11 (A.4): the staged claudes this spawn may name ([`claude_ask`]), and V's fetch into the VM after the CLI's
@@ -5993,6 +6021,36 @@ mod tests {
         assert!(try_lock_exclusive(&active).unwrap().is_some(), "gone with the plan (the process)");
         let audit = crate::bridge::audit::read_rows(&w.paths.audit(), None).unwrap();
         assert!(audit.is_empty() && !w.paths.unseal_lock().exists(), "P0 wrote no audit row and asked for no Touch ID: {audit:?}");
+    }
+
+    /// The messenger's start option is there for a chat that can be an agent, on a Mac with the messenger, and names the
+    /// home that claude has in the VM: beside the host's own `--allowedTools`, before a bare `--`, and after a move too. A
+    /// Mac without the messenger, a chat that no row keeps and a Mac without a `HOME` have the argv they had.
+    #[test]
+    fn only_a_chat_with_the_messenger_gets_its_start_option_and_a_move_keeps_it() {
+        let w = World::new("");
+        let theirs = ["--allowedTools", "Bash(ls)", "--allowedTools=Read", "--", "a word"];
+        let args: Vec<&str> = ARGS.iter().copied().chain(theirs).collect();
+        let quiet: Vec<&str> = ARGS.iter().copied().chain(["--no-session-persistence"]).collect();
+        let argv = |args: &[&str]| precheck_with(&w.session(args), &w.env(&[]), &a_git_repo).unwrap_or_else(|f| panic!("{}", f.line())).argv;
+        let (before, before_quiet) = (argv(&args), argv(&quiet));
+        let store = Keystore::resolve(Some(w.root.join("keys"))).unwrap();
+        // A folder of the messenger that no `ai-env messenger tokens` filled is none yet.
+        std::fs::create_dir_all(Folder::of(&store).agents().parent().unwrap()).unwrap();
+        assert_eq!(argv(&args), before, "no relay.json: as without the messenger");
+        std::fs::write(Folder::of(&store).relay(), "{}").unwrap();
+        let ours = format!("--allowedTools=mcp__ai-env-messenger__send,mcp__ai-env-messenger__read,mcp__ai-env-messenger__get,mcp__ai-env-messenger__status,Read(/{}/.ai-env-messages/**)", w.root.display());
+        let with = argv(&args);
+        assert_eq!(with.iter().filter(|a| **a != ours).cloned().collect::<Vec<_>>(), before, "nothing else changed");
+        assert_eq!(with.iter().position(|a| *a == ours), Some(1), "before every option of the host's, and a bare `--`");
+        for cut in [Cut::None, Cut::Fresh] {
+            let moved = move_argv(&with, Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), &cut);
+            assert_eq!(moved.iter().filter(|a| **a == ours).count(), 1, "{moved:?}");
+            assert!(moved.windows(2).any(|p| p == ["--allowedTools", "Bash(ls)"]), "{moved:?}");
+        }
+        assert_eq!(argv(&quiet), before_quiet, "a chat that no row keeps is no agent");
+        assert_eq!(with_messenger(before.clone(), &store, true, None).unwrap(), before, "no HOME");
+        assert_eq!(with_messenger(before.clone(), &store, true, Some("here".into())).unwrap(), before, "no absolute HOME");
     }
 
     /// D5 at P0 (Mike's retry, 24 Oct): a remote chat's start hands its V to the automatic admission when V is

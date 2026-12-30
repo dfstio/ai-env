@@ -52,3 +52,10 @@ mod workers;
 mod messenger;
 #[path = "infra/messenger_mac.rs"]
 mod messenger_mac;
+#[path = "infra/messenger_msg.rs"]
+mod messenger_msg;
+/// The messenger's relay as its unit tests have it; it finds `bridge` and `wire` here.
+#[path = "../src/bridge/messenger/stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
+use ai_env_cli::{bridge, wire};

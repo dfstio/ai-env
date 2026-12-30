@@ -55,6 +55,8 @@ use crate::bridge::authwatch::{AuthWatch, Stream as WatchStream, Verdict, RETRY_
 use crate::bridge::codeout::{CodeoutTrigger, FetchReport, BOX_REFS, CLOSE_WAIT};
 use crate::bridge::config::Paths;
 use crate::bridge::errors::BridgeError;
+use crate::bridge::messenger::place::Place;
+use crate::bridge::messenger::vm_place::{VmFiles, VmPlace};
 use crate::bridge::park::QuietState;
 use crate::bridge::pump::{self, ChildEvent, ChildInput, ChildLink, ChildPlan, Sig, CHANNEL_CAP, EOF_HARD_STOP, EOF_KILL_AFTER, EOF_TERM_AFTER, PUMP_LINE_CAP, SIGTERM_HARD_STOP, SIGTERM_KILL_AFTER};
 use crate::bridge::remote::pipeline::{self, PipelineEnd, SessionPlan};
@@ -144,6 +146,14 @@ pub trait LinkFactory {
     /// VM; the pump asks no second time.
     fn store_lines(&mut self, puts: Puts) -> StoreFuture {
         Box::pin(std::future::ready(puts.unset(&EnvFault::Failed("this chat runs in no VM".into()))))
+    }
+
+    /// Where the files of a chat are that is the messenger's agent `name`: the VM of the running generation, reached in short
+    /// commands of its own. `None` while none runs, and for a local one. What it gives once stays good over a move: each
+    /// step goes to the VM of the generation that runs then.
+    fn place(&self, name: &str) -> Option<Rc<dyn Place>> {
+        let _ = name;
+        None
     }
 
     /// What the census end row and the registry row take from a remote link
@@ -316,6 +326,7 @@ impl RemoteLinks {
             shared.snap.access_foreign.clone_from(&plan.access_foreign);
             shared.snap.sole_inherited.clone_from(&plan.sole_inherited);
             shared.env_tokens = Rc::clone(&plan.env_tokens);
+            shared.files = Rc::clone(&plan.files);
         }
         plan.set_quiet(links.quiet.subscribe());
         links.view = plan.view_sync();
@@ -422,6 +433,12 @@ impl LinkFactory for RemoteLinks {
     fn store_lines(&mut self, puts: Puts) -> StoreFuture {
         let keeper = Rc::clone(&self.shared.borrow().env_tokens);
         Box::pin(async move { keeper.store(puts).await })
+    }
+
+    fn place(&self, name: &str) -> Option<Rc<dyn Place>> {
+        running_files(&self.shared)?;
+        let shared = Rc::clone(&self.shared);
+        Some(Rc::new(VmPlace::new(name, move || running_files(&shared))))
     }
 
     fn snapshot(&self) -> Option<RemoteSnapshot> {
@@ -769,6 +786,16 @@ struct Shared {
     /// The chat's agent tokens and credentials (the plan's: `SessionPlan::env_tokens`), and its reads under way.
     env_tokens: Rc<TokenKeeper>,
     env_reads: Vec<JoinHandle<()>>,
+    /// The chat's files in the VM of its latest spawn (the plan's: `SessionPlan::files`).
+    files: Rc<RefCell<Option<VmFiles>>>,
+}
+
+/// The chat's files, while a spawn of it runs: from its `Started` to its exit or its session's end, as `Shared::control`.
+fn running_files(shared: &Rc<RefCell<Shared>>) -> Option<VmFiles> {
+    let s = shared.borrow();
+    s.control.as_ref()?;
+    let files = s.files.borrow().clone();
+    files
 }
 
 /// S10 §B: a migration as the remote factory runs it.
@@ -2985,6 +3012,46 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(task.is_finished() && links.shared.borrow().env_reads.is_empty());
         });
+    }
+
+    /// The chat's files as an agent of the messenger are where a spawn of it runs: nowhere before its `Started` and after its
+    /// exit, and after a move in the new VM, for a place that somebody took before too. A local chat has none.
+    #[test]
+    fn the_messengers_files_are_in_the_vm_of_the_running_generation() {
+        let d = tempfile::tempdir().unwrap();
+        on_local(async {
+            // Runs until it is told to stop.
+            let running = || -> Script {
+                Box::new(|mut io: SpawnIo| {
+                    Box::pin(async move {
+                        let _ = io.events.send(started_event(Some(AUTH_TIMERS.claude)));
+                        io.control.recv().await;
+                        let exit = exited(Some(0), None);
+                        let _ = io.events.send(SpawnEvent::Exit(exit));
+                        Ok(SpawnOutcome { spawn_id: SpawnId::new_v7(), exit, parked_close: false })
+                    })
+                })
+            };
+            let mut links = remote_links(d.path(), vec![Gen::Session(Duration::ZERO, running()), Gen::Session(Duration::ZERO, running())]);
+            *links.shared.borrow().files.borrow_mut() = Some(VmFiles::refusing("microvm-1"));
+            assert!(links.place("lead").is_none(), "no spawn runs yet");
+            let mut taken = None;
+            for (gen, vm) in [(1, "microvm-1"), (2, "microvm-2")] {
+                *links.shared.borrow().files.borrow_mut() = Some(VmFiles::refusing(vm));
+                let mut link = links.start(gen, StartReq { why: StartWhy::First, credential: None }).unwrap();
+                while !matches!(next(&mut link).await, Some(ChildEvent::Started(_))) {}
+                let place = links.place("lead").expect("a spawn runs");
+                assert!(place.look("a").await.unwrap_err().text.contains(vm));
+                let taken = taken.get_or_insert(place);
+                assert!(taken.look("a").await.unwrap_err().text.contains(vm), "the place taken in the first VM");
+                link.signal.send(Sig::Term).unwrap();
+                while next(&mut link).await.is_some() {}
+                assert!(links.place("lead").is_none(), "no spawn runs any more");
+                assert!(taken.look("a").await.unwrap_err().text.contains("runs in no VM"));
+            }
+        });
+        let local: Box<dyn LinkFactory> = Box::new(Scripted { fail: false, far: Vec::new() });
+        assert!(local.place("lead").is_none());
     }
 
     /// S11 (A.4, LD-6): V's fetch for the next generation (`PipelineEnd::after_output`) starts at the CLI's first

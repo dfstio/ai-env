@@ -99,7 +99,7 @@ impl Change {
                 "{} is revoked: its token is refused, its connection ends, and what it sent and nobody took is held back. {SOON}\nThe name stays blocked until ai-env messenger release {name}, whatever token is signed for it. After that it needs a new one: ai-env messenger tokens --only {name}.",
                 listed([name])
             ),
-            Change::Release(name) => format!("{} is not blocked any more. {SOON}\nThe token it had when you revoked it stays refused. A new one: ai-env messenger tokens --only {name}.", listed([name])),
+            Change::Release(name) => format!("{} is not blocked any more, and what it sent before and nobody took is delivered. {SOON}\nThe token it had when you revoked it stays refused. A new one: ai-env messenger tokens --only {name}.", listed([name])),
             Change::Unpause(from, to) => format!("The pause from {} to {} is lifted, and the count of its messages begins again. {SOON}", listed([from]), listed([to])),
         }
     }
@@ -435,6 +435,7 @@ mod tests {
         let asked = world.dynamo.asked();
         assert_eq!(asked.len(), 3);
         assert!(asked.iter().all(|a| a.body == asked[0].body), "one time in all of them");
+        assert!(world.said().contains("what it sent before and nobody took is delivered"), "{}", world.said());
         asked.iter().for_each(|a| assert_signed(a, "dynamodb", HOST, &world.id, &world.secret));
         let world = World::with(|_, _| fault(400, "ThrottlingException", "slow down"));
         assert!(world.apply(&Change::Switch(false)).unwrap_err().to_string().contains("ThrottlingException"));

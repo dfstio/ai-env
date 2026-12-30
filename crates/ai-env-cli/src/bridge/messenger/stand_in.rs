@@ -1,4 +1,4 @@
-//! For the messenger's tests: the relay, S3, DynamoDB and CloudWatch, each a small HTTP/1.1 server over TLS 1.3 on loopback,
+//! For the messenger's tests: the relay and S3's signed links, each a small HTTP/1.1 server over TLS 1.3 on loopback,
 //! with certificates made at run time. What it answers, each test says itself, and it can be late, cut or wrong.
 
 #[cfg(test)]
@@ -95,6 +95,24 @@ pub(crate) mod server {
         let signature = hex::encode(mac(&key, &format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}", sha(request.as_bytes()))));
         assert_eq!(given, format!("AWS4-HMAC-SHA256 Credential={id}/{scope}, SignedHeaders={names}, Signature={signature}"));
         assert_eq!(asked.header("host"), Some(host));
+    }
+
+    /// A token of the right form for `name`; its signature, 3,309 bytes as ML-DSA-65 makes them, is nobody's.
+    pub(crate) fn token(name: &str, to: &[&str], exp: u64) -> String {
+        use ai_env_messenger::limits::{PER_HOUR_DEFAULT, TOKEN_TTL_S};
+        use ai_env_messenger::token::{assemble, audience, signing_input, Claims};
+        let claims = Claims {
+            iss: "mac-1".into(),
+            sub: name.into(),
+            aud: audience("ai-env-relay"),
+            iat: exp - TOKEN_TTL_S,
+            exp,
+            ttl: TOKEN_TTL_S,
+            jti: uuid::Uuid::now_v7().to_string(),
+            per_hour: PER_HOUR_DEFAULT,
+            to: to.iter().map(ToString::to_string).collect(),
+        };
+        assemble(&signing_input(&crate::temp_values::random_alnum(43), &claims).unwrap(), &[0; 3_309])
     }
 
     /// A server's certificate and key, and the authority that a client must trust for them.
@@ -279,282 +297,177 @@ pub(crate) mod server {
     }
 }
 
-/// DynamoDB, CloudWatch and S3 with the messenger's three copies in them, for the commands that only read. The record and the
-/// log's lines are made by the relay's own functions, the table's entries as `ai-env-relay`'s store writes them.
+/// A relay that keeps its messages, as the real one does: who gets which, how far each one is, and who listens.
 #[cfg(test)]
-pub(crate) mod cloud {
-    use super::super::aws::{Aws, Bucket, Logs, Table};
-    use super::server::{of_host, Answer, Asked, Server};
-    use crate::bridge::identity::EnvKey;
-    use crate::bridge::tls;
-    use crate::temp_values::{aws_key_id, aws_secret};
-    use crate::wire::time::{rfc3339_utc_ms, unix_now};
-    use ai_env_messenger::wire::{Kind, NewMessage, State};
-    use ai_env_relay::messenger::record::{self, Entered};
-    use ai_env_relay::messenger::store::{Body, Entry, Kept, Placed, Side};
-    use base64::Engine as _;
-    use rustls_pki_types::CertificateDer;
+pub(crate) mod keeping {
+    use super::server::{json, refusal, Answer, Asked};
+    use crate::wire::time::unix_now;
+    use ai_env_messenger::wire::{Code, State};
     use serde_json::{json, Value};
-    use sha2::{Digest as _, Sha256};
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, SystemTime};
-    use zeroize::Zeroizing;
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-    const TABLE: &str = "ai-env-messenger";
-    const ACCOUNT: &str = "123456789012";
-    const BUCKET: &str = "ai-env-messenger-123456789012";
+    #[derive(Clone, Default)]
+    pub(crate) struct Keeps(Arc<Mutex<Kept>>);
 
-    /// An object of the bucket.
-    #[derive(Clone)]
-    pub(crate) struct Object {
-        pub(crate) bytes: Vec<u8>,
-        pub(crate) modified: u64,
-        /// What S3 says of it, if it is not the truth.
-        pub(crate) says: Option<String>,
+    #[derive(Default)]
+    struct Kept {
+        /// Each agent's messages: number 1 is the first of them.
+        boxes: BTreeMap<String, Vec<Message>>,
+        listeners: BTreeMap<String, UnboundedSender<String>>,
+        /// How often somebody began to listen for a name.
+        listened: BTreeMap<String, usize>,
+        /// What was sent through the relay, by its id.
+        sent: Vec<Value>,
+        /// The ids of new starts.
+        fresh: Vec<Value>,
+        away: bool,
     }
 
-    /// What is in the three services.
-    #[derive(Default, Clone)]
-    pub(crate) struct Copies {
-        /// By `pk` and `sk`, without these two.
-        pub(crate) table: BTreeMap<(String, String), Value>,
-        /// Unix milliseconds and the line.
-        pub(crate) log: Vec<(u64, String)>,
-        pub(crate) bucket: BTreeMap<String, Object>,
+    struct Message {
+        from: String,
+        text: String,
+        state: State,
+        /// Each state that it had, in words.
+        was: Vec<String>,
     }
 
-    pub(crate) fn text(s: &str) -> Value {
-        json!({"S": s})
+    fn word(state: State) -> String {
+        json!(state).as_str().unwrap().to_string()
     }
 
-    pub(crate) fn number(n: u64) -> Value {
-        json!({"N": n.to_string()})
-    }
-
-    /// An entry of the table, to change it.
-    pub(crate) fn item<'a>(copies: &'a mut Copies, pk: &str, sk: &str) -> &'a mut Value {
-        copies.table.get_mut(&(pk.to_string(), sk.to_string())).unwrap()
-    }
-
-    fn sha256(bytes: &[u8]) -> String {
-        hex::encode(Sha256::digest(bytes))
-    }
-
-    impl Copies {
-        pub(crate) fn put(&mut self, pk: &str, sk: &str, item: Value) {
-            self.table.insert((pk.to_string(), sk.to_string()), item);
-        }
-
-        fn record(&mut self, at: u64, entered: Entered) {
-            self.bucket.insert(entered.key, Object { bytes: entered.bytes.to_vec(), modified: at, says: None });
-        }
-
-        /// A line of the log, as the relay writes it.
-        pub(crate) fn line(&mut self, at: u64, ev: &str, rest: Value) {
-            let line = record::line(SystemTime::UNIX_EPOCH + Duration::from_secs(at), ev, rest);
-            self.log.push((at * 1_000, Value::Object(line).to_string()));
-        }
-
-        /// The names of `NAMES`, whose oldest waiting message has the number `low`.
-        pub(crate) fn name(&mut self, name: &str, low: u64) {
-            self.put("NAMES", name, json!({"next": number(100), "start": number(1), "low": number(low), "iat": number(1), "jti": text("j"), "exp": number(2), "fresh": text(""), "ttl": number(3)}));
-        }
-
-        /// A message that `from` sent at `at` as its `numbers.0`, stored in all three copies. Its id.
-        pub(crate) fn message(&mut self, at: u64, from: (&str, u64), to: &[(&str, u64)], words: &str, files: &[&[u8]]) -> String {
-            let new = NewMessage { id: format!("{at}-{}", from.1), to: to.iter().map(|(name, _)| name.to_string()).collect(), kind: Kind::Text, text: words.to_string(), reply_to: None, files: Vec::new() };
-            let id = record::message_id(from.0, &new.id);
-            let kept: Vec<Kept> = files.iter().zip(1..).map(|(bytes, k)| Kept { name: format!("notes {k}.txt"), size: bytes.len() as u64, sha256: sha256(bytes), key: record::file_key(&id, k), version: "v".to_string() }).collect();
-            for (file, bytes) in kept.iter().zip(files) {
-                self.bucket.insert(file.key.clone(), Object { bytes: bytes.to_vec(), modified: at, says: None });
+    impl Message {
+        fn becomes(&mut self, state: State) {
+            if self.state != state {
+                self.state = state;
+                self.was.push(word(state));
             }
-            self.record(at, record::message(&id, from.0, &new, &kept).unwrap());
-            let placed = Placed { id: id.clone(), number: from.1, at, to: to.iter().map(|(name, n)| (name.to_string(), *n)).collect() };
-            self.record(at, record::stored(from.0, &placed));
+        }
 
-            let file = |f: &Kept| json!({"M": {"name": text(&f.name), "size": number(f.size), "sha256": text(&f.sha256), "key": text(&f.key), "version": text(&f.version)}});
-            let ttl = number(at + 2_592_000);
-            let names: Vec<Value> = new.to.iter().map(|to| text(to)).collect();
-            let files: Vec<Value> = kept.iter().map(file).collect();
-            self.put(&format!("MSG#{id}"), "BODY", json!({"from": text(from.0), "to": {"L": names}, "kind": text("text"), "text": text(words), "files": {"L": files}, "at": number(at), "ttl": ttl}));
-            let entry = |dir: &str| json!({"dir": text(dir), "id": text(&id), "from": text(from.0), "kind": text("text"), "size": number(words.len() as u64), "json": number(words.len() as u64 + 2), "files": number(kept.len() as u64), "at": number(at), "ttl": ttl});
-            let mut own = entry("out");
-            own["to"] = json!({"L": to.iter().map(|(name, n)| json!({"M": {"name": text(name), "n": number(*n)}})).collect::<Vec<_>>()});
-            self.put(&format!("BOX#{}", from.0), &format!("N#{:012}", from.1), own);
-            for (name, n) in to {
-                let mut theirs = entry("in");
-                for (field, value) in [("n", number(from.1)), ("state", text("stored")), ("since", number(at)), ("handed", json!({"BOOL": false}))] {
-                    theirs[field] = value;
+        fn as_json(&self, number: usize) -> Value {
+            let again = matches!(self.state, State::Handed | State::WaitingOwner);
+            json!({"number": number, "from": self.from, "kind": "text", "text": self.text, "files": [], "stored_at": unix_now(), "state": self.state, "again": again})
+        }
+
+        fn event(&self, number: usize) -> String {
+            let mut event = self.as_json(number);
+            event["ev"] = json!("message");
+            format!("{event}\n")
+        }
+    }
+
+    impl Kept {
+        fn put(&mut self, to: &str, from: &str, text: &str) -> usize {
+            let all = self.boxes.entry(to.to_string()).or_default();
+            all.push(Message { from: from.to_string(), text: text.to_string(), state: State::Stored, was: Vec::new() });
+            if let Some(listener) = self.listeners.get(to) {
+                let _ = listener.send(all[all.len() - 1].event(all.len()));
+            }
+            all.len()
+        }
+
+        fn listen(&mut self, name: &str, to: &[String], exp: u64) -> Answer {
+            let (tell, lines) = unbounded_channel();
+            tell.send(format!("{}\n", json!({"ev": "hello", "name": name, "to": to, "now": unix_now(), "exp": exp}))).unwrap();
+            let all = || self.boxes.get(name).into_iter().flatten().enumerate().map(|(i, m)| (i + 1, m));
+            // First what was handed over, then what waits.
+            for (number, message) in all().filter(|(_, m)| matches!(m.state, State::Handed | State::WaitingOwner)).chain(all().filter(|(_, m)| m.state == State::Stored)) {
+                tell.send(message.event(number)).unwrap();
+            }
+            *self.listened.entry(name.to_string()).or_default() += 1;
+            if let Some(other) = self.listeners.insert(name.to_string(), tell) {
+                let _ = other.send(format!("{}\n", json!({"ev": "bye", "code": "elsewhere"})));
+            }
+            Answer::Lines(lines)
+        }
+    }
+
+    impl Keeps {
+        fn kept(&self) -> MutexGuard<'_, Kept> {
+            self.0.lock().unwrap()
+        }
+
+        /// The answer to any request but one for files.
+        pub(crate) fn answer(&self, asked: &Asked) -> Answer {
+            let mut kept = self.kept();
+            if kept.away {
+                return Answer::Raw(Vec::new());
+            }
+            let token = asked.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(ai_env_messenger::token::peek);
+            let Some(Ok(claims)) = token else { return refusal(Code::TokenRefused, "no token") };
+            let name = claims.sub.as_str();
+            let (method, path) = asked.line.split_once(' ').unwrap();
+            let bad = || refusal(Code::BadRequest, "no test asks this");
+            let part: Vec<&str> = path.trim_start_matches("/v1/").split('/').collect();
+            match (method, &part[..]) {
+                ("POST", ["present"]) => {
+                    let fresh = asked.json()["fresh"].clone();
+                    if fresh.is_string() && !kept.fresh.contains(&fresh) {
+                        kept.fresh.push(fresh);
+                        kept.boxes.entry(name.to_string()).or_default().iter_mut().filter(|m| !m.state.is_final()).for_each(|m| m.becomes(State::Expired));
+                    }
+                    json(200, &json!({"name": name, "now": unix_now(), "exp": claims.exp, "waiting": 0}))
                 }
-                self.put(&format!("BOX#{name}"), &format!("N#{n:012}"), theirs);
-            }
-            let body = Body { from: from.0.to_string(), to: new.to, kind: Kind::Text, text: words.to_string(), files: kept, at };
-            self.line(at, "message", record::message_line(&placed, body));
-            id
-        }
-
-        fn entry(id: &str, number: u64, state: State, since: u64) -> Entry {
-            Entry { number, side: Side::In, id: id.to_string(), from: String::new(), to: Vec::new(), kind: Kind::Text, size: 0, json: 0, files: 0, re: None, state, since, at: 0, handed: true }
-        }
-
-        /// The receiver's entry `name`, `n` becomes `state` at `since`, in all three copies.
-        pub(crate) fn step(&mut self, id: &str, name: &str, n: u64, state: State, since: u64) {
-            let word = record::state_word(state);
-            let entry = self.table.get_mut(&(format!("BOX#{name}"), format!("N#{n:012}"))).unwrap();
-            (entry["state"], entry["since"]) = (text(word), number(since));
-            self.record(since, record::step(name, &Copies::entry(id, n, state, since)));
-            self.line(since, "step", json!({"id": id, "name": name, "number": n, "state": word, "since": since}));
-        }
-
-        /// `name` got a link for file `k`: only the record and the log know it.
-        pub(crate) fn fetched(&mut self, id: &str, name: &str, n: u64, k: u32, at: u64) {
-            self.record(at, record::fetched(name, &Copies::entry(id, n, State::Handed, at), k, at));
-            self.line(at + 1, "fetched", json!({"id": id, "name": name, "number": n, "file": k}));
-        }
-
-        /// The key of a step's object.
-        pub(crate) fn step_key(id: &str, name: &str, n: u64, state: State, since: u64) -> String {
-            record::step(name, &Copies::entry(id, n, state, since)).key
-        }
-    }
-
-    /// An answer other than the services', for a request that a test chooses.
-    pub(crate) type Odd = Box<dyn Fn(&'static str, &Asked) -> Option<Answer> + Send + Sync>;
-
-    /// The three services, with small pages.
-    pub(crate) struct Cloud {
-        /// They can change between two questions.
-        pub(crate) copies: Arc<Mutex<Copies>>,
-        odd: Arc<Mutex<Option<Odd>>>,
-        pub(crate) dynamo: Server,
-        pub(crate) logs: Server,
-        pub(crate) s3: Server,
-        pub(crate) id: String,
-        pub(crate) secret: String,
-    }
-
-    impl Cloud {
-        pub(crate) async fn with(copies: Copies) -> Cloud {
-            let (copies, odd) = (Arc::new(Mutex::new(copies)), Arc::new(Mutex::new(None::<Odd>)));
-            let serve = |service: &'static str, answer: fn(&Copies, &Asked) -> Answer| {
-                let (copies, odd) = (copies.clone(), odd.clone());
-                move |_: usize, asked: &Asked| odd.lock().unwrap().as_ref().and_then(|odd| odd(service, asked)).unwrap_or_else(|| answer(&copies.lock().unwrap(), asked))
-            };
-            let provider = rustls::crypto::aws_lc_rs::default_provider;
-            let dynamo = Server::start(of_host("dynamodb.eu-central-1.amazonaws.com"), provider(), serve("table", of_table)).await;
-            let logs = Server::start(of_host("logs.eu-central-1.amazonaws.com"), provider(), serve("logs", of_logs)).await;
-            let s3 = Server::start(of_host(&crate::wire::s3::bucket_host(BUCKET)), provider(), serve("s3", of_s3)).await;
-            Cloud { copies, odd, dynamo, logs, s3, id: aws_key_id(), secret: aws_secret() }
-        }
-
-        /// From now on `odd` is asked first.
-        pub(crate) fn odd(&self, odd: impl Fn(&'static str, &Asked) -> Option<Answer> + Send + Sync + 'static) {
-            *self.odd.lock().unwrap() = Some(Box::new(odd));
-        }
-
-        fn aws(&self, server: &Server, host: &str) -> Aws {
-            let key = EnvKey::new(self.id.clone(), Zeroizing::new(self.secret.clone())).unwrap();
-            Aws { http: tls::aws_client_at(CertificateDer::from(server.authority.clone()), host, server.address), key }
-        }
-
-        pub(crate) fn table(&self) -> Table {
-            Table { name: TABLE.to_string(), aws: self.aws(&self.dynamo, "dynamodb.eu-central-1.amazonaws.com") }
-        }
-
-        pub(crate) fn logs(&self) -> Logs {
-            Logs { aws: self.aws(&self.logs, "logs.eu-central-1.amazonaws.com") }
-        }
-
-        pub(crate) fn bucket(&self) -> Bucket {
-            Bucket { name: BUCKET.to_string(), account: ACCOUNT.to_string(), aws: self.aws(&self.s3, &crate::wire::s3::bucket_host(BUCKET)) }
-        }
-    }
-
-    fn ok(body: &Value) -> Answer {
-        Answer::Whole(200, vec![("date", super::server::date(unix_now()))], body.to_string().into_bytes())
-    }
-
-    /// GetItem, and Query with 2 entries a page.
-    fn of_table(copies: &Copies, asked: &Asked) -> Answer {
-        let ask = asked.json();
-        assert_eq!(ask["TableName"], TABLE);
-        let item = |((pk, sk), item): (&(String, String), &Value)| {
-            let mut item = item.clone();
-            (item["pk"], item["sk"]) = (text(pk), text(sk));
-            item
-        };
-        match asked.header("x-amz-target") {
-            Some("DynamoDB_20120810.GetItem") => {
-                let key = |name: &str| ask["Key"][name]["S"].as_str().unwrap().to_string();
-                ok(&copies.table.get_key_value(&(key("pk"), key("sk"))).map_or(json!({}), |found| json!({"Item": item(found)})))
-            }
-            Some("DynamoDB_20120810.Query") => {
-                let value = |name: &str| ask["ExpressionAttributeValues"][name]["S"].as_str();
-                let has_from = ask["KeyConditionExpression"] == "pk = :pk AND sk >= :from";
-                assert!((has_from || ask["KeyConditionExpression"] == "pk = :pk") && has_from == value(":from").is_some(), "{ask}");
-                let mut found: Vec<Value> = copies.table.iter().filter(|((pk, sk), _)| Some(pk.as_str()) == value(":pk") && sk.as_str() >= value(":from").unwrap_or_default()).map(item).collect();
-                if ask["ScanIndexForward"] == false {
-                    found.reverse();
+                ("GET", ["listen"]) => kept.listen(name, &claims.to, claims.exp),
+                ("GET", ["messages?state=waiting"]) => json(200, &json!({"messages": [], "more": false})),
+                ("POST", ["messages"]) => {
+                    let message = asked.json();
+                    let number = kept.sent.iter().position(|m| m["id"] == message["id"]).unwrap_or(kept.sent.len());
+                    if number == kept.sent.len() {
+                        for to in message["to"].as_array().unwrap() {
+                            kept.put(to.as_str().unwrap(), name, message["text"].as_str().unwrap());
+                        }
+                        kept.sent.push(message);
+                    }
+                    json(200, &json!({"number": number + 1, "stored_at": 1, "expires_at": 2}))
                 }
-                let after = ask["ExclusiveStartKey"]["sk"].as_object().map_or(0, |last| found.iter().position(|item| item["sk"].as_object() == Some(last)).unwrap() + 1);
-                let page: Vec<Value> = found[after..].iter().take(2).cloned().collect();
-                let mut answer = json!({"Items": page, "Count": page.len()});
-                if after + 2 < found.len() {
-                    let last = page.last().unwrap();
-                    answer["LastEvaluatedKey"] = json!({"pk": last["pk"], "sk": last["sk"]});
+                (_, ["messages", number, rest @ ..]) => {
+                    let Ok(number) = number.parse::<usize>() else { return bad() };
+                    let Some(message) = kept.boxes.get_mut(name).and_then(|all| all.get_mut(number.wrapping_sub(1))) else { return refusal(Code::NoSuchMessage, "there is no such message") };
+                    match (method, rest) {
+                        ("GET", []) => json(200, &message.as_json(number)),
+                        ("POST", ["state"]) => {
+                            let next: State = serde_json::from_value(asked.json()["state"].clone()).unwrap();
+                            if !message.state.may_become(next) {
+                                return refusal(Code::BadState, "it is at its end");
+                            }
+                            message.becomes(next);
+                            json(200, &json!({"state": next}))
+                        }
+                        _ => bad(),
+                    }
                 }
-                ok(&answer)
+                _ => bad(),
             }
-            other => panic!("not a read: {other:?}"),
         }
-    }
 
-    /// FilterLogEvents with 2 entries a page.
-    fn of_logs(copies: &Copies, asked: &Asked) -> Answer {
-        assert_eq!((asked.header("x-amz-target"), asked.header("content-type")), (Some("Logs_20140328.FilterLogEvents"), Some("application/x-amz-json-1.1")));
-        let ask = asked.json();
-        let mut found: Vec<&(u64, String)> = copies.log.iter().filter(|(at, _)| *at >= ask["startTime"].as_u64().unwrap()).collect();
-        found.sort_by_key(|(at, _)| *at);
-        let after = ask["nextToken"].as_str().map_or(0, |token| token.parse().unwrap());
-        let events: Vec<Value> = found.iter().skip(after).take(2).zip(after..).map(|((at, line), k)| json!({"timestamp": at, "message": line, "eventId": k.to_string(), "logStreamName": "s", "ingestionTime": at})).collect();
-        let mut answer = json!({"events": events, "searchedLogStreams": []});
-        if after + 2 < found.len() {
-            answer["nextToken"] = (after + 2).to_string().into();
+        /// A message `from` another agent; its number for `to`.
+        pub(crate) fn send(&self, from: &str, to: &str, text: &str) -> usize {
+            self.kept().put(to, from, text)
         }
-        ok(&answer)
-    }
 
-    /// The answer to a HEAD: with the length of a body that does not come.
-    pub(crate) fn head_of(object: &Object) -> Answer {
-        let hash = object.says.clone().unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&object.bytes)));
-        Answer::Raw(format!("HTTP/1.1 200 X\r\ncontent-length: {}\r\nx-amz-checksum-sha256: {hash}\r\n\r\n", object.bytes.len()).into_bytes())
-    }
-
-    /// ListObjectsV2 with 3 objects a page, GetObject and HeadObject.
-    fn of_s3(copies: &Copies, asked: &Asked) -> Answer {
-        assert_eq!(asked.header("x-amz-expected-bucket-owner"), Some(ACCOUNT));
-        let (method, target) = asked.line.split_once(' ').unwrap();
-        if let Some(query) = target.strip_prefix("/?") {
-            let value = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)).map(|v| v.replace("%2F", "/"));
-            assert!(method == "GET" && value("list-type=").as_deref() == Some("2"), "{}", asked.line);
-            let (prefix, after) = (value("prefix=").unwrap(), value("start-after=").unwrap_or_default());
-            let found: Vec<(&String, &Object)> = copies.bucket.iter().filter(|(key, _)| key.starts_with(&prefix) && **key > after).collect();
-            let one = |(key, o): &(&String, &Object)| format!("<Contents><Key>{key}</Key><LastModified>{}</LastModified><ETag>&quot;e&quot;</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", rfc3339_utc_ms(o.modified * 1_000), o.bytes.len());
-            let page: String = found.iter().take(3).map(one).collect();
-            let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>{}</IsTruncated>{page}</ListBucketResult>", found.len() > 3);
-            return Answer::Whole(200, Vec::new(), xml.into_bytes());
+        /// From now on nobody gets an answer, and every listener's connection is cut; or it is there again.
+        #[allow(dead_code)] // for the end-to-end tests alone
+        pub(crate) fn away(&self, away: bool) {
+            let mut kept = self.kept();
+            kept.away = away;
+            kept.listeners.clear();
         }
-        let found = copies.bucket.get(target.strip_prefix('/').unwrap());
-        match (method, found) {
-            ("GET", Some(o)) => Answer::Whole(200, Vec::new(), o.bytes.clone()),
-            ("GET", None) => Answer::Whole(404, Vec::new(), b"<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>".to_vec()),
-            ("HEAD", Some(o)) => {
-                assert_eq!(asked.header("x-amz-checksum-mode"), Some("ENABLED"));
-                head_of(o)
-            }
-            ("HEAD", None) => Answer::Whole(404, Vec::new(), Vec::new()),
-            _ => panic!("not a read: {}", asked.line),
+
+        /// What became of message `number` of `name`: each state after the first one.
+        pub(crate) fn was(&self, name: &str, number: usize) -> Vec<String> {
+            self.kept().boxes[name][number - 1].was.clone()
+        }
+
+        /// How often somebody began to listen for `name`.
+        pub(crate) fn listened(&self, name: &str) -> usize {
+            self.kept().listened.get(name).copied().unwrap_or(0)
+        }
+
+        /// What agents sent through the relay, each message once.
+        pub(crate) fn sent(&self) -> Vec<Value> {
+            self.kept().sent.clone()
         }
     }
 }

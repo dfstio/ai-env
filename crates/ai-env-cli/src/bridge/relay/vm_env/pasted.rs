@@ -5,15 +5,20 @@
 //! any: it is looked for in each string as JSON reads it ([`Text`]), in what the tokens leave, and the bytes it stands on are
 //! replaced. Everything else of the line, its uuid first of all, keeps its bytes; the pump matches echoes, resends and
 //! results by that uuid.
+//!
+//! A messenger token comes out in the same way, but nobody stores it: only the messenger's client on the Mac uses one, out of
+//! its file, and an agent that has another's can write as that one.
 use super::credential::{find_in, Text, Unfit, COMMON, CREDENTIALS_MAX};
 use super::{agent_env, name_from_scope, peek, valid_name, variable, Place, Put, PutCredential, Puts, Secret, Stored, PREFIX, TOKEN_MAX};
 use crate::wire::claude::{classify_host, HostFrame};
+use ai_env_messenger::names::valid_name as valid_agent;
+use ai_env_messenger::token as messenger;
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::ops::Range;
 
-/// A token's header and signature in characters: 96 and 3309 bytes in base64url.
-const HEADER_CHARS: usize = 128;
+/// A signature in characters: 3309 bytes in base64url.
 const SIGNATURE_CHARS: usize = 4_412;
 /// How a JWT starts.
 const START: &[u8] = crate::wire::redact::JWT_START.as_bytes();
@@ -22,10 +27,28 @@ const TAKEN_MAX: usize = agent_env::TOKENS_MAX;
 /// After a line end or a space inside a token, this many characters at once are its next part, not the message's next word.
 /// A last part may be shorter, but is exactly what the signature lacks.
 const PART_MIN: usize = 16;
-/// Of a token that is not whole: what may stand between two parts of it (a mail's `> `, a frame's bar), and how long a part
-/// behind that is. A shorter last one stays in the message: without the rest it is nothing.
+/// Of a token that is not whole: what may stand between two parts of it beside spaces (a mail's `> `, a frame's bar), and how
+/// long a part behind that is. A shorter last one stays in the message: without the rest it is nothing.
 const BETWEEN_MAX: usize = 24;
 const LONG_PART_MIN: usize = 40;
+
+/// One kind of token, by its header. The rest of the two kinds is alike, and neither is ever taken for the other.
+struct Kind {
+    /// How the header begins, the same in every token: more than 48 bytes.
+    head: &'static str,
+    /// The header's length in characters.
+    header_chars: usize,
+    /// The longest token.
+    longest: usize,
+    /// Whether a text that was read to its end is a token.
+    whole: fn(&str) -> bool,
+}
+
+const AGENT: Kind = Kind { head: r#"{"alg":"ML-DSA-65","typ":"ai-env-agent+jwt","kid""#, header_chars: 128, longest: TOKEN_MAX, whole: |text| peek(text).is_ok() };
+const MESSENGER: Kind = Kind { head: r#"{"alg":"ML-DSA-65","typ":"ai-env-msg+jwt","kid":""#, header_chars: 126, longest: messenger::TOKEN_MAX, whole: |text| messenger::peek(text).is_ok() };
+
+/// How the claims of a messenger token begin.
+const CLAIMS: &[u8] = br#"{"iss":""#;
 
 /// What stood between two pieces of a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +59,8 @@ enum Out {
     More,
     /// A token that is not whole.
     Broken,
+    /// A messenger token, whole or not.
+    Messenger,
     /// This one of the credentials.
     Credential(usize),
     /// This one of the credentials nobody stores.
@@ -53,6 +78,10 @@ pub struct Taken {
     pub puts: Puts,
     /// The variables of those that cannot, and why.
     unfit: Vec<(String, Unfit)>,
+    /// The agents whose messenger tokens were in the line, as the whole ones say it, each once.
+    agents: Vec<String>,
+    /// A messenger token was not whole: a piece of it may be left in the line.
+    torn: bool,
 }
 
 /// Counts only: the line is the owner's message.
@@ -76,10 +105,11 @@ pub enum Said<'a> {
 impl Taken {
     /// The agent tokens in `line` (a `AI_ENV_JWT_NAME=` before one, its `export` and its quotes included) and the credentials
     /// assigned in it, or `None` when it holds none. A token broken by line ends or spaces, as a terminal copies it, is still
-    /// whole; one that is not whole comes out too, though nobody can use it, and so does a credential that no line can hold.
+    /// whole; one that is not whole comes out too, though nobody can use it, and so do a credential that no line can hold and a
+    /// messenger token.
     #[must_use]
     pub fn from_line(line: &[u8]) -> Option<Taken> {
-        let mut taken = Taken { pieces: Vec::new(), at: Vec::new(), puts: Puts::default(), unfit: Vec::new() };
+        let mut taken = Taken { pieces: Vec::new(), at: Vec::new(), puts: Puts::default(), unfit: Vec::new(), agents: Vec::new(), torn: false };
         let mut cuts = taken.tokens_in(line);
         taken.credentials_in(line, &mut cuts);
         if cuts.is_empty() {
@@ -102,13 +132,25 @@ impl Taken {
         // `done`: where the last one ended; `from`: where the next one is looked for.
         let (mut done, mut from) = (0, 0);
         while let Some(start) = find(line, START, from) {
-            let whole = token_at(line, start);
-            let Some(end) = whole.as_ref().map(|(_, end)| *end).or_else(|| broken_at(line, start)) else {
+            let found = [&AGENT, &MESSENGER].into_iter().find_map(|kind| {
+                let whole = token_at(line, start, kind);
+                let end = whole.as_ref().map(|(_, end)| *end).or_else(|| broken_at(line, start, kind))?;
+                Some((std::ptr::eq(kind, &AGENT), whole, start, end))
+            });
+            let found = found.or_else(|| headless_at(line, start, done).map(|(start, end)| (false, None, start, end)));
+            let Some((for_agents, whole, start, end)) = found else {
                 from = start + START.len();
                 continue;
             };
             let (begin, name) = assignment_before(line, start, done);
             let out = match whole {
+                whole if !for_agents => {
+                    self.torn |= whole.is_none();
+                    // Its name only for the owner's note: nobody checked the token.
+                    let sub = whole.and_then(|(token, _)| messenger::peek(token.expose()).ok()).map(|claims| claims.sub);
+                    self.agents.extend(sub.filter(|sub| valid_agent(sub) && !self.agents.contains(sub)));
+                    Out::Messenger
+                }
                 None => Out::Broken,
                 Some((token, _)) => match tokens.iter().position(|p| p.token.expose() == token.expose()) {
                     Some(known) => Out::Token(known),
@@ -188,6 +230,7 @@ impl Taken {
         for (what, piece) in self.at.iter().zip(&self.pieces[1..]) {
             let text = match *what {
                 Out::Token(_) | Out::More | Out::Broken if matches!(said, Said::Hidden) => "[agent token]".to_string(),
+                Out::Messenger if matches!(said, Said::Hidden) => "[messenger token]".to_string(),
                 Out::Credential(_) | Out::Unfit(_) if matches!(said, Said::Hidden) => "[credential]".to_string(),
                 Out::Token(i) => match tokens {
                     Some(names) => format!("[agent token {}: stored in this project's .env]", variable(names.get(i).unwrap_or(&self.puts.tokens[i].name))),
@@ -195,6 +238,7 @@ impl Taken {
                 },
                 Out::More => format!("[agent token: taken out of this message, which held more than {TAKEN_MAX}]"),
                 Out::Broken => "[agent token: taken out of this message, it was not whole]".to_string(),
+                Out::Messenger => "[messenger token: taken out of this message and stored nowhere]".to_string(),
                 Out::Credential(i) if credentials => format!("[credential {}: stored in this project's .env]", self.puts.credentials[i].name),
                 Out::Credential(i) => format!("[credential {}: taken out of this message and not in this project's .env yet]", self.puts.credentials[i].name),
                 Out::Unfit(i) => format!("[credential {}: taken out of this message, its value cannot be stored]", self.unfit[i].0),
@@ -215,6 +259,12 @@ impl Taken {
         }
         if of(Out::More) > 0 {
             notes.push(format!("your message held more than {TAKEN_MAX} agent tokens: ai-env took them all out and stores the first {TAKEN_MAX}."));
+        }
+        if of(Out::Messenger) > 0 {
+            let name = if let [name] = &self.agents[..] { name } else { "NAME" };
+            let whose = if self.agents.is_empty() { String::new() } else { format!(" (of {})", self.agents.join(", ")) };
+            let end = if self.torn { "It was not whole, and a piece of it may still stand in the message: end it now" } else { "If anybody else can have seen it, end it now" };
+            notes.push(format!("ai-env took a messenger token out of your message{whose} and stored it nowhere: no chat needs one. Whoever has it can write to other agents as that agent. {end}: ai-env messenger revoke {name}, then ai-env messenger release {name} and ai-env messenger tokens --only {name} for a new one."));
         }
         if !self.unfit.is_empty() {
             // The same words may stand in two fields of a line: each is named once.
@@ -297,9 +347,14 @@ fn strings(line: &[u8], part: Range<usize>) -> Vec<Range<usize>> {
     out
 }
 
-/// How many characters of a token (its dots too) `rest` starts with.
+/// Whether a token can hold `b`; its dots count.
+fn is_of_token(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+/// How many characters of a token `rest` starts with.
 fn part_len(rest: &[u8]) -> usize {
-    rest.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')).count()
+    rest.iter().take_while(|b| is_of_token(b)).count()
 }
 
 /// The length of the line ends and spaces at `line[i..]`, as they stand in a JSON string.
@@ -314,27 +369,27 @@ fn blank_len(line: &[u8], i: usize) -> usize {
     }
 }
 
-/// The token whose first character is `line[start]`, and where it ends. Line ends and spaces inside it are left out; the words
+/// The token of this kind whose first character is `line[start]`, and where it ends. Line ends and spaces inside it are left out; the words
 /// or the token behind a cut one are not its next part ([`PART_MIN`]).
-fn token_at(line: &[u8], start: usize) -> Option<(Secret<String>, usize)> {
-    let mut token = String::with_capacity(TOKEN_MAX);
+fn token_at(line: &[u8], start: usize, kind: &Kind) -> Option<(Secret<String>, usize)> {
+    let mut token = String::with_capacity(kind.longest);
     // The lengths of the segments read so far.
     let (mut dots, mut segment) = (0, 0);
     let mut i = start;
-    while i < line.len() && token.len() < TOKEN_MAX {
+    while i < line.len() && token.len() < kind.longest {
         match line[i] {
             b @ (b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_') => {
                 token.push(char::from(b));
                 segment += 1;
                 i += 1;
                 if dots == 2 && segment == SIGNATURE_CHARS {
-                    return peek(&token).is_ok().then(|| (Secret::new(token), i));
+                    return (kind.whole)(&token).then(|| (Secret::new(token), i));
                 }
-                if dots == 0 && segment > HEADER_CHARS {
+                if dots == 0 && segment > kind.header_chars {
                     return None;
                 }
             }
-            b'.' if dots < 2 && segment > 0 && (dots == 1 || segment == HEADER_CHARS) => {
+            b'.' if dots < 2 && segment > 0 && (dots == 1 || segment == kind.header_chars) => {
                 token.push('.');
                 (dots, segment) = (dots + 1, 0);
                 i += 1;
@@ -360,12 +415,10 @@ fn token_at(line: &[u8], start: usize) -> Option<(Secret<String>, usize)> {
     None
 }
 
-/// Where the token that starts at `line[start]` and is not whole ends: its last long part. `None` when what starts there is no
-/// agent token, or only a piece of the header, which is the same in all of a key's tokens.
-fn broken_at(line: &[u8], start: usize) -> Option<usize> {
-    use base64::Engine as _;
-    // The header's first 48 bytes are the same in every token.
-    let head = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"ML-DSA-65","typ":"ai-env-agent+jwt","kid""#.as_bytes().get(..48).unwrap_or_default());
+/// Where the token of this kind that starts at `line[start]` and is not whole ends: its last long part. `None` when what starts
+/// there is none, or only a piece of the header, which is the same in all of a key's tokens.
+fn broken_at(line: &[u8], start: usize, kind: &Kind) -> Option<usize> {
+    let head = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kind.head.as_bytes().get(..48).unwrap_or_default());
     let (mut text, mut end) = (Vec::new(), start);
     let mut next = Some(start);
     while let Some(at) = next {
@@ -382,13 +435,43 @@ fn broken_at(line: &[u8], start: usize) -> Option<usize> {
     (text.len() >= head.len()).then_some(end)
 }
 
+/// Where a messenger token without the beginning of its header stands, when its claims start at `line[start]`: from what is left
+/// of the header, after `floor`, to its last long part. The header is the same in all of a key's tokens, so nothing is missing
+/// to whoever has another one.
+fn headless_at(line: &[u8], start: usize, floor: usize) -> Option<(usize, usize)> {
+    let decoded = |text: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&text[..text.len() / 4 * 4]).unwrap_or_default();
+    let begins = line.get(start..start + 12)?;
+    // Most of what starts so is something else, and can be as long as a picture.
+    if begins.iter().all(is_of_token) && !decoded(begins).starts_with(CLAIMS) {
+        return None;
+    }
+    let (mut claims, mut end) = (Vec::new(), start);
+    let mut next = Some(start);
+    while let Some(at) = next {
+        end = at + part_len(&line[at..]);
+        if !claims.contains(&b'.') {
+            claims.extend_from_slice(&line[at..end]);
+        }
+        next = next_part(line, end);
+    }
+    let claims = decoded(claims.split(|b| *b == b'.').next().unwrap_or_default());
+    find(&claims, messenger::audience("").as_bytes(), 0).filter(|_| claims.starts_with(CLAIMS))?;
+    let before = &line[floor..start];
+    let begin = start - before.iter().rev().take_while(|b| is_of_token(b)).count();
+    // The first of these characters can be the end of a line end or of another escape.
+    let escape = line[floor..begin].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
+    let skip = if !escape { 0 } else if line[begin] == b'u' { 5 } else { 1 };
+    Some(((begin + skip).min(start), end))
+}
+
 /// Where the next long part of the token that breaks off before `line[i]` starts, within the same JSON string. Another token
 /// is none.
 fn next_part(line: &[u8], mut i: usize) -> Option<usize> {
-    let (limit, payload) = (i + BETWEEN_MAX, line[i - 1] == b'.');
+    let (mut limit, payload) = (i + BETWEEN_MAX, line[i - 1] == b'.');
     while i < line.len() && i < limit {
         match line[i] {
             b'"' => return None,
+            b' ' => (i, limit) = (i + 1, limit + 1),
             b'\\' => i += if line.get(i + 1) == Some(&b'u') { 6 } else { 2 },
             _ => match part_len(&line[i..]) {
                 0 => i += 1,

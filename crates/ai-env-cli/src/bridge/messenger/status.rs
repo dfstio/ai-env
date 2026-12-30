@@ -382,7 +382,7 @@ fn doctor_row_of(folder: &Folder, now: u64) -> DoctorLine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::stand_in::cloud::{item, number, text, Cloud, Copies};
+    use super::super::stand_in_aws::{item, number, text, Cloud, Copies};
     use super::super::stand_in::server::{assert_signed, Answer};
     use super::super::tokens::Signed;
     use super::*;

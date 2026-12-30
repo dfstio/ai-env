@@ -251,7 +251,7 @@ fn local(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::aws::TRIES;
-    use super::super::stand_in::cloud::{Cloud, Copies};
+    use super::super::stand_in_aws::{Cloud, Copies};
     use super::super::stand_in::server::{assert_signed, Answer};
     use super::*;
     use crate::wire::time::unix_now;

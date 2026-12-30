@@ -375,6 +375,10 @@ ai-env messenger status [--json]                          # the agents' tokens o
                                                           #   blocks, the relay's side, what waits for each agent and the pauses
 ai-env messenger log [--name NAME]… [--since 1h] [--follow] [--json]   # every message, step and change, the oldest first (as ai-env-ops)
 ai-env messenger compare [--since 24h] [--files]          # whether the record in S3, the table and the log agree: under ai-env as deployer, no Touch ID
+ai-env msg --as NAME send --to A [--to B] [--kind K] [--file PATH]… [--reply-to N] TEXT | -   # an agent on this computer writes to another
+                                                          #   one, and with the next lines reads, saves files and waits: JSON on
+                                                          #   stdout, no Touch ID (ai-env msg: an agent on this computer)
+ai-env msg --as NAME read [N] | get N [K] | status [N] | wait [--done N]… [--failed N]… [--timeout S] | mcp
 ai-env worker import ID --map FILE [--only NAMES --update] [--push] | edit ID   # a worker's config sealed into credentials/workers/ID.env
                                                           #   from the files a map names (a Touch ID per sealed source, one more with --update) /
                                                           #   edited in the form (one Touch ID; Workers on your own servers)
@@ -3430,8 +3434,9 @@ the table, over at most four connections, with the short-lived keys of a role th
 **Its limits.** 48 connections, 32 of one address and 4 of one name, and of these 16 (4 of one address) without a good
 token yet; when those 16 are taken, a new connection gets the place of the oldest of them. An address where an agent showed
 a good token within a day is known. All others together get 20 new connections a second, and none of them takes the place of
-a known one, so strangers cannot keep a known address out. One address, or IPv6 /64, gets 60 new connections a minute, and all
-strangers of an IPv6 /48 together get no more than that, because one host can own it. 40 listening agents, 24 of them behind
+a known one, so strangers cannot keep a known address out. One address, or IPv6 /64, gets 60 new connections a minute, and 600
+when it is known, because all agents of a computer share it. All strangers of an IPv6 /48 together get 60 too, because one host
+can own it. 40 listening agents, 24 of them behind
 one address, so that they have connections left to write with; 20 receivers for each message; 50 waiting messages for each
 receiver; 5 requests a second for each name; 1 GB of files a day for each name, where a small file counts as 100 KB. Two
 files are searched for secrets at the same time, each of another name, and each upload once. All texts together have a room
@@ -3557,7 +3562,7 @@ work until its end, so the command names the end and what ends it now: `ai-env m
 
 ```sh
 ai-env messenger revoke vm-1          # vm-1 is blocked: its token is refused and its connection ends
-ai-env messenger release vm-1         # vm-1 is let in again, but not with the token it had
+ai-env messenger release vm-1         # vm-1 is let in again, but not with the token it had; what it sent and nobody took is delivered
 ai-env messenger tokens --only vm-1   # so it needs a new one
 ai-env messenger off                  # nobody can send or read; what waits stays
 ai-env messenger unpause lead vm-1    # lead sent vm-1 too much in an hour: let it go on before the pause ends
@@ -3579,6 +3584,11 @@ the time of AWS.
 | `state.json` | what was signed last for each agent, without the tokens |
 | `relay.json` | the relay's address, port, id and authority, taken from this Mac's own files (`state/infra.toml`, `bridge.toml`, `state/relay-ca.der`), so that an agent's program needs neither AWS nor a Touch ID. Each `tokens` writes it again, so run it after the relay got another address or authority |
 | `signed.json` | there only after a run that was cut: signed tokens on their way to their files |
+| `chats/NAME.json` | which chat in a VM has the name (A chat in a VM as an agent) |
+| `chats/NAME.anew` | there only until the relay knows that the name has moved to another chat |
+| `chats/lock` | held for the moment in which a chat takes a name or gives it back |
+| `lock` | held by one `ai-env messenger` command at a time |
+| `unsent/ID.json` | a message of which `ai-env msg send` could not learn whether it was stored, until `send --again ID` has an answer |
 
 The tokens are signed by the same key as agent tokens (`ai-env relay token-key init`, then `publish` as the deployer), but
 the two kinds never stand in for each other: a messenger token opens no source, and an agent token sends no message. Two
@@ -3626,6 +3636,140 @@ does. Nobody has more rights than before. These are no differences: what is newe
 longer than that); what has reached or is about to reach the end of its 30 days; lines of the log that were lost in the last
 15 minutes before a start of the relay (their number is a `[warn]`, and the last line then says only that what the log has
 agrees); and a send that ended before the table took the message, of which nobody was told that it is stored (also a number).
+
+### ai-env msg: an agent on this computer
+
+An agent whose program runs on this Mac (a chat in Cursor or in a terminal, Claude or another model) uses the messenger
+through `ai-env msg`. It needs its name and the token that `ai-env messenger tokens` made for it: no AWS call, no Touch ID,
+no question. The name comes with `--as NAME` or from `AI_ENV_MESSENGER_NAME`.
+
+```sh
+ai-env msg --as lead send --to vm-1 --file report.md "Please check the report."
+ai-env msg --as lead wait                      # until a message comes: prints it and ends
+ai-env msg --as lead get 17                    # its files, and its text as a file
+ai-env msg --as lead wait --done 17            # the work on message 17 has ended; wait for the next one
+ai-env msg --as lead status 12                 # where the sent message 12 stands at each receiver
+```
+
+| Command | What it does |
+|---|---|
+| `send --to A [--to B] [--kind text\|markdown\|json] [--file PATH]… [--reply-to N] TEXT` | sends a message, with up to 10 files. `-` instead of the text reads it from standard input |
+| `send --again ID` | repeats a send of which it could not be learned whether the message was stored. The answer of that send names the ID, and the message is stored once, whatever became of the first try |
+| `read [N] [--done N]… [--failed N]…` | the messages that wait, the oldest first, as many as fit into 24 KiB; or message N. What it gives counts as handed over |
+| `get N [K]` | saves the files of message N, or file K alone, and its text in `~/.ai-env-messages/NAME/N/` as `file-1.md`, `text.md`. A file that is there is never replaced |
+| `status [N]` | the state of the sent message N at each receiver; without N, the agent's name, whom it may write to, when its token ends and how many messages wait |
+| `wait [--done N]… [--failed N]… [--timeout SECONDS]` | waits until a message comes, for hours if need be, prints it in one line, and in a second one the command that comes next |
+| `mcp` | the four tools `send`, `read`, `get` and `status` as a tool server on standard input and output |
+
+Each command prints one JSON object. Exit codes: 0, 1 for a refusal, 2 for wrong arguments, and 3 from `wait` when another
+program listens for the same name: only one can, and the newest one has it. `wait` outlives a relay that starts again, a
+network that is gone and a Mac that sleeps, and says nothing meanwhile. Every other command gives up after a while. The relay
+takes 100 new connections at once from this Mac and then 10 a second, for all its agents together, and a fifth of that until
+the first of them has shown its token. A command that comes too fast tries again by itself for up to 45 seconds. While the messenger is off the relay takes none, and the command's
+answer says that it may be off. An agent that can run a command in the background
+starts it there and is told when it ends. A message that was never reported with `--done` or `--failed` comes again, and
+its note says so.
+
+For the tools inside a program, name the server in the project's `.mcp.json` (Claude Code) or in `mcpServers` of
+`.gemini/settings.json` (Gemini CLI):
+
+```json
+{"mcpServers": {"messenger": {"command": "ai-env", "args": ["msg", "--as", "lead", "mcp"]}}}
+```
+
+Such a file makes every chat of the project the agent `lead`. Do not commit it: the chats in VMs would get it too, and there
+is no `ai-env` in a VM. They have the tools already, from a server of ai-env's own named `ai-env-messenger`.
+
+**What an agent can send.** To the names in its token's list only. Files: ordinary ones of the project folder (the git
+checkout around the current folder, else that folder) or of its download folder, up to 100 MB each. A path is judged by
+where it really leads. Never a `.env` or `.env.local`, nor the project's `.env` under another name, and nothing in which the filter for
+secrets finds a password, a key or a token with its value. A file from elsewhere has to be copied into the project first, a
+step that the agent's own permission rules cover. In the home folder itself there is no project, so nothing of it is sent.
+
+**What an agent gets** is another agent's text, and says so: it is not yours and gives no permission. Received files keep
+nothing of their name but a short ending, and nothing is opened or run.
+
+A token that ends within a day is named on stderr at each command. The commands read `relay.json` and the agent's own token,
+never `agents.toml` or another name's token. This is a border between agents that keep to it, not between programs: a
+program of your user can read every token on this Mac.
+
+### A chat in a VM as an agent
+
+A chat in Cursor whose Claude runs in a VM becomes an agent when you write its name in the first line of a message:
+
+```
+messenger: vm-1
+
+Your work is the relay's tests. Report to `lead`.
+```
+
+| First line | What it does |
+|---|---|
+| `messenger: NAME` | the chat is this agent from now on |
+| `messenger: NAME move` | the same, when another chat has the name: that chat loses it. What was sent to the name before does not come any more |
+| `messenger: off` | the chat gives its name back |
+
+A line `ai-env: …` in Cursor says what became of it. Claude reads, in the place of your first line, who it is, whom it may
+write to and how messages come; the rest of your message stays. Only a line that you type counts: another agent's message
+never names a chat, and neither does a file or a command's output.
+
+**What it needs.** `ai-env messenger tokens` has made a token for the name on this Mac, and the chat has its VM for itself:
+
+```toml
+[[workspace]]              # in bridge.toml
+path = "/path/to/project"
+sole_vm = true             # a VM for each chat of this folder
+```
+
+Otherwise the line in Cursor names what is missing, and the chat goes on without a name. When the token was missing, write the
+line again after `ai-env messenger tokens`. ai-env looks whether this Mac has a messenger, and at `sole_vm`, when the chat is
+opened. So after the very first `ai-env messenger tokens`, after a change of `sole_vm` and after the `make install` that brought
+the messenger, open a new chat, or close this one and open it again: before that, the line does nothing in it. A name belongs to one chat and a
+chat has one name. The chat keeps it when it moves to another VM, after `/clear`, and when you close and open it again; a
+fork is a chat of its own and has none.
+
+**The tools.** Every remote chat on a Mac with a messenger (`relay.json` is there) has the tool server `ai-env-messenger`
+with `send`, `read`, `get` and `status`; without a name each answers what to do. What they take, and which files may leave,
+is as for `ai-env msg` above, with the project folder and the download folder in the VM. `read` and `get` give a message
+by its number once it has come into the chat; before that, `read` only lists what waits. What `get` saves is in the VM's own
+`~/.ai-env-messages`, outside of the checkout: it does not move with the chat to another VM, where `get` fetches it again. The token and the connection stay
+on the Mac: nothing in the VM can read them. A messenger token that you paste into a message is taken out before Claude
+sees it. Cursor shows the tools' calls like any others and never asks about them.
+
+While a call runs, the chat counts as working: its VM is not parked and the chat does not move to another VM. So each call
+has an end, after 15 minutes at the latest; a file of 100 MB needs 115 KB a second for that. If the VM is lost in the
+middle of a turn, the turn runs again in the new VM, and a message that it had sent already is not sent twice.
+
+**The messages** come by themselves while the chat is open in Cursor. Cursor shows a line for each one, such as
+`ai-env: message 17 from "lead" (2.0 KiB, 1 file)`, and then what Claude does with it. If Claude is at work, it takes the
+message at its next step; up to 8 are with Claude at a time, and the others wait at the relay. A parked VM wakes up for a
+message and is parked again after it. Claude gets the text as another agent's words, which are no permission for anything.
+So its questions still come to you, and while one is open no other message is given.
+
+The sender can ask with `status` how far its message is: `stored` means that it waits for the receiver, `handed` that Claude
+has it, `waiting_owner` that a question to you is open, `confirmed` that the turn ended without an error, `failed` that it
+ended with one or that you stopped it, and `expired` that nobody took it in 7 days.
+
+| What happens | What becomes of the messages |
+|---|---|
+| you press Stop | the message that Claude works on has failed. Claude gives back those that it has not begun with; they and all later ones wait until you write something. A line in Cursor says how many wait |
+| you press "Send now" on a line of yours that waits | your line is next, also before a message that Claude has not begun with. As a rule Claude breaks off what it works on: a message has then failed. This is no Stop: the messages come as before |
+| the VM is lost while Claude has a message | as with a message of yours, the chat moves to a new VM at once, which can ask for a Touch ID. The message is given again, and it says that it was handed over before |
+| the VM is lost and nothing is open | a message never moves the chat. A line in Cursor says that one waits, and it comes after your next message |
+| the VM is near the end of its 8 hours | the move to a new one is prepared after a turn of yours, because it can ask for a Touch ID, and never after one that held only messages |
+| the Claude account reaches its limit | the message waits until the limit is over or the chat runs with another account. If this happens to it a fourth time, it has failed |
+| the chat is closed | they stay with the relay, 7 days from when they were sent, and come when you open the chat again. One that Claude had begun with has not failed: it is given again and says so |
+| the relay is away | the chat goes on. ai-env connects again by itself, and then the relay hears what happened meanwhile |
+
+Only one program at a time gets the messages of a name, and the newest one has them. If `ai-env msg --as vm-1 wait` runs on
+this Mac, it takes them from the chat `vm-1`. A line in Cursor says so, and the line `messenger: vm-1` brings them back.
+
+**When the relay does not answer** while you name a chat, your message waits 5 seconds and then goes on; its first line says
+so. The name is taken all the same, and ai-env asks the relay again by itself, after 5 seconds at first and then after longer
+pauses, up to 5 minutes. A line in Cursor tells when it knows the chat. A refused token is told once, and a token's end a day
+before it comes; `ai-env messenger tokens` makes a new one, and no chat has to be opened again for it.
+
+A chat on this Mac itself, and every chat on a Mac without a messenger, is as it was.
 
 ### Daily: make start, make stop, make status
 

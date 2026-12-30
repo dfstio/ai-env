@@ -71,6 +71,13 @@ pub fn verdict(state: &HostState) -> Verdict {
     }
 }
 
+/// [`verdict`], but `Busy` while the wrapper works on a call of the messenger's tools (`open_call`): it reads and writes files
+/// in the VM, and Claude waits for its answer, whatever else is open.
+#[must_use]
+pub fn verdict_at_work(state: &HostState, open_call: bool) -> Verdict {
+    if open_call { Verdict::Busy } else { verdict(state) }
+}
+
 /// What the pump tells the live session after each line it forwarded (`LinkFactory::quiet`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuietState {
