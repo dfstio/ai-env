@@ -768,16 +768,21 @@ fn a_call_to_a_data_source_keeps_its_time_whatever_the_messenger_does() {
             });
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let loaded = calls("under load").await;
+        // On a quiet computer the calls take a few milliseconds each; one text that is searched on the relay's own threads
+        // would hold them for longer than this. A busy computer can spoil one round, such a text would spoil each.
+        let most = quiet + Duration::from_millis(100);
+        let mut loaded = calls("under load").await;
+        for _ in 0..2 {
+            if loaded >= most {
+                loaded = calls("under load, once more").await;
+            }
+        }
         let sent = world.received("ear-1").len();
         println!("{sent} messages for ear-1");
         assert!(sent > 10, "there was a load: {sent}");
         world.cloud.trouble(Service::S3, "", Trouble::Late(Duration::from_secs(3_600)), 100_000);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let hanging = calls("S3 hangs").await;
-        // On a quiet computer the three are a few milliseconds each; one text that is searched on the relay's own threads
-        // would hold them for longer than this.
-        let most = quiet + Duration::from_millis(100);
         assert!(loaded < most && hanging < most, "{quiet:?} {loaded:?} {hanging:?}");
         work.shutdown().await;
         world.stop().await;

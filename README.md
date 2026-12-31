@@ -354,7 +354,7 @@ ai-env relay  access SESSION --allow G [--days N] | access SESSION --remove G | 
                                                           #   [relay].restricted source needs beside an agent token, as ai-env-ops: applied within
                                                           #   about 70 s, with no restart (S13); such a grant only to a chat of a sole_vm workspace,
                                                           #   for 7 days (at most 30)
-ai-env relay  token mint SCOPE… --agent LABEL --ttl 1h|8h|24h [--chat UUID] | token list [--json] | token revoke JTI…|--agent LABEL|--kid KID
+ai-env relay  token mint SCOPE… --agent LABEL… --ttl 1h|8h|24h|7d [--chat UUID | --out-dir DIR] | token list [--json] | token revoke JTI…|--agent LABEL|--kid KID
                                                           #   agent tokens, which alone open a source: one per [agent_scope] table named, one Touch
                                                           #   ID for all, printed as .env lines on stdout / what this Mac minted, no token text (no
                                                           #   AWS, no Touch ID) / refused by the relay before their end, as ai-env-ops
@@ -1993,7 +1993,7 @@ local build: about $0.16 an hour at S10's rates and the image's baseline, $1.30 
 that never ends keeps its VM up, at most until the VM's wall: stop the command, or close the chat.
 Three things cut a wait short, while the job on the Docker server goes its own way:
 
-- its agent token ends, 1, 8 or 24 hours after you minted it: mint one that outlives the job;
+- its agent token ends, 1, 8 or 24 hours or 7 days after you minted it: mint one that outlives the job;
 - the VM nears its 8-hour wall: the chat moves to a new one and leaves behind the commands that ran in
   the background, the wait among them;
 - the Mac sleeps and sends no pings, so the platform suspends the VM `[vm] max_idle_s` later, with the
@@ -2663,7 +2663,7 @@ the keys.
 
 **Agent tokens: what opens a source.** No call succeeds without one, at the relay or at the worker, and no setting
 changes that; a grant opens nothing by itself. An agent token is a JWT that you mint on this Mac, for 1, 8 or 24
-hours, signed with an ML-DSA-65 key that never leaves its Secure Enclave. It names the sources and ops it opens, and,
+hours or 7 days, signed with an ML-DSA-65 key that never leaves its Secure Enclave. It names the sources and ops it opens, and,
 where you say so, the tables, log units or paths. ai-env mints, asks for and renews none by itself.
 
 A scope is a table of `bridge.toml`, with one entry per source in up to three lists:
@@ -2696,6 +2696,7 @@ Then, for a piece of work:
 ai-env relay token mint app-logs orders --agent research --ttl 8h                # one Touch ID: a token per scope
 ai-env relay token mint orders --agent research --ttl 1h | pbcopy                # stdout holds the .env lines alone
 ai-env relay token mint orders --agent research --ttl 8h --chat SESSION          # into that chat's .env: stdout holds no token
+ai-env relay token mint orders --agent vm-1 --agent vm-2 --ttl 7d --out-dir DIR   # one Touch ID: DIR/vm-1.env and DIR/vm-2.env
 ai-env relay token list                                                          # what this Mac minted: ids, scopes, ends, state
 ai-env relay token revoke --agent research                                       # (ops: one Touch ID) or its ids
 ```
@@ -2705,6 +2706,20 @@ id on stderr. `--agent` is a label of your choice, which the relay's log shows w
 before the dialog: the scopes, that the relay has this Mac's key, and that every rule is among those last published;
 after a new or wider table it names `token-key publish`. `token list` reads `state/relay-tokens.json` (0600), which holds
 no token text; a row goes 7 days after its token's end.
+
+**Several agents, one Touch ID.** Give `--agent` once for each and `--out-dir DIR`: `mint` signs a token for every agent and
+scope, at most 32, and writes each agent's `.env` lines to `DIR/LABEL.env` (0600), which replaces the file that was there.
+Stdout then holds nothing. The dialog names how many tokens there are, the agents as far as they fit, and the lifetime.
+`DIR` is made when it is missing; one that is a symlink, another user's, open to others by its mode or an access list, or
+that takes no file is refused before the dialog. Those files are the tokens: keep `DIR` out of git, bring each file to its
+agent and delete it here. If one cannot be written, the command says which were, and names the `token revoke` that ends all
+of them. The tokens of a replaced file stay valid until their end: `mint` names the `token revoke` with their ids
+(`--agent LABEL` would end the new ones too).
+
+`--ttl 7d` is for an agent that works for days without you. Whoever gets hold of its token can use it as long, so give it
+few sources, and revoke it when the work is done. Replace the relay and rebuild the workers before you hand out the first
+one: those built before this lifetime refuse it, and such a relay takes it for a forged one, so eight refusals cut the
+chat's connection and its other calls with it, those with a good shorter token too.
 
 The line belongs into the `.env` at the project's root in the chat's VM: with `--chat`, by pasting the line or the bare
 token into the chat, or by hand. `--chat` reaches the VM first, with a Touch ID of its own for the runtime key, and asks
@@ -2758,8 +2773,9 @@ status` says which). A listing without a token is empty. The tool itself answers
 
 - **Revoking.** `token revoke` takes ids, `--agent LABEL` (every token of that label that this Mac minted and that has not
   ended) or `--kid KID` (every token of a key), and writes `/ai-env/relay/agent-revoked` as ai-env-ops: the relay refuses
-  them within about 70 s. The list holds 48, and each entry of a token goes once the token has ended. Workers do not
-  read it.
+  them within about 70 s. The list holds 48, and each entry of a token goes once the token has ended, up to 7 days
+  later. Workers do not read it. Update ai-env on every Mac that revokes: one from before `--ttl 7d` keeps the entry of a
+  token that it did not mint for 24 h only, and a token of 7 days is then good again.
 - **Rotating the key.** `ai-env as deployer -- ai-env relay token-key promote` makes the standby key the active one and
   publishes it: within 60 s the relay refuses every token of the old key, and you mint new ones. The workers know
   both keys, so they take the new tokens at once. Then `token-key init` makes a new standby, and `show --ring` prints
@@ -2916,7 +2932,7 @@ claude. The shim adds `--mcp-config=/etc/ai-env/relay-mcp.json` to such a spawn'
 `ai-env-relay-mcp`, a stdio MCP server that finds its chat's socket and never holds the session token: no process of
 the agent, and no file, argv, environment, log or audit row, holds it. An agent token is the opposite, by design: it
 lies in the project's `.env`, where the MCP server and every other process of the agent read it, so whoever runs in the VM
-can use it until it ends. That is why it names few sources and lasts at most 24 h. The image gains these
+can use it until it ends. That is why it names few sources and lasts hours, or 7 days at most. The image gains these
 three files (the two programs in `/usr/local/bin`; MANIFEST, the Dockerfile's gate and `/validate`
 check them), and a shim that finds the client and the config names the cap `relay_v1`; the Mac sends
 a relay session to no other. The version is 0.12.0 and an image deploy is due; until it has run, doctor says
@@ -3602,7 +3618,7 @@ so and does nothing.
 ai-env messenger status                               # (ops: one Touch ID) this Mac's rows first
 ai-env messenger log --since 24h --name vm-1          # (ops) what vm-1 sent, got and did
 ai-env messenger log --follow                         # (ops) and what happens now, until Ctrl-C
-ai-env as deployer -- ai-env messenger compare        # two pastes from Strongbox, no Touch ID
+ai-env as deployer -- ai-env messenger compare        # one paste from Strongbox, no Touch ID
 ```
 
 **`status`** has the marks and exit codes of `ai-env relay status`. Its first rows need no AWS and stand whatever follows:
@@ -4017,9 +4033,11 @@ bootstrap and break-glass (below):
   user's), image versions and connectors, and `ai-env egress allow`; it holds everything ops may do
   too. Inside the account it is admin-equivalent, so the protection is its key, which lives only in
   its Strongbox entry (`ai-env-deployer`, in Strongbox's own encrypted database) and in no file
-  ai-env writes. A command that needs it asks once for that entry's two fields, at two no-echo
-  prompts on the terminal, clears the clipboard, and checks the key with sts against the stack's
-  account before anything runs.
+  ai-env writes. The entry's password is the whole key in one line, `ID:SECRET`: the access key id, a
+  colon and the secret access key (an older entry that has them in two fields: join them there once,
+  by hand). A command that needs the key asks for that line once, without echo, clears the clipboard
+  at once, and checks the key with sts against the stack's account before anything runs. A paste that
+  is no key it asks for again, twice at most.
 - **Ops**, `ai-env-ops`, runs the daily operator commands: the egress and proxy commands but
   `egress allow`, `make infra-status`, `make gates`, the read-only image, connector and log targets,
   `ai-env lab run cloudtrail-payload`, doctor's AWS rows and (S13) `ai-env relay status`, `start`,
@@ -4468,7 +4486,8 @@ the diffs annoy you.
 - No call reaches a source without an agent token that names it, checked at the relay and again at the worker;
   neither has a setting that turns the check off. The key that signs them never leaves this Mac's Secure Enclave and
   signs only after a Touch ID; ai-env mints none by itself. `relay token mint` verifies each token before it prints
-  any, keeps no copy, and writes none to an argument, a log, an audit row or a file of this Mac.
+  any, keeps no copy, and writes none to an argument, a log, an audit row or a file of this Mac, but for the files that
+  `--out-dir` asks for (0600, in a folder that is yours alone).
 - No agent writes to another one without a messenger token that names it, signed by the same key after a Touch ID that
   shows whose tokens it is for. These tokens are kept, each in a file of its own (0600), and nothing else that ai-env
   writes or prints holds one. A messenger client sends nothing before the relay has shown a certificate of its own

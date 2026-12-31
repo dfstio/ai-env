@@ -1,31 +1,31 @@
 //! The deployer key's hand-over (S8 operators, `ai-env creds deployer-key`):
 //! the JSON of `aws iam create-access-key --user-name ai-env-deployer
-//! --output json` arrives on stdin, never from a terminal; the key id, then
-//! the secret, goes on the clipboard of this Mac only, marked concealed
+//! --output json` arrives on stdin, never from a terminal; the key goes on
+//! the clipboard of this Mac only, as one value, `ID:SECRET`, marked concealed
 //! (`pasteboard`), for Mike to paste into the deployer's Strongbox entry, and
-//! the clipboard is cleared after each Enter; both values are pasted back
-//! from the saved entry with no echo and compared in constant time; then
-//! `aws sts get-caller-identity`, with that key alone, must answer as
-//! `ai-env-deployer` of the stack's account while IAM propagates. Only the
-//! key id's last four characters are ever shown; stdout carries the `id` and
-//! `arn` lines for `ops.sh key-issue`; after the parse, every failure (a
-//! Ctrl-C included) prints the `aws iam delete-access-key` command of the
-//! key that was not handed over. The deployer key is never stored on this
-//! Mac. Contract: `plans/s8-operators-contracts.md` §6.
+//! the clipboard is cleared after the Enter; the value is pasted back from the
+//! saved entry with no echo, compared in constant time and the clipboard
+//! cleared at once; then `aws sts get-caller-identity`, with that key alone,
+//! must answer as `ai-env-deployer` of the stack's account while IAM
+//! propagates. Only the key id's last four characters are ever shown; stdout
+//! carries the `id` and `arn` lines for `ops.sh key-issue`; after the parse,
+//! every failure (a Ctrl-C included) prints the `aws iam delete-access-key`
+//! command of the key that was not handed over. The deployer key is never
+//! stored on this Mac. Contract: `plans/s8-operators-contracts.md` §6.
 //!
 //! Every prompt reads `/dev/tty` and nothing else, in every build: stdin is
 //! the JSON pipe, so the debug builds' `AI_ENV_PASTE_STDIN` knob could only
 //! answer the prompts from it. The stop handler ([`stop`]) also guards `ai-env
-//! as deployer`'s two pastes.
+//! as deployer`'s paste.
 //!
 //! Phase 0 declares the module; wave 1 (W2b) builds it.
 use crate::bridge::audit;
 use crate::bridge::config::Paths;
 use crate::bridge::creds::{cleanup_note, parse_input, read_input, recipe_line, unknown_key_note, with_note};
-use crate::bridge::identity::{check_key, expected, EnvKey, KeyCheck, KeyWait, Mismatch, Verified, DEPLOYER_USER};
-use crate::bridge::pasteboard::{self, Placed};
+use crate::bridge::identity::{check_key, clear_clipboard, expected, EnvKey, KeyCheck, KeyWait, Mismatch, Verified, DEPLOYER_USER};
+use crate::bridge::pasteboard;
 use crate::bridge::voice;
-use crate::ceremony::{read_secret_dev_tty, trim_in_place};
+use crate::ceremony::{echo_off, read_secret_dev_tty, trim_in_place};
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
 use crate::wire::redact::{register_secret, Secret};
@@ -46,62 +46,11 @@ const NO_TERMINAL: &str = "creds deployer-key: no terminal for the hand-over (th
 /// An empty paste-back (exit 3; D19: one voice line with the cleanup note).
 const NOTHING_PASTED: &str = "creds deployer-key: nothing was pasted back: cancelled, it was NOT handed over";
 const DISCARDED: &str = "something was typed or pasted at the Enter prompt: discarded, never shown";
-const PROMPT_PASTED: &str = "press Enter here when it is pasted: ";
 const PROMPT_SAVED: &str = "press Enter here when the entry is saved: ";
 const PROMPT_TRIED: &str = "press Enter here when you have tried: ";
+const PROMPT_BACK: &str = "access key, as ID:SECRET (from Strongbox): ";
 /// The audit result of a hand-over a stop signal ended (§6.5's word for a cancel).
 const STOPPED: &str = "cancelled";
-
-/// The two values pasted back, in the order they are asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Id,
-    Secret,
-}
-
-impl Part {
-    fn name(self) -> &'static str {
-        match self {
-            Part::Id => "access key id",
-            Part::Secret => "secret access key",
-        }
-    }
-
-    fn prompt(self) -> &'static str {
-        match self {
-            Part::Id => "access key id (from Strongbox): ",
-            Part::Secret => "secret access key (from Strongbox): ",
-        }
-    }
-}
-
-/// What one paste-back prompt read.
-enum Pasted {
-    /// The value, trimmed.
-    Value(Zeroizing<String>),
-    /// A paste that could not be read (a line over 4096 bytes, not UTF-8): why.
-    Unreadable(String),
-}
-
-/// A value pasted back that does not match the one created: its length, or
-/// why it could not be read.
-enum Miss {
-    Chars(usize),
-    Unreadable(String),
-}
-
-/// How a paste-back ended without both values matching.
-enum Unmatched {
-    /// Nothing was pasted (exit 3).
-    Cancelled,
-    /// This value never matched in [`ROUNDS`] rounds (exit 1).
-    Never(Part),
-    /// A value could not be put back on the clipboard (osascript's error): the
-    /// hand-over ends once the clipboard was cleared, saying how that went.
-    Unplaced(CliError),
-    /// An error the hand-over ends with, audited and with its cleanup note.
-    Failed(CliError),
-}
 
 /// `ai-env creds deployer-key [--account ACCOUNT] [--clipboard-check]`.
 ///
@@ -230,32 +179,27 @@ impl Handover {
         // signal clears the clipboard too, through a clear spawned now (the
         // handler may only write a line and wait); without one it says so.
         armed.guard_clipboard(pasteboard::janitor().ok());
-        self.round(Part::Id, "1/2: the access key id is on the clipboard: paste it into the Strongbox entry's user name field", PROMPT_PASTED)?;
-        self.round(Part::Secret, "2/2: the secret access key is on the clipboard: paste it into the same entry's password field and save the entry", PROMPT_SAVED)?;
+        // Nor does the terminal echo from here until the last paste-back, between two prompts either.
+        let silence = echo_off();
+        self.round("the access key is on the clipboard as ID:SECRET: paste it into the password field of the Strongbox entry and save the entry")?;
         self.paste_back()?;
+        drop(silence);
         let checked = check_key(&self.key, DEPLOYER_USER, &exp, KeyWait::NEW_KEY, "the key");
         // Disarmed after the verdict: from here the outcome is printed as any other.
         drop(armed);
         self.verdict(checked)
     }
 
-    fn value(&self, part: Part) -> &str {
-        match part {
-            Part::Id => self.key.id(),
-            Part::Secret => self.key.expose_secret(),
-        }
-    }
-
-    /// Put `part` on the clipboard, say `said`, wait for Enter at `prompt`,
-    /// then clear the clipboard unless another copy came since, whatever the
-    /// answer: a hand-over that ends at this prompt leaves nothing of the key
-    /// there. A place that fails ends the hand-over once the clipboard was
-    /// cleared: osascript may have set the value before it failed (killed at
-    /// its timeout, or an answer that is not a change count).
-    fn round(&self, part: Part, said: &str, prompt: &str) -> Result<()> {
-        let placed = pasteboard::place(self.value(part)).map_err(|e| self.clipboard_failed(&e, &pasteboard::clear()))?;
+    /// Put the key on the clipboard, say `said`, wait for Enter, then clear the
+    /// clipboard unless another copy came since, whatever the answer: a
+    /// hand-over that ends at this prompt leaves nothing of the key there. A
+    /// place that fails ends the hand-over once the clipboard was cleared:
+    /// osascript may have set the value before it failed (killed at its
+    /// timeout, or an answer that is not a change count).
+    fn round(&self, said: &str) -> Result<()> {
+        let placed = pasteboard::place(&self.key.pair()).map_err(|e| self.clipboard_failed(&e, &pasteboard::clear()))?;
         voice::note(said);
-        let entered = self.enter(prompt);
+        let entered = self.enter(PROMPT_SAVED);
         clear_if(&placed);
         entered
     }
@@ -268,7 +212,7 @@ impl Handover {
             Err(c) => format!("it could not be cleared either ({c}): the key may be on it, clear it yourself"),
         };
         let text = format!(
-            "the clipboard could not be set this-Mac-only and concealed ({e}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER_USER} → Security credentials → Create access key), copy both into Strongbox there (never download the .csv), and check it with: ai-env as deployer -- true"
+            "the clipboard could not be set this-Mac-only and concealed ({e}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER_USER} → Security credentials → Create access key), copy both into the Strongbox entry there, as ID:SECRET (never download the .csv), and check it with: ai-env as deployer -- true"
         );
         self.fail(CliError::Msg(text), "clipboard")
     }
@@ -286,107 +230,52 @@ impl Handover {
         }
     }
 
-    /// One value pasted back from Strongbox: trimmed and registered with the
-    /// scrubber (a wrong paste may be another secret). Nothing pasted is a
-    /// cancel, no terminal ends the hand-over, and a paste that cannot be read
-    /// is a value that does not match.
-    fn read_back(&self, part: Part) -> std::result::Result<Pasted, Unmatched> {
-        let mut pasted = match read_secret_dev_tty(part.prompt()) {
-            Ok(pasted) => pasted,
-            Err(CliError::AuthUnavailable(_)) => return Err(Unmatched::Failed(self.no_terminal())),
-            Err(e) => return Ok(Pasted::Unreadable(e.to_string())),
-        };
-        trim_in_place(&mut pasted);
-        if pasted.is_empty() {
-            return Err(Unmatched::Cancelled);
-        }
-        register_secret(&pasted);
-        Ok(Pasted::Value(pasted))
-    }
-
-    /// Both values pasted back and compared ([`Self::rounds`]). From the first
-    /// paste-back prompt on, the clipboard may hold Strongbox's copy (or a
-    /// wrong paste, maybe another secret), so every way out clears it: after a
-    /// match with a note, after anything else quietly (a warning when it could
-    /// not; a value that could not be put back says it in its own failure),
-    /// before the failure is said.
+    /// The key pasted back from Strongbox and compared in constant time,
+    /// [`ROUNDS`] times at most. The clipboard is cleared at once after each
+    /// paste, whatever was read and before a word is said of it. Nothing
+    /// pasted is a cancel (exit 3), no terminal ends the hand-over; a value
+    /// that does not match, or cannot be read, goes back on the clipboard
+    /// ([`Self::round`]) before the next paste. A wrong paste is registered
+    /// with the scrubber: it may be another secret.
     fn paste_back(&mut self) -> Result<()> {
-        voice::note("now copy both back from the saved Strongbox entry and paste them here (nothing is shown)");
-        let ended = self.rounds();
-        if ended.is_ok() {
-            // The entry holds the key from here: a stop's note asks to clear it too.
-            self.matched = true;
-            stop::matched();
-        }
-        let cleared = pasteboard::clear();
-        stop::clipboard_clean();
-        let unmatched = match ended {
-            Ok(()) => {
-                match cleared {
-                    Ok(()) => voice::note("both match the key that was created; cleared the clipboard"),
-                    Err(e) => {
-                        voice::note("both match the key that was created");
-                        voice::warn(&format!("the clipboard could not be cleared ({e}): clear it yourself"));
-                    }
-                }
+        voice::note("now copy it back from the saved Strongbox entry and paste it here (nothing is shown)");
+        let created = Secret::new(self.key.pair().as_str().to_string());
+        let want = created.expose().chars().count();
+        for round in 1..=ROUNDS {
+            let mut read = read_secret_dev_tty(PROMPT_BACK);
+            if let Ok(pasted) = &mut read {
+                trim_in_place(pasted);
+            }
+            // Compared before the clear, in silence: a stop meanwhile knows that the entry holds the key, and its note
+            // asks to clear it too.
+            if read.as_ref().is_ok_and(|pasted| created.ct_eq(pasted.as_bytes())) {
+                self.matched = true;
+                stop::matched();
+            }
+            clear_clipboard();
+            if self.matched {
+                stop::clipboard_clean();
+                voice::note("it matches the key that was created");
                 return Ok(());
             }
-            Err(unmatched) => unmatched,
-        };
-        if let (Err(e), false) = (&cleared, matches!(unmatched, Unmatched::Unplaced(_))) {
-            voice::warn(&format!("the clipboard could not be cleared ({e}): clear it yourself"));
-        }
-        Err(match unmatched {
-            Unmatched::Cancelled => self.fail_with_exit(NOTHING_PASTED, 3, "cancelled"),
-            Unmatched::Never(part) => {
-                let text = format!("creds deployer-key: the {} pasted back never matched the one created ({ROUNDS} rounds): it was NOT handed over", part.name());
-                self.fail(CliError::Msg(text), "mismatch")
-            }
-            Unmatched::Unplaced(e) => self.clipboard_failed(&e, &cleared),
-            Unmatched::Failed(e) => e,
-        })
-    }
-
-    /// At most [`ROUNDS`] rounds of constant-time comparisons, each asking only
-    /// for the values not matched yet; a value that did not match goes back on
-    /// the clipboard (place, Enter prompt, clear-if) before the next round.
-    fn rounds(&self) -> std::result::Result<(), Unmatched> {
-        let created = [(Part::Id, Secret::new(self.key.id().to_string())), (Part::Secret, Secret::new(self.key.expose_secret().to_string()))];
-        let mut matched = [false, false];
-        for round in 1..=ROUNDS {
-            let mut missed: Vec<(Part, Miss)> = Vec::new();
-            for (i, (part, want)) in created.iter().enumerate() {
-                if matched[i] {
-                    continue;
+            let got = match read {
+                Ok(pasted) if pasted.is_empty() => return Err(self.fail_with_exit(NOTHING_PASTED, 3, "cancelled")),
+                Ok(pasted) => {
+                    register_secret(&pasted);
+                    format!("{} characters, expected {want}", pasted.chars().count())
                 }
-                match self.read_back(*part)? {
-                    Pasted::Value(pasted) if want.ct_eq(pasted.as_bytes()) => matched[i] = true,
-                    Pasted::Value(pasted) => missed.push((*part, Miss::Chars(pasted.chars().count()))),
-                    Pasted::Unreadable(why) => missed.push((*part, Miss::Unreadable(why))),
-                }
-            }
-            let Some(&(first, _)) = missed.first() else { return Ok(()) };
-            if round == ROUNDS {
-                return Err(Unmatched::Never(first));
-            }
-            for (part, miss) in missed {
-                // A failed place ends the rounds: paste_back clears the clipboard, then says how that went.
-                let placed = pasteboard::place(self.value(part)).map_err(Unmatched::Unplaced)?;
-                let want = self.value(part).chars().count();
-                let got = match miss {
-                    Miss::Chars(n) => format!("{n} characters, expected {want}"),
-                    Miss::Unreadable(why) => format!("{why}; expected {want} characters"),
-                };
-                voice::note(&format!(
-                    "the {} pasted back does not match the one created ({got}): it is on the clipboard again: paste it into the entry, save it, then paste it back here",
-                    part.name()
-                ));
-                // A failed Enter prompt leaves the value there: paste_back clears it.
-                self.enter(PROMPT_SAVED).map_err(Unmatched::Failed)?;
-                clear_if(&placed);
+                Err(CliError::AuthUnavailable(_)) => return Err(self.no_terminal()),
+                // A line over 4096 bytes, or not UTF-8.
+                Err(e) => format!("{e}; expected {want} characters"),
+            };
+            if round < ROUNDS {
+                self.round(&format!(
+                    "the access key pasted back does not match the one created ({got}): it is on the clipboard again: paste it into the entry, save it, then paste it back here"
+                ))?;
             }
         }
-        Ok(())
+        let text = format!("creds deployer-key: the access key pasted back never matched the one created ({ROUNDS} rounds): it was NOT handed over");
+        Err(self.fail(CliError::Msg(text), "mismatch"))
     }
 
     /// The sts check's verdict: `arn` on stdout for any answer, then exit 0,
@@ -433,7 +322,7 @@ fn prefixed(e: CliError) -> CliError {
 }
 
 /// Clear the clipboard unless another copy came since `placed`.
-fn clear_if(placed: &Placed) {
+fn clear_if(placed: &pasteboard::Placed) {
     match pasteboard::clear_if_unchanged(placed) {
         Ok(true) => voice::note("cleared the clipboard"),
         Ok(false) => voice::warn("the clipboard changed since (another copy): left as it is — make sure the key is not on it"),
@@ -511,7 +400,7 @@ fn check_the_clipboard() -> Result<()> {
 /// descriptors; it only loads atomics and makes async-signal-safe calls
 /// (`tcsetattr`, `write`, `waitpid`, `poll`, `kill`, `time`, `fsync`,
 /// `_exit`). A signal ignored when it is armed stays ignored. `ai-env as
-/// deployer` arms it too, around its two pastes (its note, no audit row): one
+/// deployer` arms it too, around its paste (its note, no audit row): one
 /// process arms it at most once at a time.
 pub(crate) mod stop {
     use std::os::fd::AsRawFd as _;
@@ -952,7 +841,5 @@ mod tests {
         assert_eq!((e.exit_code(), e.to_string().as_str()), (2, "creds deployer-key: --account 12: expected the 12 digits of an AWS account"));
         assert_eq!(prefixed(CliError::Msg("x".into())).to_string(), "creds deployer-key: x");
         assert_eq!(prefixed(CliError::Cancelled).exit_code(), 3);
-        assert_eq!((Part::Id.name(), Part::Secret.name()), ("access key id", "secret access key"));
-        assert_eq!((Part::Id.prompt(), Part::Secret.prompt()), ("access key id (from Strongbox): ", "secret access key (from Strongbox): "));
     }
 }

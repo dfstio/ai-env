@@ -263,6 +263,9 @@ fn marker_of(value: Option<OsString>) -> Option<std::result::Result<Marker, Stri
 
 // ---- a key in memory and the environment of a child ----------------------------------
 
+/// [`EnvKey::from_pair`]'s refusal of a value without a colon.
+const NOT_A_PAIR: &str = "value is not ID:SECRET";
+
 /// A long-term key in memory; the secret is zeroized on drop. `Debug` shows
 /// `EnvKey(...ABCD)`, the last four characters of the id; there is no
 /// `Display` and no `Clone`.
@@ -288,6 +291,27 @@ impl EnvKey {
         Ok(EnvKey { id, secret })
     }
 
+    /// The key out of one value, `ID:SECRET`, as its Strongbox entry holds it
+    /// and as it is pasted; the refusal is [`EnvKey::new`]'s, or says that the
+    /// value is not of that form. The id is judged where it lies: a secret
+    /// pasted without its id is never copied into the plain `String` a key
+    /// keeps its id in.
+    pub fn from_pair(pair: &str) -> std::result::Result<EnvKey, String> {
+        let Some((id, secret)) = pair.split_once(':') else {
+            return Err(NOT_A_PAIR.into());
+        };
+        if let Some(fault) = key_id_fault(id) {
+            return Err(format!("access key id {fault}"));
+        }
+        EnvKey::new(id.to_string(), Zeroizing::new(secret.to_string()))
+    }
+
+    /// The key as one value, `ID:SECRET` ([`EnvKey::from_pair`]).
+    #[must_use]
+    pub fn pair(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("{}:{}", self.id, self.secret.as_str()))
+    }
+
     /// The access key id (not a secret; shown only in a delete command).
     #[must_use]
     pub fn id(&self) -> &str {
@@ -300,7 +324,7 @@ impl EnvKey {
         &self.id[self.id.len() - 4..]
     }
 
-    /// The secret access key: its only read, for a child's environment and for a request signed here ([`Operator::key`]).
+    /// The secret access key, for a child's environment and for a request signed here ([`Operator::key`]); its only other read is [`EnvKey::pair`].
     #[must_use]
     pub fn expose_secret(&self) -> &str {
         &self.secret
@@ -1537,7 +1561,7 @@ mod foundation_tests {
 // never as a fallback.
 
 use crate::bridge::doctor::run_capture_cmd;
-use crate::ceremony::{read_secret_tty_only, trim_in_place, NO_TTY};
+use crate::ceremony::{echo_off, read_secret_tty_only, trim_in_place, NO_TTY};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Why an operator command has no identity (exit 5; the caller's label goes before it).
@@ -1555,6 +1579,11 @@ const UNKNOWN_ACCOUNT: &str =
 /// process ends with 128 + the signal (after the clipboard's warning when it
 /// could not be cleared).
 const PASTE_STOPPED: &str = "as deployer: stopped at the paste: nothing was run";
+/// How often `as deployer` asks for the key while what is pasted is no key.
+const PASTE_TRIES: u32 = 3;
+/// What to do about a paste without a colon: an entry made before the key was
+/// one value (31 Dec 2026) has the id as its user name, the secret as its password.
+const JOIN_THEM: &str = "the password of its Strongbox entry has to be the access key id, a colon and the secret access key: join them there if the entry has them in two fields";
 
 /// The longest command a note shows (its words joined, scrubbed), `…` included.
 const SHOWN_MAX: usize = 120;
@@ -1973,19 +2002,6 @@ fn pastes_from_stdin() -> bool {
     cfg!(debug_assertions) && std::env::var("AI_ENV_PASTE_STDIN").as_deref() == Ok("1") && !std::io::stdin().is_terminal()
 }
 
-/// One value pasted at `prompt` (on `/dev/tty`, echo off), trimmed: `None`
-/// when nothing was pasted (the caller cancels with [`nothing_pasted`]).
-fn paste(prompt: &str) -> Result<Option<Zeroizing<String>>> {
-    let mut value = read_secret_tty_only(prompt).map_err(|e| match e {
-        CliError::AuthUnavailable(text) if text == NO_TTY => {
-            CliError::AuthUnavailable("as deployer: no terminal to paste the key into (it is never read from a file, a pipe or the environment)".into())
-        }
-        other => labelled("as deployer", other),
-    })?;
-    trim_in_place(&mut value);
-    Ok((!value.is_empty()).then_some(value))
-}
-
 /// An empty paste: its one line, then exit 3 with no `ai-env: cancelled`
 /// after it (D19).
 fn nothing_pasted() -> CliError {
@@ -1994,24 +2010,59 @@ fn nothing_pasted() -> CliError {
 }
 
 /// Clear the clipboard after a paste from the terminal: best effort, a
-/// failure is a warning and never stops the run (§3.3 step 4).
-fn clear_clipboard() {
+/// failure is a warning and never stops the run (§3.3 step 4). The hand-over
+/// clears after its paste-back with it too.
+pub(crate) fn clear_clipboard() {
     match crate::bridge::pasteboard::clear() {
-        Ok(()) => voice::note("cleared the clipboard (it held what you pasted)"),
+        Ok(()) => voice::note("cleared the clipboard"),
         Err(e) => voice::warn(&format!("the clipboard could not be cleared ({e}): clear it yourself")),
     }
 }
 
-/// The two pasted values as one key; a value of the wrong shape is exit 1,
-/// naming its fault, never the value. The id is judged in its zeroizing
-/// buffer first: a secret pasted at the id's prompt by mistake is never
-/// copied into the plain `String` an [`EnvKey`] keeps its id in.
-fn pasted_key(id: Zeroizing<String>, secret: Zeroizing<String>) -> Result<EnvKey> {
-    let refused = |fault: String| CliError::Msg(format!("as deployer: the pasted {fault} (not echoed): nothing was run"));
-    if let Some(fault) = key_id_fault(&id) {
-        return Err(refused(format!("access key id {fault}")));
+/// The deployer's key, pasted in one value, `ID:SECRET`, on `/dev/tty` with
+/// echo off. The clipboard is cleared at once after each paste
+/// (`from_terminal`: a pipe's paste came from none), before anything is made of
+/// the value, so also when nothing was pasted or the line could not be read;
+/// only without a terminal, where nothing was pasted, it is left alone. A
+/// value that is no key, or a line that cannot be read, is asked for again,
+/// [`PASTE_TRIES`] times in all, then it is exit 1: each time naming its
+/// fault, never the value. The terminal's echo stays off in between.
+fn paste_key(from_terminal: bool) -> Result<EnvKey> {
+    let _silence = if from_terminal { echo_off() } else { None };
+    let mut left = PASTE_TRIES;
+    loop {
+        let read = read_secret_tty_only(&format!("{DEPLOYER_USER} access key, as ID:SECRET: "));
+        if matches!(&read, Err(CliError::AuthUnavailable(text)) if text == NO_TTY) {
+            return Err(CliError::AuthUnavailable("as deployer: no terminal to paste the key into (it is never read from a file, a pipe or the environment)".into()));
+        }
+        if from_terminal {
+            clear_clipboard();
+        }
+        let (fault, advice) = match read {
+            Ok(mut pasted) => {
+                trim_in_place(&mut pasted);
+                if pasted.is_empty() {
+                    return Err(nothing_pasted());
+                }
+                match EnvKey::from_pair(&pasted) {
+                    Ok(key) => return Ok(key),
+                    Err(fault) => (format!("the pasted {fault} (not echoed)"), (fault == NOT_A_PAIR).then_some(JOIN_THEM)),
+                }
+            }
+            // A line over 4096 bytes, or not UTF-8.
+            Err(CliError::Msg(why)) => (why, None),
+            Err(e) => return Err(labelled("as deployer", e)),
+        };
+        left -= 1;
+        if left == 0 {
+            let advice = advice.map(|a| format!(": {a}")).unwrap_or_default();
+            return Err(CliError::Msg(format!("as deployer: {fault}{advice}: nothing was run")));
+        }
+        voice::note(&match advice {
+            Some(advice) => format!("{fault}: {advice}, then copy it and paste it here"),
+            None => format!("{fault}: copy it from its entry once more"),
+        });
     }
-    EnvKey::new(id.as_str().to_string(), secret).map_err(refused)
 }
 
 /// Why a pasted deployer key is not run (§3.6).
@@ -2035,13 +2086,14 @@ fn mismatch_text(tail: &str, m: &Mismatch) -> String {
     }
 }
 
-/// The pastes from the terminal guarded: from the first prompt until the
-/// clipboard is cleared, a stop signal (Ctrl-C, a closed window, SIGTERM)
-/// restores the terminal's settings, clears the clipboard through a clear
-/// spawned now (a warning when it could not), says [`PASTE_STOPPED`] and ends
-/// the run with 128 + the signal (`handover::stop`, the hand-over's handler).
+/// The paste from the terminal guarded: from the first prompt until the key
+/// is there and the clipboard cleared, a stop signal (Ctrl-C, a closed
+/// window, SIGTERM) restores the terminal's settings, clears the clipboard
+/// through a clear spawned now (a warning when it could not), says
+/// [`PASTE_STOPPED`] and ends the run with 128 + the signal
+/// (`handover::stop`, the hand-over's handler).
 /// `None` without a terminal, where nothing is read.
-fn guard_the_pastes() -> Option<crate::bridge::handover::stop::Armed> {
+fn guard_the_paste() -> Option<crate::bridge::handover::stop::Armed> {
     let mut armed = crate::bridge::handover::stop::arm(&[PASTE_STOPPED.to_string(), PASTE_STOPPED.to_string()], None);
     if !armed.has_terminal() {
         return None;
@@ -2051,34 +2103,21 @@ fn guard_the_pastes() -> Option<crate::bridge::handover::stop::Armed> {
 }
 
 /// `as deployer` without a covering marker (§3.3): the stack's account, the
-/// two pastes (a stop signal there clears the clipboard and ends the run
-/// with 128 + the signal), the clipboard cleared, the sts check, the audit
-/// row, the exec.
+/// paste (a stop signal there clears the clipboard and ends the run with 128 +
+/// the signal), the clipboard cleared, the sts check, the audit row, the exec.
 fn as_deployer(account: Option<&str>, command: &[String], shown: &str) -> Result<()> {
     let paths = Paths::resolve()?;
     let exp = expected(&paths, account)?;
     if exp.account.is_none() {
         return Err(CliError::Msg(UNKNOWN_ACCOUNT.into()));
     }
-    voice::note(&format!("as {DEPLOYER_USER}: paste its access key from Strongbox (nothing you paste is shown)"));
+    voice::note(&format!("as {DEPLOYER_USER}: paste its access key from Strongbox, ID:SECRET in one paste (nothing you paste is shown)"));
     let from_terminal = !pastes_from_stdin();
     // The debug builds' stdin path has no clipboard to guard.
-    let guarded = if from_terminal { guard_the_pastes() } else { None };
-    let Some(id) = paste(&format!("{DEPLOYER_USER} access key id: "))? else {
-        return Err(nothing_pasted());
-    };
-    // From the first value on, the clipboard held what was pasted: it is cleared whatever follows (the second
-    // paste empty or failed, a value of the wrong shape), before that outcome is told.
-    let secret = paste(&format!("{DEPLOYER_USER} secret access key: "));
-    if from_terminal {
-        clear_clipboard();
-    }
+    let guarded = if from_terminal { guard_the_paste() } else { None };
+    let key = paste_key(from_terminal)?;
     // Disarmed once the clipboard is cleared: a stop during the sts check takes its usual course again.
     drop(guarded);
-    let Some(secret) = secret? else {
-        return Err(nothing_pasted());
-    };
-    let key = pasted_key(id, secret)?;
     let v = check_key(&key, DEPLOYER_USER, &exp, KeyWait::PASTED, "the key").map_err(|e| key_refusal(key.tail(), e))?;
     audit_as("deployer", Some(key.tail()), Some(&v.account), command);
     voice::note(&format!("as {DEPLOYER_USER} (key ...{}, account {}, verified): {shown}", key.tail(), masked_account(&v.account)));
@@ -2409,23 +2448,32 @@ mod runner_tests {
         assert!(declared_operator(Marker::parse("nobody"), None, None).unwrap_err().contains("is not one ai-env sets"));
     }
 
-    /// `as deployer`'s two pastes as one key (§3.6): a value of the wrong
-    /// shape is exit 1 naming its fault, never the value, the id judged
-    /// before the secret (a secret pasted at the id's prompt is refused as an
-    /// id, from its zeroizing buffer).
+    /// A key pasted as one value (§3.6), `ID:SECRET`, and back: a value of the
+    /// wrong shape names its fault, never the value, the id judged before the
+    /// secret (a secret pasted without its id is no pair, and in the id's
+    /// place it is refused as an id).
     #[test]
     fn a_pasted_key_of_the_wrong_shape_names_its_fault_never_the_value() {
         let AwsKey { id, secret: s } = aws_key("9001");
-        let pasted = |id: &str, s: &str| pasted_key(Zeroizing::new(id.to_string()), Zeroizing::new(s.to_string()));
-        assert_eq!(pasted(&id, &s).unwrap().tail(), "9001");
-        for (pid, ps, fault) in [
-            (s.as_str(), s.as_str(), "access key id does not start with AKIA"),
-            (&id[..19], "x", "access key id has 19 characters, expected 20"),
-            (id.as_str(), &s[..39], "secret access key has 39 characters, expected 40"),
+        let pair = format!("{id}:{s}");
+        let key = EnvKey::from_pair(&pair).unwrap();
+        assert_eq!((key.id(), key.expose_secret(), key.pair().as_str()), (id.as_str(), s.as_str(), pair.as_str()));
+        for (pasted, fault) in [
+            (id.clone(), NOT_A_PAIR),
+            (s.clone(), NOT_A_PAIR),
+            (format!("{id} {s}"), NOT_A_PAIR),
+            (format!("{s}:{id}"), "access key id does not start with AKIA"),
+            (format!(":{s}"), "access key id does not start with AKIA"),
+            (format!("{}:x", &id[..19]), "access key id has 19 characters, expected 20"),
+            (format!("{id}:"), "secret access key has 0 characters, expected 40"),
+            (format!("{id}:{}", &s[..39]), "secret access key has 39 characters, expected 40"),
+            (format!("{id}: {s}"), "secret access key has a character outside A-Z a-z 0-9 / +"),
+            (format!("{pair}:"), "secret access key has a character outside A-Z a-z 0-9 / +"),
+            (format!("{pair}\n{pair}"), "secret access key has a character outside A-Z a-z 0-9 / +"),
         ] {
-            let e = pasted(pid, ps).unwrap_err();
-            assert_eq!((e.exit_code(), e.to_string()), (1, format!("as deployer: the pasted {fault} (not echoed): nothing was run")));
-            assert!(!echoes(&e.to_string(), &s) && !echoes(&e.to_string(), &id), "never a value: {e}");
+            let e = EnvKey::from_pair(&pasted).unwrap_err();
+            assert_eq!(e, fault);
+            assert!(!echoes(&e, &s) && !echoes(&e, &id), "never a value: {e}");
         }
     }
 }

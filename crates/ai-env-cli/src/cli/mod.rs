@@ -1038,20 +1038,23 @@ pub enum RelayTlsCmd {
 #[cfg(feature = "bridge")]
 #[derive(Subcommand)]
 pub enum RelayTokenCmd {
-    /// Mint one token for each [agent_scope.NAME] of bridge.toml named, all with one Touch ID, and print a .env line for each on stdout (AI_ENV_JWT_NAME=TOKEN)
+    /// Mint one token for each [agent_scope.NAME] of bridge.toml named, and for each agent, all with one Touch ID, and print a .env line for each on stdout (AI_ENV_JWT_NAME=TOKEN)
     Mint {
         /// The scopes, 1 to 32, each an [agent_scope.NAME] table of bridge.toml
         #[arg(value_name = "SCOPE", required = true)]
         scopes: Vec<String>,
-        /// The agent the tokens are for: a label of your choice (an id), which the logs show and token revoke --agent takes
-        #[arg(long, value_name = "LABEL")]
-        agent: String,
+        /// The agent the tokens are for: a label of your choice (an id), which the logs show and token revoke --agent takes. Give it more than once for several agents, with --out-dir: at most 32 tokens at once
+        #[arg(long, value_name = "LABEL", required = true)]
+        agent: Vec<String>,
         /// How long they last
         #[arg(long, value_enum)]
         ttl: TokenTtl,
         /// Write the lines into the .env of this chat's checkout in its VM instead: stdout then holds no token
         #[arg(long, value_name = "UUID")]
         chat: Option<String>,
+        /// Write each agent's lines to DIR/LABEL.env (0600, replaced when there) instead: stdout then holds no token. DIR is made when missing, and must be yours alone (0700)
+        #[arg(long, value_name = "DIR", conflicts_with = "chat")]
+        out_dir: Option<PathBuf>,
     },
     /// The tokens this Mac minted, never their text: id, agent, scope, end and state (no AWS call, no Touch ID)
     List {
@@ -1218,7 +1221,7 @@ pub enum MsgCmd {
     Mcp,
 }
 
-/// An agent token's three lifetimes.
+/// An agent token's four lifetimes.
 #[cfg(feature = "bridge")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum TokenTtl {
@@ -1228,6 +1231,8 @@ pub enum TokenTtl {
     H8,
     #[value(name = "24h")]
     H24,
+    #[value(name = "7d")]
+    D7,
 }
 
 /// `ai-env relay token-key …` (feature `bridge`).
@@ -2625,8 +2630,8 @@ mod tests {
         }
     }
 
-    /// `relay token` and `relay token-key`: `mint` takes 1 or more scopes, a label and one of three lifetimes, none of them by
-    /// default; `revoke` one of ids, `--agent` and `--kid`; `show` one of `--ring` and `--json`. No command names a token.
+    /// `relay token` and `relay token-key`: `mint` takes 1 or more scopes, 1 or more labels and one of four lifetimes, none of them by
+    /// default, and one of `--chat` and `--out-dir`; `revoke` one of ids, `--agent` and `--kid`; `show` one of `--ring` and `--json`. No command names a token.
     #[test]
     fn relay_token_commands_parse() {
         let relay = |args: &[&str]| -> RelayCmd {
@@ -2644,10 +2649,12 @@ mod tests {
             RelayCmd::TokenKey { cmd } => cmd,
             _ => panic!("{args:?}: not token-key"),
         };
-        for (text, ttl) in [("1h", TokenTtl::H1), ("8h", TokenTtl::H8), ("24h", TokenTtl::H24)] {
-            let RelayTokenCmd::Mint { scopes, agent, ttl: parsed, chat: None } = token(&["mint", "shop", "logs", "--agent", "review", "--ttl", text]) else { panic!("mint --ttl {text}") };
-            assert_eq!((scopes, agent.as_str(), parsed), (vec!["shop".to_string(), "logs".to_string()], "review", ttl));
+        for (text, ttl) in [("1h", TokenTtl::H1), ("8h", TokenTtl::H8), ("24h", TokenTtl::H24), ("7d", TokenTtl::D7)] {
+            let RelayTokenCmd::Mint { scopes, agent, ttl: parsed, chat: None, out_dir: None } = token(&["mint", "shop", "logs", "--agent", "review", "--ttl", text]) else { panic!("mint --ttl {text}") };
+            assert_eq!((scopes, agent, parsed), (vec!["shop".to_string(), "logs".to_string()], vec!["review".to_string()], ttl));
         }
+        let RelayTokenCmd::Mint { scopes, agent, out_dir: Some(dir), .. } = token(&["mint", "--agent", "a", "shop", "--agent", "b", "logs", "--ttl", "7d", "--out-dir", "tokens"]) else { panic!("mint --out-dir") };
+        assert_eq!((scopes, agent, dir), (vec!["shop".to_string(), "logs".to_string()], vec!["a".to_string(), "b".to_string()], std::path::PathBuf::from("tokens")), "a label a flag");
         let RelayTokenCmd::Mint { chat: Some(chat), .. } = token(&["mint", "shop", "--agent", "review", "--ttl", "8h", "--chat", "0199a1b2-0000-7000-8000-0000000012a1"]) else { panic!("mint --chat") };
         assert_eq!(chat, "0199a1b2-0000-7000-8000-0000000012a1");
         let RelayTokenCmd::List { json: false } = token(&["list"]) else { panic!("list") };
@@ -2672,6 +2679,9 @@ mod tests {
             &["relay", "token", "mint", "shop", "--ttl", "8h"],
             &["relay", "token", "mint", "shop", "--agent", "review"],
             &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "2h"],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "7"],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "8h", "--out-dir", ""],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "8h", "--out-dir", "tokens", "--chat", "0199a1b2-0000-7000-8000-0000000012a1"],
             &["relay", "token", "revoke"],
             &["relay", "token", "revoke", "a", "--agent", "review"],
             &["relay", "token", "revoke", "a", "--kid", "k"],

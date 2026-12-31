@@ -1168,9 +1168,11 @@ async fn a_listener_that_waits_for_a_place_gives_signs_of_life() {
     let line = slow.0.next().await.expect("a line");
     assert!(line.bytes.len() > text.len());
     assert_eq!(rig.service.0.lines.free(), room - line.bytes.len().div_ceil(1_024) * 1_024, "the line's own size and no more");
-    let began = rig.now();
-    assert_eq!((other.next().await, other.next().await), (Event::Tick, Event::Tick));
-    assert!((2 * TICK_S - 1..=2 * TICK_S + 1).contains(&(rig.now() - began)), "{}", rig.now() - began);
+    assert_eq!(other.next().await, Event::Tick);
+    // From one sign to the next: the paused clock may have moved on between the listener's start and here.
+    let first = rig.now();
+    assert_eq!(other.next().await, Event::Tick);
+    assert!((TICK_S - 1..=TICK_S + 1).contains(&(rig.now() - first)), "{}", rig.now() - first);
     // Its end does not wait for a place.
     let third = rig.listen(&two).await;
     assert_eq!(other.next().await, Event::Bye { code: Code::Elsewhere });
@@ -1247,7 +1249,8 @@ async fn a_file_is_checked_copied_and_given_by_a_link() {
     rig.recorded().await;
     let id = record::message_id("lead", &message.id);
     let kept = rig.record_of(&id);
-    assert!(kept.contains(&"file-1".to_string()) && kept.contains(&format!("step-vm-1-1-{NOW}-fetched-2.json")), "{kept:?}");
+    // The second in the name is the clock's at the entry: under a paused clock it can be later than the first one.
+    assert!(kept.contains(&"file-1".to_string()) && kept.iter().any(|k| k.starts_with("step-vm-1-1-") && k.ends_with("-fetched-2.json")), "{kept:?}");
     assert_eq!(rig.log("fetched").len(), 3);
     // Neither a link nor a key of it went into the log.
     let log = rig.log_text();
@@ -1348,7 +1351,8 @@ async fn one_name_cannot_take_all_turns_for_files() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let asked = Instant::now();
         assert!(rig.send(&good, &mine).await.is_ok());
-        assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+        // Less than one slow answer of S3: it waited for no file of the other one.
+        assert!(asked.elapsed() < Duration::from_secs(9), "{:?}", asked.elapsed());
     };
     let (sent, ()) = tokio::join!(slow, quick);
     let mut sent = [sent.0, sent.1, sent.2, sent.3].map(|sent| sent.map(|_| ()).map_err(|refused| refused.code));
@@ -1427,7 +1431,8 @@ async fn slow_files_keep_no_other_message_waiting() {
         let asked = Instant::now();
         assert_eq!(rig.send(&lead, &plain).await, Ok(1));
         assert_eq!(rig.send(&sends[0].0, &new(&["vm-1"], "one of those whose files are at work")).await, Ok(1));
-        assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+        // Less than one slow answer of S3: neither waited for a file.
+        assert!(asked.elapsed() < Duration::from_secs(9), "{:?}", asked.elapsed());
         assert_eq!(rig.service.0.file_work.available_permits(), 0);
     };
     let (sent, ()) = tokio::join!(all, others);

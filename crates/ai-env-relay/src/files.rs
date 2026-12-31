@@ -323,6 +323,14 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    /// Puts `text` in place of the live file `name` as the server's reload does it: a new file, renamed. Written in place, two
+    /// texts of one size can carry the same time on Linux, where the time of files moves on every few milliseconds only.
+    fn put(dir: &Path, name: &str, text: impl AsRef<[u8]>) {
+        let tmp = dir.join("put.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, dir.join(name)).unwrap();
+    }
+
     fn workers_json(not_after: &str) -> String {
         let key = test_key(1).public_key().b64();
         ai_env_worker::policy::render_workers(&[crate::lists::WorkerEntry {
@@ -346,7 +354,7 @@ mod tests {
         let max = Duration::from_secs(900);
         let (t1, t2) = (1_800_000_000u64, 1_800_000_600u64);
         let body = workers_json("2027-12-31T23:59:59Z");
-        std::fs::write(dir.path().join(WORKERS_FILE), &body).unwrap();
+        put(dir.path(), WORKERS_FILE, &body);
 
         let [(name, first), ..] = live.poll(at(t1), max);
         assert_eq!(name, "workers");
@@ -366,9 +374,7 @@ mod tests {
 
         // Rewritten with its old bytes (a new inode and mtime), `fetched` untouched: the mtime sets nothing.
         std::thread::sleep(Duration::from_millis(20));
-        let tmp = dir.path().join("workers.tmp");
-        std::fs::write(&tmp, &body).unwrap();
-        std::fs::rename(&tmp, dir.path().join(WORKERS_FILE)).unwrap();
+        put(dir.path(), WORKERS_FILE, &body);
         assert_eq!(live.poll(at(t2), max)[0].1, Poll::Confirmed);
         assert_eq!(live.workers.loaded().unwrap().fresh_at, Some(at(t2)));
 
@@ -376,11 +382,11 @@ mod tests {
         live.poll(at(t2), max);
         assert_eq!(live.workers.loaded().unwrap().fresh_at, Some(at(t2)), "an unreadable fetched is no fetch time");
 
-        std::fs::write(dir.path().join(WORKERS_FILE), b"[{\"worker_id\":").unwrap();
+        put(dir.path(), WORKERS_FILE, b"[{\"worker_id\":");
         assert!(matches!(live.poll(at(t2), max)[0].1, Poll::Refused(_)));
         assert!(live.workers.loaded().is_none());
 
-        std::fs::write(dir.path().join(WORKERS_FILE), &body).unwrap();
+        put(dir.path(), WORKERS_FILE, &body);
         assert!(matches!(live.poll(at(t2), max)[0].1, Poll::Loaded { .. }));
         std::fs::remove_file(dir.path().join(WORKERS_FILE)).unwrap();
         assert_eq!(live.poll(at(t2), max)[0].1, Poll::Missing);
@@ -389,16 +395,16 @@ mod tests {
 
         let ca = test_certs::Ca::new("test relay CA", key_seed(11));
         let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(12));
-        std::fs::write(dir.path().join(TLS_FILE), test_certs::tls_pem(&leaf, &ca)).unwrap();
+        put(dir.path(), TLS_FILE, test_certs::tls_pem(&leaf, &ca));
         assert!(matches!(live.poll(at(t2), max)[3].1, Poll::Loaded { .. }));
         let other = ca.leaf(2, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(13));
         let mismatched = test_certs::tls_pem_with_key(&leaf, &ca, &other);
-        std::fs::write(dir.path().join(TLS_FILE), mismatched).unwrap();
+        put(dir.path(), TLS_FILE, mismatched);
         assert!(matches!(live.poll(at(t2), max)[3].1, Poll::Refused(_)));
         assert!(live.tls.loaded().is_some(), "a refused tls.pem keeps the loaded config");
         // R-124: a tls.pem with no CA after its leaf can verify no client certificate: refused the same way.
         let no_issuer = [test_certs::pem_block("CERTIFICATE", &leaf.cert_der), test_certs::pem_block(test_certs::KEY_LABEL, &leaf.key_pkcs8)].concat();
-        std::fs::write(dir.path().join(TLS_FILE), no_issuer).unwrap();
+        put(dir.path(), TLS_FILE, no_issuer);
         assert_eq!(live.poll(at(t2), max)[3].1, Poll::Refused("tls.pem: no issuer for client certificates".into()));
         assert!(live.tls.loaded().is_some(), "and keeps the loaded config");
         std::fs::remove_file(dir.path().join(TLS_FILE)).unwrap();
@@ -416,17 +422,17 @@ mod tests {
             not_after: "2027-12-31T23:59:59Z".into(),
         }])
         .unwrap();
-        std::fs::write(dir.path().join(crate::lists::PEERS_FILE), &peers).unwrap();
+        put(dir.path(), crate::lists::PEERS_FILE, &peers);
         assert_eq!(live.poll(at(t2), max)[4], ("peers", Poll::Loaded { version: content_version(peers.as_bytes()) }));
         assert!(live.peers.fresh(at(t2 + 900), max).is_some_and(|p| p.allows("198.51.100.7".parse().unwrap(), t2)));
         assert!(live.peers.fresh(at(t2 + 901), max).is_none());
         assert_eq!(live.poll(at(t2 + 901), max)[4].1, Poll::Stale);
         assert_eq!(live.poll(at(t2 + 902), max)[4].1, Poll::Unchanged, "stale is reported once a turn");
         assert!(live.peers.loaded().is_some(), "a stale list stays loaded, not fresh");
-        std::fs::write(dir.path().join(crate::lists::PEERS_FILE), peers.replace("/24", "/240")).unwrap();
+        put(dir.path(), crate::lists::PEERS_FILE, peers.replace("/24", "/240"));
         assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Refused(_)));
         assert!(live.peers.loaded().is_none(), "a refused peers.json is unloaded at once");
-        std::fs::write(dir.path().join(crate::lists::PEERS_FILE), &peers).unwrap();
+        put(dir.path(), crate::lists::PEERS_FILE, &peers);
         assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Loaded { .. }));
         std::fs::remove_file(dir.path().join(crate::lists::PEERS_FILE)).unwrap();
         assert_eq!(live.poll(at(t2), max)[4].1, Poll::Missing);
@@ -435,22 +441,22 @@ mod tests {
 
         // R-144: access.json, the sixth, is a JSON list as peers.json is; it never touches the file beside it.
         const CHAT: &str = "0199a1b2-0000-7000-8000-0000000012a3";
-        std::fs::write(dir.path().join(crate::lists::PEERS_FILE), &peers).unwrap();
+        put(dir.path(), crate::lists::PEERS_FILE, &peers);
         assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Loaded { .. }));
         assert_eq!(live.poll(at(t2), max)[5], ("access", Poll::Unchanged), "absent, and reported at its first look already");
         let access = ai_env_worker::policy::render_access(&[ai_env_worker::policy::AccessEntry { chat: CHAT.into(), grants: vec!["g-a".into()], not_after: "2027-12-31T23:59:59Z".into() }]).unwrap();
-        std::fs::write(dir.path().join(crate::lists::ACCESS_FILE), &access).unwrap();
+        put(dir.path(), crate::lists::ACCESS_FILE, &access);
         assert_eq!(live.poll(at(t2), max)[5], ("access", Poll::Loaded { version: content_version(access.as_bytes()) }));
         assert!(live.access.fresh(at(t2 + 900), max).is_some_and(|a| a.grants_of(CHAT, t2).is_some()));
         assert!(live.access.fresh(at(t2 + 901), max).is_none());
         assert_eq!(live.poll(at(t2 + 901), max)[5].1, Poll::Stale);
         assert_eq!(live.poll(at(t2 + 902), max)[5].1, Poll::Unchanged, "stale is reported once a turn");
         assert!(live.access.loaded().is_some(), "a stale list stays loaded, not fresh");
-        std::fs::write(dir.path().join(crate::lists::ACCESS_FILE), access.replace(CHAT, "not-a-uuid")).unwrap();
+        put(dir.path(), crate::lists::ACCESS_FILE, access.replace(CHAT, "not-a-uuid"));
         assert_eq!(live.poll(at(t2), max)[5].1, Poll::Refused("access: entry 0: chat is not a uuid (lowercase 8-4-4-4-12 hex)".into()));
         assert!(live.access.loaded().is_none(), "a refused access.json is unloaded at once");
         assert!(live.peers.loaded().is_some(), "and the file beside it stays");
-        std::fs::write(dir.path().join(crate::lists::ACCESS_FILE), &access).unwrap();
+        put(dir.path(), crate::lists::ACCESS_FILE, &access);
         assert!(matches!(live.poll(at(t2), max)[5].1, Poll::Loaded { .. }));
         std::fs::remove_file(dir.path().join(crate::lists::ACCESS_FILE)).unwrap();
         assert_eq!(live.poll(at(t2), max)[5].1, Poll::Missing);
@@ -471,7 +477,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let live = Live::new(dir.path());
         let max = Duration::from_secs(900);
-        let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+        let write = |file: &str, text: &str| put(dir.path(), file, text);
         write(FETCHED_FILE, &format!("{T}\n"));
         let polled = |now: u64| {
             let [.., key, revoked] = live.poll(at(now), max);
@@ -515,7 +521,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let live = Live::new(dir.path());
         let max = Duration::from_secs(900);
-        std::fs::write(dir.path().join(WORKERS_FILE), workers_json("2027-12-31T23:59:59Z")).unwrap();
+        put(dir.path(), WORKERS_FILE, workers_json("2027-12-31T23:59:59Z"));
         std::fs::write(dir.path().join(FETCHED_FILE), "1800000000\n").unwrap();
         assert!(matches!(live.poll(at(1_800_000_000), max)[0].1, Poll::Loaded { .. }));
         assert_eq!(live.poll(at(1_800_000_901), max)[0].1, Poll::Stale);

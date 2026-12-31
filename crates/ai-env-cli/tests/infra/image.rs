@@ -1283,7 +1283,7 @@ fn key_issue_seals_the_ops_key_into_ops_env_and_first_skips_a_user_with_a_key() 
 /// key-issue of the deployer key (deployer-key's and operator-keys'): create-access-key piped into `ai-env creds
 /// deployer-key --account <the stack's accountId>` (the clipboard, the paste-back and sts are the CLI's own); its `id`
 /// line says it took the key, its exit is the verdict: 0 verified, 42 never answered and 9 another principal or
-/// account (does not identify: delete it, put the entry's previous values back), anything else (cancelled, a
+/// account (does not identify: delete it, put the previous key back in the entry), anything else (cancelled, a
 /// paste-back that never matched, the clipboard) held nowhere: delete it. Without an `id` line nothing was handed over
 /// and IAM says what was created. No accountId output: nothing is created.
 #[test]
@@ -1328,7 +1328,7 @@ fn key_issue_hands_the_deployer_key_over_and_names_the_undo_of_every_failure() {
     // Never answered (42), or another account (9): it does not identify; the undo names the entry's history.
     let (_, out) = deployer(0, &[], &|t: &Path| std::fs::write(t.join("aws/sts-fails"), "8\n").unwrap());
     let text = all(&out);
-    let undo = "If it never verifies, delete the new one and put the previous values back in the Strongbox entry (its history keeps them):";
+    let undo = "If it never verifies, delete the new one and put the previous key back in the Strongbox entry, as ID:SECRET in its password (its history keeps it):";
     assert!(!out.status.success() && text.contains(&format!("deployer-key: the key {new_id} does not identify as user/ai-env-deployer; the previous key (none) is kept. {undo}\n  {del}\n")), "{text}");
     let (_, out) = deployer(0, &[], &|t: &Path| {
         let mut o = with_operators(outputs());

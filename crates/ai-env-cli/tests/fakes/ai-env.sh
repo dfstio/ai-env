@@ -458,11 +458,11 @@ case "${1:-} ${2:-}" in
         cleanup_note ai-env-deployer "$id"
         exit 3 ;;
       mismatch)
-        echo "ai-env: creds deployer-key: the access key id pasted back never matched the one created (3 rounds): it was NOT handed over" >&2
+        echo "ai-env: creds deployer-key: the access key pasted back never matched the one created (3 rounds): it was NOT handed over" >&2
         cleanup_note ai-env-deployer "$id"
         exit 1 ;;
       clipboard)
-        echo "ai-env: the clipboard could not be set this-Mac-only and concealed (execution error: Error: Error: setString:forType: refused (-2700)): cleared, so nothing of the key is on it. Delete the key, then create the deployer's key in the IAM console (Users → ai-env-deployer → Security credentials → Create access key), copy both into Strongbox there (never download the .csv), and check it with: ai-env as deployer -- true" >&2
+        echo "ai-env: the clipboard could not be set this-Mac-only and concealed (execution error: Error: Error: setString:forType: refused (-2700)): cleared, so nothing of the key is on it. Delete the key, then create the deployer's key in the IAM console (Users → ai-env-deployer → Security credentials → Create access key), copy both into the Strongbox entry there, as ID:SECRET (never download the .csv), and check it with: ai-env as deployer -- true" >&2
         cleanup_note ai-env-deployer "$id"
         exit 1 ;;
     esac

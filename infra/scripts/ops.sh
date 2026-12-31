@@ -1192,15 +1192,15 @@ key_issue_undo() {
 # CLI that takes it (zeroized memory); this script never holds it. MODE sealed (ai-env-runtime into
 # credentials/aws.env, ai-env-ops into credentials/ops.env): `ai-env creds aws-set --user USER`, then `ai-env creds
 # aws-verify --user USER` (one Touch ID; it retries sts while IAM propagates); handover (ai-env-deployer): `ai-env creds
-# deployer-key --account <the stack's>`, which puts the id, then the secret, on the clipboard (this Mac only,
-# concealed) for the Strongbox entry, takes them pasted back and checks the key with sts. Both print `id <the full id>`
+# deployer-key --account <the stack's>`, which puts the key on the clipboard as ID:SECRET (this Mac only, concealed)
+# for the Strongbox entry, takes it pasted back and checks it with sts. Both print `id <the full id>`
 # and `arn <the ARN sts answered>` lines on stdout, which this captures. Whether a key was created is read from IAM
 # afterwards, never from an exit status (the key exists even when the CLI fails writing into a sealer that already
 # exited): a failure names the delete command of every new id. first (make operator-keys): only a user without a key
 # gets one, so a rerun resumes; never a rotation. ROTATE=1 issues and verifies a new key, then deletes the old one last
 # (under ai-env as deployer, deployer-key ROTATE=1 deletes the running key itself as its last call); when the new key
 # does not verify, the undo deletes it and restores the container aws-set kept as <file>.<unix seconds>.bak (sealed),
-# or says to put the Strongbox entry's previous values back (handover). LABEL is the make target, each line's prefix.
+# or says to put the previous key back in the Strongbox entry (handover). LABEL is the make target, each line's prefix.
 # Every `aws iam` line it prints for Mike to run starts with the runner of the identity that runs it here (as_writer:
 # the deployer's, or the account root's in its own terminal): a bare `aws` has no credentials on this Mac.
 # Env: ROTATE (1 or empty: the make command line's), AI_ENV_CLI (the make target's $(AI_ENV)).
@@ -1365,7 +1365,7 @@ cmd_key_issue() {
         elif [ "$mode" = sealed ]; then
             echo "$label: the sealed key $key does not identify as user/$user; the previous key (${old:-none}) is kept. If it never verifies, delete the new one:"
         else
-            echo "$label: the key $key does not identify as user/$user; the previous key (${old:-none}) is kept. If it never verifies, delete the new one and put the previous values back in the Strongbox entry (its history keeps them):"
+            echo "$label: the key $key does not identify as user/$user; the previous key (${old:-none}) is kept. If it never verifies, delete the new one and put the previous key back in the Strongbox entry, as ID:SECRET in its password (its history keeps it):"
         fi
         key_issue_undo
         exit 1

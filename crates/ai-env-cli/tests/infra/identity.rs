@@ -98,9 +98,12 @@ fn as_cmd(env: &Env, args: &[&str]) -> Command {
     cmd
 }
 
-/// `cmd` with the access key id and the secret pasted, one line each.
+/// `ai-env as deployer`'s one prompt.
+const KEY_PROMPT: &str = "ai-env-deployer access key, as ID:SECRET: ";
+
+/// `cmd` with the key pasted: the access key id and the secret in one line, `ID:SECRET`.
 fn pasting(cmd: &mut Command, id: &str, secret: &str) -> Output {
-    piped(cmd, format!("{id}\n{secret}\n").as_bytes())
+    piped(cmd, format!("{id}:{secret}\n").as_bytes())
 }
 
 fn lines(path: &Path) -> Vec<String> {
@@ -200,7 +203,7 @@ fn seal_ops(env: &Env, tail: &str) -> AwsKey {
     key
 }
 
-/// `ai-env as deployer` (§3.3, §3.6): the two pastes (here the debug
+/// `ai-env as deployer` (§3.3, §3.6): one paste, `ID:SECRET` (here the debug
 /// builds' stdin), the pinned sts check with only that key, the audit row,
 /// then the command runs with exactly the pasted key: every credential
 /// selector of the parent gone, the profile files and IMDS pinned off, the
@@ -222,8 +225,8 @@ fn as_deployer_runs_the_command_with_only_the_pasted_key() {
     assert_eq!(code(&out), Some(0), "stdout {} stderr {}", stdout(&out), stderr(&out));
     assert_eq!(stdout(&out), seen_as("deployer", keys::DEPLOYER_TAIL));
     let err = stderr(&out);
-    assert!(err.starts_with("ai-env: as ai-env-deployer: paste its access key from Strongbox (nothing you paste is shown)\nai-env-deployer access key id: ai-env-deployer secret access key: "), "{err}");
-    let ran = err.split("ai-env-deployer secret access key: ").nth(1).and_then(|rest| rest.lines().next()).unwrap_or_default();
+    assert!(err.starts_with(&format!("ai-env: as ai-env-deployer: paste its access key from Strongbox, ID:SECRET in one paste (nothing you paste is shown)\n{KEY_PROMPT}")), "{err}");
+    let ran = err.split(KEY_PROMPT).nth(1).and_then(|rest| rest.lines().next()).unwrap_or_default();
     assert!(ran.starts_with("ai-env: as ai-env-deployer (key ...9001, account …9012, verified): /bin/sh -c for n in"), "{err}");
     assert_eq!(ran.chars().count(), "ai-env: as ai-env-deployer (key ...9001, account …9012, verified): ".chars().count() + 120, "the command cut to 120 characters: {ran}");
     assert!(ran.ends_with('…') && !err.contains(STACK), "the account shows as its last four digits: {err}");
@@ -242,7 +245,7 @@ fn as_deployer_runs_the_command_with_only_the_pasted_key() {
     assert_nowhere(env.root(), &id, "the pasted key id");
     // Pasted with the whitespace a copy brings: trimmed.
     reset(&env);
-    let out = pasting(&mut as_cmd(&env, &["--account", STACK, "deployer", "--", "/bin/sh", "-c", SEEN]), &format!("  {id}\t"), &format!(" {secret}  "));
+    let out = pasting(&mut as_cmd(&env, &["--account", STACK, "deployer", "--", "/bin/sh", "-c", SEEN]), &format!("  {id}"), &format!("{secret} \t"));
     assert_eq!((code(&out), stdout(&out)), (Some(0), seen_as("deployer", keys::DEPLOYER_TAIL)), "{}", stderr(&out));
 }
 
@@ -309,39 +312,58 @@ fn as_deployer_refuses_another_user_the_root_and_another_account() {
     assert!(ran.exists());
 }
 
-/// A paste of the wrong shape is refused naming the fault, never the value,
-/// before any AWS call (exit 1); an empty paste cancels with its one line
-/// (exit 3, no `ai-env: cancelled`, D19).
+/// A paste of the wrong shape names its fault, never the value, and is asked
+/// for again, three times in all: then exit 1, before any AWS call. The id
+/// alone, or the secret alone (an entry that holds them in two fields), is no
+/// key. A good paste after a bad one runs the command. An empty paste cancels
+/// with its one line, the first time or later (exit 3, no `ai-env:
+/// cancelled`, D19).
 #[test]
 fn as_deployer_refuses_a_malformed_paste_without_echoing_it() {
     let env = Env::new(true);
     let (id, secret) = deployer_key();
     let asia = sts_key_id();
     let odd_id = format!("{}x{}", &id[..10], &id[11..]);
-    for (paste_id, paste_secret, fault) in [
-        (asia.as_str(), secret.as_str(), "access key id is a temporary STS key id (ASIA…), not a long-term IAM user key (AKIA…)"),
-        (odd_id.as_str(), secret.as_str(), "access key id has a character outside 0-9 A-Z"),
-        (&id[..19], secret.as_str(), "access key id has 19 characters, expected 20"),
-        (id.as_str(), &secret[..39], "secret access key has 39 characters, expected 40"),
-        (id.as_str(), &format!("{}-", &secret[..39]), "secret access key has a character outside A-Z a-z 0-9 / +"),
-    ] {
+    let no_pair = "value is not ID:SECRET";
+    let join = "the password of its Strongbox entry has to be the access key id, a colon and the secret access key: join them there if the entry has them in two fields";
+    let run = |input: &str| {
         reset(&env);
-        let out = pasting(&mut as_cmd(&env, &["--account", STACK, "deployer", "--", "true"]), paste_id, paste_secret);
+        piped(&mut as_cmd(&env, &["--account", STACK, "deployer", "--", "true"]), input.as_bytes())
+    };
+    for (pasted, fault) in [
+        (id.clone(), no_pair),
+        (secret.clone(), no_pair),
+        (format!("{asia}:{secret}"), "access key id is a temporary STS key id (ASIA…), not a long-term IAM user key (AKIA…)"),
+        (format!("{odd_id}:{secret}"), "access key id has a character outside 0-9 A-Z"),
+        (format!("{}:{secret}", &id[..19]), "access key id has 19 characters, expected 20"),
+        (format!("{id}:{}", &secret[..39]), "secret access key has 39 characters, expected 40"),
+        (format!("{id}:{}-", &secret[..39]), "secret access key has a character outside A-Z a-z 0-9 / +"),
+    ] {
+        let out = run(&format!("{pasted}\n{pasted}\n{pasted}\n{id}:{secret}\n"));
         assert_eq!(code(&out), Some(1), "{fault}: {}", stderr(&out));
-        assert!(said_after_the_prompts(&out, &format!("ai-env: as deployer: the pasted {fault} (not echoed): nothing was run")), "{}", stderr(&out));
+        let (advice, last) = if fault == no_pair { (format!("{join}, then copy it and paste it here"), format!(": {join}")) } else { ("copy it from its entry once more".into(), String::new()) };
+        let again = format!("{KEY_PROMPT}ai-env: the pasted {fault} (not echoed): {advice}\n");
+        let end = format!("{again}{again}{KEY_PROMPT}ai-env: as deployer: the pasted {fault} (not echoed){last}: nothing was run\n");
+        assert!(stderr(&out).ends_with(&end) && stderr(&out).matches(KEY_PROMPT).count() == 3, "asked three times, and no more: {}", stderr(&out));
         assert!(aws_calls(&env).is_empty(), "{fault}: no AWS call");
-        for value in [paste_id, paste_secret] {
+        for value in pasted.split(':') {
             assert_unprinted(&out, value, "a pasted value");
         }
     }
-    for input in ["\n", &format!("{id}\n\n"), ""] {
-        reset(&env);
-        let out = piped(&mut as_cmd(&env, &["--account", STACK, "deployer", "--", "true"]), input.as_bytes());
+    for input in [String::new(), "\n".into(), format!("{id}\n\n"), format!("{id}\n{secret}\n")] {
+        let out = run(&input);
         assert_eq!(code(&out), Some(3), "{input:?}: {}", stderr(&out));
         assert!(said_after_the_prompts(&out, "ai-env: as deployer: nothing was pasted: cancelled, nothing was run") && !stderr(&out).contains("ai-env: cancelled"), "{input:?}: {}", stderr(&out));
         assert!(aws_calls(&env).is_empty());
     }
     assert!(as_rows(&env).is_empty());
+    let out = run(&format!("{secret}\n{id}:{secret}\n"));
+    assert_eq!((code(&out), as_rows(&env).len()), (Some(0), 1), "the second paste is the key: {}", stderr(&out));
+    // A line that cannot be read (over 4096 bytes) is a wrong paste as any other.
+    let long = "x".repeat(5000);
+    let out = run(&format!("{long}\n{id}:{secret}\n"));
+    assert_eq!((code(&out), as_rows(&env).len()), (Some(0), 2), "{}", stderr(&out));
+    assert!(said_after_the_prompts(&out, "ai-env: pasted line is too long: copy it from its entry once more"), "{}", stderr(&out));
 }
 
 /// The deployer's key is checked against the stack's account, which comes
@@ -1149,7 +1171,8 @@ fn as_says_why_without_a_terminal_or_a_command_it_can_run() {
     assert_eq!(code(&out), Some(5), "{}", stderr(&out));
     assert_eq!(
         stderr(&out),
-        "ai-env: as ai-env-deployer: paste its access key from Strongbox (nothing you paste is shown)\nai-env: as deployer: no terminal to paste the key into (it is never read from a file, a pipe or the environment)\n"
+        "ai-env: as ai-env-deployer: paste its access key from Strongbox, ID:SECRET in one paste (nothing you paste is shown)\nai-env: as deployer: no terminal to paste the key into (it is never read from a file, a pipe or the environment)\n",
+        "and nothing of the clipboard, which holds something else: it is not cleared"
     );
     assert!(aws_calls(&env).is_empty() && as_rows(&env).is_empty());
     // A command that cannot be run: the ops key unsealed and the audit row written first.
@@ -1329,26 +1352,25 @@ fn lab_probes_resolve_the_operator_before_their_runtime_and_reads() {
 
 /// D7 (contracts §3.3 step 4) and D6: `ai-env as deployer` pasted at a
 /// terminal (a pty, the debug knob unset, tests/fakes/osascript.sh the
-/// pasteboard) clears the clipboard once the second paste is read, with its
-/// note: on success, after an empty second paste and after a value of the
-/// wrong shape (from the first value on, whatever follows); a refused clear
-/// is a warning and the command still runs. Echo is off at both prompts and
-/// the terminal shows the prompts alone. A stop at either prompt (Ctrl-C, a
-/// SIGTERM, a SIGHUP from a closed window) clears it through the clear
-/// spawned before the first prompt, or warns, restores the terminal and ends
-/// the run with 128 + the signal, nothing run. The debug knob's stdin path
-/// has no clipboard: no osascript at all.
+/// pasteboard) clears the clipboard as soon as a paste is read, with its
+/// note and before the value is judged: a key, an empty paste, and each value
+/// of the wrong shape; a refused clear is a warning and the command still
+/// runs. Echo is off at the prompt and the terminal shows the prompt alone. A
+/// stop at the first prompt or a later one (Ctrl-C, a SIGTERM, a SIGHUP from
+/// a closed window) clears it through the clear spawned before the first
+/// prompt, or warns, restores the terminal and ends the run with 128 + the
+/// signal, nothing run. The debug knob's stdin path has no clipboard: no
+/// osascript at all.
 #[cfg(debug_assertions)]
 #[test]
 fn as_deployer_clears_the_clipboard_after_a_terminal_paste_and_on_a_stop() {
     use super::handover::{Session, World};
-    const ID: &str = "ai-env-deployer access key id: ";
-    const SECRET: &str = "ai-env-deployer secret access key: ";
-    const CLEARED: &str = "ai-env: cleared the clipboard (it held what you pasted)";
+    const CLEARED: &str = "ai-env: cleared the clipboard";
     const STOPPED: &str = "ai-env: as deployer: stopped at the paste: nothing was run\n";
     let refused = "execution error: Error: Error: setString:forType: refused (-2700)";
     let w = World::new();
     let (id, secret) = deployer_key();
+    let pair = format!("{id}:{secret}");
     let ran = w.env.root().join("ran");
     let touch = format!("touch {}", ran.display());
     let start = |extra: &[(&str, &str)]| {
@@ -1366,62 +1388,92 @@ fn as_deployer_clears_the_clipboard_after_a_terminal_paste_and_on_a_stop() {
     };
     let nothing_ran = || !ran.exists() && aws_calls(&w.env).is_empty() && as_rows(&w.env).is_empty();
 
-    // Both pasted: cleared with its note, then the check, the row and the command.
+    // Pasted: cleared at once, with its note, then the check, the row and the command.
     let mut s = start(&[]);
-    s.answer(ID, 1, &id);
-    s.answer(SECRET, 1, &secret);
+    s.answer(KEY_PROMPT, 1, &pair);
     let done = s.finish();
     assert_eq!(done.code(), Some(0), "{}", done.stderr);
     assert!(ran.exists(), "the command ran");
     assert_eq!(w.osa(), ["clear cleared"], "one clear, its environment without a key or the marker");
     let said: Vec<&str> = done.stderr.lines().collect();
-    assert_eq!(said[..2], ["ai-env: as ai-env-deployer: paste its access key from Strongbox (nothing you paste is shown)", CLEARED], "{}", done.stderr);
+    assert_eq!(said[..2], ["ai-env: as ai-env-deployer: paste its access key from Strongbox, ID:SECRET in one paste (nothing you paste is shown)", CLEARED], "{}", done.stderr);
     assert!(said.len() == 3 && said[2].starts_with("ai-env: as ai-env-deployer (key ...9001, account …9012, verified): /bin/sh -c touch "), "{}", done.stderr);
-    assert_eq!(done.tty, format!("{ID}\n{SECRET}\n"), "the prompts, nothing pasted");
+    assert_eq!(done.tty, format!("{KEY_PROMPT}\n"), "the prompt, nothing pasted");
     assert!(done.echo, "echo is on again");
     done.never_shows(&secret, "the pasted secret");
     done.never_shows_id(&id, 0, "the pasted key id");
     assert_eq!(as_rows(&w.env).len(), 1);
 
-    // An empty second paste, a value of the wrong shape: cleared all the same, then refused; nothing runs.
-    for (second, want, line) in [("", 3, "ai-env: as deployer: nothing was pasted: cancelled, nothing was run"), (&secret[..39], 1, "ai-env: as deployer: the pasted secret access key has 39 characters, expected 40 (not echoed): nothing was run")] {
-        let mut s = start(&[]);
-        s.answer(ID, 1, &id);
-        s.answer(SECRET, 1, second);
-        let done = s.finish();
-        assert_eq!(done.code(), Some(want), "{line}: {}", done.stderr);
-        assert_eq!(w.osa(), ["clear cleared"], "{line}");
-        assert!(done.stderr.ends_with(&format!("{CLEARED}\n{line}\n")), "{}", done.stderr);
-        assert!(nothing_ran() && done.echo, "{line}");
+    // An empty paste: cleared all the same, then refused; nothing runs.
+    let mut s = start(&[]);
+    s.answer(KEY_PROMPT, 1, "");
+    let done = s.finish();
+    assert_eq!(done.code(), Some(3), "{}", done.stderr);
+    assert_eq!(w.osa(), ["clear cleared"]);
+    assert!(done.stderr.ends_with(&format!("{CLEARED}\nai-env: as deployer: nothing was pasted: cancelled, nothing was run\n")), "{}", done.stderr);
+    assert!(nothing_ran() && done.echo);
+
+    // A value of the wrong shape: each of the three cleared before it is judged; nothing runs.
+    let short = format!("{id}:{}", &secret[..39]);
+    let mut s = start(&[]);
+    for n in 1..=3 {
+        s.answer(KEY_PROMPT, n, &short);
     }
+    let done = s.finish();
+    assert_eq!(done.code(), Some(1), "{}", done.stderr);
+    assert_eq!(w.osa(), ["clear cleared"; 3]);
+    let again = format!("{CLEARED}\nai-env: the pasted secret access key has 39 characters, expected 40 (not echoed): copy it from its entry once more\n");
+    assert!(done.stderr.ends_with(&format!("{again}{again}{CLEARED}\nai-env: as deployer: the pasted secret access key has 39 characters, expected 40 (not echoed): nothing was run\n")), "{}", done.stderr);
+    assert!(nothing_ran() && done.echo);
+    done.never_shows(&secret[..39], "the pasted secret");
+
+    // A line that cannot be read (not UTF-8) is cleared all the same, then asked for again.
+    let mut s = start(&[]);
+    for n in 1..=3 {
+        s.answer_bytes(KEY_PROMPT, n, b"\xc3\x28");
+    }
+    let done = s.finish();
+    assert_eq!(done.code(), Some(1), "{}", done.stderr);
+    assert_eq!(w.osa(), ["clear cleared"; 3]);
+    let again = format!("{CLEARED}\nai-env: pasted input is not valid UTF-8: copy it from its entry once more\n");
+    assert!(done.stderr.ends_with(&format!("{again}{again}{CLEARED}\nai-env: as deployer: pasted input is not valid UTF-8: nothing was run\n")), "{}", done.stderr);
+    assert!(nothing_ran() && done.echo);
+
+    // The secret alone, then the key: it runs, both pastes cleared.
+    let mut s = start(&[]);
+    s.answer(KEY_PROMPT, 1, &secret);
+    s.answer(KEY_PROMPT, 2, &pair);
+    let done = s.finish();
+    assert_eq!((done.code(), ran.exists()), (Some(0), true), "{}", done.stderr);
+    assert_eq!(w.osa(), ["clear cleared"; 2]);
+    done.never_shows(&secret, "the pasted secret");
 
     // osascript refuses the clear: the warning, and the command still runs.
     let mut s = start(&[("FAKE_OSA_FAIL", "clear")]);
-    s.answer(ID, 1, &id);
-    s.answer(SECRET, 1, &secret);
+    s.answer(KEY_PROMPT, 1, &pair);
     let done = s.finish();
     assert_eq!(done.code(), Some(0), "{}", done.stderr);
     assert!(done.stderr.contains(&format!("\nai-env: warning: the clipboard could not be cleared ({refused}): clear it yourself\n")) && !done.stderr.contains(CLEARED), "{}", done.stderr);
     assert!(ran.exists());
     assert_eq!(w.osa(), ["fail clear"]);
 
-    // D6: Ctrl-C at the secret's prompt: the clear spawned before the first prompt clears it, the terminal echoes
-    // again, exit 130, nothing run.
+    // D6: Ctrl-C at the second prompt: the clear spawned before the first one clears what was copied since, the
+    // terminal echoes again, exit 130, nothing run.
     let mut s = start(&[]);
-    s.answer(ID, 1, &id);
-    s.wait_prompt(SECRET, 1);
+    s.answer(KEY_PROMPT, 1, &id);
+    s.wait_prompt(KEY_PROMPT, 2);
     s.ctrl_c();
     let done = s.finish();
     assert_eq!(done.code(), Some(130), "{}", done.stderr);
-    assert!(done.stderr.ends_with(STOPPED) && !done.stderr.contains("could not be cleared") && !done.stderr.contains(CLEARED), "{}", done.stderr);
-    assert_eq!(w.osa(), ["clear cleared"], "the stop cleared the clipboard");
+    assert!(done.stderr.ends_with(STOPPED) && !done.stderr.contains("could not be cleared") && done.stderr.matches(CLEARED).count() == 1, "{}", done.stderr);
+    assert_eq!(w.osa(), ["clear cleared"; 2], "the first paste's clear, then the stop's");
     assert!(done.echo, "the stop restored the terminal");
     assert!(nothing_ran());
     done.never_shows_id(&id, 0, "the pasted key id");
     // A SIGTERM, and the SIGHUP of a closed window, at the first prompt: the same, 143 and 129.
     for (sig, want) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {
         let mut s = start(&[]);
-        s.wait_prompt(ID, 1);
+        s.wait_prompt(KEY_PROMPT, 1);
         s.signal(sig);
         let done = s.finish();
         assert_eq!(done.code(), Some(want), "{sig}: {}", done.stderr);
@@ -1431,7 +1483,7 @@ fn as_deployer_clears_the_clipboard_after_a_terminal_paste_and_on_a_stop() {
     }
     // The clear refused at a stop: the warning before the line.
     let mut s = start(&[("FAKE_OSA_FAIL", "clear")]);
-    s.wait_prompt(ID, 1);
+    s.wait_prompt(KEY_PROMPT, 1);
     s.ctrl_c();
     let done = s.finish();
     assert_eq!(done.code(), Some(130), "{}", done.stderr);
@@ -1446,4 +1498,28 @@ fn as_deployer_clears_the_clipboard_after_a_terminal_paste_and_on_a_stop() {
     let out = pasting(&mut cmd, &id, &secret);
     assert_eq!(code(&out), Some(0), "{}", stderr(&out));
     assert!(w.osa().is_empty() && !stderr(&out).contains("clipboard"), "{:?}: {}", w.osa(), stderr(&out));
+}
+
+/// The terminal does not echo between two tries either, while the clipboard is
+/// cleared: the key pasted in that moment is not shown, and is the next paste.
+#[cfg(debug_assertions)]
+#[test]
+fn as_deployer_shows_nothing_pasted_while_the_clipboard_is_cleared() {
+    use super::handover::{Session, World};
+    let w = World::new();
+    let (id, secret) = deployer_key();
+    let hold = w.env.root().join("hold");
+    let mut cmd = cli(&w.env, &["as", "--account", STACK, "deployer", "--", "true"]);
+    cmd.env_remove("AI_ENV_PASTE_STDIN").env("AI_ENV_BRIDGE_LAB_OSASCRIPT", w.env.bin().join("osascript")).env("FAKE_OSA_LOG", w.osa_log()).env("FAKE_OSA_HOLD", &hold);
+    let mut s = Session::start(cmd, b"", true);
+    s.answer(KEY_PROMPT, 1, &id);
+    s.answer_early(&w, 1, &format!("{id}:{secret}"));
+    fs::write(&hold, "").unwrap();
+    let done = s.finish();
+    assert_eq!(done.code(), Some(0), "{}", done.stderr);
+    assert_eq!(done.tty, format!("{KEY_PROMPT}\n{KEY_PROMPT}\n"), "the prompts, nothing pasted");
+    assert_eq!(w.osa(), ["clear cleared"; 2]);
+    done.never_shows(&secret, "the pasted secret");
+    done.never_shows_id(&id, 0, "the pasted key id");
+    assert!(done.echo, "echo is on again");
 }

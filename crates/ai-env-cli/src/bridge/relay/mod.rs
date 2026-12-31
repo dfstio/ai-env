@@ -24,8 +24,8 @@
 //!
 //! The shared formats (ids, keys, session tokens, the lists, the agent's protocol, the certificates) are
 //! `ai-env-worker`'s, taken without its runtime. Values, keys and tokens never reach an argument list, a log,
-//! an audit row or stdout, but for the agent tokens that `ai-env relay token mint` prints for their owner: audit values are
-//! ids, words, numbers and 16-hex fingerprints (WM-R57).
+//! an audit row or stdout, but for the agent tokens that `ai-env relay token mint` prints for their owner, or writes into
+//! the folder that `--out-dir` names: audit values are ids, words, numbers and 16-hex fingerprints (WM-R57).
 pub mod agent;
 pub mod cli;
 pub mod keys;

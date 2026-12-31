@@ -1195,6 +1195,7 @@ mod tests {
             let got = text["error"]["message"].as_str().unwrap();
             assert!(is_error && text["error"]["code"] == want_code && got.starts_with(want), "{message}: {text}");
             assert_eq!(got.contains("This project also holds AI_ENV_JWT_TWO for it"), want.contains("AI_ENV_JWT_ONE"), "{message}: {text}");
+            assert_eq!(got.contains("or made it for 7 days, which an older relay or worker does not take."), want.starts_with("The relay refused"), "{message}: {text}");
         }
     }
 
@@ -1270,14 +1271,14 @@ mod tests {
             let (text, is_error) = ask(&lines, Box::new(move |n| if n == 2 { refused() } else { Answer::Catalog { v: LOCAL_V, sources: sources.clone(), truncated: false } })).await;
             let note = text["note"].as_str().unwrap();
             assert_eq!((is_error, text["sources"].as_array().map(Vec::len)), (false, Some(listed.len())), "{text}");
-            assert!(note.contains("The relay refused AI_ENV_JWT_N2, AI_ENV_JWT_N1, although"), "{note}");
+            assert!(note.contains("The relay refused AI_ENV_JWT_N2, AI_ENV_JWT_N1, although") && note.contains("or for 7 days, which an older relay does not take."), "{note}");
             assert_eq!(note.contains("The relay lists no source"), listed.is_empty(), "{note}");
         }
         for some in [&lines[..], &lines[..1]] {
             let (text, is_error) = ask(some, Box::new(move |_| refused())).await;
             let got = text["error"]["message"].as_str().unwrap();
             assert!(is_error && text["error"]["code"] == "agent_token" && got.starts_with("The relay refused every unexpired agent token of this project (AI_ENV_JWT_N") && got.contains("Ask the user for a new one"), "{text}");
-            assert!(tokens.iter().all(|t| t.split('.').all(|part| !got.contains(&part[..24]))));
+            assert!(got.contains("or made for 7 days, which an older relay does not take.") && tokens.iter().all(|t| t.split('.').all(|part| !got.contains(&part[..24]))));
         }
         let (text, _) = ask(&lines[..1], Box::new(|_| Answer::error(Code::Unauthenticated, "authentication failed"))).await;
         assert_eq!((text["error"]["code"].as_str(), text["error"]["message"].as_str()), (Some("unauthenticated"), Some("authentication failed")));

@@ -273,22 +273,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(WORKERS_FILE);
         let watched: Watched<Workers> = Watched::new(path.clone());
+        // A new file in place of the old one, as the server's reload does it. Written in place, two lists of one size can
+        // carry the same time on Linux, where the time of files moves on every few milliseconds only.
+        let put = |bytes: &[u8]| {
+            let tmp = dir.path().join("workers.tmp");
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        };
         for bad in [unknown_field, short_key, big] {
             let shared = policy::parse_workers(&bad).expect_err("the shared parser refuses it").to_string();
             assert_eq!(parse_workers(bad.as_bytes()).unwrap_err(), shared, "PolicyError's text");
-            std::fs::write(&path, &good).unwrap();
+            put(good.as_bytes());
             assert!(matches!(watched.poll(None, parse_workers), Poll::Loaded { .. } | Poll::Confirmed));
             assert!(watched.loaded().is_some());
-            std::fs::write(&path, bad.as_bytes()).unwrap();
+            put(bad.as_bytes());
             assert_eq!(watched.poll(None, parse_workers), Poll::Refused(shared));
             assert!(watched.loaded().is_none(), "a refused list is unloaded at once");
         }
 
-        std::fs::write(&path, &good).unwrap();
+        put(good.as_bytes());
         assert!(matches!(watched.poll(None, parse_workers), Poll::Loaded { .. }));
         let mut huge = good.into_bytes();
         huge.resize(65_537, b' ');
-        std::fs::write(&path, &huge).unwrap();
+        put(&huge);
         let called = std::cell::Cell::new(false);
         let outcome = watched.poll(None, |b| {
             called.set(true);

@@ -126,7 +126,7 @@ one the chat has no such tools, and nothing in the VM can add them. The session 
 no source's credential is in the VM.
 
 A source answers only with an **agent token** that names it: an `AI_ENV_JWT_NAME=…` line in the `.env`
-at the project's root, which the user mints on their Mac for 1, 8 or 24 hours. The tools read the file
+at the project's root, which the user mints on their Mac for 1, 8 or 24 hours or 7 days. The tools read the file
 themselves at every call, so you handle no token:
 
 - never read, print, copy, move, edit or commit such a line, and never put a token into a command, a
@@ -334,7 +334,7 @@ the VMs and sessions (`credentials/aws.env`, Touch ID).
   signer's `--grants` (`relay allow` refuses one other than `<worker_id>-sole` that reaches a restricted grant) are
   the user's decisions.
 - Agent tokens (README, "Agent tokens: what opens a source"): the user mints each one, and nothing else may. Never run
-  `ai-env relay token mint` (a Touch ID, and its stdout is the token) or `token revoke` (ops), `ai-env relay token-key init`,
+  `ai-env relay token mint` (a Touch ID, and its stdout or its `--out-dir` files are the tokens) or `token revoke` (ops), `ai-env relay token-key init`,
   `publish` or `promote` (the last two the deployer's), or `make agent-signer-smoke`: give the user the command, and never ask
   them to paste its output to you outside a remote chat. Never read `ai-env-agent-signer`'s blobs under `agent-keys/`, and never run
   the signer. `[agent_scope]` tables in `bridge.toml` decide what a token may open: propose one, narrow (named ops, tables,

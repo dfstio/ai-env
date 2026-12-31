@@ -21,8 +21,8 @@ use crate::session::SESSION_SKEW_S;
 pub const TOKEN_MAX: usize = 7_424;
 /// The longest claims JSON.
 pub const CLAIMS_MAX: usize = 2_048;
-/// The three lifetimes: 1 h, 8 h and 24 h.
-pub const TTLS_S: [u64; 3] = [3_600, 28_800, 86_400];
+/// The four lifetimes, the shortest first: 1 h, 8 h, 24 h and 7 days.
+pub const TTLS_S: [u64; 4] = [3_600, 28_800, 86_400, 604_800];
 
 /// The header around its `kid`.
 const HEADER_HEAD: &str = r#"{"alg":"ML-DSA-65","typ":"ai-env-agent+jwt","kid":""#;
@@ -107,7 +107,7 @@ pub enum AgentFault {
     BadSignature,
     /// The token or its key is revoked.
     Revoked,
-    /// `ttl` is none of the three, or `exp` is not `iat + ttl`.
+    /// `ttl` is none of [`TTLS_S`], or `exp` is not `iat + ttl`.
     BadLifetime,
     /// A claim out of its grammar.
     BadClaim,
@@ -595,11 +595,13 @@ mod tests {
             token_of(&c)
         };
         let ttl = |ttl: u64| with(&|c| (c.ttl, c.exp) = (ttl, c.iat + ttl));
-        for bad in [0, 3_601, 86_401] {
+        assert_eq!(TTLS_S, [3_600, 28_800, 86_400, 7 * 86_400]);
+        for bad in [0, 3_601, 86_401, 2 * 86_400, 604_799, 604_801] {
             late(&ttl(bad), AgentFault::BadLifetime);
         }
         for good in TTLS_S {
-            assert!(verify(&ttl(good), Trust::Worker { ring: &[ring_key(1)] }, RELAY, NOW).is_ok(), "{good}");
+            let ask = |now: u64| verify(&ttl(good), Trust::Worker { ring: &[ring_key(1)] }, RELAY, now).map(|_| ()).map_err(|r| r.fault);
+            assert_eq!((ask(NOW), ask(NOW + good - 1), ask(NOW + good)), (Ok(()), Ok(()), Err(AgentFault::Expired)), "{good}");
         }
         late(&with(&|c| c.exp += 1), AgentFault::BadLifetime);
         late(&with(&|c| c.exp -= 1), AgentFault::BadLifetime);
