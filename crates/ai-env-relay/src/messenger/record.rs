@@ -143,6 +143,7 @@ pub fn code_word(code: Code) -> &'static str {
         Code::Elsewhere => "elsewhere",
         Code::Off => "off",
         Code::StoreFault => "store_fault",
+        Code::SourceFault => "source_fault",
         Code::Unknown => "unknown",
     }
 }

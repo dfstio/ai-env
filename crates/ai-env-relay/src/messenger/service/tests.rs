@@ -7,13 +7,13 @@ use std::time::SystemTime;
 
 use ai_env_messenger::limits::{PAUSE_S, TEXT_MAX, TICK_S, TOKEN_TTL_S, WAITING_MAX};
 use ai_env_messenger::token::{audience, signing_input, Claims};
-use ai_env_messenger::wire::{Event, Kind};
-use ai_env_worker::agent_jwt::RingKey;
+use ai_env_messenger::wire::{Event, Kind, SourceCall};
+use ai_env_worker::agent_jwt::{RingKey, VerifiedAgent};
 use ai_env_worker::agent_lists::{Revoked, RevokedEntry};
 use bytes::Bytes;
 
 use super::super::aws;
-use super::super::face::Lines;
+use super::super::face::{Lines, Look};
 use super::super::hub::{LISTENERS_INSIDE, LISTENERS_MAX};
 use crate::serve::Clock;
 use crate::test_aws::{Cloud, Service as Of, Trouble, BUCKET, REGION, TABLE};
@@ -178,6 +178,9 @@ impl House for TestHouse {
     }
     fn now(&self) -> SystemTime {
         Clock::now(self)
+    }
+    fn look(&self, _: VerifiedAgent, _: String, _: SourceCall) -> Look<'_> {
+        unreachable!("tests/panel.rs has the calls")
     }
 }
 

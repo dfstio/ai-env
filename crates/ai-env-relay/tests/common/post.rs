@@ -437,6 +437,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The same with another token, on a connection of its own.
+    pub fn with_token(self, token: String) -> Self {
+        Self { token, conn: Mutex::default(), ..self }
+    }
+
     /// TLS to the port.
     pub async fn dial(&self) -> io::Result<TlsStream<TcpStream>> {
         let tcp = TcpStream::connect(self.addr).await?;

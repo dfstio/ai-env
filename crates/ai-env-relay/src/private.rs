@@ -9,6 +9,9 @@
 //! that the key's entry names as restricted needs the owner's approval of this chat too: a grant that the access list
 //! holds for it, within its signer's grants (R-145). Both are worked out per request, with no cache.
 //!
+//! The owner's panel comes another way: through the messenger's port, with an agent token of its own name and no session
+//! token ([`RelayState::look_at`]). From the source's lookup on, its call is the same as a chat's ([`start`]).
+//!
 //! Each request is one of its connection's (R-103): pending from its handler's start to its answer or its call's
 //! conclusion, so the connection's watch knows when it is idle; its refused tokens count against the connection,
 //! and at `private_faults_max` every later request is refused before any token is verified (R-105).
@@ -16,6 +19,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ai_env_messenger::limits::{CALL_ANSWER_MAX, CALL_S};
+use ai_env_messenger::wire::{Code as Why, SourceCall};
 use ai_env_relay_proto::prost::Message;
 use ai_env_relay_proto::v1::relay_server;
 use ai_env_relay_proto::v1::{relay_frame, CallRequest, Caller, Invoke, Limits, ListSourcesRequest, ListSourcesResponse, OpDescriptor, RelayFrame, SourceDescriptor, SourceStatus};
@@ -24,17 +29,19 @@ use ai_env_worker::agent_env::LIST_TOKENS_MAX;
 use ai_env_worker::agent_jwt::{self, AgentFault, AgentRefusal, Trust, VerifiedAgent};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_stream::StreamExt as _;
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 use crate::calls::{CallState, CallStream, CallTable, Caps, Outcome, Permits};
 use crate::config;
-use crate::limits::Refusal;
+use crate::limits::{Refusal, SessionPass};
 use crate::lists::{Access, Grant, Grants};
+use crate::messenger::face;
 use crate::registry::Route;
 use crate::reqlog::{CallFields, CallLog, ListFields};
 use crate::serve::RelayState;
 use crate::session::{self, SessionClaims, SessionFault, VerifiedSession};
-use crate::tls::{PeerInfo, PrivateConn};
+use crate::tls::{Pending, PeerInfo, PrivateConn};
 
 /// The response metadata key of the relay's id of a call (one definition in ai-env-source's `wire`, review A-L11).
 pub const REQUEST_ID_HEADER: &str = ai_env_source::wire::REQUEST_ID_HEADER;
@@ -301,11 +308,10 @@ async fn call(
     st: &Arc<RelayState>,
     request: tonic::Request<CallRequest>,
     conn: Option<Arc<PrivateConn>>,
-    pending: Option<crate::tls::Pending>,
+    pending: Option<Pending>,
     fields: &mut CallFields,
     started: Instant,
 ) -> Result<CallStream, Box<Refused>> {
-    let l = &st.cfg.limits;
     if request.extensions().get::<PeerInfo>().is_none() {
         return Err(Refused::new(tonic::Code::Internal, "no peer", "invalid"));
     }
@@ -357,6 +363,28 @@ async fn call(
         // R-145: the line and the worker name the grant that approved the call, from here on.
         fields.grant = grant.grant_id.clone();
     }
+    // R-54: the caller is the session token's; `chat_id` has no field and is not forwarded, and nor is that token. R-145:
+    // the grant, the one that approved this call, else the session token's own.
+    let caller = Caller { caller_id: claims.caller_id, session_id: claims.session_id, grant_id: fields.grant.clone(), vm_id: claims.vm_id };
+    req.agent_token = agent_token;
+    start(st, req, Granted { agent, caller, pass: session_pass, conn: Some((conn, pending)), reads: false }, fields, started).await
+}
+
+/// A call whose caller, agent token and scope were looked at.
+struct Granted {
+    agent: VerifiedAgent,
+    caller: Caller,
+    pass: Option<SessionPass>,
+    /// The private connection, with the call's pending request on it (R-103); none for a call of the owner's panel.
+    conn: Option<(Arc<PrivateConn>, Option<Pending>)>,
+    /// It may only read.
+    reads: bool,
+}
+
+/// From the source's lookup to the stream.
+async fn start(st: &RelayState, req: CallRequest, granted: Granted, fields: &mut CallFields, started: Instant) -> Result<CallStream, Box<Refused>> {
+    let Granted { agent, caller, pass, conn, reads } = granted;
+    let l = &st.cfg.limits;
     let (live, descriptor) = match st.registry.route(&req.source) {
         // As a source outside the scope: a scope's glob is no way to ask which sources there are.
         Route::Unknown => return Err(Refused { outcome: "not_found", ..*not_granted() }.into()),
@@ -371,6 +399,9 @@ async fn call(
     let op = descriptor.as_deref().and_then(|d| d.ops.iter().find(|o| o.name == req.op));
     if descriptor.is_some() && op.is_none() {
         return Err(Refused::new(tonic::Code::NotFound, "no such op", "not_found"));
+    }
+    if reads && op.is_some_and(|op| !op.read_only) {
+        return Err(not_granted());
     }
     let (Some(handle), Some(op)) = (live, op) else {
         return Err(Refused::new(tonic::Code::Unavailable, "source offline", "offline"));
@@ -387,7 +418,7 @@ async fn call(
     let deadline_ms = effective_deadline_ms(req.deadline_ms, l);
     let deadline = started + Duration::from_millis(u64::from(deadline_ms));
     let log = CallLog { log: Arc::clone(&st.log), clock: Arc::clone(&st.clock), fields: fields.clone() };
-    let state = Arc::new(CallState::new(fields.request_id.clone(), claims.session_id.clone(), Some(log)));
+    let state = Arc::new(CallState::new(fields.request_id.clone(), caller.session_id.clone(), Some(log)));
     let caps = Caps { max_bytes: limits.max_bytes, max_chunks: limits.max_chunks };
     let rx = handle.calls.insert(Arc::clone(&state), caps, l.call_buffer_chunks as usize).map_err(|_| {
         if handle.calls.is_closed() {
@@ -397,9 +428,6 @@ async fn call(
         }
     })?;
     let enqueueing = Enqueueing { table: Arc::clone(&handle.calls), state: Arc::clone(&state), armed: true };
-    // R-54: the caller is the session token's; `chat_id` has no field and is not forwarded, and nor is that token. R-145:
-    // the grant, the one that approved this call, else the session token's own.
-    let caller = Caller { caller_id: claims.caller_id, session_id: claims.session_id, grant_id: fields.grant.clone(), vm_id: claims.vm_id };
     let left = deadline.saturating_duration_since(Instant::now()).as_millis();
     let invoke = Invoke {
         request_id: fields.request_id.clone(),
@@ -409,7 +437,7 @@ async fn call(
         caller: Some(caller),
         deadline_ms: u32::try_from(left).unwrap_or(u32::MAX).max(1),
         limits: Some(limits),
-        agent_token,
+        agent_token: req.agent_token,
     };
     // R-38: a bounded enqueue.
     let sent = handle.tx.send_timeout(Ok(RelayFrame { msg: Some(relay_frame::Msg::Invoke(invoke)) }), config::ms(l.enqueue_timeout_ms)).await;
@@ -428,9 +456,77 @@ async fn call(
     arm_deadline(&handle.calls, &handle.tx, &state, deadline, config::ms(l.enqueue_timeout_ms));
     // R-106: the session's pass and the connection's pending request end with the call; the relay's permit and the
     // stream's mark on the connection's watch stay with the stream until hyper drops it.
-    let mark = Arc::new(conn.stream());
-    state.hold(Permits { _session: session_pass, _request: pending, stream: Some(Arc::clone(&mark)) });
-    Ok(CallStream::new(rx, state, Arc::downgrade(&handle.calls), handle.tx.clone(), Some(relay_permit), Some(mark), config::ms(l.enqueue_timeout_ms)))
+    let (conn, pending) = conn.unzip();
+    let mark = conn.map(|conn| Arc::new(conn.stream()));
+    state.hold(Permits { _session: pass, _request: pending.flatten(), stream: mark.clone() });
+    Ok(CallStream::new(rx, state, Arc::downgrade(&handle.calls), handle.tx.clone(), Some(relay_permit), mark, config::ms(l.enqueue_timeout_ms)))
+}
+
+impl RelayState {
+    /// `POST /v1/call` of the messenger's port, whose [`face`] checked the token: one call for the owner's panel, of an op
+    /// that only reads, and its answer whole. It is a session of its token's, with the limits of one, and has its line in
+    /// request.log. A source that needs the approval of a chat is none for it: there is no chat.
+    pub(crate) async fn look_at(&self, agent: VerifiedAgent, token: String, asked: SourceCall) -> Result<Vec<u8>, face::Refused> {
+        let started = Instant::now();
+        let (caller_id, session_id) = (agent.claims.sub.clone(), agent.claims.jti.clone());
+        let mut fields = CallFields { request_id: uuid::Uuid::now_v7().to_string(), caller: caller_id.clone(), session: session_id.clone(), jti: session_id.clone(), ..CallFields::default() };
+        let ready = async {
+            let valid = |s: &str| ai_env_worker::globs::valid_id(s);
+            if !valid(&asked.source) || !valid(&asked.op) {
+                return Err(Refused::new(tonic::Code::InvalidArgument, "invalid source or op name", "invalid"));
+            }
+            (fields.source, fields.op) = (asked.source.clone(), asked.op.clone());
+            let params_json = serde_json::to_vec(&asked.params).unwrap_or_default();
+            (fields.params_hmac, fields.params_bytes) = (self.log.digest(&params_json), params_json.len() as u64);
+            let pass = self.sessions.enter(&session_id, &agent.kid, true, Instant::now()).map_err(session_refusal)?;
+            if !agent.names(&asked.source, &asked.op) || agent.needs_approval(&asked.source, &asked.op) {
+                return Err(not_granted());
+            }
+            let limits = Limits { max_bytes: CALL_ANSWER_MAX as u64, ..Limits::default() };
+            let req = CallRequest { source: asked.source, op: asked.op, params_json, deadline_ms: CALL_S as u32 * 1_000, limits: Some(limits), agent_token: token };
+            let caller = Caller { caller_id, session_id, ..Caller::default() };
+            start(self, req, Granted { agent, caller, pass, conn: None, reads: true }, &mut fields, started).await
+        };
+        match ready.await {
+            Ok(stream) => whole(stream).await,
+            Err(refused) => {
+                if !refused.written {
+                    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    self.log.call(self.now(), &fields, refused.outcome, refused.code as i32, 0, 0, false, millis);
+                }
+                let code = match refused.code {
+                    tonic::Code::PermissionDenied | tonic::Code::NotFound => Why::NotAllowed,
+                    tonic::Code::InvalidArgument => Why::BadRequest,
+                    tonic::Code::ResourceExhausted => Why::Busy,
+                    _ => Why::SourceFault,
+                };
+                Err(no(code, refused.message))
+            }
+        }
+    }
+}
+
+fn no(code: Why, text: String) -> face::Refused {
+    face::Refused { code, text, name: None, until: None }
+}
+
+/// A call's whole answer. One that was cut is none: nobody could read half a JSON text.
+async fn whole(mut stream: CallStream) -> Result<Vec<u8>, face::Refused> {
+    let mut answer = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        if let Some(e) = chunk.error {
+            let text: String = e.message.chars().filter(|c| !c.is_control()).take(300).collect();
+            return Err(no(Why::SourceFault, text));
+        }
+        if chunk.truncated {
+            return Err(no(Why::TooLarge, format!("the answer is longer than {CALL_ANSWER_MAX} bytes")));
+        }
+        answer.extend_from_slice(&chunk.data);
+        if chunk.r#final {
+            return Ok(answer);
+        }
+    }
+    Err(no(Why::SourceFault, "the answer broke off".into()))
 }
 
 /// A call in its tunnel's table whose Invoke is not queued yet (R-38). hyper drops the handler at the enqueue's

@@ -22,8 +22,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use ai_env_messenger::wire::SourceCall;
 use ai_env_relay_proto::v1::relay_server::RelayServer;
 use ai_env_relay_proto::v1::worker_tunnel_server::WorkerTunnelServer;
+use ai_env_worker::agent_jwt::VerifiedAgent;
 use ai_env_worker::keys::{self, Alg};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::Instant;
@@ -37,7 +39,8 @@ use crate::lists::{WorkerEntry, Workers};
 use crate::private::PrivateSvc;
 use crate::registry::{holds_key, Registry, TunnelHandle};
 use crate::lists::{AgentKey, AgentRevoked};
-use crate::messenger::{face::House, Messenger};
+use crate::messenger::face::{House, Look};
+use crate::messenger::Messenger;
 use crate::net::Caller;
 use crate::reqlog::{RequestLog, StatusLine};
 use crate::tls::{cert_word, meter_unauthenticated, unmeter, ConnUse, Conns, Face, KxCounts, PeerInfo, Peered, PrivateBudget, PrivateConn, PrivateConns};
@@ -189,7 +192,8 @@ impl RelayState {
     }
 }
 
-/// What the messenger takes of the relay: the certificate, the agent keys and the revoked tokens, all from the live files.
+/// What the messenger takes of the relay: the certificate, the agent keys and the revoked tokens, all from the live files,
+/// and the panel's look at a data source.
 impl House for RelayState {
     fn tls(&self) -> Option<Arc<rustls::ServerConfig>> {
         self.live.tls.loaded().map(|tls| Arc::clone(&tls.value.messenger))
@@ -206,6 +210,10 @@ impl House for RelayState {
 
     fn now(&self) -> SystemTime {
         self.clock.now()
+    }
+
+    fn look(&self, agent: VerifiedAgent, token: String, asked: SourceCall) -> Look<'_> {
+        Box::pin(self.look_at(agent, token, asked))
     }
 }
 

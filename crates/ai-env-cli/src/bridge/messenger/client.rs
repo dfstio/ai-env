@@ -15,11 +15,11 @@ use crate::bridge::relay::way;
 use crate::bridge::tls;
 use crate::wire::redact::{scrub, Secret};
 use crate::wire::time::parse_rfc3339_utc;
-use ai_env_messenger::limits::{transfer_s, BODY_MAX, FILE_BYTES_MAX, FILE_HEADER, PIECE, SEND_S, TICK_DEAD_S, TRANSFER_WAIT_S, VERSION, VERSION_HEADER};
+use ai_env_messenger::limits::{transfer_s, BODY_MAX, CALL_S, FILE_BYTES_MAX, FILE_HEADER, PIECE, SEND_S, TICK_DEAD_S, TRANSFER_WAIT_S, VERSION, VERSION_HEADER};
 use ai_env_messenger::secrets::{self, Scan};
 use ai_env_messenger::token::{looks_like, peek, Claims, TOKEN_MAX};
 use ai_env_messenger::wire::{
-    valid_file_name, valid_sha256, Code, Delivery, ErrorBody, Event, FileInfo, FileToUpload, Head, NewMessage, Present, Presented, Report, Reported, State, Status, Stored, UploadRequest, Uploaded,
+    valid_file_name, valid_sha256, Code, Delivery, ErrorBody, Event, FileInfo, FileToUpload, Head, NewMessage, Present, Presented, Report, Reported, SourceCall, State, Status, Stored, UploadRequest, Uploaded,
     Uploads, Waiting,
 };
 use ai_env_worker::certs::RELAY_DNS;
@@ -490,6 +490,18 @@ impl Client {
             return Err(Failure::of(Code::TooLarge, format!("the request is {} bytes long; the relay takes {BODY_MAX}", body.len())));
         }
         self.ask(Method::POST, path, Some(body), limit, busy).await
+    }
+
+    /// One call of a data source, for the owner's panel: an op that reads, and its answer. It is asked once, since the page
+    /// asks again by itself. The token is an agent token, and only the name [`CALL_NAME`] may do this.
+    ///
+    /// [`CALL_NAME`]: ai_env_messenger::limits::CALL_NAME
+    pub async fn call<T: DeserializeOwned>(&self, asked: &SourceCall) -> Result<T, Failure> {
+        let body = serde_json::to_vec(asked).map_err(|e| Failure::here(format!("the request cannot be written: {e}")))?;
+        let token = self.token.token()?;
+        // The relay says itself that a source gave no answer in time, a little later.
+        let limit = self.times.connect + Duration::from_secs(CALL_S + 5);
+        self.once(Method::POST, "/v1/call", Some(&token), Some(body.into()), limit).await.and_then(Reply::good).map_err(|miss| miss.failure)?.json()
     }
 
     /// The relay's clock, unix seconds. Needs no token and shows none: any answer has it.

@@ -15,6 +15,8 @@
 //!   room for the others, whatever it does.
 //! - A file is no such body: it passes in pieces ([`Arriving`], [`Leaving`]), and has its limits in
 //!   [`transfer`](super::service::transfer).
+//! - `POST /v1/call` is none of the messenger's requests: [`Face::call`] has its own token and its own room, and the relay
+//!   itself ([`House::look`]) does the work.
 //! - hyper reads the head and frames the bodies. What is no HTTP/1 request at all (a bad line or header, two different
 //!   lengths, a head that is too long) it refuses by itself, with 400, 414 or 431, `Date` and no body, and closes: only
 //!   these answers have no version header.
@@ -33,9 +35,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use ai_env_messenger::limits::{BODY_MAX, TRANSFER_BYTES_MAX, VERSION, VERSION_HEADER};
+use ai_env_messenger::limits::{BODY_MAX, CALL_ANSWER_MAX, CALL_BODY_MAX, CALL_NAME, TRANSFER_BYTES_MAX, VERSION, VERSION_HEADER};
 use ai_env_messenger::token::{self, Verified};
-use ai_env_messenger::wire::{Code, ErrorBody, ErrorInfo};
+use ai_env_messenger::wire::{Code, ErrorBody, ErrorInfo, SourceCall};
+use ai_env_worker::agent_jwt::{self, AgentFault, Trust, VerifiedAgent};
 use bytes::{Buf, Bytes};
 use http::header::{AsHeaderName, AUTHORIZATION, CONNECTION, CONTENT_TYPE};
 use http::{request, HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
@@ -71,6 +74,12 @@ pub const MEMORY_MAX: usize = CONNS as usize * 73_728;
 /// against the unit's `MemoryMax`, and what is in them has given back its place in the room. It is enough for a body of the
 /// largest kind within some seconds over a slow line.
 const SOCKET_BUFFER: usize = 16_384;
+/// The path of [`Face::call`].
+const CALL: &str = "/v1/call";
+/// A call's place: its body, and its answer twice, since the answer grows while it arrives.
+const CALL_PLACE: usize = CALL_BODY_MAX + 2 * CALL_ANSWER_MAX;
+/// The memory for calls: four at once.
+pub const CALLS_ROOM: usize = 4 * CALL_PLACE;
 /// What the kernel holds at most for the connections: Linux takes twice the number that it is given.
 pub const SOCKETS_MAX: usize = CONNS as usize * 2 * 2 * SOCKET_BUFFER;
 /// What rustls keeps of an answer for a reader that is slow. The rest stays in its place in the room.
@@ -103,6 +112,9 @@ impl Port {
     }
 }
 
+/// A data source's answer to [`House::look`], when it is there.
+pub type Look<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, Refused>> + Send + 'a>>;
+
 /// What the face needs of the relay that it is a part of.
 pub trait House: Send + Sync + 'static {
     /// The messenger's TLS settings, from the live `tls.pem`.
@@ -113,6 +125,8 @@ pub trait House: Send + Sync + 'static {
     fn relay_id(&self) -> &str;
     /// The clock.
     fn now(&self) -> SystemTime;
+    /// One call of a data source for the holder of `token`, which is `agent`'s: an op that only reads, and its whole answer.
+    fn look(&self, agent: VerifiedAgent, token: String, asked: SourceCall) -> Look<'_>;
 }
 
 /// A request that the face let through, by its method and path.
@@ -347,13 +361,15 @@ pub struct Face<W: Work> {
     door: Arc<Door>,
     /// Connections that listen now.
     listening: Arc<AtomicU32>,
+    /// Where the calls of data sources have their places.
+    calls: Room,
 }
 
 impl<W: Work> Face<W> {
     /// It serves nothing yet. `callers` says who may knock.
     pub fn new(house: Arc<dyn House>, work: Arc<W>, callers: Callers, limits: FaceLimits) -> Arc<Face<W>> {
         let door = Door::new(callers, limits.clone());
-        Arc::new(Face { house, work, limits, door, listening: Arc::default() })
+        Arc::new(Face { house, work, limits, door, listening: Arc::default(), calls: Room::new(CALLS_ROOM) })
     }
 
     /// Takes connections until `stop`; then no new request, and what runs has a moment to end.
@@ -449,6 +465,12 @@ impl<W: Work> Face<W> {
     async fn request(&self, conn: &Conn, stop: &CancellationToken, asked: Request<Incoming>) -> Response<Out> {
         let (head, body) = asked.into_parts();
         let announced = !body.is_end_stream();
+        if head.uri.path() == CALL {
+            return self.call(conn, stop, &head, body).await.unwrap_or_else(|no| {
+                conn.unread.fetch_or(announced, Ordering::SeqCst);
+                last(refusal(no))
+            });
+        }
         let ready = async {
             let (route, caller, name) = self.enter(conn, stop, &head).await?;
             let body = match route {
@@ -464,7 +486,6 @@ impl<W: Work> Face<W> {
                 return last(refusal(no));
             }
         };
-        let json = |answer| response(StatusCode::OK, "application/json", Out::Whole(Some(answer)));
         let done = match (route, body) {
             (Route::Listen, _) => self.work.listen(&caller).await.map(|lines| last(self.lines(lines))),
             (Route::Download(n, k), _) => self.work.download(&caller, n, k, conn.slot.cut.clone()).await.map(file),
@@ -482,12 +503,8 @@ impl<W: Work> Face<W> {
         })
     }
 
-    /// Everything before a body: what is asked for, by whom, and whether that name may ask now.
-    async fn enter(&self, conn: &Conn, stop: &CancellationToken, head: &request::Parts) -> Result<(Route, W::Caller, String), No> {
-        if head.version != Version::HTTP_11 {
-            return Err(No::Bare(StatusCode::HTTP_VERSION_NOT_SUPPORTED));
-        }
-        let route = route(&head.method, &head.uri).map_err(No::Bare)?;
+    /// Before any token is looked at: the protocol, whether the messenger is open, what checks a token, and the token.
+    fn knock<'h>(&self, conn: &Conn, stop: &CancellationToken, head: &'h request::Parts) -> Result<Knock<'h>, No> {
         if only(&head.headers, VERSION_HEADER) != Some(VERSION.to_string().as_str()) {
             return Err(self.refused(conn, None, Code::BadRequest, "this relay speaks another version of the messenger: update ai-env"));
         }
@@ -502,6 +519,16 @@ impl<W: Work> Face<W> {
             return Err(self.no_token(conn, None, Code::TokenRefused));
         };
         let now = self.house.now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Ok(Knock { key, revoked, text, now })
+    }
+
+    /// Everything before a body: what is asked for, by whom, and whether that name may ask now.
+    async fn enter(&self, conn: &Conn, stop: &CancellationToken, head: &request::Parts) -> Result<(Route, W::Caller, String), No> {
+        if head.version != Version::HTTP_11 {
+            return Err(No::Bare(StatusCode::HTTP_VERSION_NOT_SUPPORTED));
+        }
+        let route = route(&head.method, &head.uri).map_err(No::Bare)?;
+        let Knock { key, revoked, text, now } = self.knock(conn, stop, head)?;
         let token = match token::verify(text, &key.ring, &revoked.revoked, self.house.relay_id(), now) {
             Ok(token) => token,
             Err(refusal) => {
@@ -530,6 +557,57 @@ impl<W: Work> Face<W> {
         Ok((route, caller, name))
     }
 
+    /// `POST /v1/call`: a data source for the owner's panel, whose token is an agent token of the one name that may do this
+    /// without a chat's session. So whoever has an agent's token opens nothing here. Any refusal before the source is asked
+    /// is the connection's last answer.
+    async fn call(&self, conn: &Conn, stop: &CancellationToken, head: &request::Parts, body: Incoming) -> Result<Response<Out>, No> {
+        if head.version != Version::HTTP_11 {
+            return Err(No::Bare(StatusCode::HTTP_VERSION_NOT_SUPPORTED));
+        }
+        if head.uri.authority().is_some() || head.uri.query().is_some() {
+            return Err(No::Bare(StatusCode::NOT_FOUND));
+        }
+        if head.method != Method::POST {
+            return Err(No::Bare(StatusCode::METHOD_NOT_ALLOWED));
+        }
+        let Knock { key, revoked, text, now } = self.knock(conn, stop, head)?;
+        let trust = Trust::Relay { ring: &key.ring, revoked: &revoked.revoked };
+        let agent = agent_jwt::verify(text, trust, self.house.relay_id(), now).map_err(|refusal| {
+            let code = match refusal.fault {
+                AgentFault::Expired => Code::TokenEnded,
+                AgentFault::Revoked => Code::TokenRevoked,
+                _ => Code::TokenRefused,
+            };
+            self.no_token(conn, None, code)
+        })?;
+        let refused = |code, text| self.refused(conn, None, code, text);
+        if agent.claims.sub != CALL_NAME {
+            return Err(refused(Code::NotAllowed, "this call is for the owner's panel alone"));
+        }
+        // No name of the messenger begins so: its agents lose no connection to the panel, whatever they are called.
+        if !conn.slot.prove(&format!("{CALL} {CALL_NAME}")) {
+            return Err(refused(Code::Busy, "too many calls at once: try again"));
+        }
+        let len = match body.size_hint().exact().map(usize::try_from) {
+            None | Some(Ok(0)) => return Err(refused(Code::BadRequest, "this request needs a body and its content-length")),
+            Some(Ok(len)) if len <= CALL_BODY_MAX => len,
+            Some(_) => return Err(refused(Code::TooLarge, "the request is too large")),
+        };
+        let Held { bytes, place } = self.arrive(conn, None, body, len, &self.calls, CALL_PLACE).await?;
+        let asked = serde_json::from_slice::<SourceCall>(&bytes).map_err(|_| refused(Code::BadRequest, "this is no call of a data source"))?;
+        // What the relay says here is in its own record of calls.
+        Ok(match self.house.look(agent, text.to_string(), asked).await {
+            Ok(answer) => {
+                let mut place = place;
+                if let Some(place) = &mut place {
+                    place.shrink(answer.len());
+                }
+                json(Held { bytes: answer.into(), place })
+            }
+            Err(no) => refusal(No::Refused(no)),
+        })
+    }
+
     /// A file's bytes: how many they are has to be said before them.
     fn file(&self, conn: &Conn, name: &str, body: Incoming) -> Result<Arriving, No> {
         match body.size_hint().exact() {
@@ -552,7 +630,13 @@ impl<W: Work> Face<W> {
             (true, Some(Ok(len))) if len <= BODY_MAX => len,
             (true, Some(_)) => return refused(Code::TooLarge, "the request is too large"),
         };
-        let Some(place) = self.work.room(caller).take(3 * len, ms(self.limits.place_ms)).await else {
+        self.arrive(conn, Some(name), body, len, self.work.room(caller), 3 * len).await
+    }
+
+    /// The `len` bytes of a body, once `room` has a place of `size` for them and for what is made of them.
+    async fn arrive(&self, conn: &Conn, name: Option<&str>, body: Incoming, len: usize, room: &Room, size: usize) -> Result<Held, No> {
+        let refused = |code, text| Err(self.refused(conn, name, code, text));
+        let Some(place) = room.take(size, ms(self.limits.place_ms)).await else {
             return refused(Code::Busy, "too many requests at once: try again");
         };
         match tokio::time::timeout(ms(self.limits.body_ms), whole(body, len)).await {
@@ -586,6 +670,15 @@ impl<W: Work> Face<W> {
         };
         self.refused(conn, name, code, text)
     }
+}
+
+/// A request whose token can be checked now.
+struct Knock<'h> {
+    key: Arc<AgentKey>,
+    revoked: Arc<AgentRevoked>,
+    /// The token, as it was sent.
+    text: &'h str,
+    now: u64,
 }
 
 /// What a request brings.
@@ -631,6 +724,11 @@ fn last(mut answer: Response<Out>) -> Response<Out> {
         *answer.version_mut() = Version::HTTP_10;
     }
     answer
+}
+
+/// One JSON text as an answer.
+fn json(answer: Held) -> Response<Out> {
+    response(StatusCode::OK, "application/json", Out::Whole(Some(answer)))
 }
 
 /// An answer. hyper adds `date`, and `content-length` or the chunks.
@@ -1103,6 +1201,9 @@ mod tests {
         }
         fn now(&self) -> SystemTime {
             SystemTime::UNIX_EPOCH + Duration::from_secs(NOW)
+        }
+        fn look(&self, _: VerifiedAgent, _: String, _: SourceCall) -> Look<'_> {
+            unreachable!("tests/panel.rs has the calls")
         }
     }
 

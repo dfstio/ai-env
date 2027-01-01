@@ -52,6 +52,11 @@ path = "tests/standins.rs"
 name = "messenger"
 path = "tests/messenger.rs"
 
+# The panel's look at a data source (`POST /v1/call`), through the same port.
+[[test]]
+name = "panel"
+path = "tests/panel.rs"
+
 # What the messenger takes of memory at most, with an allocator that counts: a program of its own.
 [[test]]
 name = "messenger_memory"

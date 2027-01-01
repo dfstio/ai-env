@@ -2354,7 +2354,7 @@ answer carries a strict Content-Security-Policy, `no-referrer`, `X-Frame-Options
 escaped (each also as JSON with `?json=1`): Sessions (name, VM, moves, cost, each remote chat's session
 token and approvals; a search over names and
 ids), a session (its name, session token and approvals, generations, moves, timeline and cost), VMs (with RUN and
-COST), Audit (live, at most 8 streams), a session's settings diff (read-only) and Cost. The actions: suspend,
+COST), Audit (live, at most 8 streams), a session's settings diff (read-only), Cost and Docker (below). The actions: suspend,
 resume and terminate a VM, refresh the list, migrate a chat, and approve a chat for a relay grant or take that back
 (stage S13; no page mints an agent token). Each goes through a confirm page
 that names its CLI twin (`ai-env vm suspend ID`, …) and issues a nonce bound to it, single use for 5
@@ -2365,6 +2365,31 @@ own credentials: one Touch ID of the ops key per action, which the panel never h
 too. The Run button posts through the page's script (a plain form post under `no-referrer` would
 carry no usable `Origin`, and gets 403).
 The panel's start and stop are audited (`panel_serve`).
+
+**The panel's Docker page** shows your ai-docker servers and changes nothing on them: for each one its state, processor,
+memory, disk and free places, the jobs that run, wait or have ended with their time and the most memory they used, and on
+a page of its own its versions, its containers and what fills its disk. The page asks the servers through the relay, over
+this Mac's tunnel, and refreshes every 30 seconds; a server is asked at most every 10 seconds, however many windows are
+open. A server that does not answer holds up no other one: the page says why, and shows its last values with their time.
+It needs the messenger to be on, whose port it uses (`relay.json`, which `ai-env messenger tokens` writes), servers with
+`enable_admin_source = true`, and an agent token for the name `panel`:
+
+```toml
+[agent_scope.docker-admin]
+url = [
+  { source = "docker-1-docker-admin", ops = ["admin_overview", "admin_jobs_list", "admin_containers_list", "admin_storage_stats"] },
+  { source = "docker-2-docker-admin", ops = ["admin_overview", "admin_jobs_list", "admin_containers_list", "admin_storage_stats"] },
+]
+```
+
+Once the table is new or wider, `ai-env as deployer -- ai-env relay token-key publish` tells the relay (one paste). Then
+`ai-env relay token mint docker-admin --agent panel --ttl 7d --out-dir ~/.config/ai-env/panel` makes the token, with one
+Touch ID, every 7 days. The token says which servers the page shows, so the table names each one in full, without a `*`.
+
+It is the only token that opens a data source without a chat's session token, and the relay holds it to ops that only
+read, to sources that need no approval of a chat, and to answers of at most 256 KiB, four at once. An agent's token opens
+nothing that way, whatever it names: so give the name `panel` to nobody else. Each request has its line in the relay's
+request.log, as every call, and ends with the token: `ai-env relay token revoke --agent panel`.
 
 **The audit.** `audit.jsonl` is at schema v2: every row's `detail.actor` says who wrote it (`cli`,
 `wrapper` or `panel`; the wrapper's detached `vm warm` says `wrapper`, `claude admit --auto` `cli`), and
@@ -3590,6 +3615,10 @@ status line (`messenger`, `messenger_why`). The port is open only while all of t
 
 When one of these ends, every listening agent gets a last line and the port closes within seconds. A fault in the
 messenger's own program ends the messenger alone, until the relay starts again. The data sources go on in every case.
+
+**One request on this port is not the messenger's:** `POST /v1/call`, with which the panel of this Mac reads a data source
+("The panel's Docker page", above). It takes an agent token of the name `panel` and none of the messenger's, has its own
+memory, and is there only while the port is open.
 
 **What it calls.** The relay itself calls nobody. The messenger calls two services of AWS and nothing else: the bucket and
 the table, over at most four connections, and one more for each file that is on its way, with the short-lived keys of a role

@@ -33,7 +33,7 @@ impl Folder {
         Folder::at(&store.root().join("messenger"))
     }
 
-    pub(super) fn at(root: &Path) -> Folder {
+    pub(crate) fn at(root: &Path) -> Folder {
         Folder(root.to_path_buf())
     }
 
@@ -89,14 +89,18 @@ impl Folder {
         Ok(write_atomic_mode(path, text.as_bytes(), 0o600)?)
     }
 
-    /// The messenger's client for the agent `name`, from `relay.json` and `tokens/NAME.jwt`. With another agent's token in that
-    /// file it would read that one's messages and write in its name.
-    pub fn client(&self, name: &str) -> std::result::Result<Client, Failure> {
+    /// `relay.json`.
+    pub fn known_relay(&self) -> std::result::Result<Relay, Failure> {
         let path = self.relay();
         let bad = |why: String| Failure::here(format!("{}: {why}: the owner writes it with ai-env messenger tokens", path.display()));
         let text = read_regular_file(&path).map_err(|e| Failure::here(e.to_string()))?.ok_or_else(|| bad("not found".to_string()))?;
-        let relay: Relay = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
-        let client = Client::new(relay, Arc::new(TokenFile(self.token(name))))?;
+        serde_json::from_str(&text).map_err(|e| bad(e.to_string()))
+    }
+
+    /// The messenger's client for the agent `name`, from `relay.json` and `tokens/NAME.jwt`. With another agent's token in that
+    /// file it would read that one's messages and write in its name.
+    pub fn client(&self, name: &str) -> std::result::Result<Client, Failure> {
+        let client = Client::new(self.known_relay()?, Arc::new(TokenFile(self.token(name))))?;
         // A file that is missing or holds none is told at the first request: a token can come later.
         match client.claims() {
             Ok(claims) if claims.sub != name => Err(Failure::here(format!("{} holds the token of {:?} and not that of {name:?}: the owner writes it anew with ai-env messenger tokens", self.token(name).display(), claims.sub))),

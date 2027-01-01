@@ -13,8 +13,10 @@
 //! ([`sse`]), a running action waited for at most [`STOP_WAIT`], then exit 0.
 //! Each request passes [`guard::judge`] and each response
 //! [`guard::harden`]; pages are rendered by hand ([`html`]) from the models
-//! the CLI's views share ([`model`]).
+//! the CLI's views share ([`model`]). One page asks a network: [`docker`], the
+//! ai-docker servers through the relay, with a token of its own and no Touch ID.
 pub mod actions;
+pub mod docker;
 pub mod guard;
 pub mod html;
 pub mod model;
@@ -85,6 +87,8 @@ pub(crate) struct Shared {
     pub(crate) changes: tokio::sync::broadcast::Sender<actions::ActionView>,
     /// `events` streams open now.
     pub(crate) streams: AtomicUsize,
+    /// What the Docker page knows of the ai-docker servers.
+    pub(crate) docker: Arc<docker::Watch>,
     /// `true` once the panel stops: every `events` stream ends.
     pub(crate) stopping: tokio::sync::watch::Receiver<bool>,
 }
@@ -187,6 +191,7 @@ pub fn cmd_serve(store: &Keystore, port: Option<u16>, bind: Option<&str>) -> cra
         jobs: Mutex::new(jobs),
         changes: tokio::sync::broadcast::channel(64).0,
         streams: AtomicUsize::new(0),
+        docker: Arc::new(docker::Watch::new(store)),
         stopping,
     });
     std::thread::scope(|s| {

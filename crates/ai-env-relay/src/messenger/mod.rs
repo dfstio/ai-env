@@ -55,7 +55,7 @@ pub const SHARE: usize = 33_554_432;
 /// What the messenger holds at most for its texts and its calls: the rooms, what the face, the service and the log hold
 /// beside them, and the connections to AWS, each with an answer. The test `messenger_memory` measures it.
 pub const MEMORY_MAX: usize =
-    REQUESTS_ROOM + LINES_ROOM + face::MEMORY_MAX + service::MEMORY_MAX + log::MEMORY_MAX + aws::CONNS_MAX * (aws::CONN_MEMORY + aws::dynamo::ANSWER_MAX);
+    REQUESTS_ROOM + LINES_ROOM + face::CALLS_ROOM + face::MEMORY_MAX + service::MEMORY_MAX + log::MEMORY_MAX + aws::CONNS_MAX * (aws::CONN_MEMORY + aws::dynamo::ANSWER_MAX);
 /// The file with the keys for AWS is read this often.
 const KEYS: Duration = Duration::from_secs(5);
 /// The owner's entries are read this often.

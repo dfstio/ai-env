@@ -5,9 +5,12 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
+use ai_env_messenger::wire::SourceCall;
+use ai_env_worker::agent_jwt::VerifiedAgent;
 use serde_json::json;
 use tokio::net::TcpStream;
 
+use super::face::Look;
 use crate::lists::{AgentKey, AgentRevoked};
 use crate::test_aws::{until, Cloud, Service, Trouble, BUCKET, REGION, TABLE};
 use crate::test_keys::key_seed;
@@ -45,6 +48,9 @@ impl House for TestHouse {
         assert!(!self.no_time.swap(false, Ordering::SeqCst), "the test breaks the program here");
         Clock::now(self)
     }
+    fn look(&self, _: VerifiedAgent, _: String, _: SourceCall) -> Look<'_> {
+        unreachable!("tests/panel.rs has the calls")
+    }
 }
 
 /// `config.rs` counts [`SHARE`] alone, so whatever is added here has to stay below it.
@@ -53,16 +59,17 @@ fn the_messengers_share_holds_all_of_its_terms() {
     use super::service::transfer;
     assert_eq!((REQUESTS_ROOM, LINES_ROOM), (3 * 1_048_576, 2 * 1_048_576), "every text, body, answer and line");
     assert_eq!(face::MEMORY_MAX, 64 * 73_728, "64 connections with 72 KiB of buffers each");
+    assert_eq!(face::CALLS_ROOM, 4 * (8_192 + 2 * 262_144), "four calls of the panel");
     assert_eq!(record::QUEUE_BYTES, 327_680, "128 entries that wait for S3");
     assert_eq!(service::MEMORY_MAX, 327_680 + 2 * 82_432 + 4 * 262_144, "that queue, two texts that are searched, four sends at work in the table");
     assert_eq!(log::MEMORY_MAX, 2 * 1_572_864 + 524_288 + 2 * 245_760, "two files in /run, the lines that wait and the one at work");
     assert_eq!(aws::CONNS_MAX * (aws::CONN_MEMORY + aws::dynamo::ANSWER_MAX), 2_883_584, "four connections to AWS with an answer each");
-    assert_eq!(MEMORY_MAX, 18_547_712, "the texts and the calls");
+    assert_eq!(MEMORY_MAX, 20_677_632, "the texts and the calls");
     // Each: its connection to S3, four pieces, a search, the kernel's buffers for S3, and what it keeps itself.
     assert_eq!(transfer::MEMORY_MAX, 4 * (196_608 + 4 * 65_536 + 82_432 + 524_288 + 16_384), "four transfers");
     assert_eq!(face::SOCKETS_MAX, 4_194_304, "the kernel's buffers for the port");
     let all = MEMORY_MAX + transfer::MEMORY_MAX + face::SOCKETS_MAX;
-    assert_eq!((all, SHARE), (27_069_440, 32 * 1_048_576));
+    assert_eq!((all, SHARE), (29_199_360, 32 * 1_048_576));
     assert!(all < SHARE);
 }
 

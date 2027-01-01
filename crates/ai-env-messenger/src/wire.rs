@@ -17,9 +17,13 @@
 //! | `GET /v1/messages/N/status` | | [`Status`] |
 //! | `POST /v1/messages/N/state` | [`Report`] | [`Reported`] |
 //! | `GET /v1/messages/N/files/K` | | the bytes, and [`FileInfo`] in [`FILE_HEADER`](crate::limits::FILE_HEADER) |
+//! | `POST /v1/call` | [`SourceCall`] | the source's own JSON |
 //!
 //! A file's bytes have a `content-length` and come without chunks. Their sender announced them first, and gets "busy" there,
 //! before one of them moves.
+//!
+//! The last one is no request of an agent: the owner's panel reads a data source with it, and its token is an agent token
+//! (`ai_env_worker::agent_jwt`) of the name [`CALL_NAME`](crate::limits::CALL_NAME).
 //!
 //! Any refusal is an [`ErrorBody`] under its [`Code::status`].
 
@@ -110,6 +114,19 @@ impl State {
                 | (State::Failed, State::Failed)
         )
     }
+}
+
+/// `POST /v1/call`: one call of an op that only reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCall {
+    /// The source's name.
+    pub source: String,
+    /// The op's name.
+    pub op: String,
+    /// Its parameters.
+    #[serde(default)]
+    pub params: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `POST /v1/present`: shows a new token, which makes the older ones of its name end at once.
@@ -451,6 +468,8 @@ pub enum Code {
     Off,
     /// S3 or DynamoDB did not take it, or did not say whether they did. The same request again, with the same id, settles it.
     StoreFault,
+    /// The data source is not connected, or it answered with an error, or not in time.
+    SourceFault,
     /// A code that a newer relay knows and this program does not.
     #[serde(other)]
     Unknown,
@@ -467,6 +486,7 @@ impl Code {
             Code::TooLarge => 413,
             Code::BadRequest | Code::BadJson | Code::SecretFound | Code::FileMissing | Code::FileUnchecked | Code::Unknown => 422,
             Code::Paused | Code::InboxFull | Code::FilesUsedUp | Code::Busy => 429,
+            Code::SourceFault => 502,
             Code::Off | Code::StoreFault => 503,
         }
     }

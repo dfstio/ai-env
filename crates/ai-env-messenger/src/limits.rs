@@ -59,6 +59,15 @@ pub const TRANSFER_WAIT_S: u64 = 600;
 pub const TICK_S: u64 = 20;
 /// Without one for this long, the listener connects again.
 pub const TICK_DEAD_S: u64 = 60;
+/// The longest body of a [`SourceCall`](crate::wire::SourceCall).
+pub const CALL_BODY_MAX: usize = 8_192;
+/// The longest answer to one.
+pub const CALL_ANSWER_MAX: usize = 262_144;
+/// The source's time for one.
+pub const CALL_S: u64 = 10;
+/// The `sub` of the agent token that may make one: `ai-env relay token mint SCOPE --agent panel`. Every other name's token
+/// opens a source only with a chat's session token beside it.
+pub const CALL_NAME: &str = "panel";
 /// How far two clocks may differ.
 pub const CLOCK_SKEW_S: u64 = 60;
 
@@ -77,6 +86,7 @@ mod tests {
         assert_eq!((VERSION, VERSION_HEADER, PORT), (1, "ai-env-msg", 8443));
         assert_eq!((TRANSFER_BYTES_MAX, PIECE, FILE_HEADER), (1_000_000_000, 64 * 1_024, "ai-env-msg-file"));
         assert_eq!((UPLOAD_S, TRANSFER_STILL_S, TRANSFER_WAIT_S), (3_600, 30, 600));
+        assert_eq!((CALL_BODY_MAX, CALL_ANSWER_MAX, CALL_S, CALL_NAME), (8 * 1_024, 256 * 1_024, 10, "panel"));
         assert_eq!([0, 99_999, 100_000, FILE_BYTES_MAX, TRANSFER_BYTES_MAX].map(transfer_s), [120, 120, 121, 1_120, 10_120]);
         assert_eq!((TOKEN_TTL_S, WAIT_S, KEEP_S), (7 * 86_400, 7 * 86_400, 30 * 86_400));
         assert_eq!((PER_HOUR_DEFAULT, PER_HOUR_MAX, PAUSE_S, WAITING_MAX), (60, 3_600, 3_600, 50));

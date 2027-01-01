@@ -805,6 +805,10 @@ fn headers_and_no_cookie_everywhere() {
         ("sessions", p.get(""), 200),
         ("sessions json", p.get("?json=1"), 200),
         ("vms", p.get("vms"), 200),
+        ("docker", p.get("docker"), 200),
+        ("docker json", p.get("docker?json=1"), 200),
+        ("no such docker server", p.get("docker/docker-1"), 404),
+        ("bad docker query", p.get("docker?x=1"), 400),
         ("audit", p.get("audit"), 200),
         ("audit json", p.get("audit?json=1"), 200),
         ("app.js", p.get("assets/app.js"), 200),
@@ -834,7 +838,7 @@ fn headers_and_no_cookie_everywhere() {
         }
     }
     assert!(cases.iter().find(|c| c.0 == "head").unwrap().1.body.is_empty(), "HEAD has no body");
-    assert_eq!(cases[5].1.header("content-type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(cases.iter().find(|c| c.0 == "app.js").unwrap().1.header("content-type"), Some("text/javascript; charset=utf-8"));
     let page = cases[0].1.text();
     assert!(page.contains("<body data-root=\"./\"") && !page.contains("style=") && !page.contains("<style") && page.matches("<script").count() == 1, "{page}");
     let stream = p.events("");
@@ -931,6 +935,24 @@ fn pages_render_escaped() {
     check("cost", &p.get("cost"), &["window "]);
     check("cost since", &p.get("cost?since=2026-10-22"), &["window "]);
     assert_eq!(p.get("cost?since=yesterday").status, 400);
+    assert_eq!(p.stop().0, Some(0));
+}
+
+/// The Docker page before its owner made a token for it: it opens, asks nobody, and says with which command the token
+/// is made and where it belongs. The page's other states are tested beside its code, with a relay that answers.
+#[test]
+fn the_docker_page_says_how_to_get_its_token() {
+    let w = World::new();
+    let p = w.serve(&[]);
+    let page = p.get("docker");
+    assert_eq!((page.status, page.header("content-type")), (200, Some("text/html; charset=utf-8")), "{}", page.text());
+    let text = page.text();
+    for part in ["<h1>Docker</h1>", "panel.env: there is no such file", "ai-env relay token mint SCOPE --agent panel --ttl 7d --out-dir ", "no server", "<a href=\"./docker\">Docker</a>"] {
+        assert!(text.contains(part), "no {part}:\n{text}");
+    }
+    let model = p.get("docker?json=1").json();
+    assert_eq!((&model["servers"], &model["until"]), (&serde_json::json!([]), &Value::Null), "{model}");
+    assert!(model["problem"].as_str().is_some_and(|why| why.contains("there is no such file")), "{model}");
     assert_eq!(p.stop().0, Some(0));
 }
 

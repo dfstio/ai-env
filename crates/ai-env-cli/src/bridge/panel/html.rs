@@ -4,6 +4,7 @@
 //! top pages, `../` one level below the bearer) and put on
 //! `<body data-root>`, where `assets/app.js` reads it.
 use super::actions::{Action, ActionView, NO_TARGET};
+use super::docker::{Docker, Job, Lane, Server};
 use super::model::{AccessPanel, AuditPage, Confirm, CostPage, SessionPage, Sessions, SettingsPage};
 use super::REFRESH_S;
 use crate::bridge::audit::read::Read;
@@ -11,11 +12,12 @@ use crate::bridge::registry::{SessionRow, VmEntry};
 use crate::bridge::title::{self, inert};
 use crate::bridge::vm::cmd::fmt_secs;
 use crate::bridge::vm::ops::Survey;
+use crate::bridge::workspace::snapshot::human_bytes;
 use crate::wire::redact::scrub;
 
 /// The root prefix of a top page.
 pub const TOP: &str = "./";
-/// The root prefix of a page one level below the bearer (`session/<sid>`, `settings/<sid>`, `actions/<nonce>`).
+/// The root prefix of a page one level below the bearer (`session/<sid>`, `settings/<sid>`, `actions/<nonce>`, `docker/<server>`).
 pub const BELOW: &str = "../";
 
 /// `&`, `<`, `>`, `"` and `'` as entities: every value a page shows.
@@ -125,7 +127,7 @@ pub fn page(root: &str, title: &str, refresh: bool, attrs: &[(&str, &str)], main
     let attrs: String = attrs.iter().map(|(k, v)| format!(" data-{k}=\"{}\"", esc(v))).collect();
     let root_e = esc(root);
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n{refresh}<title>{} · ai-env panel</title>\n<link rel=\"stylesheet\" href=\"{root_e}assets/app.css\">\n<script src=\"{root_e}assets/app.js\" defer></script>\n</head>\n<body data-root=\"{root_e}\"{attrs}>\n<nav><a href=\"{root_e}\">Sessions</a> <a href=\"{root_e}vms\">VMs</a> <a href=\"{root_e}audit\">Audit</a> <a href=\"{root_e}cost\">Cost</a></nav>\n<main>\n<h1>{}</h1>\n{main}</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n{refresh}<title>{} · ai-env panel</title>\n<link rel=\"stylesheet\" href=\"{root_e}assets/app.css\">\n<script src=\"{root_e}assets/app.js\" defer></script>\n</head>\n<body data-root=\"{root_e}\"{attrs}>\n<nav><a href=\"{root_e}\">Sessions</a> <a href=\"{root_e}vms\">VMs</a> <a href=\"{root_e}audit\">Audit</a> <a href=\"{root_e}cost\">Cost</a> <a href=\"{root_e}docker\">Docker</a></nav>\n<main>\n<h1>{}</h1>\n{main}</main>\n</body>\n</html>\n",
         esc(title),
         esc(title)
     )
@@ -320,6 +322,193 @@ pub fn vms(s: &Survey) -> String {
         table(&["ID", "State", "Seen", "Age", "Wall left", "Run", "Cost", "Where", "Source", ""], &rows, "no VMs (TERMINATED hidden)")
     );
     page(TOP, "VMs", true, &[("page", "vms")], &main)
+}
+
+/// `12.3 GiB`, and the smaller ones as [`human_bytes`] writes them.
+fn size(bytes: u64) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    if bytes as f64 >= GIB { format!("{:.1} GiB", bytes as f64 / GIB) } else { human_bytes(bytes) }
+}
+
+/// A cell with a bar for `part` of `whole` and the text that says it: the bar alone says nothing to a reader of the page.
+fn share(part: f64, whole: f64, text: &str) -> String {
+    let percent = if whole > 0.0 { (100.0 * part / whole).clamp(0.0, 100.0) } else { 0.0 };
+    format!("<td class=\"bar\"><progress max=\"100\" value=\"{percent:.0}\" aria-hidden=\"true\"></progress>{}</td>", esc(text))
+}
+
+/// A cell with a text that a server took from somebody's job.
+fn foreign(text: &str) -> String {
+    format!("<td class=\"detail\">{}</td>", esc(&inert(if text.is_empty() { "-" } else { text })))
+}
+
+/// How a server is, in words.
+fn server_state(s: &Server) -> String {
+    let Some(seen) = &s.seen else { return "no answer".to_string() };
+    let mut words = vec![match seen.overview.load_advisory.scheduler_mode.as_str() {
+        "accepting" => "takes jobs",
+        "draining" => "takes no new jobs, ends its last ones",
+        "paused" => "paused",
+        other => other,
+    }];
+    match seen.overview.nvme_watermark.as_str() {
+        "" | "normal" => {}
+        "gc_active" => words.push("cleans its disk"),
+        "warning_floor" => words.push("little disk left"),
+        "floor_refusing" => words.push("disk full: refuses jobs"),
+        other => words.push(other),
+    }
+    if s.trouble.is_some() {
+        words.push("no answer now");
+    }
+    words.join("; ")
+}
+
+/// When a server said this.
+fn seen_ago(s: &Server, now: u64) -> String {
+    s.seen_at.map_or_else(|| "-".to_string(), |at| if now.saturating_sub(at) < 60 { "now".to_string() } else { format!("{} ago", age(Some(at), now)) })
+}
+
+/// A job with its server's name.
+type JobOf<'a> = (&'a str, &'a Job);
+
+/// The jobs of some servers.
+fn docker_jobs(jobs: &[JobOf<'_>], now: u64, empty: &str) -> String {
+    let rows: Vec<Vec<String>> = jobs
+        .iter()
+        .map(|(server, j)| {
+            let time = fmt_secs(i64::try_from(j.duration_ms / 1_000).unwrap_or(i64::MAX));
+            let ended = if j.runs() || j.waits() { "-".to_string() } else { format!("{} ago", age(Some(j.ended()), now)) };
+            vec![
+                td(server),
+                foreign(&j.job_id),
+                td(&j.state.replace('_', " ")),
+                td(&j.profile),
+                td(&if j.waits() { format!("waits {}", age(Some(j.started_unix_s), now)) } else { time }),
+                td(&if j.peak_memory_bytes == 0 { "-".to_string() } else { size(j.peak_memory_bytes) }),
+                td(&ended),
+                foreign(&j.session_hash),
+            ]
+        })
+        .collect();
+    table(&["Server", "Job", "State", "Profile", "Time", "Most memory", "Ended", "Chat"], &rows, empty)
+}
+
+/// The jobs that are there now, the running ones first, and those that ended, the last one first.
+fn now_and_ended<'a>(servers: impl Iterator<Item = &'a Server>) -> (Vec<JobOf<'a>>, Vec<JobOf<'a>>) {
+    let all = servers.flat_map(|s| s.seen.iter().flat_map(|seen| &seen.jobs).map(|j| (s.name.as_str(), j)));
+    let (mut here, mut ended): (Vec<_>, Vec<_>) = all.partition(|(_, j)| j.runs() || j.waits());
+    here.sort_by_key(|(_, j)| (j.waits(), j.started_unix_s));
+    ended.sort_by_key(|(_, j)| std::cmp::Reverse(j.ended()));
+    (here, ended)
+}
+
+/// Why a page about `servers` does not show everything, or not the values of now.
+fn docker_notes(d: &Docker, servers: &[Server]) -> String {
+    let mut out: String = d.problem.iter().map(|p| format!("<p class=\"error\">{}</p>\n", esc(p))).collect();
+    for s in servers {
+        if let Some(why) = &s.trouble {
+            let then = s.seen_at.map_or_else(String::new, |at| format!(" The values are of {}.", crate::wire::time::rfc3339_utc(at)));
+            out.push_str(&format!("<p class=\"error\">{}: {}.{}</p>\n", esc(&s.name), esc(why.trim_end_matches('.')), esc(&then)));
+        }
+    }
+    out
+}
+
+/// The row of a server in the table of all.
+fn docker_row(s: &Server, now: u64) -> Vec<String> {
+    let mut row = vec![format!("<td class=\"name\">{}</td>", link(&format!("{TOP}docker/{}", s.name), &s.name)), td(&server_state(s))];
+    let Some(seen) = &s.seen else {
+        row.extend(std::iter::repeat_n(td("-"), 8));
+        return row;
+    };
+    let (o, load) = (&seen.overview, &seen.overview.load_advisory);
+    let places = |lane: &Lane| td(&format!("{} of {}", lane.effective_max_slots.saturating_sub(lane.used_slots), lane.total_slots));
+    row.extend([
+        share(load.cpu_usage_pct, 100.0, &format!("{:.0} %", load.cpu_usage_pct)),
+        share(o.ram_used_bytes as f64, o.ram_total_bytes as f64, &format!("{} of {}", size(o.ram_used_bytes), size(o.ram_total_bytes))),
+        share(load.ram_reserved_mb as f64, load.ram_schedulable_mb as f64, &format!("{} of {}", size(load.ram_reserved_mb << 20), size(load.ram_schedulable_mb << 20))),
+        places(&load.heavy_lane),
+        places(&load.light_lane),
+        td(&(load.heavy_lane.queued_jobs + load.light_lane.queued_jobs).to_string()),
+        share(o.nvme_used_bytes as f64, o.nvme_total_bytes as f64, &format!("{} free of {}", size(o.nvme_free_bytes), size(o.nvme_total_bytes))),
+        td(&seen_ago(s, now)),
+    ]);
+    row
+}
+
+/// Ended jobs on the page of all servers.
+const ENDED_SHOWN: usize = 30;
+
+/// `/docker`: the ai-docker servers, what they do now and what ended last.
+#[must_use]
+pub fn docker(d: &Docker) -> String {
+    let rows: Vec<Vec<String>> = d.servers.iter().map(|s| docker_row(s, d.now)).collect();
+    let (here, ended) = now_and_ended(d.servers.iter());
+    let ended = &ended[..ended.len().min(ENDED_SHOWN)];
+    let until = d.until.map_or_else(String::new, |at| format!(" The token of this page ends {}.", crate::wire::time::rfc3339_utc(at)));
+    let main = format!(
+        "{}{}<h2>Jobs now</h2>\n{}<h2>Ended last</h2>\n{}<p class=\"note\">This page only shows; it changes nothing on a server.{}</p>\n",
+        docker_notes(d, &d.servers),
+        table(&["Server", "State", "CPU", "Memory", "Reserved for jobs", "Free places, large", "Free places, small", "Waiting", "Disk", "Seen"], &rows, "no server"),
+        docker_jobs(&here, d.now, "no job runs or waits"),
+        docker_jobs(ended, d.now, "no job ended yet"),
+        esc(&until),
+    );
+    page(TOP, "Docker", true, &[("page", "docker")], &main)
+}
+
+/// `/docker/<server>`: one of them, with its containers, its disk and every job that it still knows.
+#[must_use]
+pub fn docker_server(d: &Docker, s: &Server) -> String {
+    let mut main = docker_notes(d, std::slice::from_ref(s));
+    if let Some(seen) = &s.seen {
+        let (o, load, disk) = (&seen.overview, &seen.overview.load_advisory, &seen.storage);
+        let head = [
+            ("state", server_state(s)),
+            ("seen", seen_ago(s, d.now)),
+            ("ai-docker", format!("{} ({})", o.ai_docker_version, o.git_sha.chars().take(8).collect::<String>())),
+            ("Docker", o.docker_engine_version.clone()),
+            ("CPU", format!("{:.0} % of {}, load {:.1}", load.cpu_usage_pct, load.vcpu_total, load.load_avg_1m)),
+            ("memory", format!("{} of {}", size(o.ram_used_bytes), size(o.ram_total_bytes))),
+            ("reserved for jobs", format!("{} of {}", size(load.ram_reserved_mb << 20), size(load.ram_schedulable_mb << 20))),
+            ("image builds now", load.active_image_builds.to_string()),
+        ];
+        main.push_str(&format!("<dl>\n{}</dl>\n", head.iter().map(|(k, v)| format!("<dt>{}</dt><dd>{}</dd>\n", esc(k), esc(v))).collect::<String>()));
+        let (here, ended) = now_and_ended(std::iter::once(s));
+        main.push_str(&format!("<h2>Jobs now</h2>\n{}", docker_jobs(&here, d.now, "no job runs or waits")));
+        let containers: Vec<Vec<String>> = seen
+            .containers
+            .iter()
+            .map(|c| {
+                vec![
+                    foreign(&c.name),
+                    foreign(&c.image),
+                    td(&c.state),
+                    td(&format!("{:.0} %", c.cpu_pct)),
+                    share(c.memory_usage_bytes as f64, c.memory_limit_bytes as f64, &format!("{} of {}", size(c.memory_usage_bytes), size(c.memory_limit_bytes))),
+                    td(&fmt_secs(i64::try_from(c.elapsed_s).unwrap_or(i64::MAX))),
+                    foreign(c.job_id.as_deref().unwrap_or("-")),
+                ]
+            })
+            .collect();
+        main.push_str(&format!("<h2>Containers</h2>\n{}", table(&["Name", "Image", "State", "CPU", "Memory", "Up", "Job"], &containers, "no container runs")));
+        let used = disk.nvme_total_bytes.saturating_sub(disk.nvme_free_bytes);
+        let kinds = [
+            ("images", disk.images_bytes),
+            ("containers", disk.containers_rw_bytes),
+            ("volumes", disk.volumes_bytes),
+            ("cache of image builds", disk.buildkit_cache_bytes),
+            ("mirrors", disk.mirrors_bytes),
+            ("shared caches", disk.shared_caches_bytes),
+            ("snapshots", disk.snapshots_bytes),
+        ];
+        let known = kinds.iter().map(|(_, bytes)| *bytes).fold(0, u64::saturating_add);
+        let rest = [("everything else", used.saturating_sub(known)), ("free", disk.nvme_free_bytes)];
+        let rows: Vec<Vec<String>> = kinds.iter().chain(&rest).map(|(what, bytes)| vec![td(what), share(*bytes as f64, disk.nvme_total_bytes as f64, &size(*bytes))]).collect();
+        main.push_str(&format!("<h2>Disk, {}</h2>\n{}", esc(&size(disk.nvme_total_bytes)), table(&["What", "Size"], &rows, "")));
+        main.push_str(&format!("<h2>Ended jobs</h2>\n{}", docker_jobs(&ended, d.now, "no job ended yet")));
+    }
+    page(BELOW, &s.name, true, &[("page", "docker")], &main)
 }
 
 /// One audit row's cells: time, actor, event, session (8), VM, the other detail keys; scrubbed again.

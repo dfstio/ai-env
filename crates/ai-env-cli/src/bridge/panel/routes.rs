@@ -275,6 +275,11 @@ async fn get(shared: &Arc<Shared>, rest: &str, q: &Query, head: bool) -> Respons
                 Err(e) => page_error(TOP, &e, json),
             }
         }
+        "/docker" if q.only(&["json"]) => match shared.docker.page(None, now).await {
+            Ok(m) if json => json_doc(&m),
+            Ok(m) => html_page(html::docker(&m)),
+            Err(e) => page_error(TOP, &e, json),
+        },
         "/confirm" if q.only(&["json", "action", "target"]) => {
             let (Some(action), Some(target)) = (q.get("action").and_then(Action::from_word), q.get("target").map(str::to_string)) else {
                 return refusal(StatusCode::BAD_REQUEST);
@@ -303,7 +308,7 @@ async fn get(shared: &Arc<Shared>, rest: &str, q: &Query, head: bool) -> Respons
         }
         "/assets/app.js" if q.only(&[]) => typed(StatusCode::OK, "text/javascript; charset=utf-8", APP_JS.to_string()),
         "/assets/app.css" if q.only(&[]) => typed(StatusCode::OK, "text/css; charset=utf-8", APP_CSS.to_string()),
-        "/" | "/vms" | "/audit" | "/cost" | "/confirm" | "/events" | "/assets/app.js" | "/assets/app.css" => refusal(StatusCode::BAD_REQUEST),
+        "/" | "/vms" | "/audit" | "/cost" | "/docker" | "/confirm" | "/events" | "/assets/app.js" | "/assets/app.css" => refusal(StatusCode::BAD_REQUEST),
         _ => {
             if !q.only(&["json"]) {
                 return refusal(StatusCode::BAD_REQUEST);
@@ -319,6 +324,16 @@ async fn get(shared: &Arc<Shared>, rest: &str, q: &Query, head: bool) -> Respons
                 return match blocking(move || model::settings(&paths, &sid)).await {
                     Ok(m) if json => json_doc(&m.diff),
                     Ok(m) => html_page(html::settings(&m)),
+                    Err(e) => page_error(BELOW, &e, json),
+                };
+            }
+            if let Some(name) = below("/docker/") {
+                return match shared.docker.page(Some(name), now).await {
+                    Ok(m) => match m.servers.first() {
+                        Some(s) if json => json_doc(s),
+                        Some(s) => html_page(html::docker_server(&m, s)),
+                        None => plain(StatusCode::NOT_FOUND, "not found: no token of the Docker page names such a server"),
+                    },
                     Err(e) => page_error(BELOW, &e, json),
                 };
             }
