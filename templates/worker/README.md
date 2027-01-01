@@ -43,10 +43,11 @@ public. Keep that list in your repository's own pre-push hook.
    own user owns (and `/etc/ai-env-worker` is `root:ai-env-worker`, 0750).
 2. Ask the deployer to allow it:
    `ai-env as deployer -- ai-env relay allow <worker-id> --key <the printed key> --sources '<glob>'`.
-3. Ask the deployer to list the address the server dials from, a NAT gateway's on a private network:
-   `ai-env as deployer -- ai-env relay allow-ip 203.0.113.10 --label <what it is>` (a bare address is a /32,
-   and `a.b.c.d/n` a network; a year by default, at most two with `--not-after`). The relay applies it within
-   60 s.
+3. Give the server a tunnel: the relay has no public address, and a bastion passes its connection on. The server's
+   network and its key for the bastion go into the bastion's configuration. On the server a systemd socket,
+   `relay-tunnel.socket`, listens on `127.0.0.1:28444` and starts one SSH connection (examples in the `deploy/` of
+   https://github.com/dfstio/ai-docker); the worker's `relay` is that address. ai-env's README says more ("A server's
+   tunnel").
 4. Install the relay CA's certificate, which `ai-env relay ca` prints on the Mac, as
    `/etc/ai-env-worker/relay-ca.pem`: it is the worker's only trust anchor.
 5. Install the owner's public keys as `/etc/ai-env-worker/agent-ring.json`: [Agent tokens](#agent-tokens). The
@@ -154,30 +155,26 @@ so the process could read more than it serves: add it only on a server that serv
 ## On the Mac
 
 Set `signer = "agent"` (and no `key_file`): the worker then signs through `ai-env relay agent`, which
-must be running, so the Mac's worker key never leaves ai-env's keystore. The Mac's address moves, so it goes on
-the relay's list for a time: `ai-env as deployer -- ai-env relay allow-ip --mine` lists it as a /32 labelled
-`mac` for 24 hours (`--hours N`, at most 168). Run it again on another network, or when `ai-env relay status`
-says `[warn] peer mac lapsed at …`: the entry's end closes this worker's tunnel. A client certificate's two
+must be running, so the Mac's worker key never leaves ai-env's keystore. Its `relay` is `127.0.0.1:28444` too:
+`ai-env relay way start` starts this Mac's tunnel, and `ai-env relay way status` says what is missing. A client certificate's two
 files go in the bridge's `state/`: `state/relay-client.key` (0600, made by this binary's `tls-keygen`) and
 `state/relay-client.pem`.
 
 ## When it cannot connect
 
-A connection that times out is the relay's allowlist and no network fault: the instance's kernel drops the SYN
-of any address off the list, and the relay's log holds no line for it. `ai-env relay status` on the Mac shows
-the entries in force. With no fresh list the relay refuses everyone.
+A connection refused at `127.0.0.1:28444` means that no tunnel listens there, and one that ends before TLS that the
+tunnel does not reach the relay: the bastion does not answer from this network, or it refuses this server's key. The log
+of the tunnel's own unit says which (on the Mac `ai-env relay way status`).
 
-A connection closed before TLS is a ban: 20 faults within 10 minutes ban a listed address for 15. A fault is a
-refused handshake (a wrong key, an id or an entry not in force), no `Open` within 5 s of the TLS accept, a TLS
-handshake past its 3 s, or one that fails once the client sent a byte (a stale `relay_ca` file does that). An
-address that holds a live tunnel, or ended one less than 10 minutes ago, counts no fault. One SDK worker per
-address never bans itself: it backs off 1, 2, 4 … 60 s, and waits at least 60 s after `authentication failed`.
-Two workers behind one address, restarts or `check` runs from it can pass 20.
+A connection closed right after TLS can be a ban: 20 faults within 10 minutes shut a client certificate out for 15. A
+fault is a refused handshake (a wrong key, an id or an entry not in force) or no `Open` within 5 s of the TLS accept. A
+certificate that holds a live tunnel, or ended one less than 10 minutes ago, counts no fault. One SDK worker never bans
+itself: it backs off 1, 2, 4 … 60 s, and waits at least 60 s after `authentication failed`. Two workers with one
+certificate, restarts or `check` runs with it can pass 20.
 
-A running worker's log says `the relay tunnel ended; the next dial waits`, with the relay's reason: `peer
-revoked` when its address left the list or its entry lapsed, `the peers list is not loaded` or `the peers list
-is stale` when the relay lost the list, `inbound rate` or `catalog rate` past its tunnel's budget (600 frames
-and 32 MiB a minute of what it sends unasked, six catalogs a minute). The worker dials again by itself.
+A running worker's log says `the relay tunnel ended; the next dial waits`, with the relay's reason, such as `inbound
+rate` or `catalog rate` past its tunnel's budget (600 frames and 32 MiB a minute of what it sends unasked, six catalogs a
+minute). The worker dials again by itself.
 
 ## Stopping it
 

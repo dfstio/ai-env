@@ -4,7 +4,7 @@
 #
 # Part A (the agent; read-only against AWS, this shell's own credentials, the agent's own account): infra-install,
 # infra-typecheck, check-policies, preview-scratch; S13's relay-artifact and relay-reload-gz build locally, keyless;
-# npm-check, npm-allow and npm-update need no AWS at all.
+# npm-check, npm-allow, npm-update and infra-plans need no AWS at all.
 # Part B (Mike; creates or changes AWS resources), each target as one of the stack's AWS identities
 # (plans/s8-operators-plan.md §7; TIER below asks once per top-level make):
 #   the deployer (ai-env-deployer, its key pasted from Strongbox): deploy, preview, deploy-policies, runtime-key, ops-key,
@@ -23,7 +23,7 @@
 # switch), and nothing writes, prints or passes the dev stack's passphrase as an argument: the targets that need it
 # unseal its sealed file through `ai-env run -f` (A39, which amends D17; PASS_TARGETS below). The image lifecycle and
 # egress logic lives in infra/scripts/ops.sh (bash 3.2).
-.PHONY: infra-install infra-typecheck npm-check npm-signatures npm-allow npm-update check-policies preview-scratch preview deploy deploy-policies image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
+.PHONY: infra-install infra-typecheck npm-check npm-signatures npm-allow npm-update check-policies preview-scratch infra-plans preview deploy deploy-policies image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
         connector-status connector-wait connector-probe connector-delete egress-logs allowlist-reload proxy-stop proxy-start proxy-patch claude-update \
         preview-run deploy-run deploy-policies-run image-wait-run image-status-run image-versions-run image-builds-run image-deactivate-run image-activate-run image-prune-run image-delete-run logs-run \
         runtime-key-run ops-key-run deployer-key-run operator-keys-run destroy-run connector-status-run connector-wait-run connector-probe-run connector-delete-run egress-logs-run \
@@ -165,7 +165,7 @@ EGRESS_CONFIG      := $(INFRA)/egress-config.json
 EGRESS_LOG_GROUP   := $(shell sed -n 's/.*"logGroup": *"\([^"]*\)".*/\1/p' $(EGRESS_CONFIG) 2>/dev/null)
 EGRESS_VPC_CIDR    := $(shell sed -n 's/.*"vpcCidr": *"\([^"]*\)".*/\1/p' $(EGRESS_CONFIG) 2>/dev/null)
 # S13: the relay's cross-built binary and relay.json (make relay-artifact; the program uploads it and pins it in the
-# artifact parameter), and its log group (relay-logs), read like the egress names.
+# private relay's parameter `binary`), and its log group (relay-logs), read like the egress names.
 RELAY_OUT          ?= target/relay
 RELAY_JSON         := $(RELAY_OUT)/relay.json
 RELAY_LOG_GROUP    := $(shell sed -n 's/.*"relayLogGroup": *"\([^"]*\)".*/\1/p' $(EGRESS_CONFIG) 2>/dev/null)
@@ -193,14 +193,16 @@ IMAGE_WAIT_SH       = ( $(OPS) wait; st=$$?; \
 # options): ONE `pulumi preview --json` of the real stack, held in a shell variable (never written or echoed: it carries
 # the account id), on stdin to ops.sh plan-gate (the plan check and the replacement guard; for deploy-policies also its
 # five documents known in that plan, D18); any refusal stops it. Its failure names the passphrase's routes (A39): a
-# wrong or empty value is Pulumi's "incorrect passphrase" here, after the paste.
-PLAN_GATE           = echo "cd $(INFRA) && pulumi preview --json --stack $(STACK): the plan check and the replacement guard"; \
+# wrong or empty value is Pulumi's "incorrect passphrase" here, after the paste. First, as in preview, ops.sh old-relay-file:
+# while the old relay stands, Pulumi reads the file of its binary.
+PLAN_GATE           = $(OPS) old-relay-file || exit 1; \
+                        echo "cd $(INFRA) && pulumi preview --json --stack $(STACK): the plan check and the replacement guard"; \
                         plan=$$(cd $(INFRA) && $(PULUMI_ENV) pulumi preview --json --show-sames --show-reads --non-interactive --stack $(STACK)) \
                           || { st=$$?; printf '%s' "$$plan" | $(OPS) plan-errors; echo "$(1): pulumi preview --json failed (exit $$st): nothing deployed (Pulumi's error above; its incorrect passphrase: the value in effect is wrong or empty, the sealed one set with ai-env edit $(PULUMI_SEALED), which make $(1) unseals unless PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE is set (README \"Identities\"))"; exit 1; }; \
                         printf '%s' "$$plan" | $(OPS) plan-gate$(if $(2), $(2))
 # deploy-policies' targets: the stack's five managed policies (infra/policies.ts), the only resources it updates; S13:
-# ONLY=<policy>... on the make command line updates those alone (S13's first deploy needs ai-env-deploy-egress before the
-# relay exists, and ai-env-ops' new document cannot be known until it does: LD-I8). A name that is no stack policy is
+# ONLY=<policy>... on the make command line updates those alone (the step that makes the private relay, RELAY_ENTRANCES=both:
+# ai-env-ops' new document names its instance, so it cannot be known before there is one: LD-I8). A name that is no stack policy is
 # refused by the plan gate's own row (the plan holds no step of it) before pulumi up.
 STACK_POLICIES     := ai-env-deploy ai-env-deploy-egress ai-env-deploy-dns ai-env-deployer ai-env-ops
 DEPLOY_POLICIES     = $(or $(call cmdline,ONLY),$(STACK_POLICIES))
@@ -249,8 +251,13 @@ npm-update: ## Move every npm package of infra/ to its newest version in its maj
 check-policies: ## S3 T3.6, S5: Access Analyzer on every IAM document; simulate-custom-policy of the runtime policy (§9), the proxy role and the operator role (its Deny with the AWS managed policy); the operator policy's (action, resource) pin and the Deny's shape; read-only
 	AI_ENV_REPO_ROOT="$(CURDIR)" REGION=$(REGION) POLICIES_OUT="$(CURDIR)/target/infra-policies" $(SHELL) $(INFRA)/scripts/check-policies.sh
 
-preview-scratch: ## S3 T3.2/T3.5, S5, S8 operators: pulumi preview of a scratch copy (throwaway backend, stack, passphrase) + the plan check, the existing-stack copies (the bootstrap passes, the tampered ones are refused); NEGATIVE=no-logging|no-logging-cast|region|vm-sg-open|private-route|nacl-open|vm-sg-ipv6|vm-route-ipv6|vm-subnet-ipv6|dns-support-on-in-none-mode|stray-rule|stray-type|late-transform|early-transform|dns-firewall-qtype|miswired|iam-widen|owned-param-reset|identity-widen|document-widen|endpoint-on-vm-table|endpoint-policy-widen|bucket-policy-no-vpce|relay-sg-open|vm-relay-wide|relay-nacl-wide|relay-imds|relay-eip-elsewhere|relay-role-widen|worker-trust-open|worker-role-widen|worker-profile-extra-role|worker-anchor-other-pem; EGRESS_MODE=none|firewall
+preview-scratch: ## S3 T3.2/T3.5, S5, S8 operators: pulumi preview of a scratch copy (throwaway backend, stack, passphrase) + the plan check, the existing-stack copies (the bootstrap passes, the tampered ones are refused); NEGATIVE=no-logging|no-logging-cast|region|vm-sg-open|private-route|nacl-open|vm-sg-ipv6|vm-route-ipv6|proxy-subnet-ipv6|dns-support-on-in-none-mode|stray-rule|stray-type|late-transform|early-transform|dns-firewall-qtype|miswired|iam-widen|owned-param-reset|identity-widen|document-widen|endpoint-on-vm-table|endpoint-policy-widen|bucket-policy-no-vpce|relay-sg-open|relay-sg-open-ipv6|vm-relay-wide|vm-relay-https|relay-nacl-wide|relay-route-ipv4|relay-route-igw|relay-imds|relay-public-ip|peering-other|relay-role-widen|worker-trust-open|worker-role-widen|worker-profile-extra-role|worker-anchor-other-pem; EGRESS_MODE=none|firewall
 	@$(PULUMI_ENV) REGION=$(REGION) SCRATCH="$(SCRATCH)" NEGATIVE="$(NEGATIVE)" EGRESS_MODE="$(EGRESS_MODE)" $(SHELL) $(INFRA)/scripts/preview-scratch.sh
+
+# Keyless and offline, a few minutes: the program runs under the Pulumi SDK's mocks, from the live stack's resources on (the
+# program of the commit that it was deployed from, out of git's history).
+infra-plans: ## The way from the old relay to the private one, tried without AWS: the plan of each RELAY_ENTRANCES, forward and back, with its counts, new code and another bastion, all held to the guard and the plan check; then each wrong thing that these must refuse, and the policies' sizes
+	@$(SHELL) $(INFRA)/scripts/plans-test.sh
 
 # The deployer's targets that build the image zip (and, S13, the relay's binary) build it first, in the wrapper, without
 # any key or the stack's passphrase in its environment (D18: cargo-lambda's build scripts, the stage's scan); the
@@ -265,6 +272,7 @@ preview: ## (deployer: asks once for its key, from Strongbox, after the zip is b
 preview-run:
 	@$(IDENTITY) deployer preview
 	@$(call NOT_UNDER_I_OR_P,preview)
+	@$(OPS) old-relay-file
 	cd $(INFRA) && $(PULUMI_ENV) pulumi preview --diff --stack $(STACK)$(if $(filter 1,$(call cmdline,REFRESH)), --refresh)
 
 # The image-wait body runs even when `pulumi up` fails (the T3.4 `RUN false` negative: Cloud Control reports the
@@ -574,7 +582,7 @@ relay-logs-run:
 # The relay's binary, cross-built as vm-build builds the shim (the cargo-lambda vm-build-pick prints, picked inside one
 # shell line through $(SUBMAKE), so a dry make -n stays dry), without any key, marker or passphrase in its environment
 # (D18); then relay.json, which the program reads (relay.ts loadRelayJson: the binary hashed again, uploaded under
-# relay/ai-env-relay-<sha16> and pinned by the artifact parameter, whose SHA-256 the relay's reload unit checks).
+# relay/ai-env-relay-<sha16> and pinned by the parameter `binary`, whose SHA-256 the relay's reload unit checks).
 relay-artifact: ## S13: cross-build the relay (cargo-lambda --arm64, -p ai-env-relay, --locked: the reviewed Cargo.lock) -> $(RELAY_OUT)/ai-env-relay; aarch64 ELF, glibc <= $(GLIBC_MAX); then $(RELAY_JSON) (sha256, S3 key, version)
 	@set -eu; out=$$($(SUBMAKE) -s --no-print-directory vm-build-pick) || { echo "relay-artifact: $$out"; exit 1; }; cl=$${out% *}; \
 	  echo "relay-artifact: using $$out"; \

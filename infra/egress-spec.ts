@@ -20,22 +20,29 @@
 // and the `allow` parameter is allow.txt plus the bucket's virtual-hosted name (allowValue), the one AWS host squid
 // serves; allow.txt itself may name no amazonaws.com host (assertEgressSpec with the file's text).
 //
-// S13 (plans/s13-contracts.md §I-infra.4.1): the relay, a third security group (SG_KEYS: TCP 443 in from anywhere for the
-// workers, TCP relayPort in from the VM group, HTTPS and DNS out), the VM group's second egress rule (TCP relayPort to
-// relayIp/32) and the VM subnet's second NACL entry in each direction (RELAY_NACL_RULE_NO), compared as a set; the
-// inventory gains the relay's nineteen resources (relay.ts; LD-R56 adds the twentieth, its boot object); and the template
+// S13 (plans/s13-contracts.md §I-infra.4.1): the relay (below), its two ways in for the workers and for the VMs, the VM
+// group's second egress rule and the VM subnet's second NACL entry in each direction, compared as a set; and the template
 // renderer moves here from egress.ts (renderTemplate, embedded: LD-I14), so relay-spec.ts, which renders the relay's
 // boot, stays Pulumi-free.
 //
 // microvm61b: the inventory takes the workers of the stack's WORKERS (workers-spec.ts): their trust anchor, their
 // profile, and each worker's role and inline policy; and neither parameter prefix may reach the workers' configs.
 //
-// The messenger (messenger-spec.ts): with MESSENGER=on the relay's group has one rule more, TCP 8443 in from anywhere, and
-// the inventory the messenger's table, bucket, log group, role and endpoint. Nothing changes for the VMs: their group
-// still allows two rules out, their subnet's NACL two, and their route table has no route.
+// The private relay (entrances.ts): the relay has no public address. It sits in a subnet of its own, whose one way to the
+// internet is an egress-only gateway for IPv6 that lets no connection in; workers and agents come through a bastion, a
+// server of its own network, over a peering connection and from exactly one address; the VMs come from their own subnet.
+// The relay that had a public address ("the old relay") stays in the stack as it runs until everybody has moved, so there
+// are two security groups: SG_KEYS relay (the old one's) and private. relayParts says which parts each setting has, and
+// every layer follows it.
 //
-// IPv6: only the relay has it, and only inward. ANYWHERE6 is a route of the proxy subnet's table and the peer of the
-// relay's public ports; checkRule, checkRoutes and checkNacl refuse any IPv6 anywhere else, the VMs' three layers first.
+// The messenger (messenger-spec.ts): with MESSENGER=on the private relay's group takes TCP 8443 from the bastion and from
+// the VMs, the VMs' group and NACL have a way to it, and the inventory the messenger's table, bucket, log group, role and
+// endpoint. The old relay never has it.
+//
+// IPv6: the VPC has one block of Amazon's, and ipv6Plan says what is made of it: the relay's subnet, the relay's address in
+// it, and the VMs' subnet, of which they have addresses if their connector gives them IPv6 (vmNetwork). The block is known once the VPC has it, so the
+// spec writes the relay's address as RELAY6, and the guard and check-plan put the real one in its place. No IPv6 for the
+// proxy, and no route for the VMs.
 import * as fs from "fs";
 import * as path from "path";
 import {
@@ -43,11 +50,15 @@ import {
     RELAY_ROLE_NAME, RUNTIME_POLICY_NAME, STACK_POLICIES, STACK_USERS, TRANSCRIPTS_RESOURCE, USER_POLICY_ATTACHMENTS, WORKERS_RESOURCE, WORKER_PARAMETER_PREFIX, attachmentName,
     dnsQueryLogGroupName, transcriptsBucketHost, workerRoleName,
 } from "./policies";
-// A type alone: workers-spec.ts imports this module's cidr() at run time.
+// Types alone: workers-spec.ts and entrances.ts import this module's functions at run time.
 import type { WorkersSpec } from "./workers-spec";
+import type { Entrances, RelayWay } from "./entrances";
 
 export const DNS_MODES = ["none", "firewall"] as const;
 export type DnsMode = (typeof DNS_MODES)[number];
+/** What the VMs' connector gives them, and so how they reach the private relay: at its IPv6 address, or at its private IPv4 one. */
+export const VM_NETWORKS = ["DualStack", "IPv4"] as const;
+export type VmNetwork = (typeof VM_NETWORKS)[number];
 
 export interface EgressConfig {
     vpcCidr: string;
@@ -76,12 +87,21 @@ export interface EgressConfig {
     reloadDocumentName: string;
     statusDocumentName: string;
     patchDocumentName: string;
-    /** S13: the relay's fixed private address, in the proxy subnet (it shares the proxy's route and the S3 endpoint). */
+    /** S13: the old relay's fixed private address, in the proxy subnet. */
     relayIp: string;
-    /** S13: the relay's private port, the VMs' second and last way out. */
+    /** S13: the relay's port for the VMs, their second and last way out. */
     relayPort: number;
+    /** The old relay's. */
     relayInstanceType: string;
     relaySecurityGroupName: string;
+    /** The private relay: its subnet, its IPv4 address in it (for the gateway endpoints, which have no IPv6 names), its type and its group. */
+    relaySubnetCidr: string;
+    relayPrivateIp: string;
+    privateRelayInstanceType: string;
+    privateRelaySecurityGroupName: string;
+    /** `resolvers`' IPv6 addresses, one of each service, for the private relay, which has no way to an IPv4 address. */
+    relayResolvers6: string[];
+    vmNetwork: VmNetwork;
     /** S13: the relay's SSM parameters `<prefix>/<name>` for each of policies.ts RELAY_PARAMETERS. */
     relayParameterPrefix: string;
     relayLogGroup: string;
@@ -91,9 +111,10 @@ export interface EgressConfig {
 const STRING_KEYS = ["vpcCidr", "proxySubnetCidr", "vmSubnetCidr", "azId", "proxyIp", "instanceType", "dnsMode", "logGroup", "parameterPrefix",
     "connectorName", "proxyRoleName", "operatorRoleName", "proxyInstanceProfileName", "vmSecurityGroupName", "proxySecurityGroupName",
     "reloadDocumentName", "statusDocumentName", "patchDocumentName", "relayIp", "relayInstanceType", "relaySecurityGroupName", "relayParameterPrefix",
-    "relayLogGroup"] as const;
+    "relayLogGroup", "relaySubnetCidr", "relayPrivateIp", "privateRelayInstanceType", "privateRelaySecurityGroupName", "vmNetwork"] as const;
 const NUMBER_KEYS = ["proxyPort", "logRetentionDays", "relayPort", "relayLogRetentionDays"] as const;
-const KEYS: readonly string[] = [...STRING_KEYS, ...NUMBER_KEYS, "resolvers", "enableDnsQueryLog"];
+const LIST_KEYS = ["resolvers", "relayResolvers6"] as const;
+const KEYS: readonly string[] = [...STRING_KEYS, ...NUMBER_KEYS, ...LIST_KEYS, "enableDnsQueryLog"];
 
 /** infra/egress-config.json, typed field by field (values are judged by assertEgressSpec). An unknown key is a typo. */
 export function loadEgressConfig(file = path.join(__dirname, "egress-config.json")): EgressConfig {
@@ -103,7 +124,7 @@ export function loadEgressConfig(file = path.join(__dirname, "egress-config.json
     for (const k of Object.keys(raw)) if (!KEYS.includes(k)) fail(`unknown key ${k}`);
     for (const k of STRING_KEYS) if (typeof raw[k] !== "string" || raw[k].length === 0) fail(`${k} must be a non-empty string`);
     for (const k of NUMBER_KEYS) if (!Number.isInteger(raw[k])) fail(`${k} must be an integer`);
-    if (!Array.isArray(raw.resolvers) || raw.resolvers.some((r: unknown) => typeof r !== "string")) fail("resolvers must be a list of strings");
+    for (const k of LIST_KEYS) if (!Array.isArray(raw[k]) || raw[k].some((r: unknown) => typeof r !== "string")) fail(`${k} must be a list of strings`);
     if (typeof raw.enableDnsQueryLog !== "boolean") fail("enableDnsQueryLog must be true or false");
     return raw as EgressConfig;
 }
@@ -120,6 +141,11 @@ export function egressNames(cfg: EgressConfig): EgressNames {
         reloadDocumentName: cfg.reloadDocumentName, statusDocumentName: cfg.statusDocumentName, patchDocumentName: cfg.patchDocumentName,
         relayParameterPrefix: cfg.relayParameterPrefix, relayLogGroup: cfg.relayLogGroup,
     };
+}
+
+/** The names of a stack: which of the relay's parameters its role and ai-env-ops may read depends on where the change stands. */
+export function stackEgressNames(cfg: EgressConfig, way: RelayWay): EgressNames {
+    return { ...egressNames(cfg), entrances: way.entrances };
 }
 
 /** The four proxy parameters (defined in policies.ts, which the ops policy needs them in; re-exported for the rest). */
@@ -181,30 +207,127 @@ function isPrivate(ip: number): boolean {
         .some((c) => cidrContains(cidr(c)!, { base: ip, bits: 32 }));
 }
 
+/** Is `s` an IPv4 address of the internet? */
+export function isPublicIpv4(s: string): boolean {
+    const a = ipv4(s);
+    return a !== undefined && !isPrivate(a);
+}
+
+// ---- IPv6 ----
+
+/** An IPv6 address's text (hex groups of 1 to 4 digits, at most one `::`; no zone, no dotted IPv4 tail) as a 128-bit number, else undefined. */
+export function ipv6(s: string): bigint | undefined {
+    if (!/^[0-9A-Fa-f:]+$/.test(s)) return undefined;
+    const halves = s.split("::");
+    if (halves.length > 2) return undefined;
+    const groups = (h: string) => (h === "" ? [] : h.split(":"));
+    const head = groups(halves[0]);
+    const tail = halves.length === 2 ? groups(halves[1]) : [];
+    if ([...head, ...tail].some((g) => !/^[0-9A-Fa-f]{1,4}$/.test(g))) return undefined;
+    const zeros = 8 - head.length - tail.length;
+    if (halves.length === 2 ? zeros < 1 : zeros !== 0) return undefined;
+    return [...head, ...Array<string>(halves.length === 2 ? zeros : 0).fill("0"), ...tail].reduce((n, g) => (n << 16n) | BigInt(parseInt(g, 16)), 0n);
+}
+
+/** An IPv6 address as RFC 5952 writes it: lowercase, no leading zero, the longest run of two or more zero groups (the first of equals) as `::`. */
+export function ipv6Text(n: bigint): string {
+    const g = Array.from({ length: 8 }, (_, i) => Number((n >> BigInt(112 - 16 * i)) & 0xffffn));
+    let at = -1;
+    let run = 1;
+    for (let i = 0; i < 8;) {
+        let j = i;
+        while (j < 8 && g[j] === 0) j++;
+        if (j - i > run) [at, run] = [i, j - i];
+        i = j === i ? i + 1 : j;
+    }
+    const hex = g.map((x) => x.toString(16));
+    return at < 0 ? hex.join(":") : `${hex.slice(0, at).join(":")}::${hex.slice(at + run).join(":")}`;
+}
+
+/** Is `s` a global unicast IPv6 address (2000::/3)? */
+export function isGlobalIpv6(s: string): boolean {
+    const a = ipv6(s);
+    return a !== undefined && a >> 125n === 1n;
+}
+
+/** The VPC's IPv6 block as its number, else undefined: Amazon's blocks are a /56. */
+function ipv6Block(block: string): bigint | undefined {
+    const [text, bits, ...rest] = block.split("/");
+    const base = ipv6(text);
+    return base === undefined || bits !== "56" || rest.length > 0 || (base & ((1n << 72n) - 1n)) !== 0n ? undefined : base;
+}
+
+/** Is the IPv6 address `s` inside the VPC's `block`? */
+export function inIpv6Block(block: string, s: string): boolean {
+    const [base, a] = [ipv6Block(block), ipv6(s)];
+    return base !== undefined && a !== undefined && a >> 72n === base >> 72n;
+}
+
+export interface Ipv6Plan {
+    /** The VM subnet's network and the relay's subnet's, each a /64. */
+    vms: string;
+    relay: string;
+    /** The private relay's address. */
+    address: string;
+}
+
+/** Which /64 of the block each subnet has: the number its IPv4 network has in the VPC. */
+const VMS_IPV6_NET = 1n;
+const RELAY_IPV6_NET = 2n;
+/** The relay's host part: fixed, so a replaced relay has the address again (bridge/egress/mod.rs RELAY_IPV6_HOST). AWS keeps a subnet's first four addresses and its last. */
+const RELAY_IPV6_HOST = 0x20n;
+
+/** What the stack makes of the VPC's IPv6 block (Amazon's, a /56). Throws on anything but a /56. */
+export function ipv6Plan(block: string): Ipv6Plan {
+    const base = ipv6Block(block);
+    if (base === undefined) throw new Error(`the VPC's IPv6 block ${JSON.stringify(block)} is not an IPv6 /56`);
+    const net = (n: bigint) => base | (n << 64n);
+    return { vms: `${ipv6Text(net(VMS_IPV6_NET))}/64`, relay: `${ipv6Text(net(RELAY_IPV6_NET))}/64`, address: ipv6Text(net(RELAY_IPV6_NET) | RELAY_IPV6_HOST) };
+}
+
 // ---- the spec ----
 
-export type SgKey = "vm" | "proxy" | "relay";
-/** The security groups in the order every loop takes them. */
-export const SG_KEYS = ["vm", "proxy", "relay"] as const;
+/** `relay` is the old relay's group, `private` the private relay's. */
+export type SgKey = "vm" | "proxy" | "relay" | "private";
+/** The security groups in the order every loop takes them (sgKeys: those a spec has). */
+export const SG_KEYS = ["vm", "proxy", "relay", "private"] as const;
+/** `cidr`: an IPv4 network, ANYWHERE6, one IPv6 address with /128, or RELAY6. */
 export type Peer = { sg: SgKey } | { cidr: string };
 
 export interface RuleSpec {
     direction: "ingress" | "egress";
-    protocol: "tcp" | "udp";
+    protocol: "tcp" | "udp" | "icmpv6";
+    /** For icmpv6 the type. */
     port: number;
     peer: Peer;
     description: string;
 }
 
+/** A rule's end of its range: its one port again; for ICMP every code of its one type. */
+export function toPort(rule: Pick<RuleSpec, "protocol" | "port">): number {
+    return rule.protocol === "icmpv6" ? -1 : rule.port;
+}
+
+/** The private relay's IPv6 address as a network, in a spec: its real one is known once the VPC has its block. */
+export const RELAY6 = "relay-ipv6/128";
+
+/** The networks a rule, a route or a NACL entry takes in its IPv6 input: ANYWHERE6, and one address (/128) as AWS writes it. */
+function ipv6Network(v: unknown): string | undefined {
+    if (v === ANYWHERE6) return ANYWHERE6;
+    const m = typeof v === "string" ? /^([0-9a-f:]+)\/128$/.exec(v) : null;
+    const a = m === null ? undefined : ipv6(m[1]);
+    return m !== null && a !== undefined && ipv6Text(a) === m[1] ? (v as string) : undefined;
+}
+
 /**
  * The CIDR of a route (cidrBlock, ipv6CidrBlock) or of a rule (cidrIpv4, cidrIpv6) from its two inputs, one per family:
- * exactly one is set, and the IPv6 one is ANYWHERE6, the only IPv6 network of the stack. Undefined when it is not so.
+ * exactly one is set, and the IPv6 one is ANYWHERE6 or one address (/128). Undefined when it is not so.
  */
 export function cidrOf(v4: unknown, v6: unknown): string | undefined {
     const isSet = (v: unknown) => v !== undefined && v !== null && v !== "";
     if (isSet(v4) === isSet(v6)) return undefined;
-    if (isSet(v6)) return v6 === ANYWHERE6 ? ANYWHERE6 : undefined;
-    return v4 === ANYWHERE6 ? undefined : String(v4);
+    if (isSet(v6)) return ipv6Network(v6);
+    return String(v4).includes(":") ? undefined : String(v4);
 }
 
 export interface SgSpec {
@@ -214,9 +337,14 @@ export interface SgSpec {
     rules: RuleSpec[];
 }
 
+/** The route tables, and the subnets they belong to. */
+export type RtKey = "proxy" | "vms" | "relay";
+/** The internet gateway, the egress-only gateway, or the peering connection with the bastion's network. */
+export type RouteTarget = "igw" | "eigw" | "peering";
+
 export interface RouteSpec {
     cidr: string;
-    target: "igw";
+    target: RouteTarget;
 }
 
 export interface RouteTableSpec {
@@ -229,6 +357,7 @@ export interface NaclRuleSpec {
     ruleNo: number;
     protocol: "tcp";
     action: "allow";
+    /** An IPv4 network, or RELAY6. */
     cidr: string;
     fromPort: number;
     toPort: number;
@@ -239,14 +368,82 @@ export interface EgressSpec {
     vpc: { name: string; cidr: string; enableDnsSupport: boolean; enableDnsHostnames: boolean };
     dhcp: { name: string; domainNameServers: string[] };
     igw: { name: string };
-    subnets: { proxy: { name: string; cidr: string }; vms: { name: string; cidr: string } };
-    routeTables: { proxy: RouteTableSpec; vms: RouteTableSpec };
+    /** The private relay's way out, over IPv6 alone. */
+    eigw: { name: string };
+    subnets: Record<RtKey, { name: string; cidr: string }>;
+    routeTables: Record<RtKey, RouteTableSpec>;
     /** The VM subnet's own network ACL: a second layer under the VM security group (defence in depth). */
     nacl: { name: string; ingress: NaclRuleSpec[]; egress: NaclRuleSpec[] };
     defaultSecurityGroup: { name: string };
-    securityGroups: { vm: SgSpec; proxy: SgSpec; relay: SgSpec };
+    /** `relay`, the old relay's, only while the stack has it. */
+    securityGroups: { vm: SgSpec; proxy: SgSpec; relay?: SgSpec; private: SgSpec };
     /** The stack has the messenger (messenger-spec.ts). */
     messenger: boolean;
+    /** Where the stack stands between the old relay and the private one, and the bastion (entrances.ts). */
+    way: RelayWay;
+    parts: RelayParts;
+}
+
+// ---- the two relays ----
+
+/** A finished stack without a bastion: what a caller means that names no setting. */
+const FINISHED: RelayWay = { entrances: "done" };
+
+/** Which parts of the two relays a stack has. Every layer follows this table; egressSpec, checkRule and stackInventory are made from it. */
+export interface RelayParts {
+    /** The old relay as it runs: its instance, address, association, two objects, parameter and group with its rules, and the VMs' way to it. */
+    old: boolean;
+    /** Its group's rule for TCP 443 from anywhere, the public way in. */
+    oldDoor: boolean;
+    /** The private relay's instance, two objects and parameter, and the VMs' way to it. Its network and group are always there. */
+    server: boolean;
+    /** The VMs reach it over IPv6: their connector has both families. Their subnet's /64 is always there (egress.ts). */
+    vmIpv6: boolean;
+}
+
+export function relayParts(cfg: EgressConfig, way: RelayWay): RelayParts {
+    const e: Entrances = way.entrances;
+    const server = e !== "public";
+    return { old: e !== "done", oldDoor: e === "public" || e === "both" || e === "moved", server, vmIpv6: server && cfg.vmNetwork === "DualStack" };
+}
+
+/** What the program writes for a frozen input; the value in Pulumi's state stays. */
+export const FROZEN = "frozen: the value in Pulumi's state is the one in use (infra/relay.ts)";
+/**
+ * The inputs of the old relay's parts that new code would change, and with them the running server: `ignoreChanges` keeps
+ * what Pulumi's state has. The guard holds the program to this list; check-plan refuses every step on these parts but
+ * `same`, so a freeze that did not hold is seen before anything runs.
+ */
+export const OLD_RELAY_FROZEN = {
+    instance: ["ami", "userData", "instanceType"], boot: ["key", "content"], artifact: ["key", "source"], parameter: ["insecureValue"],
+} as const;
+
+/** The security groups a spec has, in SG_KEYS' order. */
+export function sgKeys(spec: EgressSpec): SgKey[] {
+    return SG_KEYS.filter((k) => spec.securityGroups[k] !== undefined);
+}
+
+/** A security group of the spec; throws for one it does not have. */
+export function sgSpec(spec: EgressSpec, k: SgKey): SgSpec {
+    const s = spec.securityGroups[k];
+    if (s === undefined) throw new Error(`the stack has no ${k} security group (RELAY_ENTRANCES)`);
+    return s;
+}
+
+/** The private relay's address as the VMs' group and NACL name it. */
+export function vmRelayCidr(cfg: EgressConfig, way: RelayWay): string {
+    return relayParts(cfg, way).vmIpv6 ? RELAY6 : `${cfg.relayPrivateIp}/32`;
+}
+
+/** The bastion's address in the peering connection, the one place that reaches the relay's ports for workers and agents. */
+export function bastionCidr(way: RelayWay): string | undefined {
+    return way.bastion === undefined ? undefined : `${way.bastion.ipv6}/128`;
+}
+
+/** The endpoint that MicroVMs use for the relay (the stack output relayVmAddress), by what the setting says and not by what is there. `address`: ipv6Plan's. */
+export function relayVmAddress(cfg: EgressConfig, way: RelayWay, address: string): string {
+    if (way.entrances === "public" || way.entrances === "both") return `${cfg.relayIp}:${cfg.relayPort}`;
+    return `${cfg.vmNetwork === "DualStack" ? `[${address}]` : cfg.relayPrivateIp}:${cfg.relayPort}`;
 }
 
 /** Pulumi names of the network resources (the transform identifies resources by them). */
@@ -256,22 +453,31 @@ export const NET = {
     igw: "ai-env-egress",
     proxy: "ai-env-egress-proxy",
     vms: "ai-env-egress-vms",
+    /** The private relay's network: its way out, its subnet with route table and association (one name), and the connection with the bastion's network. */
+    eigw: "ai-env-egress",
+    relay: "ai-env-egress-relay",
+    bastion: "ai-env-bastion",
     defaultSecurityGroup: "ai-env-egress-default",
     instance: "ai-env-egress-proxy",
     firewall: "ai-env-egress-block-all",
     queryLog: "ai-env-egress-dns",
-    /** S9: the S3 gateway endpoint, on the proxy's route table only. */
+    /** S9: the S3 gateway endpoint, on the route tables of the proxy and of the relay, never the VMs'. */
     s3Endpoint: "ai-env-s3",
     /** Pulumi names outside the network (the inventory pins them too). */
     logGroup: "egress-log-group",
     dnsLogGroup: "egress-dns-log-group",
-    /** S13: the relay (relay.ts): its instance, its Elastic IP and the association (one name), log group, boot object (LD-R56), artifact object and parameter. */
+    /** The log group is both relays'; the rest is the old relay's (relay.ts): its instance, its Elastic IP and the association (one name), boot object (LD-R56), artifact object and parameter. */
     relayInstance: "ai-env-relay",
     relayEip: "ai-env-relay",
     relayLogGroup: "relay-log-group",
     relayBoot: "relay-boot",
     relayArtifact: "relay-artifact",
     relayArtifactParameter: "ai-env-relay-artifact",
+    /** The private relay (private-relay.ts): its instance, boot object, binary and the parameter that names it. Its group has the instance's name. */
+    privateRelay: "ai-env-private-relay",
+    privateRelayBoot: "private-relay-boot",
+    privateRelayBinary: "private-relay-binary",
+    relayBinaryParameter: "ai-env-relay-binary",
     /** The messenger's log group (messenger.ts; its table, bucket and endpoint are MESSENGER_RESOURCE's, its role MESSENGER_ROLE_NAME's). */
     messengerLogGroup: "messenger-log-group",
 } as const;
@@ -300,6 +506,11 @@ export const VM_SG_DESCRIPTION = "ai-env MicroVM egress connector ENIs: TCP 3128
 export const PROXY_SG_DESCRIPTION = "ai-env egress proxy: TCP 3128 from the MicroVM ENIs; HTTPS and DNS out";
 /** Fixed: a changed description replaces the group. */
 export const RELAY_SG_DESCRIPTION = "ai-env relay: TCP 443 from workers anywhere, TCP 7443 from the MicroVM ENIs; HTTPS and DNS out";
+export const PRIVATE_RELAY_SG_DESCRIPTION = "ai-env private relay: TCP 443 and 8443 from the bastion, TCP 7443 and 8443 from the MicroVM ENIs; HTTPS and DNS out";
+/** Each group's fixed description. */
+export const SG_DESCRIPTIONS: Readonly<Record<SgKey, string>> = {
+    vm: VM_SG_DESCRIPTION, proxy: PROXY_SG_DESCRIPTION, relay: RELAY_SG_DESCRIPTION, private: PRIVATE_RELAY_SG_DESCRIPTION,
+};
 /**
  * EC2's character set for a security group's description and a rule's (CreateSecurityGroup, AuthorizeSecurityGroup*):
  * at most 255 of a-z A-Z 0-9, space and ._-:/()#,@[]+=&;{}!$*. Nothing but the API held it before S13 part B, whose
@@ -307,18 +518,23 @@ export const RELAY_SG_DESCRIPTION = "ai-env relay: TCP 443 from workers anywhere
  */
 export const EC2_DESCRIPTION = /^[A-Za-z0-9 ._:\/()#,@\[\]+=&;{}!$*-]{0,255}$/;
 export const ANYWHERE = "0.0.0.0/0";
-/** Anywhere over IPv6: who may reach the relay's public ports, and the proxy subnet's second route. No rule out has it. */
+/** Anywhere over IPv6: the private relay's route and rule out, and the one ICMP type it takes in. */
 export const ANYWHERE6 = "::/0";
 export const HTTPS = 443;
 export const DNS = 53;
-/** The messenger's port on the relay, open to agents anywhere (they show a token, not a certificate). */
+/** The messenger's port on the private relay, for agents behind the bastion and in the VMs (they show a token, not a certificate). */
 export const MESSENGER_PORT = 8443;
+/** ICMPv6 "packet too big": without it a connection over IPv6 with a smaller path hangs, since no router on the way may cut a packet. */
+export const PACKET_TOO_BIG = 2;
 /** Never open, anywhere: the proxy and the relay are reached through SSM only. */
 export const SSH = 22;
 /** The VM subnet's NACL: the one rule number of each direction, and the client ports the proxy answers to. */
 export const NACL_RULE_NO = 100;
-/** The VM subnet's NACL: the relay's rule number in each direction (the proxy's stays NACL_RULE_NO, 100). */
+/** The VM subnet's NACL: the old relay's rule number in each direction (the proxy's stays NACL_RULE_NO, 100). */
 export const RELAY_NACL_RULE_NO = 110;
+/** The VM subnet's NACL: the private relay's rule number in each direction, and the messenger's port on it (out alone). */
+export const PRIVATE_RELAY_NACL_RULE_NO = 120;
+export const MESSENGER_NACL_RULE_NO = 121;
 export const EPHEMERAL_FROM = 1024;
 export const EPHEMERAL_TO = 65535;
 /** DNS Firewall (dnsMode "firewall"): the block-all rule and its association. */
@@ -336,87 +552,117 @@ export function proxyCidr(cfg: EgressConfig): string {
     return `${cfg.proxyIp}/32`;
 }
 
-/** S13: the relay's address as the one CIDR of it the VM subnet may reach (its private port only). */
+/** S13: the old relay's address as the one CIDR of it the VM subnet may reach (its private port only). */
 export function relayCidr(cfg: EgressConfig): string {
     return `${cfg.relayIp}/32`;
 }
 
 /**
- * The spec of the egress network, from the config alone. The scratch:* markers are edited by
- * `make preview-scratch NEGATIVE=vm-sg-open|private-route|dns-support-on-in-none-mode|nacl-open|vm-sg-ipv6|vm-route-ipv6|
- * relay-sg-open|vm-relay-wide|relay-nacl-wide` in a scratch copy.
+ * The spec of the egress network, from the config, the messenger's switch and the way of the relay. The scratch:* markers are
+ * edited by `make preview-scratch NEGATIVE=vm-sg-open|private-route|dns-support-on-in-none-mode|nacl-open|vm-sg-ipv6|vm-route-ipv6|
+ * relay-sg-open|relay-sg-open-ipv6|relay-route-ipv4|relay-route-igw|vm-relay-wide|vm-relay-https|relay-nacl-wide` in a scratch copy.
  */
-export function egressSpec(cfg: EgressConfig, messenger = false): EgressSpec {
-    const dnsRules: RuleSpec[] = cfg.resolvers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => (
-        { direction: "egress" as const, protocol, port: DNS, peer: { cidr: `${r}/32` }, description: `DNS to resolver ${r}` })));
+export function egressSpec(cfg: EgressConfig, messenger = false, way: RelayWay = FINISHED): EgressSpec {
+    const parts = relayParts(cfg, way);
+    const bastion = bastionCidr(way);
+    const toRelay = vmRelayCidr(cfg, way);
+    const dns = (servers: string[], bits: number): RuleSpec[] => servers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => (
+        { direction: "egress" as const, protocol, port: DNS, peer: { cidr: `${r}/${bits}` }, description: `DNS to resolver ${r}` })));
+    const dnsRules = dns(cfg.resolvers, 32);
+    const tcp = (direction: RuleSpec["direction"], port: number, peer: Peer, description: string): RuleSpec => ({ direction, protocol: "tcp", port, peer, description });
+    const entry = (ruleNo: number, c: string, fromPort: number, toPort: number): NaclRuleSpec => ({ ruleNo, protocol: "tcp", action: "allow", cidr: c, fromPort, toPort });
+    const answers = (ruleNo: number, c: string) => entry(ruleNo, c, EPHEMERAL_FROM, EPHEMERAL_TO);
     return {
         cfg,
         vpc: { name: NET.vpc, cidr: cfg.vpcCidr, enableDnsSupport: cfg.dnsMode === "firewall", enableDnsHostnames: false }, // scratch:vpc
         dhcp: { name: NET.dhcp, domainNameServers: [...cfg.resolvers] },
         igw: { name: NET.igw },
-        subnets: { proxy: { name: NET.proxy, cidr: cfg.proxySubnetCidr }, vms: { name: NET.vms, cidr: cfg.vmSubnetCidr } },
+        eigw: { name: NET.eigw },
+        subnets: { proxy: { name: NET.proxy, cidr: cfg.proxySubnetCidr }, vms: { name: NET.vms, cidr: cfg.vmSubnetCidr }, relay: { name: NET.relay, cidr: cfg.relaySubnetCidr } },
         routeTables: {
-            proxy: { name: NET.proxy, routes: [{ cidr: ANYWHERE, target: "igw" }, { cidr: ANYWHERE6, target: "igw" }] },
+            proxy: { name: NET.proxy, routes: [{ cidr: ANYWHERE, target: "igw" }] },
             vms: { name: NET.vms, routes: [] }, // scratch:vms-routes
+            // No IPv4 route: the relay's IPv4 address is for the two gateway endpoints alone.
+            relay: { name: NET.relay, routes: [{ cidr: ANYWHERE6, target: "eigw" }, ...(bastion === undefined ? [] : [{ cidr: bastion, target: "peering" as const }])] }, // scratch:relay-routes
         },
         nacl: {
             name: NET.vms,
             ingress: [
-                { ruleNo: NACL_RULE_NO, protocol: "tcp", action: "allow", cidr: proxyCidr(cfg), fromPort: EPHEMERAL_FROM, toPort: EPHEMERAL_TO },
-                // S13: the relay's answers.
-                { ruleNo: RELAY_NACL_RULE_NO, protocol: "tcp", action: "allow", cidr: relayCidr(cfg), fromPort: EPHEMERAL_FROM, toPort: EPHEMERAL_TO },
+                answers(NACL_RULE_NO, proxyCidr(cfg)),
+                ...(parts.old ? [answers(RELAY_NACL_RULE_NO, relayCidr(cfg))] : []),
+                ...(parts.server ? [answers(PRIVATE_RELAY_NACL_RULE_NO, toRelay)] : []),
             ],
             egress: [
-                { ruleNo: NACL_RULE_NO, protocol: "tcp", action: "allow", cidr: proxyCidr(cfg), fromPort: cfg.proxyPort, toPort: cfg.proxyPort },
-                { ruleNo: RELAY_NACL_RULE_NO, protocol: "tcp", action: "allow", cidr: relayCidr(cfg), fromPort: cfg.relayPort, toPort: cfg.relayPort },
+                entry(NACL_RULE_NO, proxyCidr(cfg), cfg.proxyPort, cfg.proxyPort),
+                ...(parts.old ? [entry(RELAY_NACL_RULE_NO, relayCidr(cfg), cfg.relayPort, cfg.relayPort)] : []),
+                ...(parts.server ? [entry(PRIVATE_RELAY_NACL_RULE_NO, toRelay, cfg.relayPort, cfg.relayPort)] : []), // scratch:nacl-relay
+                ...(parts.server && messenger ? [entry(MESSENGER_NACL_RULE_NO, toRelay, MESSENGER_PORT, MESSENGER_PORT)] : []),
             ], // scratch:nacl-egress
         },
         defaultSecurityGroup: { name: NET.defaultSecurityGroup },
-        messenger,
+        messenger, way, parts,
         securityGroups: {
             vm: {
                 name: cfg.vmSecurityGroupName, description: VM_SG_DESCRIPTION, rules: [
                     // The proxy's address, not its security group: any interface holding the proxy SG would otherwise be a second proxy.
-                    { direction: "egress", protocol: "tcp", port: cfg.proxyPort, peer: { cidr: proxyCidr(cfg) }, description: "to the egress proxy only" },
-                    // S13: the relay's address and private port, never its internet face.
-                    { direction: "egress", protocol: "tcp", port: cfg.relayPort, peer: { cidr: relayCidr(cfg) }, description: "to the relay private port" }, // scratch:vm-relay-rule
+                    tcp("egress", cfg.proxyPort, { cidr: proxyCidr(cfg) }, "to the egress proxy only"),
+                    // The relay's address and its port for the VMs, never the port of the workers.
+                    ...(parts.old ? [tcp("egress", cfg.relayPort, { cidr: relayCidr(cfg) }, "to the relay private port")] : []),
+                    ...(parts.server ? [tcp("egress", cfg.relayPort, { cidr: toRelay }, "to the private relay")] : []), // scratch:vm-relay-rule
+                    ...(parts.server && messenger ? [tcp("egress", MESSENGER_PORT, { cidr: toRelay }, "to the private relay messenger")] : []),
                 ], // scratch:vm-rules
             },
             proxy: {
                 name: cfg.proxySecurityGroupName, description: PROXY_SG_DESCRIPTION, rules: [
-                    { direction: "ingress", protocol: "tcp", port: cfg.proxyPort, peer: { sg: "vm" }, description: "from the MicroVM egress ENIs" },
-                    { direction: "egress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE }, description: "CONNECT targets, SSM, CloudWatch, dnf" },
+                    tcp("ingress", cfg.proxyPort, { sg: "vm" }, "from the MicroVM egress ENIs"),
+                    tcp("egress", HTTPS, { cidr: ANYWHERE }, "CONNECT targets, SSM, CloudWatch, dnf"),
                     ...dnsRules,
                 ],
             },
-            // S13: the relay. Its internet face is 443 (the workers dial in); its private face the relay port, from the VMs.
-            relay: {
-                name: cfg.relaySecurityGroupName, description: RELAY_SG_DESCRIPTION, rules: [
-                    { direction: "ingress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE }, description: "worker tunnels (the relay internet face)" },
-                    { direction: "ingress", protocol: "tcp", port: cfg.relayPort, peer: { sg: "vm" }, description: "from the MicroVM egress ENIs (the relay private face)" },
-                    { direction: "egress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE }, description: "SSM, CloudWatch Logs, S3 through the gateway endpoint" },
-                    ...dnsRules,
-                    { direction: "ingress", protocol: "tcp", port: HTTPS, peer: { cidr: ANYWHERE6 }, description: "worker tunnels over IPv6 (the relay internet face)" },
-                    ...(messenger ? [
-                        { direction: "ingress" as const, protocol: "tcp" as const, port: MESSENGER_PORT, peer: { cidr: ANYWHERE }, description: "agents (the relay messenger)" },
-                        { direction: "ingress" as const, protocol: "tcp" as const, port: MESSENGER_PORT, peer: { cidr: ANYWHERE6 }, description: "agents over IPv6 (the relay messenger)" },
-                    ] : []),
+            // The old relay, as it was made: its rules never change, one goes when its public way in is shut.
+            ...(!parts.old ? {} : {
+                relay: {
+                    name: cfg.relaySecurityGroupName, description: RELAY_SG_DESCRIPTION, rules: [
+                        ...(parts.oldDoor ? [tcp("ingress", HTTPS, { cidr: ANYWHERE }, "worker tunnels (the relay internet face)")] : []),
+                        tcp("ingress", cfg.relayPort, { sg: "vm" }, "from the MicroVM egress ENIs (the relay private face)"),
+                        tcp("egress", HTTPS, { cidr: ANYWHERE }, "SSM, CloudWatch Logs, S3 through the gateway endpoint"),
+                        ...dnsRules,
+                    ],
+                },
+            }),
+            private: {
+                name: cfg.privateRelaySecurityGroupName, description: PRIVATE_RELAY_SG_DESCRIPTION, rules: [
+                    ...(bastion === undefined ? [] : [
+                        tcp("ingress", HTTPS, { cidr: bastion }, "worker tunnels through the bastion"),
+                        ...(messenger ? [tcp("ingress", MESSENGER_PORT, { cidr: bastion }, "agents through the bastion (the relay messenger)")] : []),
+                    ]),
+                    tcp("ingress", cfg.relayPort, { sg: "vm" }, "from the MicroVM egress ENIs"),
+                    ...(messenger ? [tcp("ingress", MESSENGER_PORT, { sg: "vm" }, "agents in the MicroVMs (the relay messenger)")] : []),
+                    { direction: "ingress", protocol: "icmpv6", port: PACKET_TOO_BIG, peer: { cidr: ANYWHERE6 }, description: "ICMPv6 packet too big" },
+                    tcp("egress", HTTPS, { cidr: ANYWHERE6 }, "SSM, CloudWatch Logs, EC2 and STS, dnf"),
+                    tcp("egress", HTTPS, { cidr: ANYWHERE }, "S3 and DynamoDB through the gateway endpoints, the only IPv4 routes"),
+                    ...dns(cfg.relayResolvers6, 128),
                 ], // scratch:relay-rules
             },
         },
     };
 }
 
-/** The Pulumi name of a rule: `<sg name>-<to|from>-<peer>-<protocol>-<port>` (a CIDR's `/` becomes `-`; `::` separates the parts of a URN, so ANYWHERE6 is `ipv6-any`). */
+/**
+ * The Pulumi name of a rule: `<sg name>-<to|from>-<peer>-<protocol>-<port>`. A CIDR's `/` becomes `-`, and so does an IPv6
+ * one's `:`, since `::` separates the parts of a URN; ANYWHERE6 is `ipv6-any`. The bastion and the private relay's IPv6
+ * address have names in place of addresses: a stack that moves to another bastion changes these rules and makes none new.
+ */
 export function ruleName(spec: EgressSpec, sg: SgKey, rule: RuleSpec): string {
-    const peer = "sg" in rule.peer ? spec.securityGroups[rule.peer.sg].name : rule.peer.cidr === ANYWHERE6 ? "ipv6-any" : rule.peer.cidr.replace("/", "-");
-    return `${spec.securityGroups[sg].name}-${rule.direction === "ingress" ? "from" : "to"}-${peer}-${rule.protocol}-${rule.port}`;
+    const cidrName = (c: string) => (c === ANYWHERE6 ? "ipv6-any" : c === RELAY6 ? "relay-ipv6" : c === bastionCidr(spec.way) ? "bastion" : c.replace(/[/:]/g, "-"));
+    const peer = "sg" in rule.peer ? sgSpec(spec, rule.peer.sg).name : cidrName(rule.peer.cidr);
+    return `${sgSpec(spec, sg).name}-${rule.direction === "ingress" ? "from" : "to"}-${peer}-${rule.protocol}-${rule.port}`;
 }
 
 /** Which security group a rule's Pulumi name belongs to (undefined: not named like a rule of the spec). */
 export function ruleOwner(spec: EgressSpec, name: string): SgKey | undefined {
     // assertEgressSpec refuses two names where one prefixes the other, so at most one matches.
-    return SG_KEYS.find((k) => name.startsWith(`${spec.securityGroups[k].name}-`));
+    return sgKeys(spec).find((k) => name.startsWith(`${sgSpec(spec, k).name}-`));
 }
 
 function sameRule(a: RuleSpec, b: RuleSpec): boolean {
@@ -425,53 +671,89 @@ function sameRule(a: RuleSpec, b: RuleSpec): boolean {
 }
 
 /** A security group's name in the config, by its key. */
-function sgName(cfg: EgressConfig, sg: SgKey): string {
-    return sg === "vm" ? cfg.vmSecurityGroupName : sg === "proxy" ? cfg.proxySecurityGroupName : cfg.relaySecurityGroupName;
+export function sgName(cfg: EgressConfig, sg: SgKey): string {
+    return { vm: cfg.vmSecurityGroupName, proxy: cfg.proxySecurityGroupName, relay: cfg.relaySecurityGroupName, private: cfg.privateRelaySecurityGroupName }[sg];
+}
+
+/** A network of one address (/32, /128 or RELAY6), the only kind of peer a VM's rule may have. */
+function oneAddress(c: string): boolean {
+    return c === RELAY6 || c.endsWith("/128") || cidr(c)?.bits === 32;
 }
 
 /**
- * One rule against the design, wherever it comes from (the spec, a rule resource seen by the transform, a planned rule):
- *   vm SG:    egress TCP <proxyPort> → <proxyIp>/32 and (S13) TCP <relayPort> → <relayIp>/32, nothing else;
- *   proxy SG: ingress TCP <proxyPort> ← the vm SG; egress TCP 443 → 0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32;
- *   relay SG (S13): ingress TCP 443 ← 0.0.0.0/0 and ::/0 (the workers) and TCP <relayPort> ← the vm SG; egress TCP 443 →
- *             0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32; with the messenger also ingress TCP 8443 ← 0.0.0.0/0 and ::/0.
- * Never port 22, never protocol -1, no IPv6 but ::/0 into the relay's public ports. Undefined when the rule is allowed,
- * else why not.
+ * One rule against the design, wherever it comes from (the spec, a rule resource seen by the transform, a planned rule);
+ * relayParts says when the old relay's and the private relay's are allowed:
+ *   vm SG:      egress TCP <proxyPort> → <proxyIp>/32 and TCP <relayPort> → each relay's address, with the messenger also
+ *               TCP 8443 → the private relay's; nothing else, and never more than one address;
+ *   proxy SG:   ingress TCP <proxyPort> ← the vm SG; egress TCP 443 → 0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32;
+ *   relay SG:   the old relay's: ingress TCP 443 ← 0.0.0.0/0 (until its public way in is shut) and TCP <relayPort> ← the vm
+ *               SG; egress TCP 443 → 0.0.0.0/0; egress UDP/TCP 53 → <resolver>/32;
+ *   private SG: ingress TCP 443 ← the bastion and TCP <relayPort> ← the vm SG, with the messenger TCP 8443 ← both; ICMPv6
+ *               "packet too big" ← ::/0; egress TCP 443 → anywhere; egress UDP/TCP 53 → <IPv6 resolver>/128.
+ * Never port 22, never protocol -1. Undefined when the rule is allowed, else why not.
  */
-export function checkRule(cfg: EgressConfig, sg: SgKey, rule: RuleSpec, messenger = false): string | undefined {
+export function checkRule(cfg: EgressConfig, sg: SgKey, rule: RuleSpec, messenger = false, way: RelayWay = FINISHED): string | undefined {
     const what = `${sgName(cfg, sg)} ${rule.direction} ${rule.protocol} ${rule.port} ${"sg" in rule.peer ? `sg:${rule.peer.sg}` : rule.peer.cidr}`;
-    if (rule.protocol !== "tcp" && rule.protocol !== "udp") return `${what}: only tcp or udp (never all protocols)`;
-    if (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535) return `${what}: not a port`;
-    if (rule.port === SSH) return `${what}: no port 22 (the proxy and the relay are reached through SSM only)`;
-    if ("cidr" in rule.peer && rule.peer.cidr !== ANYWHERE6 && cidr(rule.peer.cidr) === undefined) return `${what}: not an IPv4 CIDR`;
+    const icmp = rule.protocol === "icmpv6";
+    if (rule.protocol !== "tcp" && rule.protocol !== "udp" && !icmp) return `${what}: only tcp, udp or icmpv6 (never all protocols)`;
+    if (!icmp && (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535)) return `${what}: not a port`;
+    if (!icmp && rule.port === SSH) return `${what}: no port 22 (the proxy and the relay are reached through SSM only)`;
+    const from = "cidr" in rule.peer ? rule.peer.cidr : undefined;
+    if (from !== undefined && from !== RELAY6 && ipv6Network(from) === undefined && cidr(from) === undefined) return `${what}: neither an IPv4 CIDR nor ${ANYWHERE6} or one IPv6 address`;
+    // Two rules of their own, whatever the lists below say.
+    if (sg === "private" && rule.direction === "ingress" && (from === ANYWHERE || from === ANYWHERE6) && !(icmp && rule.port === PACKET_TOO_BIG && from === ANYWHERE6)) {
+        return `${what}: the private relay takes nothing from anywhere but ICMPv6 type ${PACKET_TOO_BIG} over IPv6`;
+    }
+    if (sg === "vm" && (from === undefined || !oneAddress(from))) return `${what}: a rule of the VM security group names one address (/32 or /128)`;
+    const parts = relayParts(cfg, way);
+    const bastion = bastionCidr(way);
     const one = (direction: RuleSpec["direction"], protocol: RuleSpec["protocol"], port: number, peer: Peer): RuleSpec => ({ direction, protocol, port, peer, description: "" });
-    const dns = cfg.resolvers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => one("egress", protocol, DNS, { cidr: `${r}/32` })));
-    const allowed: RuleSpec[] = sg === "vm"
-        ? [one("egress", "tcp", cfg.proxyPort, { cidr: proxyCidr(cfg) }), one("egress", "tcp", cfg.relayPort, { cidr: relayCidr(cfg) })]
-        : sg === "proxy"
-            ? [one("ingress", "tcp", cfg.proxyPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns]
-            : [one("ingress", "tcp", cfg.relayPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns,
-                ...[HTTPS, ...(messenger ? [MESSENGER_PORT] : [])].flatMap((port) => [ANYWHERE, ANYWHERE6].map((from) => one("ingress", "tcp", port, { cidr: from })))];
-    if (allowed.some((a) => sameRule(a, rule))) return undefined;
-    if (sg === "vm") return `${what}: the VM security group allows exactly two rules, egress TCP ${cfg.proxyPort} to ${proxyCidr(cfg)} and TCP ${cfg.relayPort} to ${relayCidr(cfg)}`;
-    if (sg === "proxy") return `${what}: the proxy security group allows only TCP ${cfg.proxyPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
-    return `${what}: the relay security group allows only TCP 443 from ${ANYWHERE} and ${ANYWHERE6}, ${messenger ? `TCP ${MESSENGER_PORT} from ${ANYWHERE} and ${ANYWHERE6}, ` : ""}TCP ${cfg.relayPort} from the VM security group, TCP 443 to ${ANYWHERE} and UDP/TCP 53 to the resolvers /32`;
-}
-
-/** A route table's routes: the VM table has none; the proxy table has exactly 0.0.0.0/0 and ::/0 → the IGW. */
-export function checkRoutes(table: "proxy" | "vms", routes: RouteSpec[]): string | undefined {
-    if (table === "vms") return routes.length === 0 ? undefined : `the VM route table must have no route (only the implicit local one), got ${routes.map((r) => `${r.cidr} -> ${r.target}`).join(", ")}`;
-    return routes.length === 2 && [ANYWHERE, ANYWHERE6].every((c) => routes.some((r) => r.cidr === c && r.target === "igw"))
-        ? undefined : `the proxy route table must have exactly two routes, ${ANYWHERE} and ${ANYWHERE6} -> the internet gateway`;
+    const dns = (servers: string[], bits: number) => servers.flatMap((r) => (["udp", "tcp"] as const).map((protocol) => one("egress", protocol, DNS, { cidr: `${r}/${bits}` })));
+    const agents = messenger ? [MESSENGER_PORT] : [];
+    const allowed: Record<SgKey, RuleSpec[]> = {
+        vm: [
+            one("egress", "tcp", cfg.proxyPort, { cidr: proxyCidr(cfg) }),
+            ...(parts.old ? [one("egress", "tcp", cfg.relayPort, { cidr: relayCidr(cfg) })] : []),
+            ...(parts.server ? [cfg.relayPort, ...agents].map((port) => one("egress", "tcp", port, { cidr: vmRelayCidr(cfg, way) })) : []),
+        ],
+        proxy: [one("ingress", "tcp", cfg.proxyPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns(cfg.resolvers, 32)],
+        relay: !parts.old ? [] : [
+            ...(parts.oldDoor ? [one("ingress", "tcp", HTTPS, { cidr: ANYWHERE })] : []),
+            one("ingress", "tcp", cfg.relayPort, { sg: "vm" }), one("egress", "tcp", HTTPS, { cidr: ANYWHERE }), ...dns(cfg.resolvers, 32),
+        ],
+        private: [
+            ...(bastion === undefined ? [] : [HTTPS, ...agents].map((port) => one("ingress", "tcp", port, { cidr: bastion }))),
+            ...[cfg.relayPort, ...agents].map((port) => one("ingress", "tcp", port, { sg: "vm" })),
+            one("ingress", "icmpv6", PACKET_TOO_BIG, { cidr: ANYWHERE6 }),
+            ...[ANYWHERE, ANYWHERE6].map((to) => one("egress", "tcp", HTTPS, { cidr: to })), ...dns(cfg.relayResolvers6, 128),
+        ],
+    };
+    if (allowed[sg].some((a) => sameRule(a, rule))) return undefined;
+    const list = allowed[sg].map((a) => `${a.direction} ${a.protocol} ${a.port} ${"sg" in a.peer ? sgName(cfg, a.peer.sg) : a.peer.cidr}`);
+    return `${what}: the ${{ vm: "VM", proxy: "proxy", relay: "old relay", private: "private relay" }[sg]} security group allows exactly ${list.length} rules (${list.join("; ")})`;
 }
 
 /**
- * The VM subnet's NACL against the design: egress exactly TCP <proxyPort> to <proxyIp>/32 (rule 100) and (S13) TCP
- * <relayPort> to <relayIp>/32 (rule 110), ingress exactly TCP 1024–65535 from each of them (their answers), all allow;
- * everything else hits the implicit deny. Each direction is compared sorted by rule number, then by every other field
- * (S13: the provider holds the entries as a set, so the planned order is not the program's).
+ * A route table's routes: the VMs' has none; the proxy's exactly 0.0.0.0/0 → the internet gateway; the private relay's
+ * exactly ::/0 → the egress-only gateway and, with a bastion, its one address → the peering connection.
  */
-export function checkNacl(cfg: EgressConfig, ingress: NaclRuleSpec[], egress: NaclRuleSpec[]): string | undefined {
+export function checkRoutes(table: RtKey, routes: RouteSpec[], way: RelayWay = FINISHED): string | undefined {
+    const text = (r: RouteSpec) => `${r.cidr} -> ${r.target}`;
+    const got = routes.map(text);
+    if (table === "vms") return routes.length === 0 ? undefined : `the VM route table must have no route (only the implicit local one), got ${got.join(", ")}`;
+    const bastion = bastionCidr(way);
+    const want = table === "proxy" ? [`${ANYWHERE} -> igw`] : [`${ANYWHERE6} -> eigw`, ...(bastion === undefined ? [] : [`${bastion} -> peering`])];
+    return JSON.stringify(got.sort()) === JSON.stringify(want.sort()) ? undefined : `the ${table} route table must have exactly ${want.join(" and ")}, got ${got.join(", ") || "none"}`;
+}
+
+/**
+ * The VM subnet's NACL against the design, all TCP and allow; everything else hits the implicit deny. Out: <proxyPort> to
+ * the proxy's address (rule 100), <relayPort> to the old relay's (110) and to the private relay's (120), with the messenger
+ * 8443 to the latter (121). In: 1024-65535 from each of these addresses, their answers. Each direction is compared sorted by
+ * rule number, then by every other field (S13: the provider holds the entries as a set, so the planned order is not the
+ * program's).
+ */
+export function checkNacl(cfg: EgressConfig, ingress: NaclRuleSpec[], egress: NaclRuleSpec[], messenger = false, way: RelayWay = FINISHED): string | undefined {
     const tuple = (r: NaclRuleSpec) => [r.ruleNo, r.protocol, r.action, r.cidr, r.fromPort, r.toPort];
     const order = (a: unknown[], b: unknown[]) => {
         const [na, nb] = [Number(a[0]), Number(b[0])];
@@ -481,14 +763,16 @@ export function checkNacl(cfg: EgressConfig, ingress: NaclRuleSpec[], egress: Na
     };
     const canon = (rs: NaclRuleSpec[]) => JSON.stringify(rs.map(tuple).sort(order));
     const entry = (ruleNo: number, c: string, fromPort: number, toPort: number): NaclRuleSpec => ({ ruleNo, protocol: "tcp", action: "allow", cidr: c, fromPort, toPort });
-    const wantIn = [entry(NACL_RULE_NO, proxyCidr(cfg), EPHEMERAL_FROM, EPHEMERAL_TO), entry(RELAY_NACL_RULE_NO, relayCidr(cfg), EPHEMERAL_FROM, EPHEMERAL_TO)];
-    const wantOut = [entry(NACL_RULE_NO, proxyCidr(cfg), cfg.proxyPort, cfg.proxyPort), entry(RELAY_NACL_RULE_NO, relayCidr(cfg), cfg.relayPort, cfg.relayPort)];
-    if (canon(egress) !== canon(wantOut)) {
-        return `the VM subnet's network ACL must allow exactly two egress rules, TCP ${cfg.proxyPort} to ${proxyCidr(cfg)} (${NACL_RULE_NO}) and TCP ${cfg.relayPort} to ${relayCidr(cfg)} (${RELAY_NACL_RULE_NO}), got ${canon(egress)}`;
-    }
-    if (canon(ingress) !== canon(wantIn)) {
-        return `the VM subnet's network ACL must allow exactly two ingress rules, TCP ${EPHEMERAL_FROM}-${EPHEMERAL_TO} from ${proxyCidr(cfg)} (${NACL_RULE_NO}) and from ${relayCidr(cfg)} (${RELAY_NACL_RULE_NO}), got ${canon(ingress)}`;
-    }
+    const parts = relayParts(cfg, way);
+    const peers: [number, string, number][] = [[NACL_RULE_NO, proxyCidr(cfg), cfg.proxyPort]];
+    if (parts.old) peers.push([RELAY_NACL_RULE_NO, relayCidr(cfg), cfg.relayPort]);
+    if (parts.server) peers.push([PRIVATE_RELAY_NACL_RULE_NO, vmRelayCidr(cfg, way), cfg.relayPort]);
+    const wantIn = peers.map(([no, c]) => entry(no, c, EPHEMERAL_FROM, EPHEMERAL_TO));
+    const wantOut = peers.map(([no, c, port]) => entry(no, c, port, port));
+    if (parts.server && messenger) wantOut.push(entry(MESSENGER_NACL_RULE_NO, vmRelayCidr(cfg, way), MESSENGER_PORT, MESSENGER_PORT));
+    const list = (rs: NaclRuleSpec[]) => rs.map((r) => `TCP ${r.fromPort === r.toPort ? r.fromPort : `${r.fromPort}-${r.toPort}`} ${r.cidr} (${r.ruleNo})`).join(", ");
+    if (canon(egress) !== canon(wantOut)) return `the VM subnet's network ACL must allow exactly ${wantOut.length} egress rules, ${list(wantOut)}, got ${canon(egress)}`;
+    if (canon(ingress) !== canon(wantIn)) return `the VM subnet's network ACL must allow exactly ${wantIn.length} ingress rules, ${list(wantIn)}, got ${canon(ingress)}`;
     return undefined;
 }
 
@@ -507,14 +791,30 @@ const DOCUMENT_NAME = /^[A-Za-z0-9_.-]{3,128}$/;
 const RESERVED_DOCUMENT_PREFIX = /^(aws|amazon|amzn)/i;
 const LOG_RETENTION_DAYS = [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653];
 
+/** How many rules a security group has: counted by hand, not taken from the spec. */
+export function ruleCount(cfg: EgressConfig, sg: SgKey, messenger = false, way: RelayWay = FINISHED): number {
+    const parts = relayParts(cfg, way);
+    const [bastion, agents] = [way.bastion === undefined ? 0 : 1, messenger ? 1 : 0];
+    switch (sg) {
+        // The proxy; the old relay; the private relay and its messenger.
+        case "vm": return 1 + (parts.old ? 1 : 0) + (parts.server ? 1 + agents : 0);
+        // In from the VMs, 443 out, UDP and TCP 53 to each resolver.
+        case "proxy": return 2 + 2 * cfg.resolvers.length;
+        // The same, and 443 in while its public way in is open.
+        case "relay": return parts.old ? 2 + 2 * cfg.resolvers.length + (parts.oldDoor ? 1 : 0) : 0;
+        // In from the VMs, ICMPv6, 443 out over both families, the resolvers; from the bastion 443; the messenger's port from each.
+        case "private": return 4 + 2 * cfg.relayResolvers6.length + bastion + agents * (1 + bastion);
+    }
+}
+
 /**
  * Throws, naming every violation, before any resource is registered: CIDRs not disjoint or outside the VPC; the
- * proxy IP outside its subnet, reserved (.0–.3) or the broadcast address; a resolver that is not a public IPv4
- * address; the VM SG with anything but exactly its two egress rules (TCP <proxyPort> → the proxy's address, S13: TCP
- * <relayPort> → the relay's); a proxy or relay SG rule outside the design; any route on the VM table; DNS attributes
- * that do not match the mode; a mode outside its enum. S13: the relay's address outside the proxy subnet, reserved,
- * the broadcast address or the proxy's; its port privileged or the proxy's; its prefix inside the proxy's or holding
- * it (the proxy's role reads <parameterPrefix>/*); its log group the squid one; two group names that prefix another.
+ * proxy IP outside its subnet, reserved (.0–.3) or the broadcast address; a resolver that is not a public address of its
+ * family; a security group with anything but exactly its rules (checkRule); a route outside the design; DNS attributes
+ * that do not match the mode; a mode outside its enum. S13: a relay's address outside its subnet, reserved, the broadcast
+ * address or the proxy's; its port privileged or the proxy's; its prefix inside the proxy's or holding it (the proxy's role
+ * reads <parameterPrefix>/*); its log group the squid one; two group names that prefix another. The messenger on a stack
+ * that has no private relay; a bastion without a global address, and a step that needs one without it.
  * S9: with `allowText` (allow.txt), any host in or under amazonaws.com (or .aws, amazonaws.com.cn): every AWS service
  * endpoint is shared by all customers, and a VM's own IMDS role credentials work at any of them (S7 D2); the stack adds
  * the transcripts bucket's host itself (allowValue), and nothing else of AWS's may be served.
@@ -535,42 +835,47 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
     const vpc = cidr(cfg.vpcCidr);
     const proxyNet = cidr(cfg.proxySubnetCidr);
     const vmNet = cidr(cfg.vmSubnetCidr);
-    for (const [k, c] of [["vpcCidr", vpc], ["proxySubnetCidr", proxyNet], ["vmSubnetCidr", vmNet]] as const) {
+    const relayNet = cidr(cfg.relaySubnetCidr);
+    for (const [k, c] of [["vpcCidr", vpc], ["proxySubnetCidr", proxyNet], ["vmSubnetCidr", vmNet], ["relaySubnetCidr", relayNet]] as const) {
         if (c === undefined) err(`${k} is not an IPv4 network address in CIDR form`);
     }
     const rfc1918 = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"].map((c) => cidr(c)!);
     if (vpc && (vpc.bits < 16 || vpc.bits > 28 || !rfc1918.some((c) => cidrContains(c, vpc)))) err(`vpcCidr ${cfg.vpcCidr} must be an RFC 1918 /16 to /28`);
-    if (vpc && proxyNet && !cidrContains(vpc, proxyNet)) err(`proxySubnetCidr ${cfg.proxySubnetCidr} is not inside vpcCidr ${cfg.vpcCidr}`);
-    if (vpc && vmNet && !cidrContains(vpc, vmNet)) err(`vmSubnetCidr ${cfg.vmSubnetCidr} is not inside vpcCidr ${cfg.vpcCidr}`);
-    if (proxyNet && vmNet && cidrOverlaps(proxyNet, vmNet)) err(`proxySubnetCidr ${cfg.proxySubnetCidr} and vmSubnetCidr ${cfg.vmSubnetCidr} overlap`);
-    for (const [k, c] of [["proxySubnetCidr", proxyNet], ["vmSubnetCidr", vmNet]] as const) {
+    const nets = [["proxySubnetCidr", proxyNet], ["vmSubnetCidr", vmNet], ["relaySubnetCidr", relayNet]] as const;
+    nets.forEach(([k, c], i) => {
+        if (vpc && c && !cidrContains(vpc, c)) err(`${k} ${cfg[k]} is not inside vpcCidr ${cfg.vpcCidr}`);
+        for (const [o, d] of nets.slice(i + 1)) if (c && d && cidrOverlaps(c, d)) err(`${k} ${cfg[k]} and ${o} ${cfg[o]} overlap`);
         if (c && (c.bits < 16 || c.bits > 28)) err(`${k} must be a /16 to /28 (the VPC subnet limits)`);
-    }
+    });
 
-    const ip = ipv4(cfg.proxyIp);
-    if (ip === undefined) err(`proxyIp ${cfg.proxyIp} is not an IPv4 address`);
-    else if (proxyNet) {
-        if (!cidrContains(proxyNet, { base: ip, bits: 32 })) err(`proxyIp ${cfg.proxyIp} is not inside proxySubnetCidr ${cfg.proxySubnetCidr}`);
-        else if (ip - proxyNet.base < 4) err(`proxyIp ${cfg.proxyIp} is reserved by AWS (the first four addresses of the subnet)`);
-        else if (ip === proxyNet.base + size(proxyNet) - 1) err(`proxyIp ${cfg.proxyIp} is the subnet's broadcast address (reserved by AWS)`);
-    }
-    if (!Number.isInteger(cfg.proxyPort) || cfg.proxyPort < 1024 || cfg.proxyPort > 65535) err(`proxyPort ${cfg.proxyPort} must be an unprivileged port (1024–65535)`);
-    // S13: the relay shares the proxy's subnet (its route out and the S3 gateway endpoint); its private port is never
-    // 22 or 443, which the VMs could otherwise reach on its internet face.
-    const relayIp = ipv4(cfg.relayIp);
-    if (relayIp === undefined) err(`relayIp ${cfg.relayIp} is not an IPv4 address`);
-    else {
-        if (proxyNet) {
-            if (!cidrContains(proxyNet, { base: relayIp, bits: 32 })) err(`relayIp ${cfg.relayIp} is not inside proxySubnetCidr ${cfg.proxySubnetCidr} (the relay shares the proxy's subnet and route)`);
-            else if (relayIp - proxyNet.base < 4) err(`relayIp ${cfg.relayIp} is reserved by AWS (the first four addresses of the subnet)`);
-            else if (relayIp === proxyNet.base + size(proxyNet) - 1) err(`relayIp ${cfg.relayIp} is the subnet's broadcast address (reserved by AWS)`);
+    /** An address of ours, fixed in a subnet; its number. */
+    const host = (k: "proxyIp" | "relayIp" | "relayPrivateIp", net: Cidr | undefined, subnetKey: "proxySubnetCidr" | "relaySubnetCidr"): number | undefined => {
+        const ip = ipv4(cfg[k]);
+        if (ip === undefined) err(`${k} ${cfg[k]} is not an IPv4 address`);
+        else if (net) {
+            if (!cidrContains(net, { base: ip, bits: 32 })) err(`${k} ${cfg[k]} is not inside ${subnetKey} ${cfg[subnetKey]}`);
+            else if (ip - net.base < 4) err(`${k} ${cfg[k]} is reserved by AWS (the first four addresses of the subnet)`);
+            else if (ip === net.base + size(net) - 1) err(`${k} ${cfg[k]} is the subnet's broadcast address (reserved by AWS)`);
         }
-        if (relayIp === ip) err(`relayIp and proxyIp must differ (${cfg.relayIp})`);
-    }
+        return ip;
+    };
+    const ip = host("proxyIp", proxyNet, "proxySubnetCidr");
+    if (!Number.isInteger(cfg.proxyPort) || cfg.proxyPort < 1024 || cfg.proxyPort > 65535) err(`proxyPort ${cfg.proxyPort} must be an unprivileged port (1024–65535)`);
+    // S13: the old relay shares the proxy's subnet (its route out and the S3 gateway endpoint); the private relay has its own.
+    // The VMs' port is never 22 or 443, the workers'.
+    const relayIp = host("relayIp", proxyNet, "proxySubnetCidr");
+    if (relayIp !== undefined && relayIp === ip) err(`relayIp and proxyIp must differ (${cfg.relayIp})`);
+    host("relayPrivateIp", relayNet, "relaySubnetCidr");
     if (!Number.isInteger(cfg.relayPort) || cfg.relayPort < 1024 || cfg.relayPort > 65535 || cfg.relayPort === cfg.proxyPort) {
         err(`relayPort ${cfg.relayPort} must be an unprivileged port (1024–65535) other than proxyPort ${cfg.proxyPort}`);
     }
-    if (spec.messenger && cfg.relayPort === MESSENGER_PORT) err(`relayPort ${cfg.relayPort} is the messenger's port, which is open to anyone: the relay's private port must be another`);
+    if (cfg.relayPort === MESSENGER_PORT) err(`relayPort ${cfg.relayPort} is the messenger's port: the relay's port for the VMs must be another`);
+    if (!(VM_NETWORKS as readonly string[]).includes(cfg.vmNetwork)) err(`vmNetwork must be one of ${VM_NETWORKS.join(", ")}, got ${cfg.vmNetwork}`);
+    const { way } = spec;
+    if (JSON.stringify(spec.parts) !== JSON.stringify(relayParts(cfg, way))) err("the parts of the two relays are not those of RELAY_ENTRANCES");
+    if (spec.messenger && way.entrances === "public") err("MESSENGER=on with RELAY_ENTRANCES=public: the messenger runs on the private relay alone, which this step does not have");
+    if (way.bastion === undefined && ["both", "moved", "private"].includes(way.entrances)) err(`RELAY_ENTRANCES=${way.entrances} needs the bastion (the BASTION_ lines)`);
+    if (way.bastion !== undefined && !isGlobalIpv6(way.bastion.ipv6)) err(`the bastion's address ${way.bastion.ipv6} is not a global IPv6 address`);
 
     if (cfg.resolvers.length === 0) err("resolvers must name at least one DNS server");
     if (new Set(cfg.resolvers).size !== cfg.resolvers.length) err("resolvers lists a server twice");
@@ -579,10 +884,13 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
         if (a === undefined) err(`resolver ${r} is not an IPv4 address`);
         else if (isPrivate(a)) err(`resolver ${r} is not a public address (the Amazon DNS server and anything inside the VPC are out)`);
     }
+    const six = cfg.relayResolvers6;
+    if (six.length !== 2 || new Set(six).size !== 2) err(`relayResolvers6 must be exactly two DNS servers, got ${six.length}`);
+    for (const r of six) if (!isGlobalIpv6(r) || ipv6Text(ipv6(r)!) !== r) err(`relayResolvers6 ${r} is not a global IPv6 address in its short lowercase form`);
 
     if (!/^[a-z]{2,4}[0-9]-az[0-9]+$/.test(cfg.azId)) err(`azId ${cfg.azId} is not an AZ id (euc1-az1)`);
     if (!/^t4g\.[a-z0-9]+$/.test(cfg.instanceType)) err(`instanceType ${cfg.instanceType} must be a t4g type (the AMI is arm64)`);
-    if (!/^t4g\.[a-z0-9]+$/.test(cfg.relayInstanceType)) err(`relayInstanceType ${cfg.relayInstanceType} must be a t4g type (the AMI is arm64)`);
+    for (const k of ["relayInstanceType", "privateRelayInstanceType"] as const) if (!/^t4g\.[a-z0-9]+$/.test(cfg[k])) err(`${k} ${cfg[k]} must be a t4g type (the AMI is arm64)`);
     if (!LOG_RETENTION_DAYS.includes(cfg.logRetentionDays)) err(`logRetentionDays ${cfg.logRetentionDays} is not a CloudWatch Logs retention`);
     if (!LOG_RETENTION_DAYS.includes(cfg.relayLogRetentionDays)) err(`relayLogRetentionDays ${cfg.relayLogRetentionDays} is not a CloudWatch Logs retention`);
     const absolute = /^(\/[A-Za-z0-9_.-]+)+$/;
@@ -604,11 +912,12 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
             err(`${k} ${p} must be neither inside ${WORKER_PARAMETER_PREFIX} nor contain it (the workers' configs, which each worker's own role alone reads)`);
         }
     }
-    for (const k of ["connectorName", "proxyRoleName", "operatorRoleName", "proxyInstanceProfileName", "vmSecurityGroupName", "proxySecurityGroupName", "relaySecurityGroupName"] as const) {
+    for (const k of ["connectorName", "proxyRoleName", "operatorRoleName", "proxyInstanceProfileName", "vmSecurityGroupName", "proxySecurityGroupName", "relaySecurityGroupName",
+        "privateRelaySecurityGroupName"] as const) {
         if (!NAME.test(cfg[k])) err(`${k} ${cfg[k]} is not a plain name`);
     }
     const sgNames = SG_KEYS.map((k) => sgName(cfg, k));
-    if (new Set(sgNames).size !== sgNames.length) err("vmSecurityGroupName, proxySecurityGroupName and relaySecurityGroupName must differ");
+    if (new Set(sgNames).size !== sgNames.length) err("the four security group names must differ");
     if (sgNames.some((a) => sgNames.some((b) => a !== b && a.startsWith(`${b}-`)))) err("no security group name may prefix another (rule names are <sg name>-…)");
     // S8 operators: the proxy's documents, account-owned (the account is in their ARN, which the ops policy names).
     const docNames = documentNames(cfg);
@@ -624,40 +933,34 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
     const dns = checkVpcDns(cfg, spec.vpc.enableDnsSupport, spec.vpc.enableDnsHostnames);
     if (dns) err(`VPC: ${dns}`);
     if (spec.dhcp.domainNameServers.join(",") !== cfg.resolvers.join(",")) err(`the DHCP options must name exactly the resolvers ${cfg.resolvers.join(", ")}`);
-    if (spec.subnets.proxy.cidr !== cfg.proxySubnetCidr || spec.subnets.vms.cidr !== cfg.vmSubnetCidr) err("the subnets' CIDRs are not the configured ones");
-    for (const t of ["proxy", "vms"] as const) {
-        const r = checkRoutes(t, spec.routeTables[t].routes);
+    if (spec.subnets.proxy.cidr !== cfg.proxySubnetCidr || spec.subnets.vms.cidr !== cfg.vmSubnetCidr || spec.subnets.relay.cidr !== cfg.relaySubnetCidr) err("the subnets' CIDRs are not the configured ones");
+    for (const t of ["proxy", "vms", "relay"] as const) {
+        const r = checkRoutes(t, spec.routeTables[t].routes, way);
         if (r) err(r);
     }
-    const nacl = checkNacl(cfg, spec.nacl.ingress, spec.nacl.egress);
+    const nacl = checkNacl(cfg, spec.nacl.ingress, spec.nacl.egress, spec.messenger, way);
     if (nacl) err(nacl);
-    const descriptions: Record<SgKey, string> = { vm: VM_SG_DESCRIPTION, proxy: PROXY_SG_DESCRIPTION, relay: RELAY_SG_DESCRIPTION };
-    for (const sg of SG_KEYS) {
-        const s = spec.securityGroups[sg];
-        const want = [sgName(cfg, sg), descriptions[sg]];
+    if ((spec.securityGroups.relay !== undefined) !== relayParts(cfg, way).old) err("the old relay's security group is there exactly while the old relay is");
+    for (const sg of sgKeys(spec)) {
+        const s = sgSpec(spec, sg);
+        const want = [sgName(cfg, sg), SG_DESCRIPTIONS[sg]];
         if (s.name !== want[0] || s.description !== want[1]) err(`security group ${s.name}: the name and description are fixed (${want[0]}: ${want[1]})`);
         for (const [what, d] of [[`security group ${s.name}`, s.description], ...s.rules.map((rule) => [`rule ${ruleName(spec, sg, rule)}`, rule.description])]) {
             if (!EC2_DESCRIPTION.test(d)) err(`${what}: description ${JSON.stringify(d)} is not EC2's (at most 255 of a-z A-Z 0-9, space and ._-:/()#,@[]+=&;{}!$*)`);
         }
         for (const rule of s.rules) {
-            const r = checkRule(cfg, sg, rule, spec.messenger);
+            const r = checkRule(cfg, sg, rule, spec.messenger, way);
             if (r) err(r);
         }
         const names = s.rules.map((rule) => ruleName(spec, sg, rule));
         if (new Set(names).size !== names.length) err(`security group ${s.name} lists a rule twice`);
     }
-    const vmRules = spec.securityGroups.vm.rules;
-    if (vmRules.length !== 2) err(`the VM security group must have exactly two rules (egress TCP ${cfg.proxyPort} to ${proxyCidr(cfg)}, TCP ${cfg.relayPort} to ${relayCidr(cfg)}), got ${vmRules.length}`);
-    const distinct = (rules: RuleSpec[]) => rules.filter((r, i) => rules.findIndex((o) => sameRule(o, r)) === i).length;
-    const proxyRules = spec.securityGroups.proxy.rules;
-    const expectedProxy = 2 + 2 * cfg.resolvers.length;
-    if (distinct(proxyRules) !== expectedProxy || proxyRules.length !== expectedProxy) {
-        err(`the proxy security group must have exactly ${expectedProxy} distinct rules (3128 in, 443 out, UDP/TCP 53 to each resolver), got ${proxyRules.length}`);
-    }
-    const relayRules = spec.securityGroups.relay.rules;
-    const expectedRelay = 4 + 2 * cfg.resolvers.length + (spec.messenger ? 2 : 0);
-    if (distinct(relayRules) !== expectedRelay || relayRules.length !== expectedRelay) {
-        err(`the relay security group must have exactly ${expectedRelay} distinct rules (443 in from anywhere over IPv4 and IPv6, ${spec.messenger ? `${MESSENGER_PORT} in from anywhere over both, ` : ""}${cfg.relayPort} in from the VM security group, 443 out, UDP/TCP 53 to each resolver), got ${relayRules.length}`);
+    // Every rule is one of the design's by now, so the number of different ones says that none is missing.
+    for (const sg of sgKeys(spec)) {
+        const s = sgSpec(spec, sg);
+        const want = ruleCount(cfg, sg, spec.messenger, way);
+        const distinct = s.rules.filter((r, i) => s.rules.findIndex((o) => sameRule(o, r)) === i).length;
+        if (distinct !== want || s.rules.length !== want) err(`security group ${s.name} must have exactly ${want} distinct rules, got ${s.rules.length}`);
     }
 
     if (errors.length > 0) throw new Error(`egress spec (infra/egress-spec.ts, infra/egress-config.json) refused:\n  - ${errors.join("\n  - ")}`);
@@ -828,30 +1131,27 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
  * guard refuses any resource outside it (CloudFormation stacks, Cloud Control and other generic resources, SSM
  * associations, extra providers, components, and every IAM kind the operator identities must never have: an access
  * key, a login profile, a group or group membership, a PolicyAttachment or UserPolicyAttachmentsExclusive, an
- * attachment not in USER_POLICY_ATTACHMENTS); check-plan.ts counts the planned resources against it exactly: 96 in
- * dnsMode none, 101 in firewall, 104 with the query log, the stack included (IPv6 added the relay group's second rule for
- * 443; LD-R56 its boot object, to 95, 100 and 103; S13
- * added nineteen, to 94, 99 and 102: the relay instance, its Elastic IP and association, role, inline policy, SSM
- * attachment, instance profile, security group with seven rules, the VM group's rule to it, its log group, artifact
- * object and artifact parameter; before S13, 75, 80 and 83; S9 added eight: transcripts.ts's bucket ai-env-transcripts
- * with its versioning, encryption, ownership controls, public access block, lifecycle and policy, and egress.ts's S3
- * gateway endpoint ai-env-s3; before S9, 67 and 72). A resource added to the program must be added here, or the preview
+ * attachment not in USER_POLICY_ATTACHMENTS); check-plan.ts counts the planned resources against it exactly, by its own
+ * numbers (stackTotal). A resource added to the program must be added here, or the preview
  * fails. microvm61b: with `workers` (the stack's WORKERS, workers-spec.ts; none by default), their IAM Roles Anywhere
  * trust anchor and profile ai-env-workers and each worker's role and inline policy ai-env-worker-<id> (workers.ts): 2
  * more, and 2 per worker (workerResourceCount); without WORKERS, none, and the counts above. With `messenger` (the
- * stack's MESSENGER, messenger-spec.ts), 14 more (MESSENGER_RESOURCES): the relay group's two rules for its port, its table,
- * its bucket with the six settings the transcripts bucket has, its log group, its role and inline policy, and the
- * DynamoDB gateway endpoint (messenger.ts, egress.ts).
+ * stack's MESSENGER, messenger-spec.ts), MESSENGER_RESOURCES more: the rules for its port, its table, its bucket with the
+ * six settings the transcripts bucket has, its log group, its role and inline policy, and the DynamoDB gateway endpoint
+ * (messenger.ts, egress.ts). `way` (entrances.ts): which of the two relays there are, and the bastion.
  */
-export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pick<WorkersSpec, "workers"> = { workers: [] }, messenger = false): Inventory {
+export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pick<WorkersSpec, "workers"> = { workers: [] }, messenger = false, way: RelayWay = FINISHED): Inventory {
     const firewall = cfg.dnsMode === "firewall";
     const queryLog = firewall && cfg.enableDnsQueryLog;
-    const spec = egressSpec(cfg, messenger);
+    const spec = egressSpec(cfg, messenger, way);
+    const { old, server } = spec.parts;
+    const oldRelay = (...names: string[]) => (old ? names : []);
+    const privateRelay = (...names: string[]) => (server ? names : []);
     const messengers = messenger ? [MESSENGER_RESOURCE] : [];
     const messengerRoles = messenger ? [MESSENGER_ROLE_NAME] : [];
     // S9 (plans/s9-contracts.md §7.1): the transcripts bucket and its settings, each a resource of its own (non-V2 types); the messenger's has the same.
     const versionedBuckets = [TRANSCRIPTS_RESOURCE, ...messengers];
-    const rules = (dir: "ingress" | "egress") => SG_KEYS.flatMap((sg) => spec.securityGroups[sg].rules.filter((r) => r.direction === dir).map((r) => ruleName(spec, sg, r)));
+    const rules = (dir: "ingress" | "egress") => sgKeys(spec).flatMap((sg) => sgSpec(spec, sg).rules.filter((r) => r.direction === dir).map((r) => ruleName(spec, sg, r)));
     const workerRoles = workers.workers.map((w) => workerRoleName(w.id));
     const anyWorker = workerRoles.length > 0 ? [WORKERS_RESOURCE] : [];
     const entries: [string, string[]][] = [
@@ -866,8 +1166,8 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         ["aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration", versionedBuckets],
         ["aws:s3/bucketPolicy:BucketPolicy", versionedBuckets],
         ["aws:dynamodb/table:Table", messengers],
-        // S13: the relay's binary and (LD-R56) boot script beside the image zip, its log group, its role and inline policy (relay.ts).
-        ["aws:s3/bucketObjectv2:BucketObjectv2", ["image-zip", NET.relayArtifact, NET.relayBoot]],
+        // S13: each relay's binary and (LD-R56) boot script beside the image zip; the log group, role and inline policy that both have (relay.ts).
+        ["aws:s3/bucketObjectv2:BucketObjectv2", ["image-zip", ...oldRelay(NET.relayArtifact, NET.relayBoot), ...privateRelay(NET.privateRelayBinary, NET.privateRelayBoot)]],
         ["aws:cloudwatch/logGroup:LogGroup", ["image-log-group", NET.logGroup, ...(queryLog ? [NET.dnsLogGroup] : []), NET.relayLogGroup, ...(messenger ? [NET.messengerLogGroup] : [])]],
         ["aws:iam/role:Role", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...messengerRoles, ...workerRoles]],
         // The operator role's is its Deny (policies.ts operatorRolePolicy): an inline policy on the role itself is
@@ -889,25 +1189,28 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         ["aws:ec2/vpcDhcpOptions:VpcDhcpOptions", [NET.dhcp]],
         ["aws:ec2/vpcDhcpOptionsAssociation:VpcDhcpOptionsAssociation", [NET.dhcp]],
         ["aws:ec2/internetGateway:InternetGateway", [NET.igw]],
-        ["aws:ec2/subnet:Subnet", [NET.proxy, NET.vms]],
-        ["aws:ec2/routeTable:RouteTable", [NET.proxy, NET.vms]],
-        ["aws:ec2/routeTableAssociation:RouteTableAssociation", [NET.proxy, NET.vms]],
-        // S9: the S3 gateway endpoint on the proxy's route table; the messenger's, for DynamoDB, on the same one.
+        ["aws:ec2/subnet:Subnet", [NET.proxy, NET.vms, NET.relay]],
+        ["aws:ec2/routeTable:RouteTable", [NET.proxy, NET.vms, NET.relay]],
+        ["aws:ec2/routeTableAssociation:RouteTableAssociation", [NET.proxy, NET.vms, NET.relay]],
+        // The private relay's way out, and our side of the connection with the bastion's network.
+        ["aws:ec2/egressOnlyInternetGateway:EgressOnlyInternetGateway", [NET.eigw]],
+        ["aws:ec2/vpcPeeringConnectionAccepter:VpcPeeringConnectionAccepter", way.bastion === undefined ? [] : [NET.bastion]],
+        // S9: the S3 gateway endpoint on the route tables of the proxy and the relay; the messenger's, for DynamoDB, on the relay's.
         ["aws:ec2/vpcEndpoint:VpcEndpoint", [NET.s3Endpoint, ...messengers]],
         ["aws:ec2/networkAcl:NetworkAcl", [NET.vms]],
         ["aws:ec2/networkAclAssociation:NetworkAclAssociation", [NET.vms]],
         ["aws:ec2/defaultSecurityGroup:DefaultSecurityGroup", [NET.defaultSecurityGroup]],
-        ["aws:ec2/securityGroup:SecurityGroup", [cfg.vmSecurityGroupName, cfg.proxySecurityGroupName, cfg.relaySecurityGroupName]],
+        ["aws:ec2/securityGroup:SecurityGroup", sgKeys(spec).map((k) => sgSpec(spec, k).name)],
         ["aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", rules("ingress")],
         ["aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", rules("egress")],
         ["aws:iam/rolePolicyAttachment:RolePolicyAttachment", [`${cfg.proxyRoleName}-ssm`, cfg.operatorRoleName, `${RELAY_ROLE_NAME}-ssm`]],
         ["aws:iam/instanceProfile:InstanceProfile", [cfg.proxyInstanceProfileName, RELAY_INSTANCE_PROFILE_NAME]],
-        ["aws:ec2/instance:Instance", [NET.instance, NET.relayInstance]],
-        // S13: the relay's Elastic IP and its association (one name: the address is the relay's).
-        ["aws:ec2/eip:Eip", [NET.relayEip]],
-        ["aws:ec2/eipAssociation:EipAssociation", [NET.relayEip]],
-        // S13: the relay's artifact parameter (its other eight are ai-env relay's, never Pulumi's: LD-I5).
-        ["aws:ssm/parameter:Parameter", [...PROXY_PARAMETERS.map((p) => `ai-env-proxy-${p}`), NET.relayArtifactParameter]],
+        ["aws:ec2/instance:Instance", [NET.instance, ...oldRelay(NET.relayInstance), ...privateRelay(NET.privateRelay)]],
+        // S13: the old relay's Elastic IP and its association (one name). The private relay has no public address.
+        ["aws:ec2/eip:Eip", oldRelay(NET.relayEip)],
+        ["aws:ec2/eipAssociation:EipAssociation", oldRelay(NET.relayEip)],
+        // S13: the parameters that name each relay's binary (the others are ai-env relay's, never Pulumi's: LD-I5).
+        ["aws:ssm/parameter:Parameter", [...PROXY_PARAMETERS.map((p) => `ai-env-proxy-${p}`), ...oldRelay(NET.relayArtifactParameter), ...privateRelay(NET.relayBinaryParameter)]],
         // S8 operators: the proxy's documents, the only ones ai-env-ops may send.
         ["aws:ssm/document:Document", DOCUMENT_ROLES.map((r) => documentNames(cfg)[r])],
         ["aws-native:lambda:NetworkConnector", [cfg.connectorName]],
@@ -920,6 +1223,23 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         ["aws:route53/resolverQueryLogConfigAssociation:ResolverQueryLogConfigAssociation", queryLog ? [NET.queryLog] : []],
     ];
     return new Map(entries.filter(([, names]) => names.length > 0));
+}
+
+/**
+ * How many resources the stack has, the stack itself included, but for its workers (workerResourceCount): written down here,
+ * so that check-plan notices a resource that joined the inventory by mistake. A finished stack without a bastion in dnsMode
+ * none has 98: 75 without any relay and 23 for the private relay (its network 4, its group with 8 rules 9; its instance, two
+ * objects, parameter and the VMs' rule to it 5; role, inline policy, SSM attachment, profile and log group 5). The old relay
+ * adds 15 (instance, address, association, two objects, parameter, group with 7 rules, the VMs' rule to it), but until
+ * RELAY_ENTRANCES=both the private relay's server is missing (5), and from =private on the old one's rule for port 443.
+ */
+export function stackTotal(cfg: EgressConfig, messenger: boolean, way: RelayWay): number {
+    const parts = relayParts(cfg, way);
+    const base = cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 83 : 80) : 75;
+    const old = parts.old ? 14 + (parts.oldDoor ? 1 : 0) : 0;
+    // The accepter and the rule for 443 from the bastion; the messenger's port from the bastion.
+    const bastion = way.bastion === undefined ? 0 : 2 + (messenger ? 1 : 0);
+    return base + 23 - (parts.server ? 0 : 5) + old + bastion + (messenger ? 14 : 0);
 }
 
 /** Is `name` one of `type`'s resources in the inventory (never a prototype key: the inventory is a Map of arrays)? */

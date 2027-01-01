@@ -11,7 +11,7 @@ use serde::Deserialize;
 pub struct Config {
     /// The worker's id, as the deployer allowed it.
     pub worker_id: String,
-    /// The relay's public address, `host:port`.
+    /// Where the relay is reached, `host:port`: this host's tunnel to it.
     pub relay: String,
     /// The name in the relay's certificate (else the host of `relay`).
     pub server_name: Option<String>,

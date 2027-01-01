@@ -767,13 +767,6 @@ pub(crate) mod rig {
         }
     }
 
-    /// `chat` stores its files in `s3`.
-    pub(crate) fn stores_in(chat: &mut Chat, s3: &Server) {
-        let client = chat.desk().unwrap().unwrap().client.clone();
-        let desk = Desk::new(crate::bridge::messenger::tools::rig::at_s3(client, s3), chat.place.clone(), How::Pushed);
-        chat.name.as_mut().unwrap().desk = Some(Rc::new(desk));
-    }
-
     /// Cursor's line with `text` of the owner's.
     pub(crate) fn owner(n: u32, text: &str) -> String {
         json!({"type": "user", "uuid": format!("{n:08x}-0000-4000-8000-{n:012x}"), "message": {"role": "user", "content": [{"type": "text", "text": text}]}, "parent_tool_use_id": null, "origin": {"kind": "human"}}).to_string()

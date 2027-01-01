@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use ai_env_messenger::limits::{FILE_BYTES_PER_DAY, PAUSE_S, TEXT_MAX, TICK_S, TOKEN_TTL_S, WAITING_MAX};
+use ai_env_messenger::limits::{PAUSE_S, TEXT_MAX, TICK_S, TOKEN_TTL_S, WAITING_MAX};
 use ai_env_messenger::token::{audience, signing_input, Claims};
 use ai_env_messenger::wire::{Event, Kind};
 use ai_env_worker::agent_jwt::RingKey;
@@ -14,10 +14,11 @@ use bytes::Bytes;
 
 use super::super::aws;
 use super::super::face::Lines;
-use super::super::hub::LISTENERS_MAX;
-use crate::lists::{AgentKey, AgentRevoked};
+use super::super::hub::{LISTENERS_INSIDE, LISTENERS_MAX};
 use crate::serve::Clock;
 use crate::test_aws::{Cloud, Service as Of, Trouble, BUCKET, REGION, TABLE};
+
+mod files;
 
 /// The header of a messenger token, as every one begins; made here, so that no text of this file looks like one.
 fn token_head() -> String {
@@ -45,6 +46,16 @@ fn a_token_in_a_file_is_found_wherever_the_pieces_are_cut() {
     }
     let half = &token[..60];
     assert_eq!(scan_in(format!("{half} {}", "x".repeat(2_000)).as_bytes(), 100), None);
+}
+
+/// The owner is told to take a key out of the bastion when this number grows: a MicroVM that only connects has none there.
+#[tokio::test(start_paused = true)]
+async fn the_status_counts_the_bastions_crowd_alone() {
+    let rig = Rig::new().await;
+    for (from, count) in [(From::Inside, 0), (From::Bastion, 1), (From::Inside, 1), (From::Bastion, 2)] {
+        rig.service.crowded(from);
+        assert_eq!(rig.service.numbers().refused_unproven, count, "{from:?}");
+    }
 }
 
 /// What one name holds of the room, for bodies and answers together, leaves enough for the largest request of another.
@@ -280,16 +291,6 @@ impl Rig {
         let mut ears = Ears(self.service.listen(caller).await.expect("a place"));
         assert!(matches!(ears.next().await, Event::Hello { name, .. } if name == caller.name));
         ears
-    }
-
-    /// Uploads `bytes` as an agent does, and gives the upload's id.
-    async fn upload(&self, caller: &Caller, name: &str, bytes: &[u8]) -> String {
-        let file = json!({"name": name, "size": bytes.len(), "sha256": hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))});
-        let answer = self.ask(caller, Route::Files, json!({"files": [file]})).await.expect("a link");
-        let up: Uploads = serde_json::from_value(answer).expect("uploads");
-        let (status, _, body) = self.cloud.follow("PUT", &up.uploads[0].url, &up.uploads[0].headers, bytes).await;
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-        up.uploads[0].upload.clone()
     }
 
     /// The names in S3 without the ids: what the record of `id` holds.
@@ -1091,9 +1092,10 @@ async fn without_the_owners_word_or_keys_nothing_is_open() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn forty_listen_and_each_message_wakes_its_receivers_alone() {
+async fn forty_four_listen_and_each_message_wakes_its_receivers_alone() {
+    const LISTENERS: usize = LISTENERS_MAX + LISTENERS_INSIDE;
     let rig = Rig::new().await;
-    let names: Vec<String> = (0..LISTENERS_MAX).map(|n| format!("vm-{n}")).collect();
+    let names: Vec<String> = (0..LISTENERS).map(|n| format!("vm-{n}")).collect();
     let (mut all, mut callers) = (Vec::new(), Vec::new());
     for name in &names {
         callers.push(rig.caller(name, &["lead"]).await);
@@ -1101,7 +1103,7 @@ async fn forty_listen_and_each_message_wakes_its_receivers_alone() {
     }
     let late = rig.caller("late", &["lead"]).await;
     assert_eq!(code(rig.service.listen(&late).await), Some(Code::Busy));
-    assert_eq!(rig.service.numbers().listeners, LISTENERS_MAX);
+    assert_eq!(rig.service.numbers().listeners, LISTENERS);
     let to: Vec<&str> = names.iter().map(String::as_str).collect();
     let lead = rig.caller("lead", &to).await;
     for half in to.chunks(20) {
@@ -1111,10 +1113,10 @@ async fn forty_listen_and_each_message_wakes_its_receivers_alone() {
         assert_eq!(ears.message().await, (1, false, "to all of you".into()));
     }
     let calls = rig.cloud.calls().iter().filter(|call| call.contains("BODY")).count();
-    assert_eq!(calls, LISTENERS_MAX + 2, "each text is read for its own line and written once: no text stays here");
+    assert_eq!(calls, LISTENERS + 3, "each text is read for its own line and written once: no text stays here");
     // One that listens already may come again, and one that goes makes room.
     drop(rig.listen(&callers[7]).await);
-    assert_eq!(rig.service.numbers().listeners, LISTENERS_MAX - 1);
+    assert_eq!(rig.service.numbers().listeners, LISTENERS - 1);
     assert!(rig.service.listen(&late).await.is_ok());
     drop(all);
     assert_eq!((rig.service.numbers().listeners, rig.service.0.lines.free()), (0, 2 * 1_048_576));
@@ -1211,281 +1213,6 @@ async fn a_listener_outlives_a_fault_of_the_table() {
     assert_eq!(ears.message().await, (number, false, "next".into()));
 }
 
-/// A file's bytes with `inside` somewhere in the middle.
-fn text_file(bytes: usize, inside: &str) -> Vec<u8> {
-    let line = "one line of a long and harmless text\n";
-    let half = line.repeat(bytes / line.len() / 2 + 1);
-    format!("{half}{inside}\n{half}").into_bytes()
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_file_is_checked_copied_and_given_by_a_link() {
-    let rig = Rig::new().await;
-    let (lead, vm) = (rig.caller("lead", &["vm-1"]).await, rig.caller("vm-1", &["lead"]).await);
-    let (text, picture) = (text_file(300_000, "end"), [&b"\x89PNG\r\n\x1a\n\0"[..], password_line().as_bytes()].concat());
-    let files = vec![rig.upload(&lead, "report.md", &text).await, rig.upload(&lead, "a b.png", &picture).await];
-    let message = NewMessage { files, ..new(&["vm-1"], "") };
-    assert_eq!(rig.send(&lead, &message).await, Ok(1));
-    let got = rig.ask(&vm, Route::Message(1), Value::Null).await.expect("the message");
-    let sha = |bytes: &[u8]| hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes));
-    let expected = json!([{"index": 1, "name": "report.md", "size": text.len(), "sha256": sha(&text)}, {"index": 2, "name": "a b.png", "size": picture.len(), "sha256": sha(&picture)}]);
-    assert_eq!(got["files"], expected);
-    for (caller, k, bytes) in [(&vm, 1, &text), (&vm, 2, &picture), (&lead, 2, &picture)] {
-        let link = rig.ask(caller, Route::Download(1, k), Value::Null).await.expect("a link");
-        assert_eq!((&link["file"], &link["expires_at"]), (&expected[k as usize - 1], &json!(rig.now() + DOWNLOAD_LINK_S)));
-        assert!(link["url"].as_str().is_some_and(|url| url.contains("X-Amz-Expires=300&")), "five minutes");
-        let (status, _, body) = rig.cloud.follow("GET", link["url"].as_str().expect("a url"), &BTreeMap::new(), b"").await;
-        assert_eq!((status, &body), (200, bytes));
-    }
-    for k in [0, 3, u32::MAX] {
-        assert_eq!(code(rig.ask(&vm, Route::Download(1, k), Value::Null).await), Some(Code::NoSuchMessage));
-    }
-    // Its entry is written before the answer: no link without it, and nothing of it waits where the others' entries do.
-    rig.recorded().await;
-    rig.cloud.trouble(Of::S3, "PUT record/", Trouble::HangUp, 1_000);
-    assert_eq!(code(rig.ask(&vm, Route::Download(1, 1), Value::Null).await), Some(Code::StoreFault));
-    assert_eq!(rig.service.numbers().waiting, 0);
-    rig.cloud.trouble_ends();
-    rig.recorded().await;
-    let id = record::message_id("lead", &message.id);
-    let kept = rig.record_of(&id);
-    // The second in the name is the clock's at the entry: under a paused clock it can be later than the first one.
-    assert!(kept.contains(&"file-1".to_string()) && kept.iter().any(|k| k.starts_with("step-vm-1-1-") && k.ends_with("-fetched-2.json")), "{kept:?}");
-    assert_eq!(rig.log("fetched").len(), 3);
-    // Neither a link nor a key of it went into the log.
-    let log = rig.log_text();
-    assert!(!log.contains("https://") && !log.to_lowercase().contains("x-amz"));
-    // The binary one was looked at and not read; the same request again reads nothing.
-    let calls = rig.cloud.calls().len();
-    assert_eq!(rig.send(&lead, &message).await, Ok(1));
-    assert!(rig.cloud.calls()[calls..].iter().all(|call| !call.starts_with("S3 GET") && !call.starts_with("S3 COPY")));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_file_that_is_not_what_it_should_be_sends_nothing() {
-    let rig = Rig::new().await;
-    let (lead, vm) = (rig.caller("lead", &["vm-1"]).await, rig.caller("vm-1", &["lead"]).await);
-    let secret = rig.upload(&lead, "notes.txt", &text_file(200_000, &password_line())).await;
-    // As an old editor writes it, with one letter that is no UTF-8.
-    let old = rig.upload(&lead, "notes.txt", &[b"caf\xe9\n".to_vec(), text_file(200_000, &password_line())].concat()).await;
-    let token = rig.upload(&lead, "notes.txt", &text_file(200_000, &token_head())).await;
-    let damaged = rig.upload(&lead, "a.txt", b"plain").await;
-    let theirs = rig.upload(&vm, "a.txt", b"plain").await;
-    let announced = json!({"files": [{"name": "a", "size": 5, "sha256": "0a".repeat(32)}]});
-    let never = rig.ask(&lead, Route::Files, announced).await.expect("a link")["uploads"][0]["upload"].as_str().expect("an id").to_string();
-    let good = rig.upload(&lead, "a.txt", b"plain").await;
-    // What was announced is not what lies there.
-    rig.cloud.put("UPLOAD#lead", &damaged, json!({"file": "a.txt", "size": 5, "sha256": "0b".repeat(32), "ttl": NOW + 1_000}));
-    let cases = [
-        ("a secret", secret, Code::SecretFound),
-        ("a secret in Latin-1", old, Code::SecretFound),
-        ("a token", token, Code::SecretFound),
-        ("another hash", damaged, Code::FileMissing),
-        ("somebody else's", theirs, Code::FileMissing),
-        ("never uploaded", never, Code::FileMissing),
-        ("nobody's", uuid::Uuid::now_v7().to_string(), Code::FileMissing),
-    ];
-    for (what, upload, expected) in cases {
-        let refused = rig.send(&lead, &NewMessage { files: vec![good.clone(), upload], ..new(&["vm-1"], "see the files") }).await.expect_err(what);
-        assert_eq!(refused.code, expected, "{what}");
-        if expected == Code::SecretFound {
-            assert!(refused.text.starts_with("File 2 holds "), "{refused:?}");
-        }
-    }
-    assert_eq!((rig.states("vm-1").len(), rig.cloud.objects("record/").iter().filter(|key| key.ends_with("message.json")).count()), (0, 0));
-    // The day's bytes.
-    let big = |size: u64| json!({"files": (0..10).map(|n| json!({"name": n.to_string(), "size": size, "sha256": "0a".repeat(32)})).collect::<Vec<_>>()});
-    assert!(rig.ask(&vm, Route::Files, big(FILE_BYTES_PER_DAY / 10 - 50_000)).await.is_ok());
-    let refused = rig.ask(&vm, Route::Files, big(1)).await.expect_err("used up");
-    assert_eq!((refused.code, refused.until), (Code::FilesUsedUp, Some(NOW / 86_400 * 86_400 + 86_400)));
-    // Small ones have an end too: no more than 10,000 a day.
-    let small = rig.caller("vm-2", &["lead"]).await;
-    let links = rig.ask(&small, Route::Files, big(1)).await.expect("links");
-    assert!(links["uploads"][9]["url"].as_str().is_some_and(|url| url.contains("X-Amz-Expires=600&")), "ten minutes");
-    assert_eq!(rig.cloud.items("DAY#vm-2")[0].1["bytes"].as_u64(), Some(10 * FILE_BYTES_PER_DAY / 10_000));
-}
-
-/// How often the bucket gave out an upload, its beginning for the first look included.
-fn reads(rig: &Rig, upload: &str) -> usize {
-    rig.cloud.calls().iter().filter(|call| call.contains("GET upload/") && call.contains(upload)).count()
-}
-
-/// The filter reads an upload once, however often messages name it, and also when the connection was cut in the middle.
-#[tokio::test(start_paused = true)]
-async fn an_upload_is_read_once() {
-    let rig = Rig::new().await;
-    let lead = rig.caller("lead", &["vm-1"]).await;
-    let with = |upload: &str| NewMessage { files: vec![upload.to_string()], ..new(&["vm-1"], "see the file") };
-    let bad = rig.upload(&lead, "notes.txt", &text_file(200_000, &password_line())).await;
-    for _ in 0..3 {
-        let refused = rig.send(&lead, &with(&bad)).await.expect_err("a secret");
-        assert_eq!((refused.code, refused.text.contains("password")), (Code::SecretFound, true), "{refused:?}");
-    }
-    assert_eq!(reads(&rig, &bad), 2, "its beginning and the whole");
-    // The caller goes away while the file is at work.
-    let good = rig.upload(&lead, "notes.txt", &text_file(200_000, "end")).await;
-    rig.cloud.trouble(Of::S3, "GET upload/", Trouble::Late(Duration::from_secs(4)), 2);
-    let message = with(&good);
-    assert!(tokio::time::timeout(Duration::from_secs(5), rig.send(&lead, &message)).await.is_err());
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    assert_eq!(rig.send(&lead, &message).await, Ok(1));
-    assert_eq!(reads(&rig, &good), 2);
-    let kept = rig.cloud.object(&format!("record/{}/file-1", record::message_id("lead", &message.id)));
-    assert!(kept == Some(text_file(200_000, "end")));
-}
-
-/// One name's files take one turn, whatever it sends: the other names' files go on.
-#[tokio::test(start_paused = true)]
-async fn one_name_cannot_take_all_turns_for_files() {
-    let rig = Rig::new().await;
-    let (greedy, good) = (rig.caller("vm-9", &["vm-1"]).await, rig.caller("lead", &["vm-1"]).await);
-    let with = |files: Vec<String>| NewMessage { files, ..new(&["vm-1"], "see the file") };
-    let mut messages = Vec::new();
-    for n in 0..4 {
-        messages.push(with(vec![rig.upload(&greedy, "a.txt", format!("slow {n}").as_bytes()).await]));
-    }
-    let mine = with(vec![rig.upload(&good, "a.txt", b"quick").await]);
-    rig.cloud.trouble(Of::S3, "GET upload/vm-9", Trouble::Late(Duration::from_secs(9)), 1_000);
-    let slow = async { tokio::join!(rig.send(&greedy, &messages[0]), rig.send(&greedy, &messages[1]), rig.send(&greedy, &messages[2]), rig.send(&greedy, &messages[3])) };
-    let quick = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let asked = Instant::now();
-        assert!(rig.send(&good, &mine).await.is_ok());
-        // Less than one slow answer of S3: it waited for no file of the other one.
-        assert!(asked.elapsed() < Duration::from_secs(9), "{:?}", asked.elapsed());
-    };
-    let (sent, ()) = tokio::join!(slow, quick);
-    let mut sent = [sent.0, sent.1, sent.2, sent.3].map(|sent| sent.map(|_| ()).map_err(|refused| refused.code));
-    sent.sort_by_key(Result::is_err);
-    assert_eq!(sent, [Ok(()), Err(Code::Busy), Err(Code::Busy), Err(Code::Busy)], "its others hear that soon and can come again");
-}
-
-/// The message that begins a pause leaves its uploads for another one.
-#[tokio::test(start_paused = true)]
-async fn a_pause_takes_no_uploads() {
-    let rig = Rig::new().await;
-    let token = Verified { claims: Claims { per_hour: 2, ..claims("lead", &["vm-1"], NOW) }, kid: KEY.into() };
-    let lead = rig.service.admit(token, Route::Present).await.expect("a good token");
-    let upload = rig.upload(&lead, "a.txt", b"plain").await;
-    for n in 1..=2 {
-        assert_eq!(rig.send(&lead, &new(&["vm-1"], "x")).await, Ok(n));
-    }
-    let with = || NewMessage { files: vec![upload.clone()], ..new(&["vm-1"], "see the file") };
-    assert_eq!(code(rig.send(&lead, &with()).await), Some(Code::Paused));
-    assert_eq!(rig.log("paused").len(), 1);
-    rig.pass(PAUSE_S + 1).await;
-    assert_eq!(rig.send(&lead, &with()).await, Ok(3), "another message");
-}
-
-/// An upload belongs to the message that takes it, or the day's limit would count one upload for any number of copies.
-#[tokio::test(start_paused = true)]
-async fn an_upload_goes_with_one_message() {
-    let rig = Rig::new().await;
-    let lead = rig.caller("lead", &["vm-1"]).await;
-    let (upload, bad) = (rig.upload(&lead, "a.txt", b"plain").await, rig.upload(&lead, "b.txt", password_line().as_bytes()).await);
-    let with = |files: &[&String]| NewMessage { files: files.iter().map(|f| f.to_string()).collect(), ..new(&["vm-1"], "see the file") };
-    // A refused message leaves it for the next one.
-    assert_eq!(code(rig.send(&lead, &with(&[&upload, &bad])).await), Some(Code::SecretFound));
-    let first = with(&[&upload]);
-    rig.cloud.trouble(Of::Table, "TransactWriteItems", Trouble::HangUp, 1_000);
-    assert_eq!(code(rig.send(&lead, &first).await), Some(Code::StoreFault));
-    rig.cloud.trouble_ends();
-    assert_eq!(code(rig.send(&lead, &with(&[&upload])).await), Some(Code::FileMissing), "it is the first one's already");
-    assert_eq!(rig.send(&lead, &first).await, Ok(1));
-    assert_eq!(rig.cloud.objects("record/").iter().filter(|key| key.contains("/file-")).count(), 1);
-    // Two at the same time: one of them has it.
-    let upload = rig.upload(&lead, "a.txt", b"plain").await;
-    let (one, two) = (with(&[&upload]), with(&[&upload]));
-    let (one, two) = tokio::join!(rig.send(&lead, &one), rig.send(&lead, &two));
-    let mut both = [one.map_err(|e| e.code), two.map_err(|e| e.code)];
-    both.sort_by_key(Result::is_err);
-    assert_eq!(both, [Ok(2), Err(Code::FileMissing)]);
-}
-
-/// Files that take long hold back other files, never a message without one. What takes too long is given up, and the same
-/// message again goes on where it stopped.
-#[tokio::test(start_paused = true)]
-async fn slow_files_keep_no_other_message_waiting() {
-    let rig = Rig::new().await;
-    let lead = rig.caller("lead", &["vm-1"]).await;
-    let slow = Trouble::Late(Duration::from_secs(9));
-    let text = "\u{1}".repeat(TEXT_MAX / 2);
-    let mut sends = Vec::new();
-    for n in 0..4 {
-        let from = rig.caller(&format!("vm-{}", 2 + n), &["vm-1"]).await;
-        let mut files = Vec::new();
-        for k in 0..5 {
-            files.push(rig.upload(&from, &format!("{n}-{k}"), format!("file {n} {k}").as_bytes()).await);
-        }
-        sends.push((from, NewMessage { files, ..new(&["vm-1"], &text) }));
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    rig.cloud.trouble(Of::S3, "HEAD upload/", slow.clone(), 1_000);
-    rig.cloud.trouble(Of::S3, "GET upload/", slow, 1_000);
-    let plain = new(&["vm-1"], &text);
-    let began = Instant::now();
-    let send = |n: usize| rig.send(&sends[n].0, &sends[n].1);
-    let all = async { tokio::join!(send(0), send(1), send(2), send(3)) };
-    let others = async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let asked = Instant::now();
-        assert_eq!(rig.send(&lead, &plain).await, Ok(1));
-        assert_eq!(rig.send(&sends[0].0, &new(&["vm-1"], "one of those whose files are at work")).await, Ok(1));
-        // Less than one slow answer of S3: neither waited for a file.
-        assert!(asked.elapsed() < Duration::from_secs(9), "{:?}", asked.elapsed());
-        assert_eq!(rig.service.0.file_work.available_permits(), 0);
-    };
-    let (sent, ()) = tokio::join!(all, others);
-    // 5 files of 27 s each do not fit into 120 s.
-    for sent in [sent.0, sent.1, sent.2, sent.3] {
-        assert_eq!(code(sent), Some(Code::FileUnchecked));
-    }
-    assert!((SEND_LIMIT..SEND_LIMIT + Duration::from_secs(5)).contains(&began.elapsed()), "{:?}", began.elapsed());
-    // The file at hand is the last one of a send that was given up.
-    tokio::time::sleep(Duration::from_secs(28)).await;
-    assert_eq!((rig.service.0.room.free(), rig.service.0.file_work.available_permits()), (3 * 1_048_576, FILE_WORK));
-    assert!(send(0).await.is_ok());
-    assert!(sends[0].1.files.iter().all(|upload| reads(&rig, upload) == 2));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_send_with_files_can_be_repeated_after_any_fault() {
-    let rig = Rig::new().await;
-    let (lead, vm) = (rig.caller("lead", &["vm-1"]).await, rig.caller("vm-1", &["lead"]).await);
-    let mut ears = rig.listen(&vm).await;
-    let s500 = Trouble::Status(500, "InternalError");
-    let mut cases = Vec::new();
-    for what in ["GetItem UPLOAD#", "UpdateItem UPLOAD#", "HEAD upload/", "GET upload/", "COPY record/"] {
-        for trouble in [s500.clone(), Trouble::HangUp, Trouble::Lost, Trouble::Cut, Trouble::Throttle] {
-            cases.push((what, trouble));
-        }
-    }
-    cases.push(("COPY record/", Trouble::Status(200, "InternalError")));
-    let mut failed = 0;
-    for (number, (what, trouble)) in (1..).zip(cases) {
-        let case = format!("{what} {trouble:?}");
-        let text = text_file(100_000, &case);
-        let message = NewMessage { files: vec![rig.upload(&lead, "a.txt", &text).await], ..new(&["vm-1"], &case) };
-        rig.cloud.trouble(if what.contains("Item") { Of::Table } else { Of::S3 }, what, trouble, 3);
-        let mut sent = rig.send(&lead, &message).await;
-        failed += u32::from(sent.is_err());
-        for _ in 0..5 {
-            if sent.is_ok() {
-                break;
-            }
-            assert_eq!(code(sent), Some(Code::StoreFault), "{case}");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            sent = rig.send(&lead, &message).await;
-        }
-        assert_eq!(sent, Ok(number), "{case}");
-        assert_eq!(ears.message().await, (number, false, case.clone()));
-        let kept = rig.cloud.object(&format!("record/{}/file-1", record::message_id("lead", &message.id)));
-        assert!(kept == Some(text), "{case}");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
-    assert!(failed > 10, "the troubles hit: {failed}");
-}
-
 /// A sweep has more entries than the queue has places. It waits, and the others' entries find a place all the same.
 #[tokio::test(start_paused = true)]
 async fn a_sweep_leaves_places_in_the_records_queue() {
@@ -1536,18 +1263,17 @@ async fn an_orderly_end_writes_what_is_in_memory() {
     let rig = Rig::new().await;
     let vm = rig.caller("vm-1", &["lead"]).await;
     assert_eq!(code(rig.send(&vm, &new(&["lead", "vm-9"], "x")).await), Some(Code::NotAllowed));
-    rig.service.refused(None, IpAddr::from([192, 0, 2, 1]), Code::TokenRefused);
+    rig.service.refused(None, From::Inside, Code::TokenRefused);
     rig.service.end().await;
     assert_eq!(rig.others("refused")[0]["counts"], json!({"-": {"token_refused": 1}, "vm-1": {"not_allowed": 1}}));
     assert_eq!(rig.cloud.items("REFUSED#-")[0].1["token_refused"], json!(1));
     assert_eq!((rig.others("started").len(), rig.others("switched_on").len(), rig.others("stopped").len()), (1, 1, 1));
     assert_eq!(code(rig.service.open()), Some(Code::Off));
-    assert!(!rig.log_text().contains("192.0.2"), "no address");
     // The stores are gone: the end does not wait for them longer than it may.
     let rig = Rig::new().await;
     rig.recorded().await;
     rig.cloud.trouble(Of::S3, "", Trouble::HangUp, 10_000);
-    rig.service.refused(None, IpAddr::from([192, 0, 2, 1]), Code::TokenRefused);
+    rig.service.refused(None, From::Inside, Code::TokenRefused);
     let began = Instant::now();
     rig.service.end().await;
     assert!(began.elapsed() <= END_LIMIT + Duration::from_secs(1));
@@ -1649,15 +1375,16 @@ async fn a_number_that_is_not_the_callers_has_one_answer() {
     let handed = json!({"state": "handed"});
     let mut answers = Vec::new();
     for number in [1, 3, 4, 0, u64::MAX] {
-        for route in [Route::Message(number), Route::Status(number), Route::Download(number, 1)] {
+        for route in [Route::Message(number), Route::Status(number)] {
             answers.push(rig.ask(&third, route, Value::Null).await);
         }
+        answers.push(rig.fetch(&third, number, 1).await.map(|_| Value::Null));
         answers.push(rig.ask(&third, Route::Report(number), handed.clone()).await);
     }
     // The receiver asks for the states, the sender reports, and there is no file.
     answers.push(rig.ask(&vm, Route::Status(1), Value::Null).await);
     answers.push(rig.ask(&lead, Route::Report(1), handed).await);
-    answers.push(rig.ask(&vm, Route::Download(1, 1), Value::Null).await);
+    answers.push(rig.fetch(&vm, 1, 1).await.map(|_| Value::Null));
     // An answer to a message that the writer does not have, or that is with somebody else.
     let reply = |number| NewMessage { reply_to: Some(number), ..new(&["lead"], "about that") };
     answers.push(rig.send(&third, &reply(1)).await.map(Value::from));
@@ -1680,13 +1407,12 @@ async fn a_number_that_is_not_the_callers_has_one_answer() {
 async fn refusals_are_counted_and_no_fault_of_the_table_loses_them() {
     let rig = Rig::new().await;
     let vm = rig.caller("vm-1", &["lead"]).await;
-    let address = IpAddr::from([192, 0, 2, 1]);
     assert_eq!(code(rig.send(&vm, &new(&["vm-9"], "x")).await), Some(Code::NotAllowed));
-    rig.service.refused(None, address, Code::TokenRefused);
+    rig.service.refused(None, From::Bastion, Code::TokenRefused);
     rig.cloud.trouble(Of::Table, "UpdateItem REFUSED#", Trouble::HangUp, 3);
     rig.service.flush().await;
     assert_eq!((rig.cloud.items("REFUSED#-").len(), rig.cloud.items("REFUSED#vm-1").len()), (0, 0));
-    rig.service.refused(None, address, Code::TokenRefused);
+    rig.service.refused(None, From::Bastion, Code::TokenRefused);
     // The owner switches it off: who comes is counted too.
     rig.cloud.put("CONTROL", "SWITCH", json!({"on": false, "at": rig.now()}));
     rig.pass(11).await;

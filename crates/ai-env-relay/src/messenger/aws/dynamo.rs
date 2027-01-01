@@ -237,7 +237,6 @@ impl Table {
             hash,
             within: SMALL,
             most: ANSWER_MAX,
-            pieces: false,
             passing,
         };
         self.inner.call(&ask).await

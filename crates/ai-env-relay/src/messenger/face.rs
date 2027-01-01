@@ -1,19 +1,20 @@
-//! The messenger's port: open to every address, so this is what a stranger can reach. It takes a connection within the
-//! limits, TLS 1.3 with the relay's certificate, one request's head, and the token; everything else waits for a token
-//! that verified.
+//! The messenger's port. Two sides can reach it, the bastion with everybody behind it and the MicroVMs, and on both this is
+//! what somebody without a token can reach. It takes a connection within the limits, TLS 1.3 with the relay's certificate,
+//! one request's head, and the token; everything else waits for a token that verified.
 //!
-//! The order, for each connection: [`Door`] (the counts, the address's forged tokens, its bucket), the handshake, then
-//! for each request [`Face::request`]: the head; method, path and version; is the messenger open; the token, with one
-//! signature check; the name; the body's length, a place for it in memory, the body; the work.
+//! The order, for each connection: [`Door`] (the side, its counts, its bucket), the handshake, then for each request
+//! [`Face::request`]: the head; method, path and version; is the messenger open; the token, with one signature check; the
+//! name; the body's length, a place for it in memory, the body; the work.
 //!
-//! - A refusal that comes before the work is the connection's last answer, and so is every 401. A stranger has a place for
-//!   the handshake, one head and one answer. And an agent that asks too often has one signature check for each new
-//!   connection, of which its address has a bucket: a check costs far more than the refusal.
-//! - An address that showed a good token within a day is known. All others together have one bucket for their new
-//!   connections, and none of them ever takes a known one's place, however many they are. All of an IPv6 /48 get no more of
-//!   that bucket than one address does.
+//! - A refusal that comes before the work is the connection's last answer, and so is every 401. Who has no token has a place
+//!   for the handshake, one head and one answer. And an agent that asks too often has one signature check for each new
+//!   connection, of which its side has a bucket: a check costs far more than the refusal.
+//! - All callers of a side have one address, so nothing is counted by it and nobody is shut out for what another one did.
+//!   Each side has places of its own: whatever comes from one, the other has all of its own.
 //! - A name has a few connections, and what its bodies and answers hold in memory is counted together: one agent leaves
 //!   room for the others, whatever it does.
+//! - A file is no such body: it passes in pieces ([`Arriving`], [`Leaving`]), and has its limits in
+//!   [`transfer`](super::service::transfer).
 //! - hyper reads the head and frames the bodies. What is no HTTP/1 request at all (a bad line or header, two different
 //!   lengths, a head that is too long) it refuses by itself, with 400, 414 or 431, `Date` and no body, and closes: only
 //!   these answers have no version header.
@@ -21,23 +22,24 @@
 //!   and no more follows until the body has its place.
 //! - A caller that closes its side, half or whole, is gone: whatever is done for it is dropped on the spot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use ai_env_messenger::limits::{BODY_MAX, VERSION, VERSION_HEADER};
+use ai_env_messenger::limits::{BODY_MAX, TRANSFER_BYTES_MAX, VERSION, VERSION_HEADER};
 use ai_env_messenger::token::{self, Verified};
 use ai_env_messenger::wire::{Code, ErrorBody, ErrorInfo};
 use bytes::{Buf, Bytes};
 use http::header::{AsHeaderName, AUTHORIZATION, CONNECTION, CONTENT_TYPE};
 use http::{request, HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
@@ -47,32 +49,30 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, Sleep};
+use tokio::time::{sleep_until, Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
+use super::hub::{LISTENERS_INSIDE, LISTENERS_MAX};
 use super::room::{Held, Place, Room};
 use crate::config::ms;
 use crate::limits::TokenBucket;
 use crate::lists::{AgentKey, AgentRevoked};
-use crate::net::{counted_as, site_of};
+use crate::net::{Caller as From, Callers};
 
-/// Connections at the same time.
-pub const CONNS: u32 = 48;
-/// The addresses that are remembered at once; more than [`FaceLimits::conns`].
-const PEERS_MAX: usize = 1_024;
+/// Connections at the same time: the bastion's and the MicroVMs'.
+pub const CONNS: u32 = CONNS_BASTION + CONNS_INSIDE;
+/// The bastion's: a listener for each name, all transfers, and 8 for calls.
+const CONNS_BASTION: u32 = 52;
+const CONNS_INSIDE: u32 = 12;
 /// What the face holds at most outside the rooms: for each connection the buffers for its requests, for TLS in both
-/// directions and its own state; for each address up to 20 forged tokens and its counts.
-pub const MEMORY_MAX: usize = CONNS as usize * 73_728 + PEERS_MAX * 700;
+/// directions and its own state.
+pub const MEMORY_MAX: usize = CONNS as usize * 73_728;
 /// The kernel's buffers of a connection, in each direction. By itself Linux lets them grow to megabytes, all of it counts
 /// against the unit's `MemoryMax`, and what is in them has given back its place in the room. It is enough for a body of the
 /// largest kind within some seconds over a slow line.
 const SOCKET_BUFFER: usize = 16_384;
 /// What the kernel holds at most for the connections: Linux takes twice the number that it is given.
 pub const SOCKETS_MAX: usize = CONNS as usize * 2 * 2 * SOCKET_BUFFER;
-/// An address is known this long after its last connection with a good token.
-const KNOWN: Duration = Duration::from_secs(86_400);
-/// Addresses of which nothing matters any more are forgotten this often.
-const SWEEP: Duration = Duration::from_secs(60);
 /// What rustls keeps of an answer for a reader that is slow. The rest stays in its place in the room.
 const TLS_BUFFER: usize = 16_384;
 /// After a refusal that left a body unread, what still comes of it is thrown away for this long. A socket that is closed
@@ -122,6 +122,8 @@ pub enum Route {
     Present,
     /// `POST /v1/files`
     Files,
+    /// `PUT /v1/files/U`
+    Upload(uuid::Uuid),
     /// `POST /v1/messages`
     Send,
     /// `GET /v1/listen`
@@ -137,8 +139,83 @@ pub enum Route {
     Status(u64),
     /// `POST /v1/messages/N/state`
     Report(u64),
-    /// `POST /v1/messages/N/files/K`
+    /// `GET /v1/messages/N/files/K`
     Download(u64, u32),
+}
+
+/// Bytes on their way in, in pieces: a message's file, or whatever else a route takes.
+pub struct Arriving {
+    /// How many they are, as `content-length` says.
+    pub size: u64,
+    body: UnsyncBoxBody<Bytes, ()>,
+}
+
+impl Arriving {
+    /// `size` bytes in `body`.
+    pub fn new(size: u64, body: impl Body<Data = Bytes> + Send + 'static) -> Arriving {
+        Arriving { size, body: body.map_err(|_| ()).boxed_unsync() }
+    }
+
+    /// The next ones. None after the last, and when the caller has gone.
+    pub async fn next(&mut self) -> Option<Bytes> {
+        // Trailers come after chunks alone, and those were refused.
+        self.body.frame().await?.ok()?.into_data().ok()
+    }
+}
+
+/// Bytes on their way out, in pieces.
+pub struct Leaving {
+    /// How many they are.
+    pub size: u64,
+    /// The headers that say what they are.
+    pub headers: Vec<(&'static str, String)>,
+    /// All of its bytes, in order. When it ends before the last one, the caller's connection does too.
+    pub next: mpsc::Receiver<Bytes>,
+    /// Counts what has left.
+    pub moved: Arc<Moved>,
+    /// Dropped with the last piece: nothing of them is in the connection any more.
+    pub there: mpsc::Sender<Infallible>,
+}
+
+/// How much has left, and when something of it moved last.
+pub struct Moved {
+    bytes: AtomicU64,
+    last: Mutex<Instant>,
+}
+
+impl Moved {
+    /// Nothing yet.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Moved {
+        Moved { bytes: AtomicU64::new(0), last: Mutex::new(Instant::now()) }
+    }
+
+    /// The bytes that have left.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::SeqCst)
+    }
+
+    /// Something moved.
+    pub fn touch(&self) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// So many bytes more have left.
+    pub(super) fn left(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
+        self.touch();
+    }
+
+    /// Waits until nothing has moved for `long`.
+    pub async fn still(&self, long: Duration) {
+        loop {
+            let at = *self.last.lock().unwrap_or_else(PoisonError::into_inner) + long;
+            if at <= Instant::now() {
+                return;
+            }
+            sleep_until(at).await;
+        }
+    }
 }
 
 /// A refusal on its way to the caller.
@@ -170,15 +247,24 @@ pub trait Work: Send + Sync + 'static {
     /// Where the bodies of this caller have their places: its name's part of the room for requests.
     fn room<'a>(&'a self, caller: &'a Self::Caller) -> &'a Room;
 
-    /// The JSON answer to every route but [`Route::Listen`]. `body` is whole, and empty for a `GET`; its place is three
+    /// The JSON answer to every route but [`Route::Listen`] and those of a file's bytes. `body` is whole, and empty for a `GET`; its place is three
     /// times its size, which is enough for all that is made of it. The answer goes out with its own place.
     fn answer(&self, caller: &Self::Caller, route: Route, body: Held) -> impl Future<Output = Result<Held, Refused>> + Send;
+
+    /// Takes the bytes of an upload that the caller announced, and answers in JSON.
+    fn upload(&self, caller: &Self::Caller, upload: uuid::Uuid, body: Arriving) -> impl Future<Output = Result<Held, Refused>> + Send;
+
+    /// File `k` of message `n`. `cut` ends the caller's connection: only so can it be ended while its socket takes nothing.
+    fn download(&self, caller: &Self::Caller, n: u64, k: u32, cut: CancellationToken) -> impl Future<Output = Result<Leaving, Refused>> + Send;
 
     /// A listener for the caller's name, which ends the one before it.
     fn listen(&self, caller: &Self::Caller) -> impl Future<Output = Result<Self::Lines, Refused>> + Send;
 
     /// For the record: a request that the face refused. `name` is there when a good signature named it.
-    fn refused(&self, name: Option<&str>, ip: IpAddr, code: Code);
+    fn refused(&self, name: Option<&str>, from: From, code: Code);
+
+    /// For the status: a limit of the door ended a connection of this side that had shown no good token yet.
+    fn crowded(&self, from: From);
 }
 
 /// The lines of a listening connection, each with its `\n`.
@@ -188,51 +274,42 @@ pub trait Lines: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Option<Held>> + Send;
 }
 
+/// The places of one side.
+#[derive(Debug, Clone)]
+pub struct SideLimits {
+    /// Connections.
+    pub conns: u32,
+    /// Of these, the listeners' at most. The rest is for requests: else listeners could take all places, and none of them
+    /// could answer or report.
+    pub listeners: u32,
+    /// Those that showed no good token yet. When all these places are taken, a new connection gets the oldest one's.
+    pub unproven: u32,
+    /// New connections at once. Each costs a handshake.
+    pub accepts_burst: u32,
+    /// And a minute. It also gives a place without a token its time: at 20 a second 12 places leave each at least 0.6 s, and
+    /// an agent needs a part of that to show its token.
+    pub accepts_per_min: u32,
+}
+
 /// The face's limits.
 #[derive(Debug, Clone)]
 pub struct FaceLimits {
-    /// Connections.
-    pub conns: u32,
-    /// Of one address.
-    pub conns_per_ip: u32,
-    /// Of these, the listeners' at most. The rest is for requests: else an address with many agents would have all its places
-    /// taken by listeners, and none of them could answer or report.
-    pub listeners_per_ip: u32,
-    /// Of one name: a listener and some requests beside it.
+    /// Of the bastion, and of everybody behind it.
+    pub bastion: SideLimits,
+    /// Of all MicroVMs together.
+    pub inside: SideLimits,
+    /// Connections of one name on one side: a listener and some requests beside it.
     pub conns_per_name: u32,
-    /// Of all, those that showed no good token yet. When all these places are taken, a new connection gets one of them.
-    pub unproven: u32,
-    /// The same of one address.
-    pub unproven_per_ip: u32,
-    /// New connections of one address at once, and of all addresses of an IPv6 /48 together that are not known.
-    pub accepts_burst: u32,
-    /// And a minute.
-    pub accepts_per_min: u32,
-    /// The same of an address that is known. All agents of a computer share it, and each command of theirs is a connection.
-    /// It still has an end: a stranger behind the same address costs handshakes too.
-    pub known_accepts_burst: u32,
-    pub known_accepts_per_min: u32,
-    /// New connections at once of all addresses together that are not known.
-    pub strangers_burst: u32,
-    /// And a minute. Each costs a handshake. And it gives a stranger's place its time: when the first ones are through, 16
-    /// places and 20 new connections a second leave each at least 0.8 s, and an agent needs a part of that to show its token.
-    pub strangers_per_min: u32,
     /// The TLS handshake, milliseconds.
     pub handshake_ms: u32,
     /// A request's head, bytes.
     pub head_max: usize,
     /// The head has this long, from the handshake or the answer before.
     pub head_ms: u32,
-    /// The body has this long.
+    /// The body has this long, if it is not a file's.
     pub body_ms: u32,
     /// A body waits this long for a place in memory.
     pub place_ms: u32,
-    /// Forged tokens of one address within `forged_window_s` that shut it out.
-    pub forged: u32,
-    /// Their window.
-    pub forged_window_s: u32,
-    /// How long it is shut out, unless a connection of this address has a good token.
-    pub forged_rest_s: u32,
     /// A listener that takes nothing for this long is cut.
     pub stuck_ms: u32,
 }
@@ -240,27 +317,24 @@ pub struct FaceLimits {
 impl Default for FaceLimits {
     fn default() -> FaceLimits {
         FaceLimits {
-            conns: CONNS,
-            conns_per_ip: 32,
-            listeners_per_ip: 24,
+            bastion: SideLimits { conns: CONNS_BASTION, listeners: LISTENERS_MAX as u32, unproven: 12, accepts_burst: 200, accepts_per_min: 1_200 },
+            inside: SideLimits { conns: CONNS_INSIDE, listeners: LISTENERS_INSIDE as u32, unproven: 4, accepts_burst: 60, accepts_per_min: 300 },
             conns_per_name: 4,
-            unproven: 16,
-            unproven_per_ip: 4,
-            accepts_burst: 20,
-            accepts_per_min: 60,
-            known_accepts_burst: 100,
-            known_accepts_per_min: 600,
-            strangers_burst: 40,
-            strangers_per_min: 1_200,
             handshake_ms: 3_000,
             head_max: 16_384,
             head_ms: 5_000,
             body_ms: 20_000,
             place_ms: 5_000,
-            forged: 20,
-            forged_window_s: 600,
-            forged_rest_s: 900,
             stuck_ms: 60_000,
+        }
+    }
+}
+
+impl FaceLimits {
+    fn of(&self, from: From) -> &SideLimits {
+        match from {
+            From::Bastion => &self.bastion,
+            From::Inside => &self.inside,
         }
     }
 }
@@ -276,28 +350,22 @@ pub struct Face<W: Work> {
 }
 
 impl<W: Work> Face<W> {
-    /// It serves nothing yet.
-    pub fn new(house: Arc<dyn House>, work: Arc<W>, limits: FaceLimits) -> Arc<Face<W>> {
-        let door = Door::new(limits.clone());
+    /// It serves nothing yet. `callers` says who may knock.
+    pub fn new(house: Arc<dyn House>, work: Arc<W>, callers: Callers, limits: FaceLimits) -> Arc<Face<W>> {
+        let door = Door::new(callers, limits.clone());
         Arc::new(Face { house, work, limits, door, listening: Arc::default() })
     }
 
     /// Takes connections until `stop`; then no new request, and what runs has a moment to end.
     pub async fn serve(self: Arc<Self>, port: Port, stop: CancellationToken) {
         let mut conns = JoinSet::new();
-        let mut sweep = tokio::time::interval(SWEEP);
         loop {
             tokio::select! {
                 accepted = port.0.accept() => match accepted {
-                    Ok((tcp, peer)) => {
-                        let ip = peer.ip().to_canonical();
-                        if let Some(slot) = self.door.enter(ip, Instant::now()) {
-                            let _ = tcp.set_nodelay(true);
-                            conns.spawn(Arc::clone(&self).connection(tcp, slot, stop.clone()));
-                        } else {
-                            // Closed before a byte of it was read.
-                            self.work.refused(None, ip, Code::Busy);
-                        }
+                    // Whoever finds no place is closed before a byte of it was read.
+                    Ok((tcp, peer)) => if let Some(slot) = self.admit(peer.ip()) {
+                        let _ = tcp.set_nodelay(true);
+                        conns.spawn(Arc::clone(&self).connection(tcp, slot, stop.clone()));
                     }
                     Err(e) => {
                         // Out of descriptors and the like: wait a moment rather than spin.
@@ -306,13 +374,26 @@ impl<W: Work> Face<W> {
                     }
                 },
                 Some(_) = conns.join_next() => {}
-                _ = sweep.tick() => self.door.sweep(Instant::now()),
                 () = stop.cancelled() => break,
             }
         }
         drop(port);
         let _ = tokio::time::timeout(DRAIN, async { while conns.join_next().await.is_some() {} }).await;
         // What is left is cut here, with the set.
+    }
+
+    /// A place at the door for a new connection, and what the others hear of it.
+    fn admit(&self, ip: IpAddr) -> Option<Slot> {
+        // A stranger, whom the server's own rules should have stopped already.
+        let from = self.door.callers.of(ip)?;
+        let entered = self.door.enter(from, Instant::now());
+        if entered.as_ref().is_none_or(|slot| slot.pushed) {
+            self.work.crowded(from);
+        }
+        if entered.is_none() {
+            self.work.refused(None, from, Code::Busy);
+        }
+        entered
     }
 
     /// Connections now: all, and those that listen.
@@ -370,7 +451,10 @@ impl<W: Work> Face<W> {
         let announced = !body.is_end_stream();
         let ready = async {
             let (route, caller, name) = self.enter(conn, stop, &head).await?;
-            let body = self.body(conn, route, &caller, &name, body).await?;
+            let body = match route {
+                Route::Upload(upload) => Asked::File(upload, self.file(conn, &name, body)?),
+                _ => Asked::Whole(self.body(conn, route, &caller, &name, body).await?),
+            };
             Ok((route, caller, body))
         };
         let (route, caller, body) = match ready.await {
@@ -380,9 +464,17 @@ impl<W: Work> Face<W> {
                 return last(refusal(no));
             }
         };
-        let done = match route {
-            Route::Listen => self.work.listen(&caller).await.map(|lines| last(self.lines(lines))),
-            _ => self.work.answer(&caller, route, body).await.map(|answer| response(StatusCode::OK, "application/json", Out::Whole(Some(answer)))),
+        let json = |answer| response(StatusCode::OK, "application/json", Out::Whole(Some(answer)));
+        let done = match (route, body) {
+            (Route::Listen, _) => self.work.listen(&caller).await.map(|lines| last(self.lines(lines))),
+            (Route::Download(n, k), _) => self.work.download(&caller, n, k, conn.slot.cut.clone()).await.map(file),
+            (_, Asked::File(upload, body)) => {
+                let done = self.work.upload(&caller, upload, body).await;
+                // Some of the file may still be on its way.
+                conn.unread.fetch_or(done.is_err(), Ordering::SeqCst);
+                return done.map_or_else(|refused| last(refusal(No::Refused(refused))), json);
+            }
+            (_, Asked::Whole(body)) => self.work.answer(&caller, route, body).await.map(json),
         };
         done.unwrap_or_else(|refused| {
             let answer = refusal(No::Refused(refused));
@@ -413,28 +505,38 @@ impl<W: Work> Face<W> {
         let token = match token::verify(text, &key.ring, &revoked.revoked, self.house.relay_id(), now) {
             Ok(token) => token,
             Err(refusal) => {
-                if token::is_attack(refusal.fault) {
-                    conn.slot.forged(Instant::now());
-                }
                 return Err(self.no_token(conn, refusal.name.as_deref(), token::code_of(refusal.fault)));
             }
         };
         let name = token.claims.sub.clone();
-        // The owner signed it: while the table is asked about it, the place goes to nobody else.
-        conn.slot.hold(true);
+        // The owner signed it: while the table is asked about it, the place goes to nobody else. So it counts among its
+        // name's from here on, or one name could hold all of them.
+        let too_many = || self.refused(conn, Some(&name), Code::Busy, "this name has too many connections at once: try again");
+        if !conn.slot.hold(&name) {
+            return Err(too_many());
+        }
         let admitted = self.work.admit(token, route).await;
         if admitted.is_err() {
             // A blocked name's token and a replaced one are no good tokens.
-            conn.slot.hold(false);
+            conn.slot.release();
         }
         let caller = admitted.map_err(No::Refused)?;
         if !conn.slot.prove(&name) {
-            return Err(self.refused(conn, Some(&name), Code::Busy, "this name has too many connections at once: try again"));
+            return Err(too_many());
         }
         if route == Route::Listen && !conn.slot.listen() {
-            return Err(self.refused(conn, Some(&name), Code::Busy, "too many agents listen from this address: try again later"));
+            return Err(self.refused(conn, Some(&name), Code::Busy, "too many agents listen: try again later"));
         }
         Ok((route, caller, name))
+    }
+
+    /// A file's bytes: how many they are has to be said before them.
+    fn file(&self, conn: &Conn, name: &str, body: Incoming) -> Result<Arriving, No> {
+        match body.size_hint().exact() {
+            None | Some(0) => Err(self.refused(conn, Some(name), Code::BadRequest, "this request needs a body and its content-length")),
+            Some(size) if size > TRANSFER_BYTES_MAX => Err(self.refused(conn, Some(name), Code::TooLarge, "the file is too large")),
+            Some(size) => Ok(Arriving::new(size, body)),
+        }
     }
 
     /// The request's body, whole, in a place of three times its length that it had before it was read.
@@ -486,6 +588,14 @@ impl<W: Work> Face<W> {
     }
 }
 
+/// What a request brings.
+enum Asked {
+    /// A body that is here, empty for most.
+    Whole(Held),
+    /// A file that is on its way.
+    File(uuid::Uuid, Arriving),
+}
+
 /// Why there is no ordinary answer.
 enum No {
     /// No such path or method, or another HTTP: the status alone, which says nothing of the service.
@@ -532,6 +642,18 @@ fn response(status: StatusCode, kind: &'static str, out: Out) -> Response<Out> {
     answer
 }
 
+/// Bytes in pieces as an answer.
+fn file(mut leaving: Leaving) -> Response<Out> {
+    let headers = std::mem::take(&mut leaving.headers);
+    let mut answer = response(StatusCode::OK, "application/octet-stream", Out::File { left: leaving.size, file: leaving });
+    for (name, value) in headers {
+        if let Ok(value) = HeaderValue::try_from(value) {
+            answer.headers_mut().insert(name, value);
+        }
+    }
+    answer
+}
+
 /// The one value of a header; none if it is missing, there twice, or no plain text.
 fn only(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
     let mut all = headers.get_all(name).iter();
@@ -551,6 +673,11 @@ fn route(method: &Method, target: &Uri) -> Result<Route, StatusCode> {
     let mut steps = path.strip_prefix("/v1/").ok_or(StatusCode::NOT_FOUND)?.split('/');
     let steps = [steps.next(), steps.next(), steps.next(), steps.next(), steps.next()];
     let (get, post) = match steps {
+        [Some("files"), Some(upload), None, ..] => {
+            // In its one form: the crate reads others too.
+            let upload = uuid::Uuid::try_parse(upload).ok().filter(|id| id.to_string() == upload).ok_or(StatusCode::NOT_FOUND)?;
+            return if *method == Method::PUT { Ok(Route::Upload(upload)) } else { Err(StatusCode::METHOD_NOT_ALLOWED) };
+        }
         [Some("present"), None, ..] => (None, Some(Route::Present)),
         [Some("files"), None, ..] => (None, Some(Route::Files)),
         [Some("listen"), None, ..] => (Some(Route::Listen), None),
@@ -560,7 +687,7 @@ fn route(method: &Method, target: &Uri) -> Result<Route, StatusCode> {
         [Some("messages"), Some(n), Some("state"), None, _] => (None, number(n).map(Route::Report)),
         [Some("messages"), Some(n), Some("files"), Some(k), None] => {
             let file = number(k).and_then(|k| u32::try_from(k).ok());
-            (None, number(n).zip(file).map(|(n, k)| Route::Download(n, k)))
+            (number(n).zip(file).map(|(n, k)| Route::Download(n, k)), None)
         }
         _ => (None, None),
     };
@@ -599,11 +726,13 @@ async fn whole(mut body: Incoming, len: usize) -> Option<Bytes> {
 }
 
 /// Bytes on their way out. hyper drops them when the last one went into the connection's TLS buffer, and with them go their
-/// place and `left`.
+/// place, `left` and `there`.
 struct Piece {
     bytes: Bytes,
     _place: Option<Place>,
     _left: Option<oneshot::Sender<Infallible>>,
+    /// Of a file: who counts what has left, and what tells of the last piece's end.
+    moved: Option<(Arc<Moved>, mpsc::Sender<Infallible>)>,
 }
 
 impl Buf for Piece {
@@ -617,6 +746,9 @@ impl Buf for Piece {
 
     fn advance(&mut self, n: usize) {
         self.bytes.advance(n);
+        if let Some((moved, _)) = &self.moved {
+            moved.left(n);
+        }
     }
 }
 
@@ -626,15 +758,29 @@ enum Out {
     Whole(Option<Held>),
     /// A listener's lines: `pump` puts one after the other into `next`.
     Lines { pump: Option<Pin<Box<dyn Future<Output = ()> + Send>>>, next: mpsc::Receiver<Piece> },
+    /// A file, of which `left` bytes were not given out yet.
+    File { left: u64, file: Leaving },
 }
+
+/// A file that ended before its last byte: hyper closes the connection, so that the caller sees it.
+#[derive(Debug, thiserror::Error)]
+#[error("the file broke off")]
+struct BrokeOff;
 
 impl Body for Out {
     type Data = Piece;
-    type Error = Infallible;
+    type Error = BrokeOff;
 
-    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Piece>, Infallible>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Piece>, BrokeOff>>> {
         let piece = match self.get_mut() {
-            Out::Whole(held) => held.take().map(|held| Piece { bytes: held.bytes, _place: held.place, _left: None }),
+            Out::Whole(held) => held.take().map(|held| Piece { bytes: held.bytes, _place: held.place, _left: None, moved: None }),
+            Out::File { left: 0, .. } => None,
+            Out::File { left, file } => {
+                let next = ready!(file.next.poll_recv(cx)).filter(|bytes| bytes.len() as u64 <= *left);
+                let Some(bytes) = next else { return Poll::Ready(Some(Err(BrokeOff))) };
+                *left -= bytes.len() as u64;
+                Some(Piece { bytes, _place: None, _left: None, moved: Some((Arc::clone(&file.moved), file.there.clone())) })
+            }
             Out::Lines { pump, next } => {
                 if pump.as_mut().is_some_and(|pump| pump.as_mut().poll(cx).is_ready()) {
                     *pump = None;
@@ -646,13 +792,14 @@ impl Body for Out {
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Out::Whole(None))
+        matches!(self, Out::Whole(None) | Out::File { left: 0, .. })
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Out::Whole(held) => SizeHint::with_exact(held.as_ref().map_or(0, |held| held.bytes.len() as u64)),
             Out::Lines { .. } => SizeHint::default(),
+            Out::File { left, .. } => SizeHint::with_exact(*left),
         }
     }
 }
@@ -661,7 +808,7 @@ impl Body for Out {
 async fn pump(mut lines: impl Lines, out: mpsc::Sender<Piece>, _count: Listening) {
     while let Some(line) = lines.next().await {
         let (left, gone) = oneshot::channel();
-        if out.send(Piece { bytes: line.bytes, _place: line.place, _left: Some(left) }).await.is_err() {
+        if out.send(Piece { bytes: line.bytes, _place: line.place, _left: Some(left), moved: None }).await.is_err() {
             return;
         }
         // Nothing is ever sent: it ends when the line is dropped.
@@ -732,8 +879,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Pipe<IO> {
     }
 }
 
-/// Who is inside: the counts of connections, and what is known of each address.
+/// Who is here: the counts of connections, each side's for itself.
 struct Door {
+    callers: Callers,
     limits: FaceLimits,
     inside: Mutex<Inside>,
 }
@@ -743,20 +891,17 @@ struct Inside {
     conns: BTreeMap<u64, Live>,
     /// The last number.
     last: u64,
-    /// By [`counted_as`], as every `ip` in here: an IPv6 address counts as its /64. And by [`site_of`] the /48 of the IPv6
-    /// strangers, of which only the bucket is used.
-    peers: HashMap<IpAddr, Peer>,
-    /// The new connections of all addresses that are not known.
-    strangers: TokenBucket,
+    /// The new connections of the bastion, and of the MicroVMs.
+    buckets: (TokenBucket, TokenBucket),
 }
 
 /// One connection.
 struct Live {
-    ip: IpAddr,
+    from: From,
     /// Whose token was shown on it last; none while it is unproven.
     name: Option<String>,
-    /// Its token is the owner's, and the table is asked about it.
-    held: bool,
+    /// Whose token it shows now: it is the owner's, and the table is asked about it.
+    held: Option<String>,
     /// It is a listener's.
     listens: bool,
     /// Its place goes to another one.
@@ -765,233 +910,121 @@ struct Live {
 
 impl Live {
     fn is_unproven(&self) -> bool {
-        self.name.is_none() && !self.held
+        self.name.is_none() && self.held.is_none()
+    }
+
+    /// Whether it counts among this name's.
+    fn is_of(&self, name: &str) -> bool {
+        [&self.name, &self.held].into_iter().any(|of| of.as_deref() == Some(name))
     }
 }
 
 impl Inside {
-    /// How many connections an address has, and how many of them are unproven.
-    fn of(&self, ip: IpAddr) -> (usize, usize) {
-        let of_ip = || self.conns.values().filter(|conn| conn.ip == ip);
-        (of_ip().count(), of_ip().filter(|conn| conn.is_unproven()).count())
+    /// A side's new connections.
+    fn bucket(&mut self, from: From) -> &mut TokenBucket {
+        match from {
+            From::Bastion => &mut self.buckets.0,
+            From::Inside => &mut self.buckets.1,
+        }
     }
 
-    fn unproven(&self) -> usize {
-        self.conns.values().filter(|conn| conn.is_unproven()).count()
-    }
-
-    /// Whether an address is known: a connection of it has a good token, or had one not long ago.
-    fn knows(&self, ip: IpAddr, now: Instant) -> bool {
-        self.conns.values().any(|conn| conn.ip == ip && conn.name.is_some()) || self.peers.get(&ip).is_some_and(|peer| peer.is_known(now))
-    }
-
-    /// The connection that has to go for a new one: the oldest unproven one of an address that is not known. Without such a
-    /// one a `known` address gets the place of the oldest unproven one, and a stranger none.
-    fn weakest(&self, known: bool, now: Instant) -> Option<u64> {
-        let unproven = || self.conns.iter().filter(|(_, conn)| conn.is_unproven());
-        let strange = unproven().find(|(_, conn)| !self.knows(conn.ip, now));
-        strange.or_else(|| unproven().next().filter(|_| known)).map(|(number, _)| *number)
-    }
-}
-
-/// One address.
-struct Peer {
-    /// Its new connections.
-    bucket: TokenBucket,
-    /// The bucket is a known address's.
-    wide: bool,
-    /// When its forged tokens came, those that count still.
-    forged: Vec<Instant>,
-    /// It is shut out until then.
-    shut_until: Option<Instant>,
-    /// Its last connection or forged token.
-    seen: Instant,
-    /// The end of its last connection with a good token.
-    good: Option<Instant>,
-}
-
-impl Peer {
-    fn is_shut(&self, now: Instant) -> bool {
-        self.shut_until.is_some_and(|until| now < until)
-    }
-
-    fn is_known(&self, now: Instant) -> bool {
-        self.good.is_some_and(|at| now < at + KNOWN)
+    /// The connections of a side.
+    fn of(&self, from: From) -> impl Iterator<Item = (&u64, &Live)> {
+        self.conns.iter().filter(move |(_, conn)| conn.from == from)
     }
 }
 
 impl Door {
-    fn new(limits: FaceLimits) -> Arc<Door> {
-        let strangers = TokenBucket::new(limits.strangers_burst, limits.strangers_per_min, Instant::now());
-        Arc::new(Door { limits, inside: Mutex::new(Inside { conns: BTreeMap::new(), last: 0, peers: HashMap::new(), strangers }) })
+    fn new(callers: Callers, limits: FaceLimits) -> Arc<Door> {
+        let now = Instant::now();
+        let bucket = |side: &SideLimits| TokenBucket::new(side.accepts_burst, side.accepts_per_min, now);
+        let buckets = (bucket(&limits.bastion), bucket(&limits.inside));
+        Arc::new(Door { callers, limits, inside: Mutex::new(Inside { conns: BTreeMap::new(), last: 0, buckets }) })
     }
 
     fn inside(&self) -> MutexGuard<'_, Inside> {
         self.inside.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for a new connection `from` an address. The counts come before the bucket: many agents behind one address connect at
-    /// once after a restart, and those that have to come again pay nothing for it.
+    /// A place for a new connection of a side. The counts come before the bucket: many agents connect at once after a
+    /// restart, and those that have to come again pay nothing for it.
     ///
-    /// When all places are taken, one that showed no token yet gives up its own: else a few addresses that only connect
-    /// would keep everybody out. An agent needs its place among the unproven for a moment. From an address that is known no
-    /// stranger can push it out. From another one it is a stranger itself, and all strangers together get new places only as
-    /// fast as their bucket gives them.
-    fn enter(self: &Arc<Self>, from: IpAddr, now: Instant) -> Option<Slot> {
-        let (l, ip) = (&self.limits, counted_as(from));
+    /// When all places are taken, the oldest connection that showed no token yet gives up its own: else a few that only
+    /// connect would keep everybody out. An agent needs its place among the unproven for a moment, and new ones come only as
+    /// fast as the bucket gives them.
+    fn enter(self: &Arc<Self>, from: From, now: Instant) -> Option<Slot> {
+        let l = self.limits.of(from);
         let mut inside = self.inside();
-        let (live, unproven) = inside.of(ip);
-        if live >= l.conns_per_ip as usize || unproven >= l.unproven_per_ip as usize {
+        let unproven = || inside.of(from).filter(|(_, conn)| conn.is_unproven());
+        let full = inside.of(from).count() >= l.conns as usize || unproven().count() >= l.unproven as usize;
+        let oldest = if full { Some(unproven().next().map(|(number, _)| *number)?) } else { None };
+        if !inside.bucket(from).take(now) {
             return None;
         }
-        let known = inside.knows(ip, now);
-        let full = inside.conns.len() >= l.conns as usize || inside.unproven() >= l.unproven as usize;
-        let weakest = if full { Some(inside.weakest(known, now)?) } else { None };
-        // Before anything is remembered of its /64: a host with a /48 has 65,536 of them.
-        if let Some(site) = site_of(ip).filter(|_| !known) {
-            let site = self.peer(&mut inside, site, now);
-            if !site.bucket.take(now) {
-                return None;
-            }
-            site.seen = now;
-        }
-        let peer = self.peer(&mut inside, ip, now);
-        if peer.wide != known {
-            (peer.bucket, peer.wide) = (self.bucket(known, now), known);
-        }
-        // A good connection of this address stands: it is not the attacker's alone.
-        let shut = peer.is_shut(now) && live == unproven;
-        if shut || !peer.bucket.take(now) {
-            return None;
-        }
-        peer.seen = now;
-        // After its own bucket: one address alone cannot use up what is for all.
-        if !known && !inside.strangers.take(now) {
-            return None;
-        }
-        if let Some(gone) = weakest.and_then(|number| inside.conns.remove(&number)) {
+        let gone = oldest.and_then(|number| inside.conns.remove(&number));
+        if let Some(gone) = &gone {
             gone.cut.cancel();
         }
         inside.last += 1;
         let (number, cut) = (inside.last, CancellationToken::new());
-        inside.conns.insert(number, Live { ip, name: None, held: false, listens: false, cut: cut.clone() });
-        Some(Slot { door: Arc::clone(self), from, ip, number, cut })
-    }
-
-    /// What is remembered of `ip`: of a new one nothing yet.
-    fn peer<'a>(&self, inside: &'a mut Inside, ip: IpAddr, now: Instant) -> &'a mut Peer {
-        if inside.peers.len() >= PEERS_MAX && !inside.peers.contains_key(&ip) {
-            self.forget(inside, now);
-        }
-        let new = || Peer { bucket: self.bucket(false, now), wide: false, forged: Vec::new(), shut_until: None, seen: now, good: None };
-        inside.peers.entry(ip).or_insert_with(new)
-    }
-
-    fn bucket(&self, known: bool, now: Instant) -> TokenBucket {
-        let l = &self.limits;
-        let (burst, per_min) = if known { (l.known_accepts_burst, l.known_accepts_per_min) } else { (l.accepts_burst, l.accepts_per_min) };
-        TokenBucket::new(burst, per_min, now)
-    }
-
-    /// Forgets the addresses of which nothing matters any more: no connection, no rest, not known, and quiet for so long that
-    /// their forged tokens count no more. Their buckets are full by then.
-    fn sweep(&self, now: Instant) {
-        self.sweep_in(&mut self.inside(), now);
-    }
-
-    fn sweep_in(&self, inside: &mut Inside, now: Instant) {
-        let quiet = secs(self.limits.forged_window_s);
-        let Inside { conns, peers, .. } = inside;
-        peers.retain(|ip, p| p.is_shut(now) || p.is_known(now) || now < p.seen + quiet || conns.values().any(|conn| conn.ip == *ip));
-    }
-
-    /// Makes room for one more address: a sweep, else the one without a connection that was seen longest ago, one that is
-    /// shut out only when there is no other, and one that is known last of all. Only addresses with a connection must stay,
-    /// and those are few.
-    fn forget(&self, inside: &mut Inside, now: Instant) {
-        self.sweep_in(inside, now);
-        if inside.peers.len() >= PEERS_MAX {
-            let oldest = inside.peers.iter().filter(|(ip, _)| inside.of(**ip).0 == 0).min_by_key(|(_, p)| (p.is_known(now), p.is_shut(now), p.seen)).map(|(ip, _)| *ip);
-            if let Some(ip) = oldest {
-                inside.peers.remove(&ip);
-            }
-        }
+        inside.conns.insert(number, Live { from, name: None, held: None, listens: false, cut: cut.clone() });
+        Some(Slot { door: Arc::clone(self), from, number, cut, pushed: gone.is_some() })
     }
 }
 
 /// A connection's place at the door, until it is dropped.
 struct Slot {
     door: Arc<Door>,
-    /// The caller's whole address, for whoever hears of a refusal.
-    from: IpAddr,
-    /// What it counts as.
-    ip: IpAddr,
+    from: From,
     number: u64,
-    /// The place went to another connection.
+    /// The place went to another connection, or a file ended before its time.
     cut: CancellationToken,
+    /// Another connection lost its place for this one.
+    pushed: bool,
 }
 
 impl Slot {
-    /// Whether the connection keeps its place while the table is asked about its token.
-    fn hold(&self, held: bool) {
+    /// A token of `name` that the owner signed: while the table is asked about it, the connection keeps its place and counts
+    /// among the name's. False if the name has as many of this side as it may have already, or if the place is gone.
+    fn hold(&self, name: &str) -> bool {
+        let mut inside = self.door.inside();
+        let others = inside.of(self.from).filter(|(number, conn)| **number != self.number && conn.is_of(name)).count();
+        let may = others < self.door.limits.conns_per_name as usize;
+        inside.conns.get_mut(&self.number).filter(|_| may).map(|conn| conn.held = Some(name.into())).is_some()
+    }
+
+    /// The token is no good one: the connection is what it was before.
+    fn release(&self) {
         if let Some(conn) = self.door.inside().conns.get_mut(&self.number) {
-            conn.held = held;
+            conn.held = None;
         }
     }
 
-    /// A good token of `name`: the connection is this name's from now on, and counts among the unproven no more. False if
-    /// the name has as many as it may have already, or if the place is gone.
+    /// A good token of `name`: the connection is this name's from now on, and counts among the unproven no more. False as
+    /// for [`hold`](Self::hold).
     fn prove(&self, name: &str) -> bool {
-        let mut inside = self.door.inside();
-        let others = inside.conns.iter().filter(|(number, conn)| **number != self.number && conn.name.as_deref() == Some(name)).count();
-        let may = others < self.door.limits.conns_per_name as usize;
-        let Some(conn) = inside.conns.get_mut(&self.number) else { return false };
-        conn.held = false;
-        if may {
-            conn.name = Some(name.into());
+        let may = self.hold(name);
+        if let Some(conn) = self.door.inside().conns.get_mut(&self.number).filter(|_| may) {
+            conn.name = conn.held.take();
         }
         may
     }
 
-    /// The connection is a listener's from now on, unless this address has enough of them. One that this name has already
-    /// does not count: this one ends it.
+    /// The connection is a listener's from now on, unless its side has enough of them. One that this name has already does
+    /// not count: this one ends it.
     fn listen(&self) -> bool {
         let mut inside = self.door.inside();
         let Some(name) = inside.conns.get(&self.number).map(|conn| conn.name.clone()) else { return false };
-        let others = inside.conns.values().filter(|conn| conn.ip == self.ip && conn.listens && conn.name != name).count();
-        let may = others < self.door.limits.listeners_per_ip as usize;
+        let others = inside.of(self.from).filter(|(_, conn)| conn.listens && conn.name != name).count();
+        let may = others < self.door.limits.of(self.from).listeners as usize;
         inside.conns.get_mut(&self.number).filter(|_| may).map(|conn| conn.listens = true).is_some()
-    }
-
-    /// A forged token. The last of `forged` within the window shuts the address out.
-    fn forged(&self, now: Instant) {
-        let l = &self.door.limits;
-        let mut inside = self.door.inside();
-        let Some(peer) = inside.peers.get_mut(&self.ip) else { return };
-        peer.seen = now;
-        peer.forged.retain(|at| now < *at + secs(l.forged_window_s));
-        // [`MEMORY_MAX`] counts them, and no room beside them.
-        peer.forged.reserve_exact(1);
-        peer.forged.push(now);
-        if peer.forged.len() >= l.forged as usize {
-            peer.forged = Vec::new();
-            peer.shut_until = Some(now + secs(l.forged_rest_s));
-        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut inside = self.door.inside();
-        let good = inside.conns.remove(&self.number).is_some_and(|conn| conn.name.is_some());
-        if let Some(peer) = inside.peers.get_mut(&self.ip).filter(|_| good) {
-            peer.good = Some(Instant::now());
-        }
+        self.door.inside().conns.remove(&self.number);
     }
-}
-
-fn secs(v: u32) -> Duration {
-    Duration::from_secs(u64::from(v))
 }
 
 #[cfg(test)]
@@ -1017,8 +1050,16 @@ mod tests {
     const OTHER_KEY: u8 = 21;
     const KIB: usize = 1_024;
 
-    fn ip(last: u8) -> IpAddr {
-        [198, 51, 100, last].into()
+    /// The bastion is `::1` and a MicroVM is `127.0.0.1`, so that a test over real sockets can be both.
+    fn callers() -> Callers {
+        Callers::read(|name| Some(if name.ends_with("BASTION") { "::1" } else { "127.0.0.1/32" }.into())).expect("both sides")
+    }
+
+    fn ip(from: From) -> IpAddr {
+        match from {
+            From::Bastion => std::net::Ipv6Addr::LOCALHOST.into(),
+            From::Inside => std::net::Ipv4Addr::LOCALHOST.into(),
+        }
     }
 
     /// The messenger's TLS settings, and a client's that trusts them.
@@ -1073,7 +1114,9 @@ mod tests {
         opened: AtomicU32,
         /// Name, route, body, and the bytes of the body's place.
         asked: Mutex<Vec<(String, Route, Vec<u8>)>>,
-        refused: Mutex<Vec<(Option<String>, IpAddr, Code)>>,
+        refused: Mutex<Vec<(Option<String>, From, Code)>>,
+        /// Whom a limit of the door kept out or cut.
+        crowded: Mutex<Vec<From>>,
         /// The next answers. Without one it is `{}`.
         answers: Mutex<VecDeque<Result<Held, Refused>>>,
         /// An answer takes this long.
@@ -1085,6 +1128,12 @@ mod tests {
         lines: Mutex<Option<mpsc::Receiver<Held>>>,
         /// How often the next line was asked for.
         lines_asked: Arc<AtomicU32>,
+        /// The next file that somebody asks for.
+        file: Mutex<Option<Leaving>>,
+        /// An upload is refused after this many bytes of it.
+        takes: Mutex<Option<usize>>,
+        /// What ends the connection of the last file.
+        cut: Mutex<Option<CancellationToken>>,
     }
 
     /// Counts its own drop, unless it was told that all is well.
@@ -1151,10 +1200,38 @@ mod tests {
             Ok(TestLines(lines, Arc::clone(&self.lines_asked), Unfinished(Arc::clone(&self.dropped), false)))
         }
 
-        fn refused(&self, name: Option<&str>, ip: IpAddr, code: Code) {
-            self.refused.lock().unwrap().push((name.map(String::from), ip, code));
+        async fn upload(&self, caller: &String, upload: uuid::Uuid, mut body: Arriving) -> Result<Held, Refused> {
+            let mut unfinished = Unfinished(Arc::clone(&self.dropped), false);
+            let (size, takes) = (body.size, *self.takes.lock().unwrap());
+            let mut bytes = Vec::new();
+            while bytes.len() < takes.unwrap_or(usize::MAX) {
+                let Some(more) = body.next().await else { break };
+                bytes.extend_from_slice(&more);
+            }
+            unfinished.1 = true;
+            let whole = bytes.len() as u64 == size;
+            self.asked.lock().unwrap().push((caller.clone(), Route::Upload(upload), bytes));
+            if whole { Ok(b"{}".to_vec().into()) } else { Err(no(Code::SecretFound)) }
+        }
+
+        async fn download(&self, caller: &String, n: u64, k: u32, cut: CancellationToken) -> Result<Leaving, Refused> {
+            self.asked.lock().unwrap().push((caller.clone(), Route::Download(n, k), vec![]));
+            let leaving = self.file.lock().unwrap().take().ok_or_else(|| no(Code::NoSuchMessage))?;
+            *self.cut.lock().unwrap() = Some(cut);
+            Ok(leaving)
+        }
+
+        fn refused(&self, name: Option<&str>, from: From, code: Code) {
+            self.refused.lock().unwrap().push((name.map(String::from), from, code));
+        }
+
+        fn crowded(&self, from: From) {
+            self.crowded.lock().unwrap().push(from);
         }
     }
+
+    /// What says of a file what it is: the service's own header.
+    const WHAT: (&str, &str) = ("ai-env-msg-file", "what it is");
 
     impl TestWork {
         fn asked(&self) -> Vec<(String, Route, Vec<u8>)> {
@@ -1165,8 +1242,22 @@ mod tests {
             std::mem::take(&mut *self.refused.lock().unwrap()).into_iter().map(|(name, _, code)| (name, code)).collect()
         }
 
-        fn refused_from(&self) -> Vec<IpAddr> {
-            std::mem::take(&mut *self.refused.lock().unwrap()).into_iter().map(|(_, ip, _)| ip).collect()
+        fn refused_from(&self) -> Vec<From> {
+            std::mem::take(&mut *self.refused.lock().unwrap()).into_iter().map(|(_, from, _)| from).collect()
+        }
+
+        fn crowded_now(&self) -> Vec<From> {
+            std::mem::take(&mut *self.crowded.lock().unwrap())
+        }
+
+        /// The next one who asks for a file gets this one: `size` bytes, that the test sends, and what counts them. The last
+        /// ends when nothing of the file is in the connection any more.
+        fn will_give(&self, size: u64) -> (mpsc::Sender<Bytes>, Arc<Moved>, mpsc::Receiver<Infallible>) {
+            let (out, next) = mpsc::channel(4);
+            let (there, gone) = mpsc::channel(1);
+            let moved = Arc::new(Moved::new());
+            *self.file.lock().unwrap() = Some(Leaving { size, headers: vec![(WHAT.0, WHAT.1.into())], next, moved: Arc::clone(&moved), there });
+            (out, moved, gone)
         }
 
         fn will_answer(&self, answer: Result<Held, Refused>) {
@@ -1194,14 +1285,14 @@ mod tests {
         fn with(limits: FaceLimits, room: usize, revoked: &[RevokedEntry]) -> Rig {
             let (house, room) = (TestHouse::new(revoked), Room::new(room));
             let work = Arc::new(TestWork { room: Some(room.clone()), ..TestWork::default() });
-            let face = Face::new(Arc::clone(&house) as Arc<dyn House>, Arc::clone(&work), limits);
+            let face = Face::new(Arc::clone(&house) as Arc<dyn House>, Arc::clone(&work), callers(), limits);
             Rig { face, work, house, room, stop: CancellationToken::new() }
         }
 
         /// A connection in memory, whose socket holds `buffer` bytes in each direction.
-        fn dial(&self, from: IpAddr, buffer: usize) -> Option<DuplexStream> {
+        fn dial(&self, from: From, buffer: usize) -> Option<DuplexStream> {
             let (near, far) = tokio::io::duplex(buffer);
-            let slot = self.face.door.enter(from, Instant::now())?;
+            let slot = self.face.admit(ip(from))?;
             tokio::spawn(Arc::clone(&self.face).connection(far, slot, self.stop.clone()));
             Some(near)
         }
@@ -1211,7 +1302,7 @@ mod tests {
         }
 
         async fn connect_with(&self, buffer: usize) -> Client<DuplexStream> {
-            Client::over(self.dial(ip(7), buffer).expect("admitted")).await
+            Client::over(self.dial(From::Bastion, buffer).expect("admitted")).await
         }
 
         /// Everything that the connections held is free, at this instant: the clock stands while the tasks take their turns.
@@ -1299,11 +1390,18 @@ mod tests {
         async fn reply(&mut self) -> Option<Reply> {
             let mut reply = self.head().await?;
             let len = reply.header("content-length").expect("a length").parse::<usize>().expect("a number");
-            while self.rest.len() < len {
-                assert!(self.more().await, "the answer ended early");
-            }
-            reply.body = String::from_utf8(self.rest.drain(..len).collect()).expect("text");
+            reply.body = String::from_utf8(self.take(len).await.expect("the answer ended early")).expect("text");
             Some(reply)
+        }
+
+        /// The next `len` bytes; none if the connection ends before the last one.
+        async fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+            while self.rest.len() < len {
+                if !self.more().await {
+                    return None;
+                }
+            }
+            Some(self.rest.drain(..len).collect())
         }
 
         async fn ask(&mut self, raw: impl AsRef<[u8]>) -> Reply {
@@ -1377,8 +1475,6 @@ mod tests {
             (get("/v1/messages/17", &token), Route::Message(17), ""),
             (get("/v1/messages/17/status", &token), Route::Status(17), ""),
             (post("/v1/messages/17/state", &token, "[3]"), Route::Report(17), "[3]"),
-            (post("/v1/messages/17/files/2", &token, ""), Route::Download(17, 2), ""),
-            (raw("POST /v1/messages/17/files/2", &token, &[], ""), Route::Download(17, 2), ""),
         ];
         for (request, route, body) in asked {
             rig.work.will_answer(Ok(format!("{{\"route\":\"{route:?}\"}}").into_bytes().into()));
@@ -1402,19 +1498,27 @@ mod tests {
             "/v1/names", "/v1/messages/", "/v1/messages/0", "/v1/messages/01", "/v1/messages/+1", "/v1/messages/-1", "/v1/messages/1.0", "/v1/messages/x",
             "/v1/messages/18446744073709551616", "/v1/messages/1/", "/v1/messages/1/other", "/v1/messages/1/files", "/v1/messages/1/files/0", "/v1/messages/1/files/4294967296",
             "/v1/messages/1/files/1/x", "/v1/messages/1/files/1/x/y", "/v1/messages/1/status?x", "/v1/../v1/listen", "*",
+            "/v1/files/", "/v1/files/1", "/v1/files/0199A1B2-0000-7000-8000-00000000000a", "/v1/files/0199a1b2000070008000000000000000",
+            "/v1/files/{0199a1b2-0000-7000-8000-00000000000a}", "/v1/files/urn:uuid:0199a1b2-0000-7000-8000-00000000000a",
+            "/v1/files/0199a1b2-0000-7000-8000-00000000000a/", "/v1/files/0199a1b2-0000-7000-8000-00000000000a?x=1",
             "http://relay.test/v1/listen", "https://relay.test:8443/v1/listen", "relay:8443",
         ] {
-            for method in ["GET", "POST", "CONNECT", "OPTIONS"] {
+            for method in ["GET", "POST", "PUT", "CONNECT", "OPTIONS"] {
                 assert_eq!(of(method, other), Err(404), "{method} {other}");
             }
         }
         for (method, target) in [
             ("POST", "/v1/listen"), ("HEAD", "/v1/listen"), ("get", "/v1/listen"), ("GET", "/v1/present"), ("PUT", "/v1/messages"), ("DELETE", "/v1/messages/1"),
-            ("GET", "/v1/messages"), ("GET", "/v1/messages?state=done"), ("GET", "/v1/messages/1/state"), ("GET", "/v1/messages/1/files/1"), ("POST", "/v1/messages/1"),
+            ("GET", "/v1/messages"), ("GET", "/v1/messages?state=done"), ("GET", "/v1/messages/1/state"), ("POST", "/v1/messages/1/files/1"), ("POST", "/v1/messages/1"),
+            ("PUT", "/v1/files"), ("PUT", "/v1/messages/1/files/1"),
         ] {
             assert!(matches!(of(method, target), Err(405 | 404)), "{method} {target}");
         }
         assert_eq!((of("PUT", "/v1/messages"), of("HEAD", "/v1/listen")), (Err(405), Err(405)));
+        let upload = format!("/v1/files/{JTI}");
+        assert_eq!(of("PUT", &upload), Ok(Route::Upload(JTI.parse().expect("an id"))));
+        assert_eq!((of("GET", &upload), of("POST", &upload)), (Err(405), Err(405)));
+        assert_eq!(of("GET", "/v1/messages/17/files/2"), Ok(Route::Download(17, 2)));
         assert_eq!(of("GET", "/v1/messages/18446744073709551615"), Ok(Route::Message(u64::MAX)));
         for query in [
             "", "state=", "state=waiting&", "state=waiting&after=", "state=waiting&after=x", "state=waiting&after=01", "after=1", "state=waiting&after=1&after=2",
@@ -1465,7 +1569,6 @@ mod tests {
     }
 
     /// A missing token, a broken one and a forged one get one answer, byte for byte, and it is the last on the connection.
-    /// Only the signature that is not its key's counts as an attack.
     #[tokio::test(start_paused = true)]
     async fn one_answer_for_every_missing_or_forged_token() {
         let rig = Rig::new();
@@ -1478,26 +1581,27 @@ mod tests {
         assert!(!strange.contains(&kid));
         let line = |value: &str| format!("GET /v1/listen HTTP/1.1\r\nai-env-msg: 1\r\n{value}\r\n");
         let cases = [
-            ("none", line(""), None, 0),
-            ("empty", line("authorization: \r\n"), None, 0),
-            ("the scheme alone", line("authorization: Bearer\r\n"), None, 0),
-            ("another scheme", line(&format!("authorization: Basic {good}\r\n")), None, 0),
-            ("no scheme", line(&format!("authorization: {good}\r\n")), None, 0),
-            ("two", line(&format!("authorization: Bearer {good}\r\nauthorization: Bearer {good}\r\n")), None, 0),
-            ("in the query's place", line("x-token: x\r\n"), None, 0),
-            ("no text", line("authorization: Bearer \u{e4}\u{f6}\r\n"), None, 0),
-            ("not a token", line("authorization: Bearer x.y.z\r\n"), None, 0),
-            ("a longer one", line(&format!("authorization: Bearer {good}A\r\n")), None, 0),
-            ("a key that nobody has", get("/v1/listen", &strange), None, 0),
-            ("another relay's", get("/v1/listen", &token_by(KEY, &Claims { aud: token::audience("relay-other"), ..claims("vm-1") })), Some("vm-1"), 0),
-            ("another issuer's", get("/v1/listen", &token_by(KEY, &Claims { iss: "pc".into(), ..claims("vm-1") })), Some("vm-1"), 0),
-            ("forged", get("/v1/listen", &forged()), None, 1),
-            ("with a body that never comes", raw("POST /v1/messages", &forged(), &["content-length: 393216"], ""), None, 2),
-            ("with a body too large", raw("POST /v1/messages", "", &["content-length: 99999999"], ""), None, 2),
-            ("in chunks", raw("POST /v1/messages", "", &["transfer-encoding: chunked"], ""), None, 2),
+            ("none", line(""), None),
+            ("empty", line("authorization: \r\n"), None),
+            ("the scheme alone", line("authorization: Bearer\r\n"), None),
+            ("another scheme", line(&format!("authorization: Basic {good}\r\n")), None),
+            ("no scheme", line(&format!("authorization: {good}\r\n")), None),
+            ("two", line(&format!("authorization: Bearer {good}\r\nauthorization: Bearer {good}\r\n")), None),
+            ("in the query's place", line("x-token: x\r\n"), None),
+            ("no text", line("authorization: Bearer \u{e4}\u{f6}\r\n"), None),
+            ("not a token", line("authorization: Bearer x.y.z\r\n"), None),
+            ("a longer one", line(&format!("authorization: Bearer {good}A\r\n")), None),
+            ("a key that nobody has", get("/v1/listen", &strange), None),
+            ("another relay's", get("/v1/listen", &token_by(KEY, &Claims { aud: token::audience("relay-other"), ..claims("vm-1") })), Some("vm-1")),
+            ("another issuer's", get("/v1/listen", &token_by(KEY, &Claims { iss: "pc".into(), ..claims("vm-1") })), Some("vm-1")),
+            ("a file that never comes", raw(&format!("PUT /v1/files/{JTI}"), &forged(), &["content-length: 100000000"], ""), None),
+            ("forged", get("/v1/listen", &forged()), None),
+            ("with a body that never comes", raw("POST /v1/messages", &forged(), &["content-length: 393216"], ""), None),
+            ("with a body too large", raw("POST /v1/messages", "", &["content-length: 99999999"], ""), None),
+            ("in chunks", raw("POST /v1/messages", "", &["transfer-encoding: chunked"], ""), None),
         ];
         let mut one = None;
-        for (what, request, name, attacks) in cases {
+        for (what, request, name) in cases {
             tokio::time::advance(Duration::from_secs(2)).await;
             let mut client = rig.connect().await;
             let at = Instant::now();
@@ -1506,8 +1610,6 @@ mod tests {
             assert_eq!((reply.status, reply.code(), reply.dated, reply.closes()), (401, Some(Code::TokenRefused), true, true), "{what}");
             assert_eq!(&reply, one.get_or_insert_with(|| reply.clone()), "{what}");
             assert_eq!(rig.work.refused_now(), [(name.map(String::from), Code::TokenRefused)], "{what}");
-            let counted = rig.face.door.inside().peers.get(&ip(7)).map(|p| p.forged.len());
-            assert_eq!(counted, Some(attacks), "{what}");
         }
         assert!(rig.work.asked().is_empty());
     }
@@ -1516,7 +1618,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_ended_a_revoked_and_a_replaced_token_are_told_so() {
         let revoked = RevokedEntry { jti: Some(JTI.replace("8000", "8001")), exp: Some(NOW + 1), kid: None };
-        let rig = Rig::with(FaceLimits { forged: 1, ..FaceLimits::default() }, 3 * KIB * KIB, std::slice::from_ref(&revoked));
+        let rig = Rig::with(FaceLimits::default(), 3 * KIB * KIB, std::slice::from_ref(&revoked));
         let ended = Claims { iat: NOW - ai_env_messenger::limits::TOKEN_TTL_S, exp: NOW, ..claims("vm-1") };
         let taken_back = Claims { jti: revoked.jti.clone().expect("a jti"), ..claims("vm-1") };
         for (claims, code, by_the_face) in [
@@ -1532,7 +1634,6 @@ mod tests {
             let told = if by_the_face { vec![(Some("vm-1".to_string()), code)] } else { vec![] };
             assert_eq!(rig.work.refused_now(), told, "the work knows its own refusals");
         }
-        assert!(rig.face.door.inside().peers[&ip(7)].forged.is_empty() && rig.face.door.enter(ip(7), Instant::now()).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1546,7 +1647,6 @@ mod tests {
             assert_eq!((reply.status, reply.code(), reply.closes()), (503, Some(Code::Off), true));
             assert_eq!(rig.work.refused_now(), if off { vec![] } else { vec![(None, Code::Off)] });
         }
-        assert!(rig.face.door.inside().peers[&ip(7)].forged.is_empty());
     }
 
     /// A refusal of the work leaves the connection as it is, unless it is about the token. One that came before the work ends
@@ -1602,8 +1702,8 @@ mod tests {
         assert_eq!(inside(&rig.face.door), (1, 1));
     }
 
-    /// One agent cannot take the places of the others: a name has four connections, wherever they come from. A connection
-    /// is the name's whose token it showed last.
+    /// One agent cannot take the places of the others: a name has four connections on a side. A connection is the name's whose
+    /// token it showed last.
     #[tokio::test(start_paused = true)]
     async fn a_name_has_four_connections() {
         let rig = Rig::new();
@@ -1614,8 +1714,8 @@ mod tests {
         ears.say(get("/v1/listen", &token_of("vm-1"))).await;
         assert_eq!(ears.head().await.map(|r| r.status), Some(200));
         let mut held = Vec::new();
-        for from in 1..4 {
-            let mut client = Client::over(rig.dial(ip(from), 64 * KIB).expect("admitted")).await;
+        for _ in 1..4 {
+            let mut client = rig.connect().await;
             assert_eq!(client.ask(of("vm-1")).await.status, 200);
             held.push(client);
         }
@@ -1627,6 +1727,7 @@ mod tests {
         fifth.ended().await;
         assert_eq!(held[0].ask(of("vm-1")).await.status, 200, "those that stand are not touched");
         assert_eq!(rig.connect().await.ask(of("vm-2")).await.status, 200);
+        assert_eq!(Client::over(rig.dial(From::Inside, 64 * KIB).expect("admitted")).await.ask(of("vm-1")).await.status, 200, "the other side has its own");
         assert_eq!(held[0].ask(of("vm-2")).await.status, 200);
         assert_eq!(rig.connect().await.ask(of("vm-1")).await.status, 200, "vm-2 has that one now");
         drop(held.pop());
@@ -1635,134 +1736,112 @@ mod tests {
         assert_eq!(again.ask(of("vm-1")).await.status, 200, "one is gone");
     }
 
-    /// Four addresses with four connections each that finish the handshake, say nothing, and come again when they are cut:
-    /// all the places without a token are theirs, and still an agent gets in each time.
+    /// Twenty connections that finish the handshake, say nothing, and come again when they are cut: all the places without a
+    /// token are theirs, and still an agent of the same side gets in each time.
     #[tokio::test(start_paused = true)]
     async fn connections_without_a_token_keep_nobody_out() {
-        let rig = Arc::new(Rig::new());
-        let mut work = JoinSet::new();
-        for n in 0..16 {
-            let rig = Arc::clone(&rig);
-            work.spawn(async move {
-                loop {
-                    if let Some(io) = rig.dial(ip(1 + n % 4), 64 * KIB) {
-                        if let Ok(mut client) = Client::try_over(io).await {
-                            while client.more().await {}
+        for (from, unproven) in [(From::Bastion, 12), (From::Inside, 4)] {
+            let rig = Arc::new(Rig::new());
+            let mut work = JoinSet::new();
+            for _ in 0..20 {
+                let rig = Arc::clone(&rig);
+                work.spawn(async move {
+                    loop {
+                        if let Some(io) = rig.dial(from, 64 * KIB) {
+                            if let Ok(mut client) = Client::try_over(io).await {
+                                while client.more().await {}
+                            }
                         }
+                        // Together with the agent a little less than the MicroVMs' bucket gives.
+                        tokio::time::sleep(Duration::from_millis(5_100)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            });
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(inside(&rig.face.door), (unproven, unproven));
+            for n in 0..100 {
+                let mut client = Client::over(rig.dial(from, 64 * KIB).unwrap_or_else(|| panic!("refused after {n} s"))).await;
+                assert_eq!(client.ask(get("/v1/messages/1", &token_of("vm-1"))).await.status, 200, "after {n} s");
+                assert!(inside(&rig.face.door).1 <= unproven);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(rig.work.crowded_now().iter().all(|crowded| *crowded == from));
+            work.shutdown().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(inside(&rig.face.door), (16, 16));
-        for n in 0..300 {
-            let mut client = Client::over(rig.dial(ip(9), 64 * KIB).unwrap_or_else(|| panic!("refused after {n} s"))).await;
-            assert_eq!(client.ask(get("/v1/messages/1", &token_of("vm-1"))).await.status, 200, "after {n} s");
-            assert!(inside(&rig.face.door).1 <= 16);
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        work.shutdown().await;
     }
 
-    /// Moments that look like chance and are the same in each run: from 0 to 1, by a start of one's own.
-    fn chance(state: &mut u64) -> f64 {
-        *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (*state >> 40) as f64 / f64::from(1 << 24)
-    }
-
-    /// `n` addresses that each open a connection a second, as often as an address may, and say nothing.
-    fn strangers(rig: &Arc<Rig>, n: u32) -> JoinSet<()> {
-        let mut all = JoinSet::new();
-        for k in 0..n {
-            let rig = Arc::clone(rig);
-            all.spawn(async move {
-                let mut state = u64::from(k) << 32;
-                let mut near = VecDeque::new();
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1).mul_f64(0.5 + chance(&mut state))).await;
-                    near.extend(rig.dial(std::net::Ipv4Addr::from(0xc612_0000 + k).into(), KIB));
-                    if near.len() > 4 {
-                        near.pop_front();
-                    }
-                }
-            });
-        }
-        all
-    }
-
-    /// One try of an agent whose request comes 200 ms after its place at the door.
-    async fn gets_in(rig: &Rig, from: IpAddr, name: &str) -> bool {
-        let Some(io) = rig.dial(from, 64 * KIB) else { return false };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let Ok(mut client) = Client::try_over(io).await else { return false };
-        let asked = client.stream.write_all(get("/v1/messages/1", &token_of(name)).as_bytes()).await.is_ok() && client.stream.flush().await.is_ok();
-        asked && client.head().await.is_some_and(|reply| reply.status == 200)
-    }
-
-    /// An address where an agent showed its token gets in at the first try, whoever stands before the door.
+    /// The table may be slow: what a name holds meanwhile counts as well, or one agent could take all the places of its side.
     #[tokio::test(start_paused = true)]
-    async fn no_number_of_strangers_keeps_a_known_address_out() {
-        let rig = Arc::new(Rig::new());
-        assert!(gets_in(&rig, ip(7), "vm-1").await);
-        let strangers = strangers(&rig, 400);
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        for n in 0..60 {
-            assert!(gets_in(&rig, ip(7), &format!("vm-{n}")).await, "try {n}");
-            tokio::time::sleep(Duration::from_secs(2)).await;
+    async fn a_name_has_four_connections_while_its_token_is_looked_up_too() {
+        for from in [From::Bastion, From::Inside] {
+            let rig = Rig::new();
+            *rig.work.admits_in.lock().unwrap() = Duration::from_secs(60);
+            let (began, ask) = (Instant::now(), |name: &str| get("/v1/messages/1", &token_of(name)));
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                let mut client = Client::over(rig.dial(from, 64 * KIB).expect("a place")).await;
+                client.say(ask("vm-1")).await;
+                held.push(client);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            for _ in 0..20 {
+                let mut more = Client::over(rig.dial(from, 64 * KIB).expect("a place")).await;
+                let busy = more.ask(ask("vm-1")).await;
+                assert_eq!((busy.status, busy.code(), busy.closes()), (429, Some(Code::Busy), true), "{from:?}");
+                more.ended().await;
+            }
+            assert!(began.elapsed() < Duration::from_secs(1), "the table was not asked for these");
+            assert_eq!(inside(&rig.face.door), (4, 0), "{from:?}");
+            let mut other = Client::over(rig.dial(from, 64 * KIB).expect("a place")).await;
+            assert_eq!(other.ask(ask("vm-2")).await.status, 200, "{from:?}");
+            for client in &mut held {
+                assert_eq!(client.reply().await.map(|reply| reply.status), Some(200), "{from:?}");
+            }
         }
-        drop(strangers);
     }
 
-    /// After a restart of the relay every address is a stranger. A hundred others connect once a second, and the table takes
-    /// a second for each token: eight agents behind one address try as ai-env's client does. A try finds a place about one
-    /// time in six, and the first that gets in opens the door for the others.
+    /// What the table refuses takes no place of its name.
     #[tokio::test(start_paused = true)]
-    async fn agents_get_in_beside_a_hundred_strangers_after_a_restart() {
-        let rig = Arc::new(Rig::new());
-        *rig.work.admits_in.lock().unwrap() = Duration::from_secs(1);
-        let strangers = strangers(&rig, 100);
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        let mut agents = JoinSet::new();
-        for k in 0..8 {
-            let rig = Arc::clone(&rig);
-            agents.spawn(async move {
-                let (mut pause, mut state) = (Duration::from_secs(1), 77 + k);
-                while !gets_in(&rig, ip(7), &format!("vm-{k}")).await {
-                    tokio::time::sleep(pause.mul_f64(0.75 + chance(&mut state) / 2.0)).await;
-                    pause = (2 * pause).min(Duration::from_secs(30));
-                }
-            });
-        }
-        let all = tokio::time::timeout(Duration::from_secs(45), agents.join_all()).await;
-        assert!(all.is_ok(), "one still stands outside");
-        drop(strangers);
+    async fn a_token_that_is_refused_gives_its_names_place_back() {
+        let door = Door::new(callers(), FaceLimits::default());
+        let slots: Vec<Slot> = (0..5).map(|_| door.enter(From::Bastion, Instant::now()).expect("a place")).collect();
+        assert!(slots[..4].iter().all(|slot| slot.hold("a")) && !slots[4].hold("a") && !slots[4].prove("a"));
+        slots[0].release();
+        assert!(slots[4].hold("a") && slots[4].prove("a") && !slots[0].hold("a"));
+        // One that shows another name's token is both names' until the table has spoken.
+        assert!(slots[4].hold("b") && !slots[0].hold("a"));
+        slots[4].release();
+        assert!(!slots[0].hold("a") && slots[4].prove("b") && slots[0].hold("a"));
     }
 
     /// While the table is asked about a token, nobody gets the place of its connection.
     #[tokio::test(start_paused = true)]
     async fn a_connection_whose_token_is_looked_up_keeps_its_place() {
-        let rig = Arc::new(Rig::with(FaceLimits { unproven: 1, ..FaceLimits::default() }, 3 * KIB * KIB, &[]));
+        let rig = Rig::new();
         *rig.work.admits_in.lock().unwrap() = Duration::from_secs(1);
         let mut client = rig.connect().await;
         client.say(get("/v1/messages/1", &token_of("vm-1"))).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(inside(&rig.face.door), (1, 0));
-        let _held: Vec<_> = (8..12).map(|from| rig.dial(ip(from), KIB).expect("a place")).collect();
+        let _held: Vec<_> = (0..30).map(|_| rig.dial(From::Bastion, KIB).expect("a place")).collect();
         assert_eq!(client.reply().await.map(|reply| reply.status), Some(200));
     }
 
     /// Not only its place goes: the connection ends at that moment, or there would be more of them than the door counts.
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_gives_its_place_away_ends_at_once() {
-        let rig = Rig::with(FaceLimits { unproven: 1, ..FaceLimits::default() }, 3 * KIB * KIB, &[]);
+        let mut limits = FaceLimits::default();
+        limits.bastion.unproven = 1;
+        let rig = Rig::with(limits, 3 * KIB * KIB, &[]);
         let mut first = rig.connect().await;
-        let mut half = rig.dial(ip(8), 64 * KIB).expect("admitted");
+        let mut half = rig.dial(From::Bastion, 64 * KIB).expect("admitted");
         let at = Instant::now();
         first.ended().await;
-        let _last = rig.dial(ip(9), 64 * KIB).expect("admitted");
+        let _last = rig.dial(From::Bastion, 64 * KIB).expect("admitted");
         assert_eq!(half.read(&mut [0; 9]).await.expect("the end"), 0, "in the middle of its handshake");
         assert_eq!((at.elapsed(), rig.face.counts()), (Duration::ZERO, (1, 0)));
+        assert_eq!(rig.work.crowded_now(), [From::Bastion; 2]);
+        assert!(rig.work.refused_now().is_empty(), "the status counts them, and no line of the log");
     }
 
     /// The body: its length, its place, and the time for both.
@@ -1780,7 +1859,11 @@ mod tests {
             ("a length beyond every number of ours", of("POST /v1/messages", &["content-length: 18446744073709551000"], ""), Code::TooLarge),
             ("a GET with a body", of("GET /v1/messages/1", &["content-length: 2"], "{}"), Code::BadRequest),
             ("a GET with chunks", of("GET /v1/listen", &["transfer-encoding: chunked"], "0\r\n\r\n"), Code::BadRequest),
-            ("a download with a body", of("POST /v1/messages/1/files/1", &["content-length: 2"], "{}"), Code::BadRequest),
+            ("a download with a body", of("GET /v1/messages/1/files/1", &["content-length: 2"], "{}"), Code::BadRequest),
+            ("an upload without a length", of(&format!("PUT /v1/files/{JTI}"), &[], ""), Code::BadRequest),
+            ("an upload of nothing", of(&format!("PUT /v1/files/{JTI}"), &["content-length: 0"], ""), Code::BadRequest),
+            ("an upload in chunks", of(&format!("PUT /v1/files/{JTI}"), &["transfer-encoding: chunked"], "2\r\n{}\r\n0\r\n\r\n"), Code::BadRequest),
+            ("an upload beyond every number of ours", of(&format!("PUT /v1/files/{JTI}"), &["content-length: 1000000001"], ""), Code::TooLarge),
         ] {
             let mut client = rig.connect().await;
             let reply = client.ask(&request).await;
@@ -1844,7 +1927,7 @@ mod tests {
         let rig = Rig::new();
         let token = token_of("vm-1");
         let at = Instant::now();
-        let mut silent = rig.dial(ip(1), 64 * KIB).expect("admitted");
+        let mut silent = rig.dial(From::Inside, 64 * KIB).expect("admitted");
         assert_eq!(silent.read(&mut [0; 9]).await.expect("the end"), 0);
         assert_eq!(at.elapsed().as_secs(), 3, "no handshake");
 
@@ -2095,7 +2178,7 @@ mod tests {
         let token = token_of("vm-1");
         *rig.work.slow.lock().unwrap() = Duration::from_secs(2);
         let (mut new, mut late, mut idle, mut running) = (rig.connect().await, rig.connect().await, rig.connect().await, rig.connect().await);
-        let mut handshake = rig.dial(ip(1), 64 * KIB).expect("admitted");
+        let mut handshake = rig.dial(From::Inside, 64 * KIB).expect("admitted");
         assert_eq!(idle.ask(get("/v1/messages/1", &token)).await.status, 200);
         running.say([get("/v1/messages/2", &token), get("/v1/messages/3", &token)].concat()).await;
         let half = get("/v1/messages/4", &token);
@@ -2118,271 +2201,264 @@ mod tests {
     /// Connections of all, and the unproven.
     fn inside(door: &Door) -> (usize, usize) {
         let inside = door.inside();
-        (inside.conns.len(), inside.unproven())
+        (inside.conns.len(), inside.conns.values().filter(|conn| conn.is_unproven()).count())
     }
 
+    /// All of a side's, those without a token, and that the oldest of these goes for a new one.
     #[tokio::test(start_paused = true)]
-    async fn the_door_counts_all_connections_each_addresss_and_the_unproven() {
-        let door = Door::new(FaceLimits { strangers_burst: 1_000, ..FaceLimits::default() });
-        let now = Instant::now();
-        let mut slots: Vec<Slot> = (0..3).map(|_| door.enter(ip(1), now).expect("a place")).collect();
-        for other in 2..5 {
-            slots.extend((0..4).map(|_| door.enter(ip(other), now).expect("a place")));
+    async fn the_door_counts_each_sides_connections_and_the_unproven() {
+        let door = Door::new(callers(), FaceLimits::default());
+        for (from, conns, unproven) in [(From::Bastion, 52, 12), (From::Inside, 12, 4)] {
+            let enter = || door.enter(from, Instant::now());
+            let count = |unproven: bool| door.inside().of(from).filter(|(_, conn)| !unproven || conn.is_unproven()).count();
+            let mut slots: Vec<Slot> = (0..unproven).map(|_| enter().expect("a place")).collect();
+            assert!(slots.iter().all(|slot| !slot.pushed && !slot.cut.is_cancelled()));
+            assert!(slots[1].prove("a") && slots[1].prove("a"));
+            slots.push(enter().expect("a place"));
+            assert_eq!((count(false), count(true)), (unproven + 1, unproven));
+            // Now the oldest without a token goes for the next one.
+            let new = enter().expect("a place");
+            assert!(new.pushed && slots[0].cut.is_cancelled() && slots[1..].iter().all(|slot| !slot.cut.is_cancelled()));
+            assert!(!slots[0].prove("b"), "its place is gone");
+            assert_eq!((count(false), count(true)), (unproven + 1, unproven));
+            slots.push(new);
+            slots.remove(0);
+            assert_eq!(count(false), unproven + 1, "one that was cut is not taken off twice");
+
+            // Good ones take all places, and nobody comes in for them.
+            for (n, slot) in slots.iter().enumerate() {
+                assert!(slot.prove(&n.to_string()));
+            }
+            while count(false) < conns {
+                let slot = enter().expect("a place");
+                assert!(slot.prove(&slots.len().to_string()));
+                slots.push(slot);
+            }
+            assert!(enter().is_none(), "no good one goes for a new one");
+            drop(slots.pop());
+            let (new, newer) = (enter().expect("a place"), enter().expect("that of the one without a token"));
+            assert!(new.cut.is_cancelled() && !newer.cut.is_cancelled());
+            assert_eq!((count(false), count(true)), (conns, 1));
+            drop((slots, new, newer));
+            assert_eq!(count(false), 0);
         }
-        assert!(door.enter(ip(2), now).is_none(), "4 of one address are unproven");
-        assert!(slots[3].prove("a") && slots[3].prove("a"));
-        assert_eq!(inside(&door), (15, 14));
-        slots.push(door.enter(ip(2), now).expect("a place"));
-        slots.push(door.enter(ip(9), now).expect("a place"));
-        assert_eq!(inside(&door), (17, 16));
-
-        // 16 are unproven, so the next one gets the place of the oldest.
-        let cut = |slots: &[Slot]| slots.iter().enumerate().filter(|(_, slot)| slot.cut.is_cancelled()).map(|(n, _)| n).collect::<Vec<_>>();
-        slots.push(door.enter(ip(9), now).expect("a place"));
-        assert_eq!((cut(&slots), inside(&door)), (vec![0], (17, 16)));
-        assert!(!slots[0].prove("b"), "its place is gone");
-        assert!(door.enter(ip(3), now).is_none(), "an address with too many cuts nobody");
-        slots.push(door.enter(ip(9), now).expect("a place"));
-        assert_eq!((cut(&slots), inside(&door)), (vec![0, 1], (17, 16)));
-        slots.drain(..5);
-        assert_eq!(inside(&door), (14, 14), "one that was cut is not taken off twice");
-        slots.clear();
-        assert_eq!(inside(&door), (0, 0));
-
-        // 32 good ones of one address, a while apart, and 48 of all.
-        let mut good = |of: u8, now: Instant| {
-            let slot = door.enter(ip(of), now)?;
-            assert!(slot.prove(&slots.len().to_string()));
-            slots.push(slot);
-            Some(())
-        };
-        assert_eq!((0..60).filter_map(|n| good(20, now + Duration::from_secs(60 + n))).count(), 32);
-        assert_eq!((0..60).filter_map(|n| good(21, now + Duration::from_secs(200 + n))).count(), 16);
-        let late = now + Duration::from_secs(300);
-        assert!(good(22, late).is_none(), "no good one goes for a new one");
-        slots.pop();
-        let new = door.enter(ip(22), late).expect("a place");
-        let newer = door.enter(ip(23), late).expect("that of the one without a token");
-        assert!(new.cut.is_cancelled() && !newer.cut.is_cancelled());
-        assert_eq!(inside(&door), (48, 1));
+        assert_eq!(CONNS, 64);
     }
 
-    /// An address is known by a good token that stands there or stood there within a day. The places of its connections are
-    /// not for strangers.
+    /// The places of those without a token are each side's own too.
     #[tokio::test(start_paused = true)]
-    async fn a_stranger_gets_the_place_of_strangers_alone() {
-        let door = Door::new(FaceLimits { unproven: 4, strangers_burst: 1_000, ..FaceLimits::default() });
-        let enter = |from: u8| door.enter(ip(from), Instant::now());
-        let good = enter(1).expect("a place");
-        assert!(good.prove("a"));
-        // The known address's first, so they are the oldest.
-        let mut known: Vec<Slot> = (0..2).map(|_| enter(1).expect("a place")).collect();
-        let strange: Vec<Slot> = (2..4).map(|from| enter(from).expect("a place")).collect();
-        let fifth = enter(4).expect("a place");
-        assert!(strange[0].cut.is_cancelled() && known.iter().all(|slot| !slot.cut.is_cancelled()));
-        drop(good);
-        known.extend((0..2).map(|_| enter(1).expect("a place")));
-        assert!(strange[1].cut.is_cancelled() && fifth.cut.is_cancelled(), "it is known also when its good connection has gone");
-        assert!(enter(5).is_none(), "all places are the known one's");
-        assert!(known.iter().all(|slot| !slot.cut.is_cancelled()));
-
-        // Among those that are known the oldest goes.
-        tokio::time::advance(Duration::from_secs(20)).await;
-        let other = enter(6);
-        assert!(other.is_none(), "a stranger still");
-        drop(known.pop());
-        let other = enter(6).expect("a free place");
-        assert!(other.prove("b"));
-        known.push(enter(1).expect("a free place"));
-        let new = enter(6).expect("the oldest one's place");
-        assert!(known[0].cut.is_cancelled() && !known[1].cut.is_cancelled() && !new.cut.is_cancelled());
-
-        tokio::time::advance(KNOWN).await;
-        assert!(enter(5).is_some(), "the first address is a stranger again after a day");
-        assert!(known[1].cut.is_cancelled());
-    }
-
-    /// However many strangers come: together they get 40 connections at once and 20 a second, and an address that is known has
-    /// nothing to do with that.
-    #[tokio::test(start_paused = true)]
-    async fn all_strangers_together_have_one_bucket() {
-        let door = Door::new(FaceLimits::default());
-        let come = |of: u32| (0..1_000).filter(|n| door.enter(std::net::Ipv4Addr::from(0x0a00_0000 + of * 1_000 + n).into(), Instant::now()).is_some()).count();
-        let friend = door.enter(ip(1), Instant::now()).expect("a place");
-        assert!(friend.prove("a"));
-        assert_eq!(come(0), 39, "40 with the friend");
-        assert!(door.enter(ip(2), Instant::now()).is_none());
-        assert_eq!((0..1_000).filter(|_| door.enter(ip(1), Instant::now()).is_some()).count(), 100, "its own bucket");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(come(1), 20);
-        // One address that hammers uses up its own bucket and no more.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!((0..100).filter(|_| door.enter(ip(3), Instant::now()).is_some()).count(), 20);
-        assert_eq!(come(2), 20);
-    }
-
-    /// IPv6: whatever address of its /64 a stranger takes next, its forged tokens shut out all of them, and a good token
-    /// makes all of them known; the /64 beside it is another address. Who hears of a refusal gets the whole address.
-    #[tokio::test(start_paused = true)]
-    async fn an_ipv6_slash_64_is_one_address() {
-        let ip6 = |net: u16, host: u16| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, net, host, 0, 0, host));
-        let door = Door::new(FaceLimits { forged: 3, ..FaceLimits::default() });
-        let now = Instant::now();
-        let held: Vec<Slot> = (1..=4).map(|host| door.enter(ip6(1, host), now).expect("a place")).collect();
-        assert!(door.enter(ip6(1, 5), now).is_none(), "four unproven ones of the /64");
-        assert!(door.enter(ip6(2, 5), now).is_some(), "another /64");
-        drop(held);
-        for host in 11..=13 {
-            door.enter(ip6(1, host), now).expect("a place").forged(now);
+    async fn the_unproven_of_one_side_push_nobody_of_the_other() {
+        for (full, other) in [(From::Inside, From::Bastion), (From::Bastion, From::Inside)] {
+            let door = Door::new(callers(), FaceLimits::default());
+            let slots = |from| (0..door.limits.of(from).unproven).map(|_| door.enter(from, Instant::now()).expect("a place")).collect::<Vec<_>>();
+            let (held, new) = (slots(full), slots(other));
+            assert!(held.iter().chain(&new).all(|slot| !slot.pushed && !slot.cut.is_cancelled()), "{full:?}");
         }
-        assert!(door.enter(ip6(1, 14), now).is_none(), "shut out");
-        assert!(door.enter(ip6(2, 14), now).expect("a place").prove("a"));
-        assert!(door.inside().knows(counted_as(ip6(2, 15)), now) && !door.inside().knows(counted_as(ip6(3, 15)), now));
-        assert_eq!(door.inside().peers.len(), 3, "two /64 and their /48");
+    }
 
+    /// Whatever stands on one side, the other has all of its places: for good connections, for new ones, and in its bucket.
+    #[tokio::test(start_paused = true)]
+    async fn neither_side_can_take_the_others_places() {
+        for (full, other, conns, others) in [(From::Inside, From::Bastion, 12, 52), (From::Bastion, From::Inside, 52, 12)] {
+            let rig = Rig::new();
+            let mut held = Vec::new();
+            for n in 0..conns {
+                let mut client = Client::over(rig.dial(full, 64 * KIB).expect("a place")).await;
+                assert_eq!(client.ask(get("/v1/messages/1", &token_of(&format!("vm-{n}")))).await.status, 200);
+                held.push(client);
+            }
+            assert!(rig.dial(full, KIB).is_none(), "{full:?} is full");
+            // And its bucket is empty.
+            while rig.face.door.inside().bucket(full).take(Instant::now()) {}
+            let mut client = Client::over(rig.dial(other, 64 * KIB).expect("a place")).await;
+            assert_eq!(client.ask(get("/v1/messages/1", &token_of("vm-1"))).await.status, 200, "{other:?} gets in");
+            held.push(client);
+            let more: Vec<Slot> = (1..others).map(|n| rig.face.admit(ip(other)).filter(|slot| slot.prove(&n.to_string())).expect("a place")).collect();
+            assert!(rig.face.admit(ip(other)).is_none());
+            assert_eq!(rig.face.counts().0, conns + others);
+            assert_eq!((rig.work.crowded_now(), rig.work.refused_now()), (vec![full, other], vec![(None, Code::Busy); 2]));
+            assert!(more.iter().all(|slot| !slot.cut.is_cancelled()));
+            for (n, client) in held.iter_mut().enumerate() {
+                assert_eq!(client.ask(get("/v1/messages/1", &token_of(&format!("vm-{n}")))).await.status, 200, "none was cut");
+            }
+        }
+    }
+
+    /// 200 at once and then 20 a second for the bastion, 60 and then 5 for the MicroVMs. A connection that the counts refuse
+    /// costs nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn each_side_has_a_bucket_for_new_connections() {
+        for (from, conns, burst, per_second) in [(From::Bastion, 52, 200, 20), (From::Inside, 12, 60, 5)] {
+            let door = Door::new(callers(), FaceLimits::default());
+            let come = |tries: u32| (0..tries).filter(|_| door.enter(from, Instant::now()).is_some()).count();
+            let full: Vec<Slot> = (0..conns).map(|n: u32| door.enter(from, Instant::now()).filter(|slot| slot.prove(&n.to_string())).expect("a place")).collect();
+            assert_eq!(come(1_000), 0);
+            drop(full);
+            assert_eq!(come(1_000), burst - conns as usize, "{from:?}");
+            for seconds in [1, 3] {
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                assert_eq!(come(1_000), per_second * seconds as usize, "{from:?}");
+            }
+        }
+    }
+
+    /// A side's last places are for requests: 40 names of the bastion's listen, 4 of the MicroVMs', each as often as it comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_sides_last_places_are_not_for_listeners() {
         let rig = Rig::new();
-        for host in 1..=2 {
-            let mut client = Client::over(rig.dial(ip6(1, host), 64 * KIB).expect("admitted")).await;
-            assert_eq!(client.ask(get("/v1/listen", &forged())).await.status, 401);
-        }
-        assert_eq!(rig.work.refused_from(), [ip6(1, 1), ip6(1, 2)]);
-    }
-
-    /// One host with an IPv6 /48 comes from the next of its /64 with each connection. The /48 has the bucket of one address, so
-    /// the host cannot use up what is for all strangers.
-    #[tokio::test(start_paused = true)]
-    async fn an_ipv6_slash_48_is_one_stranger() {
-        let ip6 = |site: u16, net: u16| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, site, net, 0, 0, 0, 1));
-        let door = Door::new(FaceLimits::default());
-        let enter = |from: IpAddr| door.enter(from, Instant::now());
-        let friend = enter(ip6(7, 0)).expect("a place");
-        assert!(friend.prove("a"));
-        assert_eq!((1..=1_000).filter(|net| enter(ip6(7, *net)).is_some()).count(), 19, "20 with the friend");
-        assert_eq!(door.inside().peers.len(), 21, "20 /64 and the /48: of one that is refused nothing is remembered");
-        assert!(enter(ip6(7, 0)).is_some(), "it is known");
-        // One that the counts refuse costs its /48 nothing.
-        let held: Vec<Slot> = (0..4).map(|_| enter(ip6(8, 0)).expect("another /48")).collect();
-        assert!((0..100).all(|_| enter(ip6(8, 0)).is_none()));
-        drop(held);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!((1..=1_000).filter(|net| enter(ip6(8, *net)).is_some()).count(), 18, "20 with the 4, and 2 s later");
-
-        // 250 connections a second for a minute. An agent that nobody knows gets in each second, over IPv4 and from another
-        // /48, and has its place for the 200 ms that it needs to show its token.
-        let (mut near, mut agents) = (VecDeque::new(), Vec::new());
-        for n in 0..15_000u32 {
-            tokio::time::advance(Duration::from_millis(4)).await;
-            near.extend(enter(ip6(7, n as u16)));
-            if near.len() > 16 {
-                near.pop_front();
-            }
-            match n % 250 {
-                100 => agents = [ip(9), ip6(9, 0)].map(|from| enter(from).unwrap_or_else(|| panic!("{from} refused at {n}"))).into(),
-                150 => assert!(agents.drain(..).all(|slot| !slot.cut.is_cancelled()), "pushed out at {n}"),
-                _ => {}
-            }
-        }
-        door.sweep(Instant::now() + Duration::from_secs(590));
-        assert!(door.inside().peers.contains_key(&site_of(ip6(7, 0)).expect("a /48")), "its bucket is kept while it comes");
-    }
-
-    /// 24 names of an address listen, each as often as it comes, and its other places are left for requests.
-    #[tokio::test(start_paused = true)]
-    async fn an_addresss_last_places_are_not_for_listeners() {
-        let rig = Rig::with(FaceLimits { accepts_burst: 100, ..FaceLimits::default() }, 3 * KIB * KIB, &[]);
         let mut held = Vec::new();
-        let first = (0..24).map(|n| (1, n, 200));
-        for (from, n, status) in first.chain([(1, 24, 429), (1, 23, 200), (2, 24, 200)]) {
-            let (lines, next) = mpsc::channel(1);
-            *rig.work.lines.lock().unwrap() = Some(next);
-            let mut ears = Client::over(rig.dial(ip(from), 64 * KIB).expect("admitted")).await;
-            ears.say(get("/v1/listen", &token_of(&format!("vm-{n}")))).await;
-            assert_eq!(ears.head().await.map(|r| r.status), Some(status), "vm-{n} from address {from}");
-            held.push((ears, lines));
+        for (from, most) in [(From::Bastion, 40), (From::Inside, 4)] {
+            for (n, status) in (0..most).map(|n| (n, 200)).chain([(most, 429), (most - 1, 200)]) {
+                let (lines, next) = mpsc::channel(1);
+                *rig.work.lines.lock().unwrap() = Some(next);
+                let mut ears = Client::over(rig.dial(from, 64 * KIB).expect("admitted")).await;
+                ears.say(get("/v1/listen", &token_of(&format!("vm-{n}")))).await;
+                assert_eq!(ears.head().await.map(|r| r.status), Some(status), "vm-{n} of {from:?}");
+                held.push((ears, lines));
+            }
+            assert_eq!(rig.work.refused_now(), [(Some(format!("vm-{most}")), Code::Busy)]);
+            let mut client = Client::over(rig.dial(from, 64 * KIB).expect("admitted")).await;
+            assert_eq!(client.ask(get("/v1/messages/1", &token_of("vm-99"))).await.status, 200, "a request goes through");
         }
-        assert_eq!(rig.work.refused_now(), [(Some("vm-24".into()), Code::Busy)]);
-        assert_eq!(rig.connect().await.ask(get("/v1/messages/1", &token_of("vm-24"))).await.status, 200, "a request goes through");
     }
 
-    /// 20 at once and then one a second. A connection that the counts refuse costs nothing of it.
+    /// Whoever forges tokens behind an address that others share shuts out none of them, on neither side, however long he
+    /// goes on.
     #[tokio::test(start_paused = true)]
-    async fn an_addresss_new_connections_have_a_bucket() {
-        let door = Door::new(FaceLimits::default());
-        let now = Instant::now();
-        let slots: Vec<Slot> = (0..4).map(|_| door.enter(ip(1), now).expect("a place")).collect();
-        assert!((0..100).all(|_| door.enter(ip(1), now).is_none()));
-        drop(slots);
-        assert_eq!((0..100).filter(|_| door.enter(ip(1), now).is_some()).count(), 16, "20 with the 4");
-        assert!(door.enter(ip(2), now).is_some(), "another address has its own");
-        assert_eq!((0..100).filter(|_| door.enter(ip(1), now + Duration::from_secs(3)).is_some()).count(), 3);
-    }
-
-    /// All agents of a computer share its address, and each command of theirs is a connection. With the first good token the
-    /// address gets 100 at once and 10 a second, however often it is known anew, and a day after the last one a stranger's again.
-    #[tokio::test(start_paused = true)]
-    async fn a_known_address_has_a_larger_bucket() {
-        let door = Door::new(FaceLimits::default());
-        let come = || (0..1_000).filter(|_| door.enter(ip(1), Instant::now()).is_some()).count();
-        assert_eq!(come(), 20);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(door.enter(ip(1), Instant::now()).expect("a place").prove("a"));
-        assert_eq!(come(), 100);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(door.enter(ip(1), Instant::now()).expect("a place").prove("b"));
-        assert_eq!(come(), 9, "a good token fills no bucket");
-        tokio::time::advance(KNOWN).await;
-        assert_eq!(come(), 20);
-    }
-
-    /// 20 forged tokens within 10 minutes: 15 minutes without a new connection, unless one with a good token stands.
-    #[tokio::test(start_paused = true)]
-    async fn forged_tokens_shut_an_address_out() {
-        let door = Door::new(FaceLimits::default());
-        let (start, at) = (Instant::now(), Duration::from_secs);
-        // 19, and the next one when the first has just gone out of the window.
-        for n in 0..19 {
-            door.enter(ip(1), start + at(2 * n)).expect("a place").forged(start + at(2 * n));
+    async fn forged_tokens_shut_nobody_out() {
+        for from in [From::Bastion, From::Inside] {
+            let rig = Rig::new();
+            for n in 0..100 {
+                let mut client = Client::over(rig.dial(from, 64 * KIB).unwrap_or_else(|| panic!("{n}"))).await;
+                let reply = client.ask(get("/v1/listen", &forged())).await;
+                assert_eq!((reply.status, reply.closes()), (401, true));
+                client.ended().await;
+                assert_eq!(rig.work.refused_from(), [from]);
+                let mut good = Client::over(rig.dial(from, 64 * KIB).unwrap_or_else(|| panic!("after {n}"))).await;
+                assert_eq!(good.ask(get("/v1/messages/1", &token_of("vm-1"))).await.status, 200, "after {n}");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            assert!(rig.work.crowded_now().is_empty());
         }
-        door.enter(ip(1), start + at(600)).expect("a place").forged(start + at(600));
-        let slot = door.enter(ip(1), start + at(601)).expect("19 count");
-        slot.forged(start + at(601));
-        assert!(door.enter(ip(1), start + at(601)).is_none(), "20 count; an unproven connection does not help");
-        assert!(door.enter(ip(2), start + at(601)).is_some(), "nobody else's matter");
-        assert!(slot.prove("a"));
-        let friend = door.enter(ip(1), start + at(602)).expect("a good one stands");
-        drop(slot);
-        assert!(door.enter(ip(1), start + at(603)).is_none(), "the friend has not shown a token yet");
-        assert!(friend.prove("b"));
-        assert!(door.enter(ip(1), start + at(603)).is_some());
-        drop(friend);
-        door.sweep(start + at(1_500));
-        assert!(door.enter(ip(1), start + at(1_500)).is_none());
-        assert!(door.enter(ip(1), start + at(1_501)).is_some(), "15 minutes later");
     }
 
-    /// The map of addresses has a bound, and a flood of new ones pushes out neither a connection nor who is shut out or known.
+    /// Who is neither is closed before a byte was read of him, takes no place, and the messenger hears nothing of him.
     #[tokio::test(start_paused = true)]
-    async fn the_door_remembers_a_bounded_number_of_addresses() {
-        let door = Door::new(FaceLimits { forged: 1, strangers_burst: 10_000, ..FaceLimits::default() });
-        let now = Instant::now();
-        let held = door.enter(ip(1), now).expect("a place");
-        door.enter(ip(2), now).expect("a place").forged(now);
-        assert!(door.enter(ip(3), now).expect("a place").prove("a"));
-        for n in 0..5_000u32 {
-            assert!(door.enter(std::net::Ipv4Addr::from(0x0a00_0000 + n).into(), now + Duration::from_millis(n.into())).is_some());
+    async fn a_stranger_gets_no_place() {
+        let rig = Rig::new();
+        for stranger in ["127.0.0.2", "::2", "192.0.2.1", "2001:db8::1"] {
+            assert!(rig.face.admit(stranger.parse().expect("an address")).is_none(), "{stranger}");
         }
-        assert_eq!(door.inside().peers.len(), PEERS_MAX);
-        assert!(door.enter(ip(2), now + Duration::from_secs(6)).is_none(), "shut out still");
-        assert!(door.inside().knows(ip(3), now + Duration::from_secs(6)));
-        door.sweep(now + Duration::from_secs(700));
-        assert_eq!(door.inside().peers.len(), 3, "the connection, the one that is shut out and the one that is known");
-        drop(held);
-        door.sweep(now + Duration::from_secs(1_600));
-        assert_eq!(door.inside().peers.len(), 1);
-        door.sweep(now + KNOWN);
-        assert!(door.inside().peers.is_empty());
-        // What [`MEMORY_MAX`] counts for each: its item in a map that is half empty, and its forged tokens.
-        assert!(2 * (size_of::<(IpAddr, Peer)>() + 1) + 20 * size_of::<Instant>() <= 700);
+        // As a socket for both families gives them.
+        assert!(rig.face.admit("::ffff:192.0.2.1".parse().expect("an address")).is_none());
+        assert_eq!(rig.face.admit("::ffff:127.0.0.1".parse().expect("an address")).map(|slot| slot.from), Some(From::Inside));
+        assert!(rig.work.crowded_now().is_empty() && rig.work.refused_now().is_empty());
+        assert_eq!(rig.face.counts(), (0, 0));
+    }
+
+    /// The bytes of an upload reach the work as they come, with nothing of them kept here, and the connection goes on after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_comes_in_piece_by_piece() {
+        let rig = Rig::new();
+        let (token, bytes) = (token_of("vm-1"), "x".repeat(300_000));
+        let put = |len: usize| raw(&format!("PUT /v1/files/{JTI}"), &token, &[&format!("content-length: {len}"), "expect: 100-continue"], "");
+        let free = rig.room.free();
+        let mut client = rig.connect().await;
+        client.say(put(bytes.len())).await;
+        assert_eq!(client.until(b"\r\n\r\n").await.as_deref(), Some("HTTP/1.1 100 Continue\r\n\r\n"));
+        for part in bytes.as_bytes().chunks(100_000) {
+            // Longer than a body of another kind may take.
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            client.say(part).await;
+            assert_eq!(rig.room.free(), free);
+        }
+        let reply = client.reply().await.expect("an answer");
+        assert_eq!((reply.status, reply.closes()), (200, false));
+        assert_eq!(rig.work.asked(), [("vm-1".into(), Route::Upload(JTI.parse().expect("an id")), bytes.clone().into_bytes())]);
+        assert_eq!(client.ask(get("/v1/messages/1", &token)).await.status, 200);
+        rig.work.asked();
+
+        // One that is refused in its middle: the caller, who still sends, hears why, and it is the last answer.
+        *rig.work.takes.lock().unwrap() = Some(100_000);
+        client.say(put(bytes.len())).await;
+        client.until(b"\r\n\r\n").await.expect("the word to go on");
+        client.say(&bytes[..200_000]).await;
+        let refused = client.reply().await.expect("an answer");
+        assert_eq!((refused.status, refused.code(), refused.closes()), (422, Some(Code::SecretFound), true));
+        client.say(&bytes[200_000..]).await;
+        drop(client);
+
+        // One whose caller goes away in its middle is dropped.
+        *rig.work.takes.lock().unwrap() = None;
+        rig.work.asked();
+        let mut client = rig.connect().await;
+        client.say(put(bytes.len())).await;
+        client.until(b"\r\n\r\n").await.expect("the word to go on");
+        client.say(&bytes[..200_000]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(client);
+        tokio::time::sleep(LINGER).await;
+        rig.all_gone().await;
+        assert_eq!(rig.work.asked().len() + rig.work.dropped() as usize, 1);
+    }
+
+    /// A file goes out as it is, with what it is before it, and what has left is counted when it has left.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_goes_out_piece_by_piece() {
+        let rig = Rig::new();
+        let ask = get("/v1/messages/17/files/1", &token_of("vm-1"));
+        let mut client = rig.connect_with(4 * KIB).await;
+        let (out, moved, mut gone) = rig.work.will_give(200_000);
+        client.say(&ask).await;
+        let head = client.head().await.expect("an answer");
+        assert_eq!((head.status, head.header("content-length"), head.header("content-type")), (200, Some("200000"), Some("application/octet-stream")));
+        assert_eq!(head.header(WHAT.0), Some(WHAT.1));
+        assert_eq!((head.closes(), rig.work.asked()), (false, vec![("vm-1".into(), Route::Download(17, 1), vec![])]));
+        out.send(Bytes::from(vec![7; 100_000])).await.expect("taken");
+        out.send(Bytes::from(vec![8; 100_000])).await.expect("taken");
+        // Its reader takes nothing: what waits behind the connection's own buffers has not left.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(moved.bytes() < 100_000, "{}", moved.bytes());
+        assert!(tokio::time::timeout(Duration::from_secs(20), moved.still(Duration::from_secs(30))).await.is_err());
+        moved.still(Duration::from_secs(30)).await;
+        assert!(gone.try_recv() == Err(mpsc::error::TryRecvError::Empty));
+        assert!(client.take(200_000).await == Some([[7; 100_000], [8; 100_000]].concat()));
+        drop(out);
+        assert_eq!((gone.recv().await, moved.bytes()), (None, 200_000));
+        assert_eq!(client.ask(get("/v1/messages/1", &token_of("vm-1"))).await.status, 200, "the connection goes on");
+        rig.work.asked();
+
+        // A refusal is an ordinary answer.
+        let refused = client.ask(&ask).await;
+        assert_eq!((refused.status, refused.code(), refused.closes()), (404, Some(Code::NoSuchMessage), false));
+
+        // One that breaks off, one that is longer than it said, and one that is cut from behind while its reader takes nothing:
+        // the connection ends, and whoever waits for the rest knows.
+        for (what, bytes) in [("too short", 60_000), ("too long", 100_001), ("cut", 60_000)] {
+            let mut client = rig.connect_with(4 * KIB).await;
+            let (out, _moved, mut gone) = rig.work.will_give(100_000);
+            client.say(&ask).await;
+            out.send(Bytes::from(vec![7; bytes])).await.expect("taken");
+            if what == "cut" {
+                assert_eq!(client.head().await.map(|head| head.status), Some(200));
+                let cut = rig.work.cut.lock().unwrap().take().expect("a file runs");
+                cut.cancel();
+                assert_eq!(gone.recv().await, None);
+            }
+            drop(out);
+            assert_eq!(client.take(100_000).await, None, "{what}");
+            assert_eq!(gone.recv().await, None, "{what}");
+        }
+
+        // The caller goes away.
+        let mut client = rig.connect_with(4 * KIB).await;
+        let (out, _moved, mut gone) = rig.work.will_give(100_000);
+        client.say(&ask).await;
+        out.send(Bytes::from(vec![7; 50_000])).await.expect("taken");
+        assert_eq!(client.head().await.map(|head| head.status), Some(200));
+        drop(client);
+        assert_eq!(gone.recv().await, None);
+        assert!(out.is_closed());
     }
 
     /// The face over real sockets, and its address.
@@ -2423,7 +2499,7 @@ mod tests {
     /// Over loopback: requests, the refusal of a token with a large body behind it, forged tokens, and the stop.
     #[tokio::test]
     async fn it_serves_over_real_sockets() {
-        let rig = Rig::with(FaceLimits { forged: 3, ..FaceLimits::default() }, 3 * KIB * KIB, &[]);
+        let rig = Rig::new();
         let (serving, at) = served(&rig).await;
         let (_lines, next) = mpsc::channel(1);
         *rig.work.lines.lock().unwrap() = Some(next);
@@ -2438,12 +2514,10 @@ mod tests {
             assert_eq!(stranger.ask(post("/v1/messages", &forged(), &body)).await.status, 401);
         }
         assert_eq!(rig.work.refused_now(), vec![(None, Code::TokenRefused); 3]);
-        // `client` stands, with a good token.
-        let mut listener = dialled(at).await.expect("the address has a good connection");
+        let mut listener = dialled(at).await.expect("a connection");
         drop(client);
         listener.say(get("/v1/listen", &token_of("vm-1"))).await;
         assert_eq!(listener.head().await.map(|r| r.status), Some(200));
-        drop(dialled(at).await.expect("the listener is a good one too"));
 
         // A listener that does not end by itself is cut 5 s after the stop.
         tokio::time::pause();
@@ -2456,26 +2530,16 @@ mod tests {
         rig.all_gone().await;
     }
 
-    /// One socket at `[::]`, as production has it: an IPv4 caller is read as its IPv4 address, not as `::ffff:a.b.c.d`.
+    /// One socket at `[::]`, as production has it: the bastion comes over IPv6, and a MicroVM's IPv4 address is read as such
+    /// and not as `::ffff:a.b.c.d`. Each is counted on its side.
     #[tokio::test]
-    async fn one_port_takes_both_families() {
+    async fn one_port_takes_both_sides() {
         let rig = Rig::new();
         let (_serving, at) = served_at(&rig, "[::]:0").await;
-        for from in ["127.0.0.1", "::1"] {
-            let mut client = dialled((from.parse::<IpAddr>().expect("an address"), at.port()).into()).await.expect("a connection");
+        for from in [From::Inside, From::Bastion] {
+            let mut client = dialled((ip(from), at.port()).into()).await.expect("a connection");
             assert_eq!(client.ask(get("/v1/listen", &forged())).await.status, 401);
-            assert_eq!(rig.work.refused_from(), [from.parse::<IpAddr>().expect("an address")]);
+            assert_eq!(rig.work.refused_from(), [from]);
         }
-    }
-
-    #[tokio::test]
-    async fn an_address_that_forged_tokens_is_closed_at_the_port() {
-        let rig = Rig::with(FaceLimits { forged: 2, ..FaceLimits::default() }, 3 * KIB * KIB, &[]);
-        let (_serving, at) = served(&rig).await;
-        for _ in 0..2 {
-            assert_eq!(dialled(at).await.expect("a connection").ask(get("/v1/listen", &forged())).await.status, 401);
-        }
-        assert!(dialled(at).await.is_err());
-        assert_eq!(rig.work.refused_now(), [(None, Code::TokenRefused), (None, Code::TokenRefused), (None, Code::Busy)]);
     }
 }

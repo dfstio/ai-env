@@ -298,6 +298,8 @@ impl Compare<'_> {
                         Some("step") => drop(known.steps.insert((name.0, name.1, text(&line, "state"), number(&line, "since")))),
                         // Its line has no time but its own.
                         Some("fetched") => drop(known.steps.insert((name.0, name.1, format!("fetched-{}", number(&line, "file")), at))),
+                        // How a file's bytes went is in the log alone.
+                        Some("transfer") => {}
                         _ => unread += 1,
                     }
                 } else if line["ev"] == "started" {
@@ -654,6 +656,7 @@ mod tests {
         let first = copies.message(at, ("lead", 1), &[("vm-1", 7), ("vm-2", 4)], WORDS, &[b"one", b"two!"]);
         copies.step(&first, "vm-1", 7, State::Handed, at + 5);
         copies.fetched(&first, "vm-1", 7, 2, at + 6);
+        copies.line(at + 8, "transfer", json!({"way": "out", "id": first, "name": "vm-1", "number": 7, "file": 2, "bytes": 3, "ms": 20, "end": "done"}));
         copies.step(&first, "vm-1", 7, State::WaitingOwner, at + 7);
         copies.step(&first, "vm-1", 7, State::Confirmed, at + 9);
         copies.step(&first, "vm-2", 4, State::Handed, at + 9);

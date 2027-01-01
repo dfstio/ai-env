@@ -1,6 +1,6 @@
 # Copy to /etc/ai-env-worker/worker.toml (0640, root:ai-env-worker). Placeholders only.
 worker_id = "example-worker"               # as the deployer allowed it: ai-env relay allow <worker_id> ...
-relay = "203.0.113.10:443"                 # the relay's public address and port (documentation range)
+relay = "127.0.0.1:28444"                  # this host's tunnel to the relay's port for workers (README.md, "Install it on a server")
 server_name = "ai-env-relay"               # the name in the relay's certificate
 expect_relay_id = "ai-env-relay"           # the relay's id, [relay].relay_id: whom an agent token must be for
 relay_ca = "/etc/ai-env-worker/relay-ca.pem"   # the relay CA's certificate: the only trust anchor

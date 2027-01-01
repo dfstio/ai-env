@@ -17,9 +17,11 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { cidr } from "./egress-spec";
+import { cidr, ipv6, ipv6Text } from "./egress-spec";
 import { RELAY_CA_CN, WORKERS_RESOURCE, WORKER_ID_MAX, WORKER_PARAMETER_PREFIX, WORKER_ROLE_PREFIX, workerParameterName, workerRoleName } from "./policies";
 
+/** IPv6 addresses as numbers and as text (defined in egress-spec.ts, whose networks need them; re-exported for the rest). */
+export { ipv6, ipv6Text };
 /** The workers' names (defined in policies.ts, whose documents need them; re-exported for the rest). */
 export { WORKERS_RESOURCE, WORKER_ID_MAX, WORKER_PARAMETER_PREFIX, WORKER_ROLE_PREFIX, workerParameterName, workerRoleName };
 
@@ -74,37 +76,6 @@ export function loadEnvConfig(file: string): Record<string, string> {
         env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
     }
     return env;
-}
-
-// ---- IPv6 ----
-
-/** An IPv6 address's text (hex groups of 1 to 4 digits, at most one `::`; no zone, no dotted IPv4 tail) as a 128-bit number, else undefined. */
-export function ipv6(s: string): bigint | undefined {
-    if (!/^[0-9A-Fa-f:]+$/.test(s)) return undefined;
-    const halves = s.split("::");
-    if (halves.length > 2) return undefined;
-    const groups = (h: string) => (h === "" ? [] : h.split(":"));
-    const head = groups(halves[0]);
-    const tail = halves.length === 2 ? groups(halves[1]) : [];
-    if ([...head, ...tail].some((g) => !/^[0-9A-Fa-f]{1,4}$/.test(g))) return undefined;
-    const zeros = 8 - head.length - tail.length;
-    if (halves.length === 2 ? zeros < 1 : zeros !== 0) return undefined;
-    return [...head, ...Array<string>(halves.length === 2 ? zeros : 0).fill("0"), ...tail].reduce((n, g) => (n << 16n) | BigInt(parseInt(g, 16)), 0n);
-}
-
-/** An IPv6 address as RFC 5952 writes it: lowercase, no leading zero, the longest run of two or more zero groups (the first of equals) as `::`. */
-export function ipv6Text(n: bigint): string {
-    const g = Array.from({ length: 8 }, (_, i) => Number((n >> BigInt(112 - 16 * i)) & 0xffffn));
-    let at = -1;
-    let run = 1;
-    for (let i = 0; i < 8;) {
-        let j = i;
-        while (j < 8 && g[j] === 0) j++;
-        if (j - i > run) [at, run] = [i, j - i];
-        i = j === i ? i + 1 : j;
-    }
-    const hex = g.map((x) => x.toString(16));
-    return at < 0 ? hex.join(":") : `${hex.slice(0, at).join(":")}::${hex.slice(at + run).join(":")}`;
 }
 
 /** One egress network of WORKERS in its canonical text, else the rule it breaks (after its quoted text). */

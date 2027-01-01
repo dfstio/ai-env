@@ -20,19 +20,20 @@ fn messenger(w: &World, args: &[&str], who: Who) -> std::process::Output {
     run(&mut w.cmd_of(&[&["messenger"], args].concat(), who))
 }
 
-/// The stack of `w` gets a messenger.
+/// The stack of `w` gets a messenger, and the relay without a public address that it needs. No tunnel leads there: this Mac
+/// has no key for the bastion.
 fn with_a_table(w: &World) {
     let path = w.bridge().join("state").join("infra.toml");
     let text = fs::read_to_string(&path).unwrap();
-    fs::write(path, format!("{text}messenger_table = \"ai-env-messenger\"\n")).unwrap();
+    fs::write(path, format!("{text}relay_entrances = \"both\"\nrelay_address = \"2001:db8:1:2::20\"\nbastion_ipv4 = \"192.0.2.1\"\nbastion_ipv6 = \"2001:db8::1\"\nbastion_user = \"jump-relay\"\nbastion_port = \"8022\"\nmessenger_table = \"ai-env-messenger\"\n")).unwrap();
 }
 
 fn folder(w: &World) -> PathBuf {
     w.root().join("keys").join("messenger")
 }
 
-/// A Mac with its keys, the relay's authority, a stack with the messenger and an `agents.toml`. Nothing answers at the
-/// relay's address, 127.0.0.1.
+/// A Mac with its keys, the relay's authority, a stack with the messenger and an `agents.toml`. Nothing leads to the
+/// relay.
 fn ready() -> (World, Enclave) {
     let (w, enclave) = published();
     let o = w.run(&["tls", "init"], Who::Deployer);
@@ -117,7 +118,7 @@ fn a_relay_that_does_not_answer_costs_one_touch_only() {
     for _ in 0..2 {
         let o = messenger(&w, &["tokens", "--yes"], Who::Nobody);
         assert_eq!(code(&o), 1, "{}", stderr(&o));
-        assert!(stderr(&o).contains("the relay has not seen the token of `lead`, `vm-1` (no answer from the relay: "), "{}", stderr(&o));
+        assert!(stderr(&o).contains("the relay has not seen the token of `lead`, `vm-1` (no way to the relay: "), "{}", stderr(&o));
         said += &(stdout(&o) + &stderr(&o));
     }
     assert!(said.contains("kept:    `lead`, `vm-1`"), "{said}");
@@ -134,7 +135,7 @@ fn a_relay_that_does_not_answer_costs_one_touch_only() {
         assert!(mode(path) == 0o600 && !said.contains(token.rsplit('.').next().unwrap()));
     }
     let relay: serde_json::Value = serde_json::from_str(&fs::read_to_string(folder(&w).join("relay.json")).unwrap()).unwrap();
-    assert_eq!((relay["address"].as_str(), relay["port"].as_u64(), relay["relay_id"].as_str()), (Some("127.0.0.1"), Some(8443), Some("ai-env-relay")));
+    assert_eq!((relay["address"].as_str(), relay["port"].as_u64(), relay["relay_id"].as_str()), (Some("127.0.0.1"), Some(28443), Some("ai-env-relay")));
     assert!(relay["authority"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
     let rows = w.audit("messenger_token");
     assert_eq!(rows.iter().map(|r| (r["detail"]["agent"].as_str().unwrap(), r["detail"]["outcome"].as_str().unwrap())).collect::<Vec<_>>(), [("lead", "signed"), ("vm-1", "signed")]);

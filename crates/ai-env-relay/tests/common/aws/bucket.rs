@@ -36,6 +36,8 @@ const NO_TYPE: &str = "binary/octet-stream";
 struct Version {
     id: String,
     bytes: Bytes,
+    /// Not 0: the object is so many zero bytes, which nobody keeps in memory, and `bytes` is empty.
+    made: u64,
     /// Base64, as S3 writes it. Only an object that came with it, or was copied with it, has one.
     sha256: Option<String>,
     content_type: String,
@@ -149,12 +151,15 @@ impl Bucket {
     fn read(&self, asked: &Asked, key: &str, query: &[(String, String)]) -> Result<Answer, Refusal> {
         let one = |name: &str| query.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
         let object = self.version(key, one("versionId"))?;
+        if object.made > 0 && asked.headers.contains_key("range") {
+            return Err(refuse(501, "NotImplemented", "this stand-in gives a made object whole"));
+        }
         let span = range(asked.headers, object.bytes.len())?;
         let bytes = span.map_or_else(|| object.bytes.clone(), |(from, to)| object.bytes.slice(from..=to));
         let mut headers = object.headers();
         headers.extend([
             ("accept-ranges", "bytes".to_owned()),
-            ("content-length", bytes.len().to_string()),
+            ("content-length", object.made.max(bytes.len() as u64).to_string()),
             ("content-type", one("response-content-type").unwrap_or(&object.content_type).to_owned()),
         ]);
         if let Some(value) = one("response-content-disposition") {
@@ -167,7 +172,8 @@ impl Bucket {
             }
             _ => {}
         }
-        Ok(Answer { status: if span.is_some() { 206 } else { 200 }, headers, body: if asked.method == "HEAD" { Bytes::new() } else { bytes } })
+        let (body, made) = if asked.method == "HEAD" { (Bytes::new(), 0) } else { (bytes, object.made) };
+        Ok(Answer { status: if span.is_some() { 206 } else { 200 }, headers, body, made })
     }
 
     /// What must hold before something is written under `key`: the right, the policy, and `If-None-Match`.
@@ -189,16 +195,18 @@ impl Bucket {
         let sum = text(asked.headers, "x-amz-checksum-sha256").map(str::to_owned);
         if let Some(sum) = &sum {
             match STANDARD.decode(sum) {
-                Ok(told) if told == sign::sha256(asked.body) => {}
+                Ok(told) if told == asked.sum => {}
                 Ok(told) if told.len() == 32 => return Err(refuse(400, "BadDigest", "The SHA256 you specified did not match the calculated checksum.")),
                 _ => return Err(refuse(400, "InvalidRequest", "Value for x-amz-checksum-sha256 header is invalid.")),
             }
         }
-        let object = Version::new(Bytes::copy_from_slice(asked.body), sum, text(asked.headers, "content-type").unwrap_or(NO_TYPE));
+        let mut object = Version::new(Bytes::copy_from_slice(asked.body), sum, text(asked.headers, "content-type").unwrap_or(NO_TYPE));
+        // What was too large to be kept is taken for the zero bytes that such a test sends.
+        object.made = if asked.body.is_empty() { asked.size } else { 0 };
         let mut headers = object.headers();
         headers.extend(object.sha256.iter().flat_map(|sum| [("x-amz-checksum-sha256", sum.clone()), ("x-amz-checksum-type", "FULL_OBJECT".to_owned())]));
         self.objects.entry(key).or_default().push(object);
-        Ok(Answer { status: 200, headers, body: Bytes::new() })
+        Ok(Answer { status: 200, headers, body: Bytes::new(), made: 0 })
     }
 
     fn copy(&mut self, asked: &Asked, key: String) -> Result<Answer, Refusal> {
@@ -219,6 +227,7 @@ impl Bucket {
         let source = self.version(from, version.as_deref())?;
         // A sum goes with the copy, and `x-amz-checksum-algorithm` has S3 make one.
         let sum = match text(asked.headers, "x-amz-checksum-algorithm") {
+            Some("SHA256") if source.made > 0 => source.sha256.clone(),
             Some("SHA256") => Some(STANDARD.encode(sign::sha256(&source.bytes))),
             Some(_) => return Err(refuse(400, "InvalidRequest", "this stand-in makes SHA256 sums only")),
             None => source.sha256.clone(),
@@ -228,13 +237,13 @@ impl Bucket {
             Some("REPLACE") => text(asked.headers, "content-type").unwrap_or(NO_TYPE),
             Some(_) => return Err(refuse(400, "InvalidArgument", "Unknown metadata directive.")),
         };
-        let object = Version::new(source.bytes.clone(), sum, content_type);
+        let object = Version { made: source.made, ..Version::new(source.bytes.clone(), sum, content_type) };
         let mut headers = object.headers();
         headers.extend([("x-amz-copy-source-version-id", source.id.clone()), ("content-type", "application/xml".to_owned())]);
         let sum = object.sha256.iter().map(|sum| format!("<ChecksumSHA256>{sum}</ChecksumSHA256><ChecksumType>FULL_OBJECT</ChecksumType>")).collect::<String>();
         let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>&quot;{}&quot;</ETag>{sum}</CopyObjectResult>", object.etag());
         self.objects.entry(key).or_default().push(object);
-        Ok(Answer { status: 200, headers, body: body.into() })
+        Ok(Answer { status: 200, headers, body: body.into(), made: 0 })
     }
 
     /// The newest bytes under `key`.
@@ -244,6 +253,20 @@ impl Bucket {
 
     pub fn keys(&self, prefix: &str) -> Vec<String> {
         self.objects.keys().filter(|k| k.starts_with(prefix)).cloned().collect()
+    }
+
+    /// One more version of `key`.
+    pub fn lay(&mut self, key: &str, bytes: &[u8]) {
+        let sum = STANDARD.encode(sign::sha256(bytes));
+        self.objects.entry(key.to_owned()).or_default().push(Version::new(Bytes::copy_from_slice(bytes), Some(sum), NO_TYPE));
+    }
+
+    /// One more version of `key` with `size` zero bytes, and its id.
+    pub fn make(&mut self, key: &str, size: u64) -> String {
+        let object = Version { made: size, ..Version::new(Bytes::new(), None, NO_TYPE) };
+        let id = object.id.clone();
+        self.objects.entry(key.to_owned()).or_default().push(object);
+        id
     }
 
     /// Turns the first byte of the newest version of `key` over, or gives an empty object one; its sum stays as it was.
@@ -262,7 +285,7 @@ impl Version {
     fn new(bytes: Bytes, sha256: Option<String>, content_type: &str) -> Version {
         // As the real ones: 32 characters, a dot or an underscore among them.
         let id = STANDARD.encode(random::<24>()).replace('+', ".").replace('/', "_");
-        Version { id, bytes, sha256, content_type: content_type.to_owned() }
+        Version { id, bytes, made: 0, sha256, content_type: content_type.to_owned() }
     }
 
     /// S3 has an MD5 here; whoever reads it as more than an opaque word is wrong anyway.

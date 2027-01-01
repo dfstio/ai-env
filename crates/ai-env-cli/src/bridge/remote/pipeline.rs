@@ -1494,8 +1494,8 @@ fn worst_claude_refs() -> Vec<crate::wire::workspace::ClaudeRef> {
     vec![r; crate::wire::workspace::CLAUDE_REFS_MAX]
 }
 
-/// The largest relay session `RelaySpawn::check` passes: a token of `TOKEN_MAX` bytes, the longest private address,
-/// a 253-byte name and a CA of `CA_DER_MAX` bytes.
+/// The largest relay session `RelaySpawn::check` passes: a token of `TOKEN_MAX` bytes, the longest IPv6 address (47
+/// characters with its brackets and port), a 253-byte name and a CA of `CA_DER_MAX` bytes.
 fn worst_relay() -> crate::wire::relay::RelaySpawn {
     use base64::Engine;
     use crate::wire::relay::{CA_DER_MAX, SERVER_NAME_MAX, TOKEN_MAX};
@@ -1504,7 +1504,7 @@ fn worst_relay() -> crate::wire::relay::RelaySpawn {
     server_name.truncate(SERVER_NAME_MAX);
     crate::wire::relay::RelaySpawn {
         token: crate::wire::redact::Secret::new("A".repeat(TOKEN_MAX)),
-        addr: "192.168.255.255:65535".into(),
+        addr: "[3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".into(),
         server_name,
         ca_der_b64: base64::engine::general_purpose::STANDARD.encode(vec![0x30; CA_DER_MAX]),
     }
@@ -4979,6 +4979,7 @@ mod c3_tests {
             dns: DNS_NONE.into(),
             dns_rule: DNS_RULE,
             egress_rule: EGRESS_RULE,
+            relays: vec![crate::bridge::egress::RELAY_IP.into()],
             connector_facts: ConnectorFacts::from_get(&connector_doc()).unwrap(),
             image_created_at: Some(BUILD),
             ..VerifiedRecord::default()
@@ -5897,7 +5898,7 @@ mod tests {
                 crate::bridge::api::FAKE_IMAGE_ARN
             );
             let at = crate::wire::time::rfc3339_utc(crate::wire::time::unix_now() - 60);
-            let record = VerifiedRecord { image_arn: crate::bridge::api::FAKE_IMAGE_ARN.into(), image_version: "1.0".into(), connector: normalize_connector(CONNECTOR), at: at.clone(), dns: DNS_NONE.into(), dns_rule: DNS_RULE, egress_rule: crate::bridge::egress::EGRESS_RULE, ..VerifiedRecord::default() };
+            let record = VerifiedRecord { image_arn: crate::bridge::api::FAKE_IMAGE_ARN.into(), image_version: "1.0".into(), connector: normalize_connector(CONNECTOR), at: at.clone(), dns: DNS_NONE.into(), dns_rule: DNS_RULE, egress_rule: crate::bridge::egress::EGRESS_RULE, relays: vec![crate::bridge::egress::RELAY_IP.into()], ..VerifiedRecord::default() };
             EgressVerified { records: vec![record], ..EgressVerified::default() }.save(&paths).unwrap();
             std::fs::create_dir_all(paths.probes().parent().unwrap()).unwrap();
             std::fs::write(paths.probes(), format!("{}\n", serde_json::json!({ "probe": "dns-path", "verdict": DNS_NONE, "ts": at }))).unwrap();
@@ -6218,7 +6219,7 @@ mod tests {
         let f = precheck_with(&w.session(&ARGS), &w.env(&[]), &a_git_repo).map(drop).unwrap_err();
         assert_eq!((f.word(), f.exit_code()), ("refused", 9), "{}", f.line());
         let line = f.line();
-        let why = "refused before any Touch ID: no credential for a vpc VM of image version 1.0: the recorded `ai-env egress check` passed by an earlier rule (0, now 2): before the relay path's cases";
+        let why = "refused before any Touch ID: no credential for a vpc VM of image version 1.0: the recorded `ai-env egress check` passed by an earlier rule (0, now 3): before the relay path's cases";
         assert!(line.starts_with(why) && line.ends_with('\u{2026}'), "the reason within the cut: {line}");
         let audit = crate::bridge::audit::read_rows(&w.paths.audit(), None).unwrap();
         let gate: Vec<_> = audit.iter().filter(|r| r["event"] == "credential_gate").map(|r| ["condition", "half", "image_version"].map(|k| r["detail"][k].as_str().unwrap_or_default().to_string())).collect();
@@ -8065,6 +8066,7 @@ mod a3_tests {
         assert!(worst.len() == crate::wire::workspace::CLAUDE_REFS_MAX && worst.iter().all(|r| r.check().is_ok()), "refs P4 could send: {worst:?}");
         let relay = worst_relay();
         assert_eq!(relay.check(), Ok(()), "a session P4 could send");
+        assert_eq!(relay.addr.len(), std::net::SocketAddr::from(([0x3fff_u16, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff], u16::MAX)).to_string().len(), "the longest address, an IPv6 one");
         assert_eq!((relay.server_name.len(), relay.token.expose().len()), (crate::wire::relay::SERVER_NAME_MAX, crate::wire::relay::TOKEN_MAX));
         let no_relay = spawn_frame_size(&ctx, &plan.argv, &plan.ws, &plan.env, Vec::new(), None);
         let with_relay = spawn_frame_size(&ctx, &plan.argv, &plan.ws, &plan.env, Vec::new(), Some(relay));

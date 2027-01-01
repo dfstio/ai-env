@@ -34,12 +34,12 @@
 // (canonicalPolicySha256) are stack outputs, which `ai-env egress status` compares with the live documents.
 //
 // S13 (plans/s13-contracts.md §I-infra.4.6) adds the relay: its role ai-env-relay (relayTrustPolicy, EC2 only;
-// relayRolePolicy: its nine parameters by name, the decryption of its TLS pair alone, its binary and (LD-R56) boot script
+// relayRolePolicy: its parameters by name, the decryption of its TLS pair alone, its binary and (LD-R56) boot script
 // in the artifacts bucket, its log group; the AWS managed SSM agent policy beside it), a third statement of the S3
 // gateway endpoint's policy (the relay role's binary and boot script through the endpoint), the deployer's rights to
-// build it (the Elastic IP, the VM subnet's NACL entries, its parameters, log group, instance profile and role) and
+// build it (its network's parts, the VM subnet's NACL entries, its parameters, log group, instance profile and role) and
 // ai-env-ops' (start, stop, its non-secret parameters and its log group, `access` and `agent-revoked` alone written, R-147: never
-// the TLS pair, never a command or a session). Its root units read the parameters and ship the logs; the internet-facing relay
+// the TLS pair, never a command or a session). Its root units read the parameters and ship the logs; the relay
 // process holds no credential at all (LD-I2), but for its messenger's short-lived keys, if the stack has one (below).
 //
 // microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own, through IAM Roles Anywhere: each
@@ -56,8 +56,14 @@
 // the table. Without the messenger none of this is there, but the deployer's rights to build and to delete its parts
 // always are (deployDnsPolicy): they must outlive the deploy that takes the messenger away. And ops' document is shorter
 // than before there was a messenger, with the same rights (opsPolicy says how).
+//
+// The private relay (entrances.ts): it has the role, profile, log group and lists of the relay before it. Its own are the
+// parameter `binary`, and in deployDnsPolicy the rights to its network's parts. While both relays are there the role reads
+// what either needs.
 
 import * as crypto from "crypto";
+// A type alone: entrances.ts imports egress-spec.ts, which imports this module.
+import type { Entrances } from "./entrances";
 
 /** The one region: the MicroVM API answers 403 elsewhere. Never taken from config or the environment. */
 export const REGION = "eu-central-1";
@@ -154,13 +160,28 @@ export const RELAY_INSTANCE_PROFILE_NAME = "ai-env-relay";
 export const RELAY_KEY_PREFIX = "relay/ai-env-relay-";
 /**
  * S13: what the relay's reload unit fetches (infra/relay/reload.py PARAMETERS, same order); `tls` alone is a SecureString.
- * The relay security plan adds `peers`, the public face's allowlist, before `tls` (R-93), then `access`, the restricted
- * grants a chat is approved for, right before it (R-147). Agent tokens add the key they are verified with (`agent-key`)
- * and those taken back (`agent-revoked`). One get-parameters takes ten names at most.
+ * `access` is the restricted grants a chat is approved for (R-147); `agent-key` the key that agent tokens are verified with,
+ * `agent-revoked` those taken back. One get-parameters takes ten names at most.
  */
-export const RELAY_PARAMETERS = ["artifact", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access", "tls"] as const;
-export type RelayParameter = (typeof RELAY_PARAMETERS)[number];
+export const RELAY_PARAMETERS = ["binary", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "access", "tls"] as const;
+/** Read by the old relay alone: what names its binary, and the allowlist of its public port. They go with it. */
+export const OLD_RELAY_PARAMETERS = ["artifact", "peers"] as const;
+export type RelayParameter = (typeof RELAY_PARAMETERS)[number] | (typeof OLD_RELAY_PARAMETERS)[number];
 export const RELAY_TLS: RelayParameter = "tls";
+
+/** What the relays' role reads: the private relay's parameters, and the old relay's two while it is there (entrances.ts). Ten names. */
+export function relayRoleParameters(entrances: Entrances = "done"): RelayParameter[] {
+    return entrances === "done" ? [...RELAY_PARAMETERS] : [...OLD_RELAY_PARAMETERS, ...RELAY_PARAMETERS];
+}
+
+/**
+ * What ai-env-ops reads (`ai-env relay status`), never `tls`. Of the two parameters that name a binary, the one of the relay
+ * that `ai-env relay` speaks of: the old relay's until the private one runs. Both do not fit into the document.
+ */
+export function relayOpsParameters(entrances: Entrances = "done"): RelayParameter[] {
+    const shared = RELAY_PARAMETERS.filter((p) => p !== "binary" && p !== RELAY_TLS);
+    return [entrances === "public" ? "artifact" : "binary", ...shared, ...(entrances === "done" ? [] : ["peers" as const])];
+}
 
 /**
  * microvm61b: each worker on a server of your own reads its config from the SecureString `<prefix>/<id>/env`
@@ -272,9 +293,12 @@ export interface EgressNames {
     relayLogGroup: string;
     /**
      * S13: the relay instance's id, which exists only once the stack created it: opsPolicy's Instances scopes start
-     * and stop to exactly this instance's ARN and the proxy's.
+     * and stop to exactly this instance's ARN and the proxy's. Of two relays it is the private one: the old one is started
+     * and stopped by the deployer (deployEgressPolicy's Ec2EgressNetwork), since a third ARN does not fit into the document.
      */
     relayInstanceId?: string;
+    /** Where the change to the private relay stands (RELAY_ENTRANCES, entrances.ts): which relay parameters may be read. Without it, finished. */
+    entrances?: Entrances;
 }
 
 export interface Names {
@@ -487,7 +511,7 @@ export function relayTrustPolicy(): PolicyDocument {
 
 /**
  * S13: the relay role's inline policy (next to SSM_INSTANCE_POLICY_ARN), for its root units and its CloudWatch agent
- * (cwagent, R-96) only: the reload unit's one get-parameters of its nine parameters by name (never by path: a later
+ * (cwagent, R-96) only: the reload unit's one get-parameters of its parameters by name (never by path: a later
  * /ai-env/relay/* stays out of reach), the decryption of the TLS pair through SSM, its binary and boot script in the artifacts bucket,
  * and its log group (the CloudWatch agent).
  * The Deny is what restricts the decryption: aws/ssm's key policy admits every principal of the account through SSM,
@@ -501,7 +525,7 @@ export function relayTrustPolicy(): PolicyDocument {
 export function relayRolePolicy(n: Names): PolicyDocument {
     const key = relayParameterArn(n, RELAY_TLS);
     return doc(
-        { Sid: "ReadRelayParameters", Effect: "Allow", Action: ["ssm:GetParameters"], Resource: RELAY_PARAMETERS.map((p) => relayParameterArn(n, p)) },
+        { Sid: "ReadRelayParameters", Effect: "Allow", Action: ["ssm:GetParameters"], Resource: relayRoleParameters(n.egress.entrances).map((p) => relayParameterArn(n, p)) },
         {
             Sid: "DecryptTheTlsKey", Effect: "Allow", Action: ["kms:Decrypt"], Resource: [`arn:aws:kms:${n.region}:${n.accountId}:key/*`],
             Condition: { StringEquals: { "kms:EncryptionContext:PARAMETER_ARN": key, "kms:ViaService": `ssm.${n.region}.amazonaws.com` } },
@@ -533,7 +557,7 @@ export function messengerTrustPolicy(n: Pick<Names, "accountId">): PolicyDocumen
 
 /** What the messenger does with its table. A transaction of writes needs no right of its own. */
 export const MESSENGER_TABLE_ACTIONS = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"];
-/** What the messenger does with its objects, links included (a link carries the rights of the role that signed it). */
+/** What the messenger does with its objects. */
 export const MESSENGER_OBJECT_ACTIONS = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"];
 
 function messengerObjectArns(accountId: string): string[] {
@@ -561,19 +585,25 @@ export function messengerEndpointPolicy(n: Pick<Names, "accountId" | "region">):
 }
 
 /**
- * The messenger's bucket policy, Deny only: nothing without TLS; a write by the messenger's role alone, its signed links
- * included, from any address (an agent uploads from where it is, so no condition names an endpoint); and an upload only
- * with `If-None-Match`, so a link used twice never puts a second version. The records have no such statement: S3 answers
- * 501 to a copy that a policy forces to be conditional, and a file reaches `record/` as a copy. There the relay itself
- * sends `If-None-Match: *` with every write.
+ * The messenger's bucket policy, Deny only: nothing without TLS; a write by the messenger's role alone; that role's reads and
+ * writes only through our S3 endpoint, since every file goes through the relay, so its keys are of no use anywhere else; and
+ * an upload only with `If-None-Match`, so nothing puts a second version. The records have no such statement: S3 answers 501
+ * to a copy that a policy forces to be conditional, and a file reaches `record/` as a copy. There the relay itself sends
+ * `If-None-Match: *` with every write. Throws without the endpoint's id.
  */
-export function messengerBucketPolicy(n: Pick<Names, "accountId">): PolicyDocument {
+export function messengerBucketPolicy(n: Pick<Names, "accountId" | "s3EndpointId">): PolicyDocument {
+    if (n.s3EndpointId === undefined) throw new Error("messengerBucketPolicy: the S3 gateway endpoint's id is required");
     const bucket = `arn:aws:s3:::${messengerBucketName(n.accountId)}`;
+    const role = `arn:aws:iam::${n.accountId}:role/${MESSENGER_ROLE_NAME}`;
     return doc(
         { Sid: "DenyWithoutTls", Effect: "Deny", Principal: "*", Action: ["s3:*"], Resource: [bucket, `${bucket}/*`], Condition: { Bool: { "aws:SecureTransport": "false" } } },
         {
             Sid: "DenyOtherWriters", Effect: "Deny", Principal: "*", Action: ["s3:PutObject"], Resource: [`${bucket}/*`],
-            Condition: { ArnNotEquals: { "aws:PrincipalArn": `arn:aws:iam::${n.accountId}:role/${MESSENGER_ROLE_NAME}` } },
+            Condition: { ArnNotEquals: { "aws:PrincipalArn": role } },
+        },
+        {
+            Sid: "DenyTheMessengerElsewhere", Effect: "Deny", Principal: "*", Action: MESSENGER_OBJECT_ACTIONS, Resource: [`${bucket}/*`],
+            Condition: { ArnEquals: { "aws:PrincipalArn": role }, StringNotEquals: { "aws:SourceVpce": n.s3EndpointId } },
         },
         {
             Sid: "DenyUploadsOverUploads", Effect: "Deny", Principal: "*", Action: ["s3:PutObject"], Resource: [`${bucket}/${MESSENGER_UPLOAD_PREFIX}*`],
@@ -738,10 +768,9 @@ export function runtimePolicy(n: Names): PolicyDocument {
  * account's bucket, only `v1/*` (reads by version and writes), plus anonymous reads of the AL2023 repository bucket
  * the proxy's dnf needs. Everything else through the endpoint — another bucket by its virtual-hosted name or path
  * style (fronting), our bucket outside `v1/`, the VM's own IMDS role credentials — is denied by the endpoint itself.
- * S13: and the relay role's reads of its binary and boot script, `relay/ai-env-relay-*` of the artifacts bucket (the relay shares the
- * proxy's subnet and route table, so its S3 reads go through the endpoint too); nobody else reads `relay/`, and nobody
- * writes there, through it. With the messenger: its role on its own bucket's objects, for the same reason. The agents'
- * signed links do not come through here, but over the internet.
+ * S13: and the relay role's reads of its binary and boot script, `relay/ai-env-relay-*` of the artifacts bucket (the old relay shares the
+ * proxy's subnet and route table, and the private relay has no other way to S3); nobody else reads `relay/`, and nobody
+ * writes there, through it. With the messenger: its role on its own bucket's objects, for the same reason.
  */
 export function s3EndpointPolicy(n: Pick<Names, "accountId" | "transcriptsBucket" | "messenger">): PolicyDocument {
     return doc(
@@ -1033,8 +1062,10 @@ export function deployEgressPolicy(n: Names): PolicyDocument {
  * here without the messenger too: the deploy that takes it away changes this policy first and deletes the parts last, and
  * would lack the right to. Its role and endpoint need nothing new (deployPolicy's Roles, deployEgressPolicy's
  * Ec2EgressNetwork).
- * RelayIpv6, for the same reason of size: the IPv6 blocks of the VPC and of the proxy subnet, given and taken away, which are
- * the calls the provider makes for them. The relay's address needs none: RunInstances brings it (Ec2EgressNetwork).
+ * RelayIpv6, for the same reason of size: the IPv6 blocks of the VPC and of its subnets, given and taken away, which are the
+ * calls the provider makes for them (the relay's address needs none: RunInstances brings it, Ec2EgressNetwork); the private
+ * relay's egress-only gateway; the acceptance of the bastion's peering connection, never a request or a deletion of one; and
+ * an instance's console output, the one view into a relay without a public address whose boot fails before its SSM agent runs.
  */
 export function deployDnsPolicy(n: Names): PolicyDocument {
     const acct = n.accountId;
@@ -1110,8 +1141,11 @@ export function deployDnsPolicy(n: Names): PolicyDocument {
         },
         {
             Sid: "RelayIpv6", Effect: "Allow", Resource: [`arn:aws:ec2:${n.region}:${acct}:*`],
-            Action: ["ec2:AssociateVpcCidrBlock", "ec2:DisassociateVpcCidrBlock", "ec2:AssociateSubnetCidrBlock", "ec2:DisassociateSubnetCidrBlock"],
+            Action: ["ec2:AssociateVpcCidrBlock", "ec2:DisassociateVpcCidrBlock", "ec2:AssociateSubnetCidrBlock", "ec2:DisassociateSubnetCidrBlock",
+                "ec2:CreateEgressOnlyInternetGateway", "ec2:DeleteEgressOnlyInternetGateway", "ec2:AcceptVpcPeeringConnection", "ec2:GetConsoleOutput"],
         },
+        // The provider reads the gateway right after it made it, and ai-env-ops, which has this right too, may get its new text later.
+        { Sid: "RelayIpv6Read", Effect: "Allow", Resource: ["*"], Action: ["ec2:DescribeEgressOnlyInternetGateways"] },
     );
 }
 
@@ -1172,8 +1206,9 @@ export function deployerPolicy(n: Names): PolicyDocument {
  *   - ec2:StartInstances and StopInstances on the proxy instance's ARN only (an ARN, never a tag: the deploy policy's
  *     ec2:CreateTags could tag any instance into reach); no ModifyInstanceAttribute (user data runs as root at the next
  *     start), CreateTags or any other write.
- *   - S13: the relay instance's start and stop on its ARN only (`ai-env relay start|stop`), its eight non-secret
- *     parameters read (`ai-env relay status`; never `tls`), its log group read, and ec2:DescribeAddresses. No SSM document and no ssm:SendCommand ever reaches the relay
+ *   - S13: the relay instance's start and stop on its ARN only (`ai-env relay start|stop`), its non-secret parameters read
+ *     (relayOpsParameters, `ai-env relay status`; never `tls`), its log group read, ec2:DescribeAddresses, and the private
+ *     relay's egress-only gateway described, which the provider reads with this right too (deployDnsPolicy has the writes). No SSM document and no ssm:SendCommand ever reaches the relay
  *     instance, and no statement grants ssm:StartSession.
  *   - R-147: two relay parameters written, `access` (`ai-env relay access`, one Touch ID per approval in the panel) and
  *     `agent-revoked` (`ai-env relay token revoke`), by name and by no wildcard. Every other relay parameter stays the
@@ -1214,12 +1249,13 @@ export function opsPolicy(n: Names): PolicyDocument {
                 "route53resolver:ListFirewallRuleGroupAssociations",
                 "lambda:ListNetworkConnectors", "lambda:ListMicrovmImages", "lambda:ListManagedMicrovmImages", "lambda:ListManagedMicrovmImageVersions", "lambda:ListMicrovms",
                 "logs:DescribeLogGroups", "cloudtrail:DescribeTrails", "cloudtrail:GetEventSelectors", "cloudtrail:ListChannels", "cloudtrail:GetChannel",
-                "iam:GetAccountSummary", "access-analyzer:ValidatePolicy", "iam:SimulateCustomPolicy", "ec2:DescribeAddresses"],
+                "iam:GetAccountSummary", "access-analyzer:ValidatePolicy", "iam:SimulateCustomPolicy", "ec2:DescribeAddresses",
+                "ec2:DescribeEgressOnlyInternetGateways"],
         },
         // The proxy's and (S13, `ai-env relay start|stop`) the relay's: one statement, for the document's 6144 characters.
         { Sid: "Instances", Effect: "Allow", Resource: [instance, relay], Action: ["ec2:StartInstances", "ec2:StopInstances"] },
         // S13: `ai-env relay status`'s reads (never the TLS pair).
-        { Sid: "ReadRelayParameters", Effect: "Allow", Resource: RELAY_PARAMETERS.filter((p) => p !== RELAY_TLS).map((p) => relayParameterArn(n, p)), Action: "ssm:GetParameters" },
+        { Sid: "ReadRelayParameters", Effect: "Allow", Resource: relayOpsParameters(n.egress.entrances).map((p) => relayParameterArn(n, p)), Action: "ssm:GetParameters" },
         // R-147: `ai-env relay access`, as the panel's approval runs it, and `ai-env relay token revoke`; microvm61b:
         // `ai-env worker push`, a worker's config, written and never read; the proxy's suspended list.
         {

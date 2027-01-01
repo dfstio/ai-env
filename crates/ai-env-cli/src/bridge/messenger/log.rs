@@ -190,6 +190,10 @@ fn shown(event: &Event, entry: &Value) -> String {
         }
         Some("step") => format!("step      {} #{}: {}", text("name"), number("number"), text("state")),
         Some("fetched") => format!("fetched   {} #{}: file {}", text("name"), number("number"), number("file")),
+        Some("transfer") => {
+            let what = if entry["upload"].is_null() { format!("#{}: file {}", number("number"), number("file")) } else { format!("upload {}:", text("upload")) };
+            format!("transfer  {} {what} {}, {} bytes in {} ms, {}", text("name"), text("way"), number("bytes"), number("ms"), text("end"))
+        }
         Some("refused") => format!("refused   {}: {}, {} time(s)", text("name"), text("code"), number("count")),
         Some("paused") => format!("paused    {} -> {} until {}", text("from"), text("to"), since("until")),
         Some(ev @ ("blocked" | "released")) => format!("{ev:<9} {}, since {}", text("name"), since("at")),
@@ -287,7 +291,7 @@ mod tests {
     async fn every_entry_is_one_line_the_oldest_first_and_each_once() {
         let at = unix_now() - 1_000;
         let mut copies = copies(at);
-        for (ev, rest) in [("blocked", json!({"name": "vm-2", "at": at})), ("released", json!({"name": "vm-2", "at": at})), ("switched_off", json!({"at": at})), ("switched_on", json!({"at": at})), ("stopped", json!({"at": at})), ("started", json!({"at": at})), ("moved", json!({"to": "the moon"}))] {
+        for (ev, rest) in [("blocked", json!({"name": "vm-2", "at": at})), ("released", json!({"name": "vm-2", "at": at})), ("switched_off", json!({"at": at})), ("switched_on", json!({"at": at})), ("stopped", json!({"at": at})), ("started", json!({"at": at})), ("transfer", json!({"way": "in", "name": "vm-2", "upload": "u-1", "bytes": 5, "ms": 20, "end": "cut"})), ("transfer", json!({"way": "out", "name": "vm-2", "id": "m-1", "number": 7, "file": 1, "bytes": 6, "ms": 30, "end": "done"})), ("moved", json!({"to": "the moon"}))] {
             copies.line(at + 20, ev, rest);
         }
         // CloudWatch holds two of them twice, and not in the order of their time.
@@ -309,22 +313,24 @@ mod tests {
             format!("{}  switch    on since {}", t(20), t(0)),
             format!("{}  stopped   the relay's messenger", t(20)),
             format!("{}  started   the relay's messenger", t(20)),
+            format!("{}  transfer  vm-2 upload u-1: in, 5 bytes in 20 ms, cut", t(20)),
+            format!("{}  transfer  vm-2 #7: file 1 out, 6 bytes in 30 ms, done", t(20)),
         ];
-        assert_eq!(lines[..11], wanted);
-        assert!(lines.len() == 12 && lines[11].starts_with(&format!("{}  ?         {{", t(20))) && lines[11].contains("the moon"), "what this ai-env does not know, as it is: {}", lines[11]);
+        assert_eq!(lines[..13], wanted);
+        assert!(lines.len() == 14 && lines[13].starts_with(&format!("{}  ?         {{", t(20))) && lines[13].contains("the moon"), "what this ai-env does not know, as it is: {}", lines[13]);
         let asked = cloud.logs.asked();
-        assert_eq!(asked.len(), 7, "all pages");
+        assert_eq!(asked.len(), 8, "all pages");
         asked.iter().for_each(|a| assert_signed(a, "logs", "logs.eu-central-1.amazonaws.com", &cloud.id, &cloud.secret));
         assert_eq!(asked[0].json(), json!({"logGroupName": "/ai-env/messenger", "startTime": at * 1_000}));
 
         // As JSON: the entries as they are.
         let (_, lines) = shown_of(&cloud, &[], true, at).await;
-        assert_eq!(lines, copies.log[..12].iter().map(|(_, line)| line.clone()).collect::<Vec<_>>());
+        assert_eq!(lines, copies.log[..14].iter().map(|(_, line)| line.clone()).collect::<Vec<_>>());
         // Of one name: as the sender, as a receiver, and what concerns it alone.
-        for (name, count) in [("lead", 2), ("vm-1", 3), ("vm-2", 4), ("vm-3", 0)] {
+        for (name, count) in [("lead", 2), ("vm-1", 3), ("vm-2", 6), ("vm-3", 0)] {
             assert_eq!(shown_of(&cloud, &[name], false, at).await.1.len(), count, "{name}");
         }
-        assert_eq!(shown_of(&cloud, &["vm-1", "vm-2"], false, at).await.1.len(), 7);
+        assert_eq!(shown_of(&cloud, &["vm-1", "vm-2"], false, at).await.1.len(), 9);
     }
 
     /// The words are of agents: none may act on the terminal or look like a line of this command.

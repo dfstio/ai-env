@@ -4,15 +4,19 @@
 //   MESSENGER=on                              config/<stack>.env; without it (or with off) the stack has no part of it
 //
 // With it: a table for the messages, a bucket for the record and the files, a log group, a role that the relay's own role
-// takes, a gateway endpoint for DynamoDB, one more port open on the relay, and the relay's settings for all this. The names
+// takes, a gateway endpoint for DynamoDB, one more port of the private relay for the bastion and for the VMs, and the relay's
+// settings for all this. The old relay never has it, so it needs RELAY_ENTRANCES=both or a later step (entrances.ts). The names
 // that IAM documents need are in policies.ts, the port in egress-spec.ts.
 //
 // Pulumi-free, as workers-spec.ts is and for the same reason.
 import { MESSENGER_PORT } from "./egress-spec";
 import { MESSENGER_RECORD_PREFIX, MESSENGER_RESOURCE, MESSENGER_UPLOAD_PREFIX, REGION } from "./policies";
 
-/** The resources the messenger adds: the port's two rules (IPv4 and IPv6), the table, the bucket and its six settings, the log group, the role and its policy, the endpoint. */
-export const MESSENGER_RESOURCES = 14;
+/**
+ * The resources the messenger adds: the port's rules (in from the bastion and from the VMs, and out of the VMs' group), the
+ * table, the bucket and its six settings, the log group, the role and its policy, the endpoint. Without a bastion one less.
+ */
+export const MESSENGER_RESOURCES = 15;
 
 /** Whether the stack's settings (`env`, read from `file` by loadEnvConfig) turn the messenger on. A misspelled value is refused. */
 export function messengerOn(env: Record<string, string>, file: string): boolean {

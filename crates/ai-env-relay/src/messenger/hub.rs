@@ -20,6 +20,8 @@ use super::store::Entry;
 
 /// Listeners at the same time.
 pub const LISTENERS_MAX: usize = 40;
+/// And those of all MicroVMs together, which have places of their own.
+pub const LISTENERS_INSIDE: usize = 4;
 /// Entries of one look at the table, which are read for their states and dropped.
 const PAGE: usize = 10;
 /// A message's names and files around its text, in JSON.
@@ -108,7 +110,7 @@ impl Hub {
         let mut seats = lock(&self.seats);
         match seats.get(&caller.name) {
             Some(seat) if seat.iat > caller.iat => return Err(Code::TokenReplaced),
-            None if seats.len() >= LISTENERS_MAX => return Err(Code::Busy),
+            None if seats.len() >= LISTENERS_MAX + LISTENERS_INSIDE => return Err(Code::Busy),
             _ => {}
         }
         let seat = Seat::new(caller);

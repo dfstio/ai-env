@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::config::{PRIVATE_ADDR, PUBLIC_ADDR};
+use crate::net::Callers;
 
 /// The names, in the order of [`Settings`]'s fields.
 pub const NAMES: [&str; 7] = [
@@ -21,6 +22,8 @@ pub const NAMES: [&str; 7] = [
 pub struct Settings {
     /// Its port, on every address: at `[::]` for the callers of both families.
     pub addr: SocketAddr,
+    /// Who may knock there: the two sides of the relay's own settings.
+    pub callers: Callers,
     /// The AWS region of the table and the bucket.
     pub region: String,
     /// The DynamoDB table.
@@ -75,6 +78,8 @@ fn read(get: &impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
     };
     Ok(Settings {
         addr,
+        // The relay reads them itself too, and does not start without them. Their texts show values.
+        callers: Callers::read(get).map_err(|_| "the relay's settings do not say who its callers are".to_string())?,
         region: value(region, "an AWS region", |v| v.len() <= 32 && v.starts_with(|c: char| c.is_ascii_lowercase()) && v.bytes().all(lower))?,
         table: value(table, "a table's name", |v| (3..=255).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))?,
         // S3 allows dots too. The bucket's name is a part of a host name here, and Amazon's certificate covers no dots in it.
@@ -95,13 +100,14 @@ fn lower(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PRIVATE_PEERS;
     use std::collections::BTreeMap;
 
     const GOOD: [&str; 7] = ["[::]:8443", "eu-central-1", "ai-env-messages", "ai-env-messages-1", "/run/aws/aws.json", "/run/state", "/run/state/messenger.log"];
 
     /// The environment with these values, `others` first.
     fn from(others: &[(&str, &str)], values: &[(&str, &str)]) -> Wanted {
-        let env: BTreeMap<String, String> = others.iter().chain(values).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        let env: BTreeMap<String, String> = [(PRIVATE_PEERS, "10.42.1.0/24")].iter().chain(others).chain(values).map(|(n, v)| (n.to_string(), v.to_string())).collect();
         Wanted::from(|name| env.get(name).cloned())
     }
 
@@ -158,6 +164,16 @@ mod tests {
         for (n, value) in [(0, "[::]:8443"), (1, "us-east-1"), (2, "A_b.c-9"), (3, "abc"), (2, &long(255)), (3, &long(63))] {
             assert!(matches!(with(n, value), Wanted::Yes(_)), "{value}");
         }
+    }
+
+    /// Without them nobody could be let in.
+    #[test]
+    fn the_callers_are_the_relays_own() {
+        let Wanted::Yes(settings) = from(&[], &good()) else { panic!("refused") };
+        assert_eq!(settings.callers.of([10, 42, 1, 7].into()), Some(crate::net::Caller::Inside));
+        assert_eq!(settings.callers.of([10, 42, 2, 7].into()), None);
+        let Wanted::Broken(why) = from(&[(PRIVATE_PEERS, "10.42.1.0/33")], &good()) else { panic!("no network") };
+        assert!(why.contains("callers") && !why.contains("/33"), "{why}");
     }
 
     #[test]

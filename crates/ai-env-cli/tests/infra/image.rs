@@ -455,10 +455,10 @@ fn the_make_child_carries_no_outer_make_or_operator_state() {
 
 const MUST_NOT_RUN: &[&str] = &["aws", "pulumi", "docker", "curl", "gpg", "cargo", "npm", "node", "zip", "shasum", "rustup", "sleep"];
 
-/// `$(LAB_UNSET)` as the live recipes run it: the twenty-two lab knobs
+/// `$(LAB_UNSET)` as the live recipes run it: the twenty-three lab knobs
 /// (`the_scrub_lists_hold_every_knob_the_code_and_the_fakes_read` holds the
 /// Makefile's list to every one the code and ops.sh read).
-const LAB_UNSET: &str = "env -u AI_ENV_BRIDGE_LAB_FAKE_API -u AI_ENV_BRIDGE_LAB_FAKE_API_UNSEAL -u AI_ENV_BRIDGE_LAB_BACKOFF_MS -u AI_ENV_BRIDGE_LAB_FAKE_SHELL -u AI_ENV_BRIDGE_LAB_AGENT_ADDR -u AI_ENV_BRIDGE_LAB_SYNTHETIC_OAUTH_MS -u AI_ENV_BRIDGE_LAB_UNSEAL_TIMEOUT_MS -u AI_ENV_BRIDGE_LAB_TRANSCRIPT -u AI_ENV_BRIDGE_LAB_EXIT -u AI_ENV_BRIDGE_LAB_IGNORE_EOF -u AI_ENV_BRIDGE_LAB_STDOUT_NOISE -u AI_ENV_BRIDGE_LAB_DELAY_INIT_MS -u AI_ENV_BRIDGE_LAB_REPLAY_DEADLINE_MS -u AI_ENV_BRIDGE_LAB_OSASCRIPT -u AI_ENV_BRIDGE_LAB_S3_ADDR -u AI_ENV_BRIDGE_LAB_CODE_TOKEN_MINUTES -u AI_ENV_BRIDGE_LAB_PARK_AFTER_MS -u AI_ENV_BRIDGE_LAB_RELEASE_CURL -u AI_ENV_BRIDGE_LAB_GPGV -u AI_ENV_BRIDGE_LAB_ADMIT_MAKE -u AI_ENV_BRIDGE_LAB_NOW -u AI_ENV_BRIDGE_LAB_CHECKIP";
+const LAB_UNSET: &str = "env -u AI_ENV_BRIDGE_LAB_FAKE_API -u AI_ENV_BRIDGE_LAB_FAKE_API_UNSEAL -u AI_ENV_BRIDGE_LAB_BACKOFF_MS -u AI_ENV_BRIDGE_LAB_FAKE_SHELL -u AI_ENV_BRIDGE_LAB_AGENT_ADDR -u AI_ENV_BRIDGE_LAB_SYNTHETIC_OAUTH_MS -u AI_ENV_BRIDGE_LAB_UNSEAL_TIMEOUT_MS -u AI_ENV_BRIDGE_LAB_TRANSCRIPT -u AI_ENV_BRIDGE_LAB_EXIT -u AI_ENV_BRIDGE_LAB_IGNORE_EOF -u AI_ENV_BRIDGE_LAB_STDOUT_NOISE -u AI_ENV_BRIDGE_LAB_DELAY_INIT_MS -u AI_ENV_BRIDGE_LAB_REPLAY_DEADLINE_MS -u AI_ENV_BRIDGE_LAB_OSASCRIPT -u AI_ENV_BRIDGE_LAB_S3_ADDR -u AI_ENV_BRIDGE_LAB_CODE_TOKEN_MINUTES -u AI_ENV_BRIDGE_LAB_PARK_AFTER_MS -u AI_ENV_BRIDGE_LAB_RELEASE_CURL -u AI_ENV_BRIDGE_LAB_GPGV -u AI_ENV_BRIDGE_LAB_ADMIT_MAKE -u AI_ENV_BRIDGE_LAB_NOW -u AI_ENV_BRIDGE_LAB_CHECKIP -u AI_ENV_BRIDGE_LAB_WAY";
 
 /// The stand-in's log line of the operator CLI's keyless build (D18: infra.mk's `$(AI_ENV_BUILD)`, TIER's first
 /// step, and ops.sh's need_ai_env): `--version`, with no marker and no lab knob in its environment.
@@ -2125,29 +2125,29 @@ fn the_replacement_guard_refuses_what_the_connector_pins_and_names_a_new_proxy()
 fn the_replacement_guard_names_a_new_relay_and_refuses_a_new_relay_address() {
     let t = tempfile::tempdir().unwrap();
     let bin = s5_bin(t.path());
-    let relay = ("aws:ec2/instance:Instance", "ai-env-relay");
+    let (relay, old) = (("aws:ec2/instance:Instance", "ai-env-private-relay"), ("aws:ec2/instance:Instance", "ai-env-relay"));
     let mut replaced = plan(&[("replace", relay.0, relay.1), ("same", "pulumi:pulumi:Stack", "ai-env-dev")]);
     replaced["steps"][0]["replaceReasons"] = json!(["userData"]);
     let out = guard(t.path(), &bin, &replaced.to_string(), &[]);
     let text = all(&out);
     assert!(out.status.success(), "{text}");
     assert!(
-        text.contains("replacement guard: aws:ec2/instance:Instance ai-env-relay will be replaced (userData): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf on a t4g.nano): workers reconnect, VM relay calls fail meanwhile; the Elastic IP moves to it"),
+        text.contains("replacement guard: aws:ec2/instance:Instance ai-env-private-relay will be replaced (userData): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf): workers reconnect, VM relay calls and the messenger fail meanwhile; its two addresses stay"),
         "{text}"
     );
     assert!(!text.contains("vpc VMs have no egress") && text.contains("nothing the connector's ENIs pin is replaced"), "{text}");
-    // The Elastic IP, whatever the connectors: none listed (none exists), then one.
+    // The relay before it and its Elastic IP, whatever the connectors: none listed (none exists), then one.
     for connector in [false, true] {
         if connector {
             seed_connector(t.path(), CONNECTOR, "ACTIVE");
         }
         for op in ["replace", "create-replacement", "delete-replaced"] {
-            let out = guard(t.path(), &bin, &plan(&[(op, "aws:ec2/eip:Eip", "ai-env-relay")]).to_string(), &[]);
-            let text = all(&out);
-            assert!(
-                !out.status.success() && text.contains("replacement guard: aws:ec2/eip:Eip ai-env-relay would be replaced: every worker's relay URL names its address: refused (a new address is the account root's, after make destroy)"),
-                "{op}, a connector {connector}: {text}"
-            );
+            for part in [old, ("aws:ec2/eip:Eip", "ai-env-relay")] {
+                let out = guard(t.path(), &bin, &plan(&[(op, part.0, part.1)]).to_string(), &[]);
+                let text = all(&out);
+                let want = format!("replacement guard: {} ai-env-relay would be replaced: the old relay stays as it is until it goes (every worker's relay URL names its address): refused", part.0);
+                assert!(!out.status.success() && text.contains(&want), "{op} {part:?}, a connector {connector}: {text}");
+            }
         }
     }
     // An update of the address in place (its tags) passes; the proxy's line stays as it was beside the relay's.
@@ -2156,7 +2156,80 @@ fn the_replacement_guard_names_a_new_relay_and_refuses_a_new_relay_address() {
     let text = all(&out);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("replacement guard: aws:ec2/instance:Instance ai-env-egress-proxy will be replaced (the plan names no reason; a change to a file embedded in its user-data is one): vpc VMs have no egress until the new instance serves; it reads its parameters at boot"), "{text}");
-    assert!(text.contains("replacement guard: aws:ec2/instance:Instance ai-env-relay will be replaced (the plan names no reason): the relay is down"), "{text}");
+    assert!(text.contains("replacement guard: aws:ec2/instance:Instance ai-env-private-relay will be replaced (the plan names no reason): the relay is down"), "{text}");
+}
+
+/// The private relay, N2: while the old relay stands its binary is frozen in the program, so Pulumi reads the file that the
+/// state names, and a checkout without it cannot preview. `ops.sh old-relay-file` brings it back from the artifacts bucket,
+/// only when it is that very binary, and is quiet when nothing is missing; `make deploy` and `make preview` ask it first.
+#[test]
+fn the_old_relays_binary_comes_back_before_a_preview() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let bin = s5_bin(t.path());
+    let sha = |b: &[u8]| Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let binary = b"the program of the old relay".to_vec();
+    let (hash, key) = (sha(&binary), format!("relay/ai-env-relay-{}", &sha(&binary)[..16]));
+    let file = t.path().join("other checkout/target/relay/upload").join(&hash);
+    let state = t.path().join("state.json");
+    let object = |name: &str, path: &Path, hash: &str| {
+        json!({"urn": format!("urn:pulumi:dev::ai-env::aws:s3/bucketObjectv2:BucketObjectv2::{name}"), "type": "aws:s3/bucketObjectv2:BucketObjectv2",
+            "inputs": {"bucket": "artifacts", "key": key, "source": {"hash": hash, "path": path}}})
+    };
+    let put = |resources: Value| std::fs::write(&state, json!({"version": 3, "deployment": {"resources": resources}}).to_string()).unwrap();
+    let run = |envs: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(t.path().join("calls.log"));
+        let out = ops5(t.path(), &bin, &["old-relay-file"]).env("FAKE_PULUMI_STATE", &state).envs(envs.iter().copied()).output().unwrap();
+        let text = all(&out);
+        assert!(!text.contains("fake aws") && !text.contains("fake pulumi"), "{text}");
+        (out.status.success(), text, calls(t.path()).iter().filter(|c| c.starts_with("s3api")).count())
+    };
+    let stored = t.path().join("aws/objects/artifacts").join(&key);
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, &binary).unwrap();
+
+    // Without the old relay there is nothing to bring: no resource at all, another object, one that is about to go.
+    put(json!([]));
+    assert_eq!(run(&[]), (true, String::new(), 0));
+    let mut leaving = object("relay-artifact", &file, &hash);
+    leaving["delete"] = json!(true);
+    put(json!([object("private-relay-binary", &file, &hash), leaving]));
+    assert_eq!(run(&[]), (true, String::new(), 0));
+    // With it: fetched once, read-only, in a folder that it makes; then it is there.
+    put(json!([object("relay-artifact", &file, &hash)]));
+    let (ok, text, n) = run(&[]);
+    assert!(ok && n == 1 && text.contains(&format!("{} was gone, and is back from the artifacts bucket", file.display())), "{n} {text}");
+    assert_eq!((std::fs::read(&file).unwrap(), std::fs::metadata(&file).unwrap().permissions().mode() & 0o777), (binary.clone(), 0o444));
+    assert_eq!(run(&[]), (true, String::new(), 0));
+    // Another file in its place is refused and stays; so is a link, also one to the right bytes.
+    let keep = t.path().join("keep");
+    std::fs::rename(&file, &keep).unwrap();
+    std::fs::write(&file, "something else").unwrap();
+    let (ok, text, n) = run(&[]);
+    assert!(!ok && n == 0 && text.contains("is not the old relay's binary any more: remove it") && std::fs::read(&file).unwrap() == b"something else", "{text}");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&keep, &file).unwrap();
+    assert!(!run(&[]).0);
+    std::fs::remove_file(&file).unwrap();
+    // What cannot be had, or is not that binary, leaves nothing behind.
+    let empty = || std::fs::read_dir(file.parent().unwrap()).unwrap().count() == 0;
+    let (ok, text, _) = run(&[("FAKE_AWS_FAIL_OP", "s3api get-object")]);
+    assert!(!ok && text.contains(&format!("cannot be read from the artifacts bucket ({key}): nothing changed")) && empty(), "{text}");
+    std::fs::write(&stored, "a changed program").unwrap();
+    let (ok, text, _) = run(&[]);
+    assert!(!ok && text.contains(&format!("has the SHA-256 {}, the state names {hash}: nothing changed", sha(b"a changed program"))) && empty(), "{text}");
+    std::fs::write(&stored, &binary).unwrap();
+    // A state that cannot be read, one that is no state, and a path that make relay-artifact never wrote.
+    let (ok, text, n) = run(&[("FAKE_PULUMI_EXPORT_RC", "255")]);
+    assert!(!ok && n == 0 && text.contains("the state of stack dev cannot be read"), "{text}");
+    std::fs::write(&state, "no state").unwrap();
+    assert!(!run(&[]).0);
+    for (path, hash) in [(t.path().join("elsewhere").join(&hash), hash.clone()), (file.clone(), sha(b"another")), (file.clone(), "short".into())] {
+        put(json!([object("relay-artifact", &path, &hash)]));
+        let (ok, text, n) = run(&[]);
+        assert!(!ok && n == 0 && text.contains("no file of make relay-artifact: nothing changed") && empty() && !path.exists(), "{text}");
+    }
 }
 
 /// S13 (I-T49): `make relay-artifact` cross-builds the relay through the cargo-lambda vm-build-pick prints, with no
@@ -3328,12 +3401,12 @@ fn the_destroy_checklist_names_the_egress_leftovers() {
         "no ai-env-* policy left (ai-env-deploy, ai-env-deploy-egress, ai-env-deploy-dns, ai-env-deployer, ai-env-ops)",
         "\n     cd infra && pulumi stack rm dev\n",
         "the account root ran this destroy (BREAKGLASS=1): when done, unset its key and close this terminal (README \"Break-glass\"); delete the key when nothing else uses it (IAM console as the root, with MFA: Security credentials, Access keys)",
-        // S13 (I-T53): the relay instance and its Elastic IP (billed while allocated), its log group, its artifact
-        // parameter and the eight writes of ai-env relay Pulumi never held (deleted by hand; `peers` since R-93, `access`
+        // S13 (I-T53): the relays' instances and the old one's Elastic IP (billed while allocated), the log group, their own
+        // parameters and the eight writes of ai-env relay Pulumi never held (deleted by hand; `peers` since R-93, `access`
         // since R-147), its role and profile.
-        " 12. the relay instance, terminated only, and no Elastic IP of the stack left (one still allocated is billed):\n     aws ec2 describe-instances --filters Name=tag:Name,Values=ai-env-relay --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text --region eu-central-1 --endpoint-url https://ec2.eu-central-1.amazonaws.com\n     aws ec2 describe-addresses --filters Name=tag:Name,Values=ai-env-relay --query 'Addresses[].[AllocationId,PublicIp]' --output text --region eu-central-1 --endpoint-url https://ec2.eu-central-1.amazonaws.com\n",
-        " 13. no relay log group; the relay's artifact parameter listed as invalid; the eight ai-env relay writes Pulumi never held, deleted by hand (the only write of this list):\n     aws logs describe-log-groups --log-group-name-prefix /ai-env/relay --region eu-central-1 --endpoint-url https://logs.eu-central-1.amazonaws.com\n",
-        "\n     aws ssm get-parameters --names /ai-env/relay/artifact /ai-env/relay/workers /ai-env/relay/grants /ai-env/relay/token-signers /ai-env/relay/agent-key /ai-env/relay/agent-revoked /ai-env/relay/peers /ai-env/relay/access /ai-env/relay/tls --query InvalidParameters --region eu-central-1 --endpoint-url https://ssm.eu-central-1.amazonaws.com\n",
+        " 12. the relay instances (the private one, and the one before it if the stack still had it), terminated only, and no Elastic IP of the stack left (one still allocated is billed):\n     aws ec2 describe-instances --filters Name=tag:Name,Values=ai-env-private-relay,ai-env-relay --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text --region eu-central-1 --endpoint-url https://ec2.eu-central-1.amazonaws.com\n     aws ec2 describe-addresses --filters Name=tag:Name,Values=ai-env-relay --query 'Addresses[].[AllocationId,PublicIp]' --output text --region eu-central-1 --endpoint-url https://ec2.eu-central-1.amazonaws.com\n",
+        " 13. no relay log group; the relay's binary and artifact parameters listed as invalid; the eight ai-env relay writes Pulumi never held, deleted by hand (the only write of this list):\n     aws logs describe-log-groups --log-group-name-prefix /ai-env/relay --region eu-central-1 --endpoint-url https://logs.eu-central-1.amazonaws.com\n",
+        "\n     aws ssm get-parameters --names /ai-env/relay/binary /ai-env/relay/artifact /ai-env/relay/workers /ai-env/relay/grants /ai-env/relay/token-signers /ai-env/relay/agent-key /ai-env/relay/agent-revoked /ai-env/relay/peers /ai-env/relay/access /ai-env/relay/tls --query InvalidParameters --region eu-central-1 --endpoint-url https://ssm.eu-central-1.amazonaws.com\n",
         "\n     aws ssm delete-parameters --names /ai-env/relay/workers /ai-env/relay/grants /ai-env/relay/token-signers /ai-env/relay/agent-key /ai-env/relay/agent-revoked /ai-env/relay/peers /ai-env/relay/access /ai-env/relay/tls --region eu-central-1 --endpoint-url https://ssm.eu-central-1.amazonaws.com\n",
         " 14. NoSuchEntity for each:\n",
         "\n     aws iam get-role --role-name ai-env-relay --region eu-central-1; aws iam get-instance-profile --instance-profile-name ai-env-relay --region eu-central-1\n",
@@ -3346,7 +3419,7 @@ fn the_destroy_checklist_names_the_egress_leftovers() {
         assert!(text.contains(want), "want {want}: {text}");
     }
     let deletes: Vec<&str> = text.lines().filter(|l| l.contains("delete-parameters")).collect();
-    assert!(deletes.len() == 1 && !deletes[0].contains("/artifact"), "the stack's artifact parameter is never deleted by hand: {deletes:?}");
+    assert!(deletes.len() == 1 && !deletes[0].contains("/artifact") && !deletes[0].contains("/binary"), "the stack's own parameters are never deleted by hand: {deletes:?}");
     assert!(!text.contains("--with-decryption"), "nothing decrypted: {text}");
     assert!(!text.contains("PolicyName=='ai-env-deploy'"), "every ai-env-* policy, not ai-env-deploy alone: {text}");
     // Pasted into zsh, whose interactive shell takes a `#` for an argument (no INTERACTIVE_COMMENTS by default), and an
@@ -3575,6 +3648,7 @@ fn deploy_runs_the_plan_gate_first_and_the_egress_steps_last() {
     let order = [
         "lambda-core list-network-connectors",
         "check-policies eu-central-1",
+        "pulumi stack export --stack dev --cwd ",
         "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev",
         "check-plan --mode none",
         "lambda-microvms list-microvm-images",
@@ -4457,7 +4531,7 @@ fn deploy_policies_updates_the_five_stack_policies_only_and_preview_refreshes_on
     let up: Vec<&String> = c.iter().filter(|l| l.starts_with("pulumi up")).collect();
     // Under the stack's passphrase, unsealed before the runner (A39).
     assert_eq!(up, [&format!("pulumi up --stack dev {} [PASS]", urns.join(" "))], "the five policies and nothing else: {c:#?}");
-    let order = ["infra scan ", "as --check deployer", "as deployer -- ", "sts get-caller-identity", "check-policies eu-central-1", "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev", "check-plan --mode none", "pulumi up --stack dev --target "];
+    let order = ["infra scan ", "as --check deployer", "as deployer -- ", "sts get-caller-identity", "check-policies eu-central-1", "pulumi stack export --stack dev --cwd ", "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev", "check-plan --mode none", "pulumi up --stack dev --target "];
     let mut last = 0;
     for want in order {
         last = c[last..].iter().position(|l| l.contains(want)).unwrap_or_else(|| panic!("{want} missing or out of order: {c:#?}")) + last;
@@ -5164,6 +5238,7 @@ fn the_passphrase_targets_refuse_without_a_sealed_file_before_anything_runs() {
     let c = calls(d.t.path());
     assert!(!out.status.success() && text.contains(must), "{text}");
     assert!(c.contains(&"pulumi preview --diff --stack dev".to_string()) && !c.iter().any(|l| l.starts_with("run -f ")), "{c:#?}");
+    assert!(at(&c, "pulumi stack export --stack dev --cwd ") < at(&c, "pulumi preview --diff --stack dev"), "the old relay's file first: {c:#?}");
     seed_connector(t, CONNECTOR, "ACTIVE");
     std::fs::remove_file(t.join("calls.log")).ok();
     let out = tier_make(t, &bin, &["destroy", "CONFIRM=destroy-dev", "BREAKGLASS=1"], false, &[("FAKE_AWS_CALLER", "root"), ("FAKE_PULUMI_ALLOW", "destroy")]);

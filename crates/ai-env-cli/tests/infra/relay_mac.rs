@@ -23,6 +23,13 @@ use std::time::{Duration, Instant};
 const KEY: &str = "ai-env-bridge";
 const CONNECTOR: &str = "arn:aws:lambda:eu-central-1:123456789012:network-connector:ai-env-egress";
 const INSTANCE: &str = "i-0123456789abcdef0";
+/// The private relay, beside the old one ([`INSTANCE`]) and then alone.
+const PRIVATE_INSTANCE: &str = "i-0123456789abcdef2";
+const PRIVATE_IPV6: &str = "2001:db8:1234:1a02::20";
+/// What `allow-ip` and `revoke-ip` say once nothing dials the old relay.
+const RETIRED: &str = "retired: the relay is reached only through the bastion. A server: its key and network go into the bastion's configuration. This Mac: ai-env relay way start; a worker here then dials 127.0.0.1:28444";
+/// A stack's stages on its way to the private relay, in their order.
+const STAGES: [&str; 5] = ["public", "both", "moved", "private", "done"];
 const VM: &str = "microvm-0199a1b2-0000-7000-8000-000000000001";
 const SPAWN: &str = "0199a1b2-0000-7000-8000-000000000002";
 const WORKERS: &str = "/ai-env/relay/workers";
@@ -100,6 +107,25 @@ impl World {
         let mut text = String::from("stack = \"dev\"\nwritten = \"2026-10-29T10:00:00Z\"\nregion = \"eu-central-1\"\nimage_arn = \"arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent\"\n");
         if relay {
             text.push_str(&format!("relay_instance_id = \"{INSTANCE}\"\nrelay_public_ip = \"127.0.0.1\"\nrelay_private_ip = \"10.42.0.20\"\n"));
+        }
+        fs::write(self.bridge().join("state").join("infra.toml"), text).unwrap();
+    }
+
+    /// `state/infra.toml` of a stack at `stage` of its move to the private relay (`relay_entrances`), with a bastion.
+    fn infra_at(&self, stage: &str) {
+        let private = stage != "public";
+        let mut text = format!(
+            "stack = \"dev\"\nwritten = \"2026-12-31T10:00:00Z\"\nregion = \"eu-central-1\"\nimage_arn = \"arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent\"\n\
+             relay_entrances = \"{stage}\"\nrelay_instance_id = \"{}\"\nrelay_private_ip = \"{}\"\nrelay_address = \"{PRIVATE_IPV6}\"\n\
+             bastion_ipv6 = \"2001:db8:77::10\"\nbastion_ipv4 = \"198.51.100.70\"\nbastion_user = \"jump-relay\"\nbastion_port = \"8022\"\n",
+            if private { PRIVATE_INSTANCE } else { INSTANCE },
+            if private { "10.42.2.20" } else { "10.42.0.20" }
+        );
+        if stage != "done" {
+            text.push_str("relay_public_ip = \"127.0.0.1\"\n");
+        }
+        if private && stage != "done" {
+            text.push_str(&format!("relay_old_instance_id = \"{INSTANCE}\"\n"));
         }
         fs::write(self.bridge().join("state").join("infra.toml"), text).unwrap();
     }
@@ -1293,7 +1319,7 @@ fn relay_allow_ip_edits_the_peers_list() {
     for (args, why) in [
         (vec!["allow-ip", "198.51.100.0/33", "--label", "x"], "relay allow-ip: 198.51.100.0/33 is not an IPv4 address or network (a.b.c.d or a.b.c.d/n, n 0 to 32)"),
         (vec!["allow-ip", "2001:db8::/129", "--label", "x"], "relay allow-ip: 2001:db8::/129 is not an IPv6 address or network (n 0 to 128, no zone, no IPv4-mapped address)"),
-        (vec!["allow-ip", "2001:db8::7/32", "--label", "x"], "relay allow-ip: 2001:db8::/32 is wider than /48, which admits much of the internet: pass --wide if that is meant"),
+        (vec!["allow-ip", "2001:db8::7/32", "--label", "x"], "relay allow-ip: 2001:db8::/32 is an IPv6 network: the relay refuses a list with one in it as a whole"),
         (vec!["allow-ip", "example.invalid", "--label", "x"], "relay allow-ip: example.invalid is not an IPv4 address or network"),
         (vec!["allow-ip", "198.51.100.0/24", "--label", "Not-An-Id"], "is not an id"),
         (vec!["allow-ip", "198.51.100.0/24", "--label", "198.51.100.7"], "relay allow-ip: --label \"198.51.100.7\" reads as an address: a label says what the network is, and the audit never holds an address"),
@@ -1426,6 +1452,53 @@ fn relay_allow_ip_edits_the_peers_list() {
         let o = w.run(&[sub, "--help"], Who::Nobody);
         assert_eq!(code(&o), 0, "{}", stderr(&o));
         assert!(stdout(&o).split_whitespace().collect::<Vec<_>>().join(" ").contains(text), "{}", stdout(&o));
+    }
+}
+
+/// The peers list is the old relay's. While anything dials that one it takes IPv4 networks alone, in every stage: an IPv6
+/// one makes the relay refuse the whole list, though the private relay beside it has such an address; one in the list
+/// already can be taken out. Afterwards both commands say what is there instead, before they ask for anybody's identity.
+#[test]
+fn relay_networks_are_ipv4_alone_and_retire_with_the_old_relay() {
+    let held = peers_value(&[("2001:db8:1::/48", "by-hand", IN_FORCE), ("198.51.100.0/24", "office", IN_FORCE)]);
+    let stages = STAGES.into_iter().map(Some).chain([None]);
+    for stage in stages {
+        let w = World::new();
+        if let Some(stage) = stage {
+            w.infra_at(stage);
+        }
+        w.set_param(PEERS, &held, 1);
+        let refused = |args: &[&str], who: Who, says: &str| {
+            let o = w.run(args, who);
+            assert_eq!(code(&o), 2, "{stage:?} {args:?}: {}", stderr(&o));
+            assert!(stderr(&o).contains(says), "{stage:?} {args:?}: {}", stderr(&o));
+            assert!(w.aws_calls().is_empty() && w.age_calls("-d") == 0 && w.param(PEERS) == Some((held.clone(), 1)), "{stage:?} {args:?}");
+        };
+        if matches!(stage, Some("private" | "done")) {
+            for args in [&["allow-ip", "192.0.2.7", "--label", "four"][..], &["allow-ip", "2001:db8::7", "--label", "six"], &["allow-ip", "--mine"], &["revoke-ip", "198.51.100.0/24"], &["revoke-ip", "--label", "by-hand"]] {
+                for who in [Who::Deployer, Who::Nobody] {
+                    refused(args, who, &format!("relay {}: {RETIRED}", args[0]));
+                }
+            }
+            continue;
+        }
+        for (args, network) in [(&["allow-ip", "2001:DB8:0::7", "--label", "six"][..], "2001:db8::7/128"), (&["allow-ip", "2001:db8:1::/48", "--label", "by-hand"], "2001:db8:1::/48"), (&["allow-ip", "2001:db8::/47", "--label", "wide", "--wide"], "2001:db8::/47")] {
+            refused(args, Who::Deployer, &format!("relay allow-ip: {network} is an IPv6 network: the relay refuses a list with one in it as a whole and then admits no worker. Give the IPv4 network"));
+        }
+        let o = w.run(&["revoke-ip", "2001:db8:1::/48"], Who::Deployer);
+        assert_eq!(code(&o), 0, "{stage:?}: {}", stderr(&o));
+        let o = w.run(&["allow-ip", "192.0.2.7", "--label", "four"], Who::Deployer);
+        assert_eq!(code(&o), 0, "{stage:?}: {}", stderr(&o));
+        let networks: Vec<String> = peers_of(&w).0.into_iter().map(|p| p.cidr).collect();
+        assert_eq!(networks, ["192.0.2.7/32", "198.51.100.0/24"], "{stage:?}");
+    }
+    // A stage that this ai-env does not know: it does not guess whether the list is still read.
+    let w = World::new();
+    w.infra_at("sealed");
+    for args in [&["allow-ip", "192.0.2.7", "--label", "four"][..], &["revoke-ip", "--label", "four"]] {
+        let o = w.run(args, Who::Deployer);
+        assert_eq!(code(&o), 1, "{}", stderr(&o));
+        assert!(stderr(&o).contains(&format!("relay {}: state/infra.toml's relay_entrances \"sealed\" is none of public, both, moved, private, done", args[0])) && w.aws_calls().is_empty(), "{}", stderr(&o));
     }
 }
 
@@ -1792,6 +1865,163 @@ fn relay_status_has_one_row_of_the_messenger() {
         s.logs(line, &[], &[]);
         let (rc, out) = s.status();
         assert!(rc == 0 && out.contains(&row) && out.contains(numbers) && out.matches("messenger: ").count() == 1, "{row}\n{out}");
+    }
+}
+
+/// `describe-instances` with both relays: the old one running, the private one in `state` with `ipv6` and, when given, a
+/// public address.
+fn both_relays(old: &str, private: &str, ipv6: &str, public: Option<&str>) -> String {
+    let mut doc: serde_json::Value = serde_json::from_str(&instance_doc(old)).unwrap();
+    let mut new = serde_json::json!({"InstanceId": PRIVATE_INSTANCE, "State": {"Code": 16, "Name": private}, "PrivateIpAddress": "10.42.2.20", "NetworkInterfaces": [{"Ipv6Addresses": [{"Ipv6Address": ipv6}]}]});
+    if let Some(ip) = public {
+        new["PublicIpAddress"] = serde_json::json!(ip);
+    }
+    doc["Reservations"].as_array_mut().unwrap().push(serde_json::json!({"Instances": [new]}));
+    doc.to_string()
+}
+
+/// The private relay's status lines, `(seconds ago, connections that proved nothing, the same on the messenger's port)`.
+fn private_lines(of: &[(u64, u64, u64)]) -> String {
+    let now = ai_env_cli::wire::time::unix_now();
+    let events: Vec<serde_json::Value> = of
+        .iter()
+        .map(|(ago, unproven, messenger)| {
+            let mut line = status_of(Some(true), false);
+            for (key, value) in [("relay_version", serde_json::json!("0.14.0")), ("uptime_s", (90_000 - ago).into()), ("refused_unproven", (*unproven).into()), ("messenger_refused_unproven", (*messenger).into())] {
+                line[key] = value;
+            }
+            serde_json::json!({"logStreamName": format!("{PRIVATE_INSTANCE}/requests"), "timestamp": (now - ago) * 1000, "message": line.to_string(), "eventId": ago.to_string()})
+        })
+        .collect();
+    serde_json::json!({"events": events}).to_string()
+}
+
+/// `relay status` on a stack's way to the private relay: the relay that `relay_instance_id` names, which from `both` on is
+/// the private one, "no public address" and this Mac's tunnel in the place of a probe; beside it the old one with its probe
+/// and its list, as long as workers dial it; then neither.
+#[test]
+fn relay_status_goes_by_the_stacks_stage() {
+    let s = StatusWorld::new();
+    let w = &s.w;
+    w.set_param(PEERS, &peers_value(&[("198.51.100.0/24", "office", IN_FORCE), ("203.0.113.7/32", "mac", LAPSED)]), 1);
+    let refused = serde_json::json!({"ts": "2026-12-31T10:00:00.000Z", "ev": "tunnel", "tunnel": "", "worker": "", "peer": "bastion", "cert": "0123456789ab", "phase": "auth", "outcome": "refused", "reason": "unknown_worker", "suppressed": 0});
+    let old = log_answer(&[status_of(Some(true), true)]);
+    let quiet = private_lines(&[(3300, 400, 7), (300, 420, 7)]);
+    // The two relays' log reads in the order of the rows.
+    let logs = |private: &str, beside: bool| {
+        for n in 1..=6 {
+            w.unanswer(&format!("logs.filter-log-events.{n}.json"));
+        }
+        w.answer("logs.filter-log-events.json", "{\"events\": []}");
+        w.answer("logs.filter-log-events.1.json", private);
+        w.answer("logs.filter-log-events.2.json", &log_answer(std::slice::from_ref(&refused)));
+        if beside {
+            w.answer("logs.filter-log-events.4.json", &old);
+        }
+    };
+    // The tunnel's own rows are its own tests' matter: what of them is a finding goes by this Mac's files.
+    let findings = |out: &str| out.lines().filter(|l| l.starts_with("[NO ] ") && !l.starts_with("[NO ] tunnel: ")).map(str::to_string).collect::<Vec<_>>();
+    let running = |stage: &str| {
+        w.infra_at(stage);
+        w.answer("ec2.describe-instances.json", &both_relays("running", "running", PRIVATE_IPV6, None));
+        w.answer("ssm.describe-instance-information.json", &serde_json::json!({"InstanceInformationList": [{"InstanceId": INSTANCE, "PingStatus": "Online"}, {"InstanceId": PRIVATE_INSTANCE, "PingStatus": "Online"}]}).to_string());
+        if stage == "public" {
+            s.logs(status_of(Some(true), true), &[], &[]);
+        } else {
+            logs(&quiet, matches!(stage, "both" | "moved"));
+        }
+    };
+    let lapsed = format!("[warn] peer mac lapsed at {LAPSED}: this Mac's worker is refused (ai-env relay allow-ip --mine)\n");
+    for stage in STAGES {
+        running(stage);
+        let (_, out) = s.status();
+        let calls = w.aws_calls();
+        let asked = |id: &str| calls.iter().any(|c| c.contains(id));
+        assert_eq!(findings(&out), Vec::<String>::new(), "{stage}: {out}");
+        let (_, doc) = s.json();
+        if stage == "public" {
+            assert!(out.contains(&format!("[ok ] instance {INSTANCE}: running (private 10.42.0.20, public 127.0.0.1)\n")) && out.contains("] probe: 127.0.0.1:443") && out.contains(&lapsed), "{out}");
+            assert!(!out.contains("old relay") && !out.contains("IPv6") && !asked(PRIVATE_INSTANCE), "{out}");
+            assert!(doc.get("old_instance").is_none() && doc["instance"].get("ipv6").is_none(), "{doc}");
+            continue;
+        }
+        assert!(out.contains(&format!("[ok ] instance {PRIVATE_INSTANCE}: running (private 10.42.2.20, IPv6 {PRIVATE_IPV6}, no public address)\n[ok ] ssm: Online\n")), "{stage}: {out}");
+        assert!(out.contains("[ok ] relay 0.14.0: ") && out.contains("grants 2123456789abcdef (32 s old); client certificates required\n"), "no peers list of its own: {stage}: {out}");
+        assert!(out.contains("[warn] refused in the last hour: 1 handshake(s) with 1 certificate(s), 0 connection(s) refused or cut, 0 certificate(s) banned; top reasons: unknown_worker 1\n"), "{stage}: {out}");
+        assert!(out.contains("] tunnel: ") && !out.contains("] probe: ") && !out.contains("floods the relay"), "{stage}: {out}");
+        assert_eq!((&doc["instance"]["id"], &doc["instance"]["ipv6"], &doc["instance"]["public_ip"], doc["instance"].get("probe")), (&serde_json::json!(PRIVATE_INSTANCE), &serde_json::json!(PRIVATE_IPV6), &serde_json::Value::Null, None), "{doc}");
+        let at = |t: &str| out.find(t).unwrap_or_else(|| panic!("{t}\n{out}"));
+        if matches!(stage, "both" | "moved") {
+            assert!(at("] tunnel: ") < at("] old relay: ") && at("] old relay: ") < at(&format!("{WORKERS} v1")), "{stage}: {out}");
+            assert!(out.contains(&format!("[ok ] old relay: instance {INSTANCE}: running (private 10.42.0.20, public 127.0.0.1)\n")) && out.contains("] old relay: probe: 127.0.0.1:443"), "{stage}: {out}");
+            assert!(out.contains("[ok ] old relay: relay 0.12.0: ") && out.contains(", peers 3123456789abcdef (33 s old)"), "{stage}: {out}");
+            assert!(out.contains(&format!("[ok ] {PEERS} v1: 2 peer(s), 1 in force\n")) && out.contains(&lapsed), "{stage}: {out}");
+            assert_eq!((&doc["old_instance"]["id"], doc["old_instance"]["probe"].is_string(), doc["peers"].as_array().map(Vec::len)), (&serde_json::json!(INSTANCE), true, Some(2)), "{doc}");
+        } else {
+            assert!(!out.contains("old relay") && !out.contains(PEERS) && !out.contains("allow-ip") && !asked(INSTANCE) && !asked(PEERS), "{stage}: {out}\n{calls:?}");
+            assert!(doc.get("old_instance").is_none() && doc["peers"].is_null() && doc.as_object().map(serde_json::Map::len) == Some(8), "{doc}");
+        }
+    }
+    // Whatever makes the private relay reachable from elsewhere, or not at all, is a finding.
+    for (doc, says) in [
+        (both_relays("running", "running", PRIVATE_IPV6, Some("203.0.113.21")), format!("[NO ] instance {PRIVATE_INSTANCE}: running (private 10.42.2.20, IPv6 {PRIVATE_IPV6}, public 203.0.113.21): this relay must have no public address: ai-env egress status, then redeploy the stack")),
+        (both_relays("running", "running", "2001:db8:1234:1a02::21", None), format!("[NO ] instance {PRIVATE_INSTANCE}: running (private 10.42.2.20, IPv6 2001:db8:1234:1a02::21, no public address): the bastion and the VMs reach it at {PRIVATE_IPV6} alone: make infra-status WRITE=1, or redeploy the stack")),
+        (both_relays("running", "stopped", PRIVATE_IPV6, None), format!("[NO ] instance {PRIVATE_INSTANCE}: stopped (private 10.42.2.20, IPv6 {PRIVATE_IPV6}, no public address): ai-env relay start")),
+    ] {
+        running("done");
+        w.answer("ec2.describe-instances.json", &doc);
+        let (rc, out) = s.status();
+        assert!(rc == 1 && findings(&out) == [says.as_str()], "{says}\n{out}");
+    }
+    // The old one beside it: `relay start` is not for it.
+    running("both");
+    w.answer("ec2.describe-instances.json", &both_relays("stopped", "running", PRIVATE_IPV6, None));
+    let (rc, out) = s.status();
+    assert!(rc == 1 && findings(&out) == [format!("[NO ] old relay: instance {INSTANCE}: stopped (private 10.42.0.20, public 127.0.0.1): ai-env relay start is for the private relay: start this one in the EC2 console while workers still dial it")], "{out}");
+    // Somebody floods it through the bastion: a warning, never a finding. A line older than ten minutes is no sign of life.
+    running("done");
+    logs(&private_lines(&[(3300, 0, 50), (2000, 60, 50), (300, 150, 50)]), false);
+    let (_, out) = s.status();
+    let flood = "connections to its port for workers proved nothing in the last hour: somebody with a key of the bastion's group floods the relay: take out that server's key and network in the bastion's configuration\n";
+    assert!(out.contains(&format!("[warn] relay: 150 {flood}")) && out.contains("[ok ] relay 0.14.0: ") && findings(&out).is_empty(), "{out}");
+    logs(&private_lines(&[(3300, 0, 0), (1200, 90, 0)]), false);
+    let (_, out) = s.status();
+    assert!(!out.contains("floods the relay") && out.contains("[warn] relay: no status line in 10 min\n"), "{out}");
+    let first = w.aws_calls().into_iter().find(|c| c.starts_with("logs filter-log-events")).unwrap();
+    let start: u64 = first.split_whitespace().skip_while(|word| *word != "--start-time").nth(1).unwrap().parse().unwrap();
+    assert!((ai_env_cli::wire::time::unix_now() * 1000).abs_diff(start + 3_600_000) < 600_000, "the last hour: {first}");
+    // A record that names no old relay, and a stage that this ai-env does not know.
+    running("both");
+    let infra = w.bridge().join("state/infra.toml");
+    fs::write(&infra, fs::read_to_string(&infra).unwrap().replace("relay_old_instance_id", "relay_old_instance_ID")).unwrap();
+    let (rc, out) = s.status();
+    assert!(rc == 1 && findings(&out) == ["[NO ] old relay: state/infra.toml has no relay_old_instance_id: run make infra-status WRITE=1"], "{out}");
+    w.infra_at("sealed");
+    let o = w.run(&["status"], Who::Ops);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("relay status: state/infra.toml's relay_entrances \"sealed\" is none of ") && stdout(&o).contains("[ok ] keys: sealed") && w.aws_calls().is_empty(), "{}\n{}", stdout(&o), stderr(&o));
+}
+
+/// `relay start` and `stop` mean the relay that `relay_instance_id` names, from `both` on the private one alone; while the
+/// VMs still dial the old one, `stop` says that this goes on.
+#[test]
+fn relay_start_and_stop_mean_the_serving_relay() {
+    let w = World::new();
+    for stage in STAGES {
+        w.infra_at(stage);
+        let id = if stage == "public" { INSTANCE } else { PRIVATE_INSTANCE };
+        w.answer("ec2.start-instances.json", &serde_json::json!({"StartingInstances": [{"InstanceId": id, "CurrentState": {"Code": 0, "Name": "pending"}}]}).to_string());
+        w.answer("ec2.stop-instances.json", &serde_json::json!({"StoppingInstances": [{"InstanceId": id, "CurrentState": {"Code": 64, "Name": "stopping"}}]}).to_string());
+        w.answer("ssm.describe-instance-information.json", &serde_json::json!({"InstanceInformationList": [{"InstanceId": id, "PingStatus": "Online"}]}).to_string());
+        w.answer("ec2.describe-instances.json", &both_relays("running", "running", PRIVATE_IPV6, None));
+        let o = w.run(&["start"], Who::Ops);
+        assert!(code(&o) == 0 && stdout(&o).starts_with(&format!("relay {id} running, SSM online (")), "{stage}: {}\n{}", stdout(&o), stderr(&o));
+        w.answer("ec2.describe-instances.json", &both_relays("stopped", "stopped", PRIVATE_IPV6, None));
+        let o = w.run(&["stop"], Who::Ops);
+        assert_eq!(code(&o), 0, "{stage}: {}", stderr(&o));
+        let beside = "the private relay, and the messenger with it, until ai-env relay start; VMs use the old one, which goes on";
+        assert_eq!((stdout(&o).contains(beside), stdout(&o).contains("VM relay tools answer unavailable")), (stage == "both", stage != "both"), "{stage}: {}", stdout(&o));
+        assert!(w.aws_calls().iter().filter(|c| c.contains("-instances ")).all(|c| c.contains(id)), "{stage}: {:?}", w.aws_calls());
     }
 }
 
@@ -4437,7 +4667,7 @@ fn relay_status_local_shows_the_egress_record_and_never_changes_its_exit() {
     let now = ai_env_cli::wire::time::unix_now();
     let seed = |age_s: u64| {
         let at = ai_env_cli::wire::time::rfc3339_utc(now - age_s);
-        let rec = VerifiedRecord { image_arn: image.into(), image_version: "1.0".into(), connector: CONNECTOR.into(), vm_id: "microvm-earlier".into(), at: at.clone(), dns: "no-dns".into(), dns_rule: DNS_RULE, egress_rule: EGRESS_RULE, connector_facts: facts.clone(), image_created_at: Some(1_789_804_800), ..VerifiedRecord::default() };
+        let rec = VerifiedRecord { image_arn: image.into(), image_version: "1.0".into(), connector: CONNECTOR.into(), vm_id: "microvm-earlier".into(), at: at.clone(), dns: "no-dns".into(), dns_rule: DNS_RULE, egress_rule: EGRESS_RULE, relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()], connector_facts: facts.clone(), image_created_at: Some(1_789_804_800), ..VerifiedRecord::default() };
         fs::write(w.bridge().join("state").join("egress-verified.toml"), toml::to_string(&EgressVerified { records: vec![rec], ..EgressVerified::default() }).unwrap()).unwrap();
         (at, ai_env_cli::wire::time::rfc3339_utc(now - age_s + 7 * 86_400))
     };

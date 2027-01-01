@@ -28,12 +28,7 @@
                 }
             ],
             "InterfaceType": "interface",
-            "Ipv6Addresses": [
-                {
-                    "Ipv6Address": "2001:db8:1234:1a00::20",
-                    "IsPrimaryIpv6": false
-                }
-            ],
+            "Ipv6Addresses": [],
             "MacAddress": "02:00:00:00:00:20",
             "NetworkInterfaceId": "eni-0bbb00000000000b1",
             "OwnerId": "123456789012",

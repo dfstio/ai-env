@@ -242,7 +242,7 @@ pub(crate) fn read_fetched(path: &Path) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
-/// The eight watched files of the live directory and its `fetched` stamp.
+/// The seven watched files of the live directory and its `fetched` stamp.
 pub struct Live {
     /// `workers.json`.
     pub workers: Watched<Workers>,
@@ -252,8 +252,6 @@ pub struct Live {
     pub grants: Watched<Grants>,
     /// `tls.pem`: a server config per face (R-124).
     pub tls: Watched<crate::tls::TlsConfigs>,
-    /// `peers.json`, the public face's allowlist: a JSON list under R-15 to R-17, like the other three (R-88).
-    pub peers: Watched<crate::lists::Peers>,
     /// `access.json`, the restricted grants each chat is approved for: a JSON list under R-15 to R-17 (R-144),
     /// and nothing is ever closed by it.
     pub access: Watched<crate::lists::Access>,
@@ -273,7 +271,6 @@ impl Live {
             signers: Watched::new(dir.join(SIGNERS_FILE)),
             grants: Watched::new(dir.join(GRANTS_FILE)),
             tls: Watched::new(dir.join(TLS_FILE)).keeping_on_refusal(),
-            peers: Watched::new(dir.join(crate::lists::PEERS_FILE)),
             access: Watched::new(dir.join(crate::lists::ACCESS_FILE)),
             agent_key: Watched::new(dir.join(crate::lists::AGENT_KEY_FILE)),
             agent_revoked: Watched::new(dir.join(crate::lists::AGENT_REVOKED_FILE)),
@@ -281,9 +278,9 @@ impl Live {
         }
     }
 
-    /// Polls all eight in the order workers, token-signers, grants, tls, peers, access, agent-key, agent-revoked (each new
-    /// one last, so tls keeps index 3 and peers index 4: R-88, R-144); returns each one's outcome.
-    pub fn poll(&self, now: SystemTime, max_stale: Duration) -> [(&'static str, Poll); 8] {
+    /// Polls all seven in the order workers, token-signers, grants, tls, access, agent-key, agent-revoked (R-144); returns
+    /// each one's outcome.
+    pub fn poll(&self, now: SystemTime, max_stale: Duration) -> [(&'static str, Poll); 7] {
         let fetched_at = read_fetched(&self.fetched);
         let workers = self.workers.poll(fetched_at, crate::lists::parse_workers);
         let workers = self.workers.staleness(workers, now, max_stale);
@@ -292,8 +289,6 @@ impl Live {
         let grants = self.grants.poll(fetched_at, crate::lists::parse_grants);
         let grants = self.grants.staleness(grants, now, max_stale);
         let tls = self.tls.poll(fetched_at, crate::tls::server_config);
-        let peers = self.peers.poll(fetched_at, crate::lists::parse_peers);
-        let peers = self.peers.staleness(peers, now, max_stale);
         let access = self.access.poll(fetched_at, crate::lists::parse_access);
         let access = self.access.staleness(access, now, max_stale);
         let agent_key = self.agent_key.poll(fetched_at, crate::lists::parse_agent_key);
@@ -305,7 +300,6 @@ impl Live {
             ("token-signers", signers),
             ("grants", grants),
             ("tls", tls),
-            ("peers", peers),
             ("access", access),
             ("agent-key", agent_key),
             ("agent-revoked", agent_revoked),
@@ -411,58 +405,34 @@ mod tests {
         assert_eq!(live.poll(at(t2), max)[3].1, Poll::Missing);
         assert!(live.tls.loaded().is_none(), "a missing tls.pem is unloaded");
 
-        // R-88, R-144: eight outcomes, peers then access after tls; peers.json is a JSON list like workers.json: loaded fresh as of `fetched`,
-        // stale after max_stale (reported once), unloaded at once when refused or missing.
+        // R-144: seven outcomes, access after tls. access.json is a JSON list like workers.json: loaded fresh as of `fetched`,
+        // stale after max_stale (reported once), unloaded at once when refused or missing; it never touches the file beside it.
         let names: Vec<&str> = live.poll(at(t2), max).iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["workers", "token-signers", "grants", "tls", "peers", "access", "agent-key", "agent-revoked"]);
+        assert_eq!(names, ["workers", "token-signers", "grants", "tls", "access", "agent-key", "agent-revoked"]);
         std::fs::write(dir.path().join(FETCHED_FILE), format!("{t2}\n")).unwrap();
-        let peers = ai_env_worker::policy::render_peers(&[ai_env_worker::policy::PeerEntry {
-            cidr: "198.51.100.0/24".into(),
-            label: "office".into(),
-            not_after: "2027-12-31T23:59:59Z".into(),
-        }])
-        .unwrap();
-        put(dir.path(), crate::lists::PEERS_FILE, &peers);
-        assert_eq!(live.poll(at(t2), max)[4], ("peers", Poll::Loaded { version: content_version(peers.as_bytes()) }));
-        assert!(live.peers.fresh(at(t2 + 900), max).is_some_and(|p| p.allows("198.51.100.7".parse().unwrap(), t2)));
-        assert!(live.peers.fresh(at(t2 + 901), max).is_none());
-        assert_eq!(live.poll(at(t2 + 901), max)[4].1, Poll::Stale);
-        assert_eq!(live.poll(at(t2 + 902), max)[4].1, Poll::Unchanged, "stale is reported once a turn");
-        assert!(live.peers.loaded().is_some(), "a stale list stays loaded, not fresh");
-        put(dir.path(), crate::lists::PEERS_FILE, peers.replace("/24", "/240"));
-        assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Refused(_)));
-        assert!(live.peers.loaded().is_none(), "a refused peers.json is unloaded at once");
-        put(dir.path(), crate::lists::PEERS_FILE, &peers);
-        assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Loaded { .. }));
-        std::fs::remove_file(dir.path().join(crate::lists::PEERS_FILE)).unwrap();
-        assert_eq!(live.poll(at(t2), max)[4].1, Poll::Missing);
-        assert!(live.peers.loaded().is_none(), "a missing peers.json is unloaded");
-        assert_eq!(live.poll(at(t2), max)[4].1, Poll::Unchanged, "an absent file is reported once");
-
-        // R-144: access.json, the sixth, is a JSON list as peers.json is; it never touches the file beside it.
+        put(dir.path(), WORKERS_FILE, &body);
         const CHAT: &str = "0199a1b2-0000-7000-8000-0000000012a3";
-        put(dir.path(), crate::lists::PEERS_FILE, &peers);
-        assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Loaded { .. }));
-        assert_eq!(live.poll(at(t2), max)[5], ("access", Poll::Unchanged), "absent, and reported at its first look already");
+        assert!(matches!(live.poll(at(t2), max)[0].1, Poll::Loaded { .. }));
+        assert_eq!(live.poll(at(t2), max)[4], ("access", Poll::Unchanged), "absent, and reported at its first look already");
         let access = ai_env_worker::policy::render_access(&[ai_env_worker::policy::AccessEntry { chat: CHAT.into(), grants: vec!["g-a".into()], not_after: "2027-12-31T23:59:59Z".into() }]).unwrap();
         put(dir.path(), crate::lists::ACCESS_FILE, &access);
-        assert_eq!(live.poll(at(t2), max)[5], ("access", Poll::Loaded { version: content_version(access.as_bytes()) }));
+        assert_eq!(live.poll(at(t2), max)[4], ("access", Poll::Loaded { version: content_version(access.as_bytes()) }));
         assert!(live.access.fresh(at(t2 + 900), max).is_some_and(|a| a.grants_of(CHAT, t2).is_some()));
         assert!(live.access.fresh(at(t2 + 901), max).is_none());
-        assert_eq!(live.poll(at(t2 + 901), max)[5].1, Poll::Stale);
-        assert_eq!(live.poll(at(t2 + 902), max)[5].1, Poll::Unchanged, "stale is reported once a turn");
+        assert_eq!(live.poll(at(t2 + 901), max)[4].1, Poll::Stale);
+        assert_eq!(live.poll(at(t2 + 902), max)[4].1, Poll::Unchanged, "stale is reported once a turn");
         assert!(live.access.loaded().is_some(), "a stale list stays loaded, not fresh");
         put(dir.path(), crate::lists::ACCESS_FILE, access.replace(CHAT, "not-a-uuid"));
-        assert_eq!(live.poll(at(t2), max)[5].1, Poll::Refused("access: entry 0: chat is not a uuid (lowercase 8-4-4-4-12 hex)".into()));
+        assert_eq!(live.poll(at(t2), max)[4].1, Poll::Refused("access: entry 0: chat is not a uuid (lowercase 8-4-4-4-12 hex)".into()));
         assert!(live.access.loaded().is_none(), "a refused access.json is unloaded at once");
-        assert!(live.peers.loaded().is_some(), "and the file beside it stays");
+        assert!(live.workers.loaded().is_some(), "and the file beside it stays");
         put(dir.path(), crate::lists::ACCESS_FILE, &access);
-        assert!(matches!(live.poll(at(t2), max)[5].1, Poll::Loaded { .. }));
+        assert!(matches!(live.poll(at(t2), max)[4].1, Poll::Loaded { .. }));
         std::fs::remove_file(dir.path().join(crate::lists::ACCESS_FILE)).unwrap();
-        assert_eq!(live.poll(at(t2), max)[5].1, Poll::Missing);
+        assert_eq!(live.poll(at(t2), max)[4].1, Poll::Missing);
         assert!(live.access.loaded().is_none(), "a missing access.json is unloaded");
-        assert!(live.peers.loaded().is_some());
-        assert_eq!(live.poll(at(t2), max)[5].1, Poll::Unchanged, "an absent file is reported once");
+        assert!(live.workers.loaded().is_some());
+        assert_eq!(live.poll(at(t2), max)[4].1, Poll::Unchanged, "an absent file is reported once");
     }
 
     /// J-T361, the files' part: `agent-key.json` and `agent-revoked.json`, polled last, are lists as the others are. Each

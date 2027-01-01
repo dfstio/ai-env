@@ -1,7 +1,7 @@
 //! The requests, the answers and the pushed events.
 //!
-//! HTTP/1.1 over TLS 1.3 on [`PORT`](crate::limits::PORT), JSON bodies, the token in `authorization: Bearer`, checked
-//! before any byte of a body is read. Every number is the asking agent's own: the same message has another one for its
+//! HTTP/1.1 over TLS 1.3 on [`PORT`](crate::limits::PORT), JSON bodies but for a file's bytes, the token in
+//! `authorization: Bearer`, checked before any byte of a body is read. Every number is the asking agent's own: the same message has another one for its
 //! sender and for each receiver. A request is refused for an unknown field; an answer may hold more than its reader
 //! knows, so a newer relay serves an older client.
 //!
@@ -9,19 +9,24 @@
 //! |---|---|---|
 //! | `POST /v1/present` | [`Present`] | [`Presented`] |
 //! | `POST /v1/files` | [`UploadRequest`] | [`Uploads`] |
+//! | `PUT /v1/files/U` | the bytes of upload `U` | [`Uploaded`] |
 //! | `POST /v1/messages` | [`NewMessage`] | [`Stored`] |
 //! | `GET /v1/listen` | | lines of [`Event`] |
 //! | `GET /v1/messages?state=waiting`, for the next ones `&after=N` | | [`Waiting`] |
 //! | `GET /v1/messages/N` | | [`Delivery`] |
 //! | `GET /v1/messages/N/status` | | [`Status`] |
 //! | `POST /v1/messages/N/state` | [`Report`] | [`Reported`] |
-//! | `POST /v1/messages/N/files/K` | | [`Download`] |
+//! | `GET /v1/messages/N/files/K` | | the bytes, and [`FileInfo`] in [`FILE_HEADER`](crate::limits::FILE_HEADER) |
+//!
+//! A file's bytes have a `content-length` and come without chunks. Their sender announced them first, and gets "busy" there,
+//! before one of them moves.
 //!
 //! Any refusal is an [`ErrorBody`] under its [`Code::status`].
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::de::{Deserializer, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use crate::limits::{FILES_MAX, FILE_BYTES_MAX, FILE_NAME_MAX, RECEIVERS_MAX, TEXT_MAX};
@@ -137,16 +142,16 @@ pub struct Presented {
     pub waiting: u32,
 }
 
-/// `POST /v1/files`: asks for links to upload files, before the message that names them.
+/// `POST /v1/files`: announces a file, before its bytes and before the message that names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadRequest {
-    /// The files, at most [`FILES_MAX`].
-    #[serde(deserialize_with = "at_most::<_, _, FILES_MAX>")]
+    /// Exactly one: with it a place for its bytes is kept, and an agent has one.
+    #[serde(deserialize_with = "at_most::<_, _, 1>")]
     pub files: Vec<FileToUpload>,
 }
 
-/// A file as its owner measured it. The link takes these bytes and no others.
+/// A file as its owner measured it. The upload takes these bytes and no others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileToUpload {
@@ -165,23 +170,20 @@ pub struct Uploads {
     pub uploads: Vec<Upload>,
 }
 
-/// One link. A link is a key for one object: it belongs in no log, no error text and no message to an agent.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One announced upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upload {
-    /// The upload's id, which [`NewMessage::files`] names.
+    /// The upload's id: `PUT /v1/files/U` takes its bytes, and [`NewMessage::files`] names it.
     pub upload: String,
-    /// `PUT` goes here.
-    pub url: String,
-    /// The headers the signature holds: sent as they are.
-    pub headers: BTreeMap<String, String>,
-    /// Unix seconds.
+    /// Until when its bytes can come, unix seconds.
     pub expires_at: u64,
 }
 
-impl std::fmt::Debug for Upload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Upload").field("upload", &self.upload).field("expires_at", &self.expires_at).finish_non_exhaustive()
-    }
+/// The answer to `PUT /v1/files/U`: the file is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uploaded {
+    /// The upload's id.
+    pub upload: String,
 }
 
 /// `POST /v1/messages`.
@@ -227,6 +229,18 @@ pub struct FileInfo {
     pub size: u64,
     /// SHA-256, 64 lower-case hex digits.
     pub sha256: String,
+}
+
+impl FileInfo {
+    /// As [`FILE_HEADER`](crate::limits::FILE_HEADER) holds it: JSON in base64, because a name can be of any script.
+    pub fn to_header(&self) -> String {
+        STANDARD.encode(serde_json::to_vec(self).unwrap_or_default())
+    }
+
+    /// The file that such a header describes. Its form is not checked.
+    pub fn from_header(header: &str) -> Option<FileInfo> {
+        serde_json::from_slice(&STANDARD.decode(header).ok()?).ok()
+    }
 }
 
 /// A message as its receiver gets it. Its sender can ask for it too, by its own number.
@@ -325,23 +339,6 @@ pub struct ReceiverState {
     pub since: u64,
 }
 
-/// `POST /v1/messages/N/files/K`: a link for one download. As secret as an [`Upload`].
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Download {
-    /// `GET` goes here.
-    pub url: String,
-    /// The file.
-    pub file: FileInfo,
-    /// Unix seconds.
-    pub expires_at: u64,
-}
-
-impl std::fmt::Debug for Download {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Download").field("file", &self.file).field("expires_at", &self.expires_at).finish_non_exhaustive()
-    }
-}
-
 /// One line of `GET /v1/listen`: JSON, then `\n`. The first is `hello`; then the messages that are handed over but not
 /// at their end, then the waiting ones, both in the order of their numbers, then each new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,7 +433,7 @@ pub enum Code {
     IdReused,
     /// An upload is missing, or is not what was announced.
     FileMissing,
-    /// A text file could not be checked in time.
+    /// The files could not be checked and copied in time.
     FileUnchecked,
     /// The state cannot follow the present one.
     BadState,
@@ -495,16 +492,14 @@ pub fn valid_file_name(s: &str) -> bool {
 }
 
 impl UploadRequest {
-    /// Its form, which both sides check.
-    pub fn check(&self) -> Result<(), Code> {
-        if self.files.is_empty() {
-            return Err(Code::BadRequest);
-        }
-        if self.files.len() > FILES_MAX || self.files.iter().any(|f| f.size > FILE_BYTES_MAX) {
+    /// Its file, if it is of its form, which both sides check.
+    pub fn check(&self) -> Result<&FileToUpload, Code> {
+        let [file] = self.files.as_slice() else { return Err(Code::BadRequest) };
+        if file.size > FILE_BYTES_MAX {
             return Err(Code::TooLarge);
         }
-        let good = |f: &FileToUpload| f.size > 0 && valid_file_name(&f.name) && valid_sha256(&f.sha256);
-        self.files.iter().all(good).then_some(()).ok_or(Code::BadRequest)
+        let good = file.size > 0 && valid_file_name(&file.name) && valid_sha256(&file.sha256);
+        good.then_some(file).ok_or(Code::BadRequest)
     }
 }
 
@@ -585,7 +580,8 @@ mod tests {
 
     #[test]
     fn files_are_measured_and_named_without_a_path() {
-        let file = |name: &str, size| UploadRequest { files: vec![FileToUpload { name: name.into(), size, sha256: "0a".repeat(32) }] }.check();
+        let of = |name: &str, size| FileToUpload { name: name.into(), size, sha256: "0a".repeat(32) };
+        let file = |name: &str, size| UploadRequest { files: vec![of(name, size)] }.check().map(|_| ());
         assert_eq!(file("report.md", 1), Ok(()));
         assert_eq!(file("отчёт 1.pdf", FILE_BYTES_MAX), Ok(()));
         assert_eq!(file("a", FILE_BYTES_MAX + 1), Err(Code::TooLarge));
@@ -599,6 +595,8 @@ mod tests {
         assert_eq!(file("\u{1f469}\u{200d}\u{1f4bb}.png", 1), Ok(()), "an emoji of two");
         assert_eq!(file("a", 0), Err(Code::BadRequest), "an empty file");
         assert_eq!(UploadRequest { files: vec![] }.check(), Err(Code::BadRequest));
+        assert_eq!(UploadRequest { files: vec![of("a", 1), of("b", 1)] }.check(), Err(Code::BadRequest), "one at a time");
+        assert_eq!(UploadRequest { files: vec![of("a", 1)] }.check(), Ok(&of("a", 1)));
         for bad in ["", "0A", &"0A".repeat(32), &"0g".repeat(32)] {
             assert!(!valid_sha256(bad), "{bad}");
         }
@@ -639,8 +637,8 @@ mod tests {
         let error = serde_json::from_str::<NewMessage>(&long).expect_err("too many");
         assert!(error.column() < far, "read to {} of {}", error.column(), long.len());
         let file = serde_json::json!({ "name": "a", "size": 1, "sha256": "0a".repeat(32) });
-        assert!(serde_json::from_value::<UploadRequest>(serde_json::json!({ "files": vec![file.clone(); FILES_MAX] })).is_ok());
-        assert!(serde_json::from_value::<UploadRequest>(serde_json::json!({ "files": vec![file; FILES_MAX + 1] })).is_err());
+        assert!(serde_json::from_value::<UploadRequest>(serde_json::json!({ "files": [file] })).is_ok());
+        assert!(serde_json::from_value::<UploadRequest>(serde_json::json!({ "files": [file, file] })).is_err());
     }
 
     fn delivery() -> Delivery {
@@ -667,13 +665,17 @@ mod tests {
         assert_eq!(serde_json::from_str::<Event>(&line).ok(), Some(Event::Message(d)));
     }
 
+    /// A header holds ASCII alone, and a file's name can be of any script.
     #[test]
-    fn links_stay_out_of_debug_texts() {
-        let url = format!("https://bucket.invalid/{}", "k".repeat(8));
-        let up = Upload { upload: ID.into(), url: url.clone(), headers: BTreeMap::from([("h".to_string(), url.clone())]), expires_at: 1 };
-        let down = Download { url: url.clone(), file: FileInfo { index: 1, name: "a".into(), size: 1, sha256: "0a".repeat(32) }, expires_at: 1 };
-        for shown in [format!("{up:?}"), format!("{down:?}")] {
-            assert!(!shown.contains("bucket.invalid"), "{shown}");
+    fn a_file_is_described_in_a_header() {
+        for name in ["report.md", "отчёт 1.pdf", "\u{1f469}\u{200d}\u{1f4bb}.png", "a\"b, c=d"] {
+            let file = FileInfo { index: 2, name: name.into(), size: 7, sha256: "0a".repeat(32) };
+            let header = file.to_header();
+            assert!(header.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)), "{header}");
+            assert_eq!(FileInfo::from_header(&header), Some(file));
+        }
+        for bad in ["", "e30=", "e30", "{}", "\u{e4}"] {
+            assert_eq!(FileInfo::from_header(bad), None, "{bad:?}");
         }
     }
 

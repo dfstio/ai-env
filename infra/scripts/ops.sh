@@ -402,12 +402,12 @@ operator users are gone): paste each command line on its own; its step's numbere
  11. all four parameters listed as invalid (none exists), and no $log_group (nor ${log_group%/*}/dns):
      aws ssm get-parameters --names $prefix/squid.conf $prefix/allow $prefix/extras $prefix/suspended --query InvalidParameters --region $region --endpoint-url https://ssm.$region.amazonaws.com
      aws logs describe-log-groups --log-group-name-prefix ${log_group%/*} --region $region --endpoint-url https://logs.$region.amazonaws.com
- 12. the relay instance, terminated only, and no Elastic IP of the stack left (one still allocated is billed):
-     aws ec2 describe-instances --filters Name=tag:Name,Values=ai-env-relay --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text --region $region --endpoint-url $ec2_url
+ 12. the relay instances (the private one, and the one before it if the stack still had it), terminated only, and no Elastic IP of the stack left (one still allocated is billed):
+     aws ec2 describe-instances --filters Name=tag:Name,Values=ai-env-private-relay,ai-env-relay --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text --region $region --endpoint-url $ec2_url
      aws ec2 describe-addresses --filters Name=tag:Name,Values=ai-env-relay --query 'Addresses[].[AllocationId,PublicIp]' --output text --region $region --endpoint-url $ec2_url
- 13. no relay log group; the relay's artifact parameter listed as invalid; the eight ai-env relay writes Pulumi never held, deleted by hand (the only write of this list):
+ 13. no relay log group; the relay's binary and artifact parameters listed as invalid; the eight ai-env relay writes Pulumi never held, deleted by hand (the only write of this list):
      aws logs describe-log-groups --log-group-name-prefix $relay_group --region $region --endpoint-url https://logs.$region.amazonaws.com
-     aws ssm get-parameters --names $relay_prefix/artifact $relay_prefix/workers $relay_prefix/grants $relay_prefix/token-signers $relay_prefix/agent-key $relay_prefix/agent-revoked $relay_prefix/peers $relay_prefix/access $relay_prefix/tls --query InvalidParameters --region $region --endpoint-url https://ssm.$region.amazonaws.com
+     aws ssm get-parameters --names $relay_prefix/binary $relay_prefix/artifact $relay_prefix/workers $relay_prefix/grants $relay_prefix/token-signers $relay_prefix/agent-key $relay_prefix/agent-revoked $relay_prefix/peers $relay_prefix/access $relay_prefix/tls --query InvalidParameters --region $region --endpoint-url https://ssm.$region.amazonaws.com
      aws ssm delete-parameters --names $relay_prefix/workers $relay_prefix/grants $relay_prefix/token-signers $relay_prefix/agent-key $relay_prefix/agent-revoked $relay_prefix/peers $relay_prefix/access $relay_prefix/tls --region $region --endpoint-url https://ssm.$region.amazonaws.com
  14. NoSuchEntity for each:
      aws iam get-role --role-name $(econf operatorRoleName) --region $region; aws iam get-role --role-name $(econf proxyRoleName) --region $region; aws iam get-instance-profile --instance-profile-name $(econf proxyInstanceProfileName) --region $region
@@ -417,6 +417,9 @@ operator users are gone): paste each command line on its own; its step's numbere
      aws s3api list-buckets --query "Buckets[?starts_with(Name, 'ai-env-messenger-')].Name" --region $region
      aws logs describe-log-groups --log-group-name-prefix /ai-env/messenger --region $region --endpoint-url https://logs.$region.amazonaws.com
      aws iam get-role --role-name ai-env-relay-messenger --region $region
+     and the connection with the bastion's network, which its side deletes (destroy only took it out of this stack), and no egress-only gateway:
+     aws ec2 describe-vpc-peering-connections --filters Name=accepter-vpc-info.cidr-block,Values=$vpc --query 'VpcPeeringConnections[].[VpcPeeringConnectionId,Status.Code]' --output text --region $region --endpoint-url $ec2_url
+     aws ec2 describe-egress-only-internet-gateways --filters Name=tag:Project,Values=ai-env --region $region --endpoint-url $ec2_url
  16. bridge.toml [aws]: clear image_arn, execution_role_arn and budget_name, and remove egress_connector_arn and proxy_private_ip, by hand; delete state/infra.toml (infra status refuses a stack without outputs, so nothing rewrites it)
      $(verified_note)
  17. optional, the stack's own record in the Pulumi backend:
@@ -764,11 +767,12 @@ cmd_connector_delete() {
 # allowed and named: any change to a file embedded in its user-data replaces it by design. The same rule holds for a
 # VPC step turning enableDnsSupport or enableDnsHostnames from off (or unknown) to on (dnsMode none -> firewall): the
 # VPC's Amazon DNS answers the VMs before the DNS Firewall exists, so not while a connector exists. S13: a replaced
-# relay instance is allowed and named (its user data, which pins its boot object, LD-R56); a replaced Elastic IP is refused whatever the
-# connectors (every worker's relay URL names its address; the program can no longer plan one, so only drift could). The
+# private relay is allowed and named (its user data, which pins its boot object, LD-R56). The old relay and its Elastic IP
+# are never replaced, whatever the connectors: that relay serves until everybody has moved to the private one, and every
+# worker's relay URL names its address (infra/relay.ts freezes both, so only a freeze that failed or drift could plan it). The
 # messenger's table or bucket deleted (MESSENGER=on taken away) or replaced is said, with what goes; Pulumi then asks.
 cmd_replace_guard() {
-    local plan verdict guarded proxies relays eips dns list
+    local plan verdict guarded proxies relays olds dns list
     plan=$(cat)
     verdict=$(printf '%s' "$plan" | node -e '
 let plan;
@@ -794,14 +798,14 @@ for (const s of plan.steps) {
     if (!replacing.has(s.op) || seen.has(s.urn)) continue;
     seen.add(s.urn);
     if (guarded.has(type)) console.log(`guarded\t${what}`);
-    else if (type === "aws:ec2/instance:Instance" && parts[parts.length - 1] === "ai-env-relay") console.log(`relay\t${what}\t${(s.replaceReasons || []).join(", ")}`);
+    else if (type === "aws:ec2/instance:Instance" && parts[parts.length - 1] === "ai-env-private-relay") console.log(`relay\t${what}\t${(s.replaceReasons || []).join(", ")}`);
+    else if ((type === "aws:ec2/instance:Instance" && parts[parts.length - 1] === "ai-env-relay") || type === "aws:ec2/eip:Eip") console.log(`old\t${what}`);
     else if (type === "aws:ec2/instance:Instance") console.log(`proxy\t${what}\t${(s.replaceReasons || []).join(", ")}`);
-    else if (type === "aws:ec2/eip:Eip") console.log(`eip\t${what}`);
 }
 ') || { echo "replacement guard: cannot read the plan: refusing"; exit 1; }
     proxies=$(awk -F'\t' '$1 == "proxy" { print $2 "\t" $3 }' <<<"$verdict")
     relays=$(awk -F'\t' '$1 == "relay" { print $2 "\t" $3 }' <<<"$verdict")
-    eips=$(awk -F'\t' '$1 == "eip" { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$verdict")
+    olds=$(awk -F'\t' '$1 == "old" { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$verdict")
     guarded=$(awk -F'\t' '$1 == "guarded" { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$verdict")
     dns=$(awk -F'\t' '$1 == "dns" { printf "%s%s", (n++ ? " and " : ""), $2 }' <<<"$verdict")
     if [ -n "$proxies" ]; then
@@ -811,14 +815,14 @@ for (const s of plan.steps) {
     fi
     if [ -n "$relays" ]; then
         while IFS=$'\t' read -r p why; do
-            echo "replacement guard: $p will be replaced (${why:-the plan names no reason}): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf on a t4g.nano): workers reconnect, VM relay calls fail meanwhile; the Elastic IP moves to it"
+            echo "replacement guard: $p will be replaced (${why:-the plan names no reason}): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf): workers reconnect, VM relay calls and the messenger fail meanwhile; its two addresses stay"
         done <<<"$relays"
     fi
     if grep -q '^messenger' <<<"$verdict"; then
         echo "replacement guard: THE PLAN DELETES THE MESSENGER'S RECORDS for good: $(awk -F'\t' '$1 == "messenger" { print $2 }' <<<"$verdict" | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
     fi
-    if [ -n "$eips" ]; then
-        echo "replacement guard: $eips would be replaced: every worker's relay URL names its address: refused (a new address is the account root's, after make destroy)"
+    if [ -n "$olds" ]; then
+        echo "replacement guard: $olds would be replaced: the old relay stays as it is until it goes (every worker's relay URL names its address): refused"
         exit 1
     fi
     if [ -z "$guarded" ] && [ -z "$dns" ]; then
@@ -839,6 +843,58 @@ for (const s of plan.steps) {
     fi
     if [ -n "$guarded" ]; then echo "replacement guard: $guarded will be replaced: no network connector exists, so no ENI pins them"; fi
     if [ -n "$dns" ]; then echo "replacement guard: the plan turns the VPC's $dns on: no network connector exists, so no VM reaches that DNS meanwhile"; fi
+}
+
+# old-relay-file: before every preview, the file of the old relay's binary back at the path that the stack's state names.
+# The program freezes that object (infra/relay.ts: ignoreChanges on its source), so Pulumi reads the file of the deploy that
+# uploaded it, <checkout>/target/relay/upload/<sha256>, and without it every preview stops with "failed to open asset file":
+# `make clean` is enough. The object itself lies in the artifacts bucket: it is read from there, compared with the hash that
+# the state and the path name, and put back read-only. No old relay in the state, or the file there: nothing to do. The
+# state is read from Pulumi's own storage, without the passphrase, and never shown: it carries the account id.
+cmd_old_relay_file() {
+    local row file sha bucket key dir tmp got
+    row=$(pulumi stack export --stack "$stack" --cwd "$infra" </dev/null | node -e '
+const state = JSON.parse(require("fs").readFileSync(0, "utf-8"));
+for (const r of (state.deployment || {}).resources || []) {
+    if (r.type !== "aws:s3/bucketObjectv2:BucketObjectv2" || String(r.urn).split("::").pop() !== "relay-artifact" || r.delete) continue;
+    const i = r.inputs || {}, s = i.source || {};
+    if (typeof s.path !== "string") continue;
+    const row = [s.path, String(s.hash), String(i.bucket), String(i.key)];
+    if (row.some((v) => /[\t\n]/.test(v))) throw new Error("a tab or a line end in the row of the old relay");
+    process.stdout.write(row.join("\t"));
+}') || { echo "old-relay-file: the state of stack $stack cannot be read (pulumi stack export): nothing changed"; exit 1; }
+    test -n "$row" || return 0
+    IFS=$'\t' read -r file sha bucket key <<<"$row"
+    if ! [[ "$sha" =~ ^[0-9a-f]{64}$ && "$file" == /*/target/relay/upload/"$sha" ]]; then
+        echo "old-relay-file: the state names $file for the old relay's binary, no file of make relay-artifact: nothing changed"
+        exit 1
+    fi
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        got=$(shasum -a 256 <"$file" | cut -d' ' -f1) || exit 1
+        test -f "$file" && test ! -L "$file" && test "$got" = "$sha" \
+            || { echo "old-relay-file: $file is not the old relay's binary any more: remove it and run this again"; exit 1; }
+        return 0
+    fi
+    dir=$(dirname "$file")
+    mkdir -p "$dir" || { echo "old-relay-file: no folder $dir for the old relay's binary, which Pulumi reads there"; exit 1; }
+    tmp="$dir/.$sha.$$.tmp"
+    if ! aws s3api get-object --bucket "$bucket" --key "$key" --region "$region" "$tmp" >/dev/null; then
+        rm -f "$tmp"
+        echo "old-relay-file: the old relay's binary cannot be read from the artifacts bucket ($key): nothing changed"
+        exit 1
+    fi
+    got=$(shasum -a 256 <"$tmp" | cut -d' ' -f1) || got=
+    if [ "$got" != "$sha" ]; then
+        rm -f "$tmp"
+        echo "old-relay-file: $key in the artifacts bucket has the SHA-256 ${got:-(none)}, the state names $sha: nothing changed"
+        exit 1
+    fi
+    if ! { chmod 0444 "$tmp" && mv "$tmp" "$file"; }; then
+        rm -f "$tmp"
+        echo "old-relay-file: $file cannot be written"
+        exit 1
+    fi
+    echo "old-relay-file: $file was gone, and is back from the artifacts bucket: Pulumi reads it as long as the old relay stands"
 }
 
 # plan-gate: make deploy's gate before anything is recorded or changed, over the real stack's `pulumi preview --json
@@ -913,9 +969,11 @@ for (const d of j.diagnostics || []) if (d.severity === "error") process.stderr.
 # the S3 endpoint's policy is lag, never drift; S10: the connector, which egress status judges by the ARN the file
 # records, compared as egress status compares connectors (a final :N version dropped: the file holds the live read's
 # ARN), and the names of the proxy documents, which every egress command holds to the ones it sends; S13: the relay's
-# instance, addresses and security group, which egress status's relay rows read; the messenger's table and endpoint, by
-# which it expects one more port and one more endpoint), space-separated; "-" when the file does not exist. Only keys
-# whose lag egress status would call drift belong here: each one listed skips post-deploy's drift check until make
+# instance, addresses and security group, which egress status's relay rows read; where the stack stands between the two
+# relays, the VPC's IPv6 block, the relay's address of it and the bastion, by which its rows of routes, peering and groups
+# judge; the messenger's table and endpoint, by which it expects one more port and one more endpoint), space-separated; "-"
+# when the file does not exist. Only keys whose lag egress status would call drift belong here, and the rest of the way to
+# the relay, which MicroVMs and the tunnels take from the file: each one listed skips post-deploy's drift check until make
 # infra-status WRITE=1.
 infra_state_lag() {
     printf '%s' "$1" | node -e '
@@ -924,7 +982,8 @@ const out = JSON.parse(fs.readFileSync(0, "utf-8"));
 let text;
 try { text = fs.readFileSync(process.argv[1], "utf-8"); } catch (e) { console.log("-"); process.exit(0); }
 const rec = {};
-for (const l of text.split("\n")) { const m = /^([a-z0-9_]+) = "(.*)"$/.exec(l); if (m) rec[m[1]] = m[2]; }
+// A port may stand there as a number.
+for (const l of text.split("\n")) { const m = /^([a-z0-9_]+) = (?:"(.*)"|([0-9]+))$/.exec(l); if (m) rec[m[1]] = m[2] ?? m[3]; }
 const keys = { proxyInstanceId: "proxy_instance_id", proxyPrivateIp: "proxy_private_ip", egressVpcId: "egress_vpc_id", vmSubnetId: "vm_subnet_id",
     vmEgressSecurityGroupId: "vm_egress_security_group_id", proxySecurityGroupId: "proxy_security_group_id", egressLogGroup: "egress_log_group",
     dnsMode: "dns_mode", parameterPrefix: "parameter_prefix", squidConfSha256: "squid_conf_sha256", allowSha256: "allow_sha256",
@@ -932,6 +991,8 @@ const keys = { proxyInstanceId: "proxy_instance_id", proxyPrivateIp: "proxy_priv
     transcriptsBucketPolicySha256: "transcripts_bucket_policy_sha256", proxyRouteTableId: "proxy_route_table_id",
     connectorArn: "connector_arn", proxyReloadDocument: "proxy_reload_document", proxyStatusDocument: "proxy_status_document",
     proxyPatchDocument: "proxy_patch_document", relayInstanceId: "relay_instance_id", relayPrivateIp: "relay_private_ip", relayPublicIp: "relay_public_ip",
+    relayEntrances: "relay_entrances", relayAddress: "relay_address", relayVmAddress: "relay_vm_address", relayOldInstanceId: "relay_old_instance_id",
+    vpcId: "vpc_id", vpcIpv6Block: "vpc_ipv6_block", bastionIpv6: "bastion_ipv6", bastionIpv4: "bastion_ipv4", bastionUser: "bastion_user", bastionPort: "bastion_port",
     relaySecurityGroupId: "relay_security_group_id", messengerTable: "messenger_table", dynamodbEndpointId: "dynamodb_endpoint_id",
     dynamodbEndpointPolicySha256: "dynamodb_endpoint_policy_sha256" };
 // normalize_connector (src/bridge/egress/mod.rs): trimmed, a final all-digit segment after the resource name dropped.
@@ -1411,6 +1472,7 @@ connector-wait) cmd_connector_wait ;;
 connector-status) cmd_connector_status ;;
 connector-probe) cmd_connector_probe ;;
 connector-delete) cmd_connector_delete ;;
+old-relay-file) cmd_old_relay_file ;;
 plan-gate) cmd_plan_gate "$@" ;;
 replace-guard) cmd_replace_guard ;;
 plan-errors) cmd_plan_errors ;;
@@ -1418,5 +1480,5 @@ post-deploy) cmd_post_deploy "$@" ;;
 identity) cmd_identity "$@" ;;
 stack-deployer) cmd_stack_deployer ;;
 key-issue) cmd_key_issue "$@" ;;
-*) echo "usage: ops.sh snapshot <prefix> | wait | status | versions | builds [VERSION] | set-status ACTIVE|INACTIVE VERSION | prune KEEP [1] | vm-guard | messenger-guard | delete-image | checklist | connector-wait | connector-status | connector-probe | connector-delete | plan-gate [--known-documents POLICY...] | replace-guard | plan-errors | post-deploy [--after-failure] | identity deployer|ops|root-keys|breakglass [LABEL] | stack-deployer | key-issue LABEL USER sealed|handover [first] (the plan on stdin for plan-gate, replace-guard, plan-errors)" >&2; exit 2 ;;
+*) echo "usage: ops.sh snapshot <prefix> | wait | status | versions | builds [VERSION] | set-status ACTIVE|INACTIVE VERSION | prune KEEP [1] | vm-guard | messenger-guard | delete-image | checklist | connector-wait | connector-status | connector-probe | connector-delete | old-relay-file | plan-gate [--known-documents POLICY...] | replace-guard | plan-errors | post-deploy [--after-failure] | identity deployer|ops|root-keys|breakglass [LABEL] | stack-deployer | key-issue LABEL USER sealed|handover [first] (the plan on stdin for plan-gate, replace-guard, plan-errors)" >&2; exit 2 ;;
 esac

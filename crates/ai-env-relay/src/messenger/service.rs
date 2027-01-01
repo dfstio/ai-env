@@ -5,33 +5,37 @@
 //! begun at the table is brought to its end without it ([`Service::finish`]): the same request again finds it there.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ai_env_messenger::limits::{DOWNLOAD_LINK_S, FILE_DAY_MIN, KEEP_S, SEND_S, UPLOAD_LINK_S, WAIT_S};
-use ai_env_messenger::secrets::{self, Scan, SCAN_MEMORY, TEXT_HEAD};
+use ai_env_messenger::limits::{KEEP_S, SEND_S, WAIT_S};
+use ai_env_messenger::secrets::{self, Scan, SCAN_MEMORY};
 use ai_env_messenger::token::{looks_like, Verified};
 use ai_env_messenger::wire::{
-    Code, Delivery, Download, FileInfo, FileToUpload, Head, NewMessage, Present, Presented, ReceiverState, Report, Reported, State, Status, Stored, Upload, UploadRequest,
-    Uploads, Waiting,
+    Code, Delivery, FileInfo, Head, NewMessage, Present, Presented, ReceiverState, Report, Reported, State, Status, Stored, Waiting,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::aws::s3::{Bucket, Put};
 use super::aws::{Aws, Fault};
-use super::face::{House, Refused, Route, Work};
+use super::face::{Arriving, House, Leaving, Refused, Route, Work};
 use super::hub::{message_place, Hub, Listener};
 use super::log::Log;
+use super::places::Places;
 use super::record::{self, Record, Refusals};
 use super::room::{Held, Place, Room};
-use super::store::{Announced, Before, Body, Control, Entry, Kept, Newest, NotReported, NotSent, Page, Placed, Sending, Side, Store};
+use super::store::{Before, Body, Control, Entry, Kept, Newest, NotReported, NotSent, Page, Placed, Sending, Side, Store};
 use crate::limits::TokenBucket;
+use crate::lists::{AgentKey, AgentRevoked};
+use crate::net::Caller as From;
+
+pub mod transfer;
 
 /// The owner's entries count this long; then the messenger is off.
 const CONTROL_GOOD: Duration = Duration::from_secs(60);
@@ -41,7 +45,7 @@ const CONTROL_LIMIT: Duration = Duration::from_secs(9);
 const REQUESTS: (u32, u32) = (20, 300);
 /// The whole of a send, its files included.
 const SEND_LIMIT: Duration = Duration::from_secs(SEND_S);
-/// Sends whose files are at work at the same time, each of another name: each holds one connection to the bucket, and the
+/// Sends whose files are copied at the same time, each of another name: each holds one connection to the bucket, and the
 /// client has four.
 const FILE_WORK: usize = 2;
 /// Sends at work in the table at the same time. More would only wait for the four connections, each with up to 63 writes.
@@ -61,9 +65,9 @@ const WAITING_PAGE: usize = 50;
 const NAMES_PAGE: u32 = 100;
 const EXPIRE_PAGE: usize = 50;
 
-/// What the service holds beside the two rooms, at most: the scans of files with a piece on its way and one at work, the
-/// scans of texts, the sends at work in the table, and the queue of the record.
-pub const MEMORY_MAX: usize = FILE_WORK * (SCAN_MEMORY + 3 * 65_536) + CPU_WORK * SCAN_MEMORY + TABLE_SENDS * TABLE_SEND_MEMORY + record::QUEUE_BYTES;
+/// What the service holds beside the two rooms and the transfers ([`transfer::MEMORY_MAX`]), at most: the scans of texts, the
+/// sends at work in the table, and the queue of the record.
+pub const MEMORY_MAX: usize = CPU_WORK * SCAN_MEMORY + TABLE_SENDS * TABLE_SEND_MEMORY + record::QUEUE_BYTES;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -156,6 +160,8 @@ pub struct Numbers {
     pub bucket_good: u64,
     /// The same of the table.
     pub table_good: u64,
+    /// Connections of the bastion's side that a limit of the door ended before they showed a good token, since the start.
+    pub refused_unproven: u64,
 }
 
 struct Parts {
@@ -175,11 +181,18 @@ struct Parts {
     names: Mutex<HashMap<String, Known>>,
     refusals: Mutex<Refusals>,
     file_work: Arc<Semaphore>,
+    transfers: Places,
     /// The warning that an upload is not there: one a minute.
     not_there: Mutex<TokenBucket>,
     table_sends: Arc<Semaphore>,
     table_good: AtomicU64,
+    refused_unproven: AtomicU64,
     ended: AtomicBool,
+}
+
+/// Whether the owner took a token back: itself, its key, or its name.
+fn taken_back(control: &Control, key: &AgentKey, revoked: &AgentRevoked, name: &str, iat: u64, jti: &str, kid: &str) -> bool {
+    !key.ring.iter().any(|k| k.kid == kid) || revoked.revoked.holds(jti, kid) || control.refuses(name, iat)
 }
 
 /// The messenger's work. Cheap to clone.
@@ -204,7 +217,7 @@ fn no(code: Code) -> Refused {
         Code::BadJson => "The text says that it is JSON, and it is not one JSON value.",
         Code::IdReused => "This id came before with another content. A new message needs a new id.",
         Code::FileMissing => "An upload is missing, it went with another message, or it is not what was announced. Upload the file again.",
-        Code::FileUnchecked => "The files could not be checked in time. Try again.",
+        Code::FileUnchecked => "The files could not be copied in time. Try again.",
         Code::BadState => "This state cannot follow the present one.",
         Code::Paused => "Too many messages in this direction. It rests for a while.",
         Code::InboxFull => "Too many of your messages wait there. Send more when some of them were taken.",
@@ -267,14 +280,16 @@ struct FileScan {
 /// How much of a file's end the next piece is read with: what [`looks_like`] looks for has 64 signs, and some line ends as
 /// JSON writes them may stand between.
 const TAIL: usize = 512;
+/// How much of a piece [`looks_like`] sees at once.
+const PART: usize = 8_192;
 
 impl FileScan {
     fn new() -> FileScan {
-        FileScan { scan: Scan::new(), tail: String::with_capacity(TAIL + SMALL) }
+        FileScan { scan: Scan::new(), tail: String::with_capacity(TAIL + PART) }
     }
 
     fn piece(&mut self, piece: &[u8]) -> Option<&'static str> {
-        for part in piece.chunks(SMALL) {
+        for part in piece.chunks(PART) {
             // ASCII only, so that every place of it is one where it can be cut.
             self.tail.extend(part.iter().filter(|b| !b.is_ascii_whitespace()).map(|b| if b.is_ascii_graphic() { char::from(*b) } else { '?' }));
             if looks_like(&self.tail) {
@@ -303,6 +318,7 @@ impl Service {
         let (table, bucket) = (aws.table(), aws.bucket());
         Service(Arc::new(Parts {
             record: Record::new(bucket.clone(), Arc::clone(&house)),
+            transfers: Places::new(Arc::clone(&house)),
             house,
             aws,
             store: Store::new(table),
@@ -320,6 +336,7 @@ impl Service {
             not_there: Mutex::new(TokenBucket::new(1, 1, Instant::now())),
             table_sends: Arc::new(Semaphore::new(TABLE_SENDS)),
             table_good: AtomicU64::new(0),
+            refused_unproven: AtomicU64::new(0),
             ended: AtomicBool::new(false),
         }))
     }
@@ -452,12 +469,18 @@ impl Service {
             return self.0.hub.end(|_, _| Some(Code::Off));
         };
         self.0.hub.end(|name, seat| {
-            let gone = !key.ring.iter().any(|k| k.kid == seat.kid) || revoked.revoked.holds(&seat.jti, &seat.kid);
-            if gone || control.refuses(name, seat.iat) {
+            if taken_back(&control, &key, &revoked, name, seat.iat, &seat.jti, &seat.kid) {
                 return Some(Code::TokenRevoked);
             }
             self.replaced(name, seat.iat, &seat.jti).then_some(Code::TokenReplaced)
         });
+    }
+
+    /// Whether the owner lets this caller have what it began to take: it is no matter of a newer token of its name, nor of
+    /// this process' own end. Without his entries or his lists nobody knows, and that is a no.
+    fn stands(&self, caller: &Caller) -> bool {
+        let (Some(control), Some((key, revoked))) = (self.control(), self.0.house.keys()) else { return false };
+        control.on && !taken_back(&control, &key, &revoked, &caller.name, caller.iat, &caller.jti, &caller.kid)
     }
 
     /// Whether a newer token of this name is known here.
@@ -560,31 +583,6 @@ impl Service {
         }
         let waiting = u32::try_from(waiting).unwrap_or(u32::MAX);
         self.json(caller, &Presented { name: caller.name.clone(), now: self.now(), exp: caller.exp, waiting }).await
-    }
-
-    async fn files(&self, caller: &Caller, body: Held) -> Result<Held, Refused> {
-        let (asked, _place) = self.read::<UploadRequest>(body).await?;
-        asked.check().map_err(no)?;
-        // A name is a text too: it is shown, recorded and logged.
-        let names: Vec<String> = asked.files.iter().map(|f| f.name.clone()).collect();
-        let found = self.0.cpu.run(move || names.iter().find_map(|name| find_secret(name))).await.ok_or_else(|| no(Code::StoreFault))?;
-        if let Some(what) = found {
-            return Err(secret("A file's name", what));
-        }
-        let now = self.now();
-        let bytes = asked.files.iter().map(|f| f.size.max(FILE_DAY_MIN)).sum();
-        if !self.0.store.day(&caller.name, bytes, now).await.map_err(at_fault)? {
-            return Err(Refused { until: Some((now / 86_400 + 1) * 86_400), ..no(Code::FilesUsedUp) });
-        }
-        let mut uploads = Vec::with_capacity(asked.files.len());
-        for file in &asked.files {
-            let upload = uuid::Uuid::now_v7().to_string();
-            self.0.store.announce(&caller.name, &upload, file, now).await.map_err(at_fault)?;
-            let link = self.0.bucket.upload_link(&record::upload_key(&caller.name, &upload), file.size, &file.sha256, UPLOAD_LINK_S).map_err(at_fault)?;
-            uploads.push(Upload { upload, url: link.url, headers: link.headers, expires_at: now + UPLOAD_LINK_S });
-        }
-        self.wrote();
-        self.json(caller, &Uploads { uploads }).await
     }
 
     /// The whole of a send. Up to the table everything can be cut off at any place: the same request again writes the same
@@ -734,7 +732,7 @@ impl Service {
         let Ok(Ok(own)) = own else { return Err(no(Code::Busy)) };
         let turn = Arc::clone(&self.0.file_work).acquire_owned().await.map_err(|_| no(Code::Busy))?;
         let (service, name, id, uploads) = (self.clone(), caller.name.clone(), id.to_string(), uploads.to_vec());
-        // Also when the caller goes away, the file at hand is read to its end: what was found is kept, and nobody reads it again.
+        // Also when the caller goes away: a copy that was begun is there at the next try.
         self.finish(async move {
             let _turns = (own, turn);
             service.take_files(&name, &id, &uploads, by).await
@@ -746,32 +744,20 @@ impl Service {
     /// refused uses up none, and copies them into its record.
     async fn take_files(&self, name: &str, id: &str, uploads: &[String], by: Instant) -> Result<Vec<Kept>, Refused> {
         let mut good = Vec::with_capacity(uploads.len());
-        for (k, upload) in (1..).zip(uploads) {
+        for upload in uploads {
             if Instant::now() >= by {
                 return Err(no(Code::FileUnchecked));
             }
-            let announced = self.0.store.announced(name, upload, id, self.now()).await.map_err(at_fault)?;
-            let Announced { file, found } = announced.ok_or_else(|| no(Code::FileMissing))?;
+            let file = self.0.store.brought(name, upload, id, self.now()).await.map_err(at_fault)?.ok_or_else(|| no(Code::FileMissing))?;
             let from = record::upload_key(name, upload);
             let Some(there) = self.0.bucket.head(&from).await.map_err(at_fault)? else {
                 if lock(&self.0.not_there).take(Instant::now()) {
-                    tracing::warn!("messenger: a file that was announced is not in the bucket, or the relay may not read it");
+                    tracing::warn!("messenger: a file that was brought is not in the bucket, or the relay may not read it");
                 }
                 return Err(no(Code::FileMissing));
             };
             if there.size != file.size || there.sha256.as_ref() != Some(&file.sha256) {
                 return Err(no(Code::FileMissing));
-            }
-            let found = match found {
-                Some(found) => found,
-                None => {
-                    let found = self.look_into(&from, &there.version, &file).await.map_err(at_fault)?.unwrap_or_default();
-                    self.0.store.searched(name, upload, &file, found).await.map_err(at_fault)?;
-                    found.to_string()
-                }
-            };
-            if !found.is_empty() {
-                return Err(secret(&format!("File {k}"), &found));
             }
             good.push((upload, from, there.version, file));
         }
@@ -789,30 +775,6 @@ impl Service {
             kept.push(Kept { name: file.name, size: file.size, sha256: file.sha256, key, version });
         }
         Ok(kept)
-    }
-
-    /// The first secret of a text file. Of another file only the beginning is read.
-    async fn look_into(&self, key: &str, version: &str, file: &FileToUpload) -> Result<Option<&'static str>, Fault> {
-        let mut head = Vec::new();
-        let mut first = self.0.bucket.read(key, version, Some(file.size.min(TEXT_HEAD as u64))).await?;
-        while let Some(piece) = first.next().await? {
-            head.extend_from_slice(&piece);
-        }
-        // Its connection is free again before the next call.
-        drop(first);
-        if !secrets::is_text(&head) {
-            return Ok(None);
-        }
-        let mut scan = FileScan::new();
-        let mut pieces = self.0.bucket.read(key, version, None).await?;
-        while let Some(piece) = pieces.next().await? {
-            let looked = self.0.cpu.run(move || (scan.piece(&piece), scan)).await.ok_or(Fault::Malformed)?;
-            if looked.0.is_some() {
-                return Ok(looked.0);
-            }
-            scan = looked.1;
-        }
-        self.0.cpu.run(move || scan.finish()).await.ok_or(Fault::Malformed)
     }
 
     async fn waiting(&self, caller: &Caller, mut after: u64) -> Result<Held, Refused> {
@@ -900,19 +862,6 @@ impl Service {
         self.log("step", json!({"id": entry.id, "name": name, "number": entry.number, "state": record::state_word(entry.state), "since": entry.since}));
     }
 
-    async fn download(&self, caller: &Caller, number: u64, k: u32) -> Result<Held, Refused> {
-        let (entry, body, _place) = self.open_message(caller, number).await?;
-        let place = usize::try_from(k).ok().and_then(|k| k.checked_sub(1));
-        let file = place.and_then(|place| body.files.into_iter().nth(place)).ok_or_else(|| no(Code::NoSuchMessage))?;
-        let link = self.0.bucket.download_link(&file.key, &file.version, DOWNLOAD_LINK_S).map_err(at_fault)?;
-        let now = self.now();
-        // Not in the queue: whoever asks for links again and again would push the others' entries out of it.
-        self.0.record.write(record::fetched(&caller.name, &entry, k, now)).await.map_err(at_fault)?;
-        self.log("fetched", json!({"id": entry.id, "name": caller.name, "number": number, "file": k}));
-        let file = FileInfo { index: k, name: file.name, size: file.size, sha256: file.sha256 };
-        self.json(caller, &Download { url: link.url, file, expires_at: now + DOWNLOAD_LINK_S }).await
-    }
-
     /// Ends what `name` did not take in time or before it began anew: the table, the record, the log, the listener. How many.
     async fn expire(&self, name: &str) -> Result<u64, Fault> {
         let mut ended = 0;
@@ -989,6 +938,7 @@ impl Service {
             lost: self.0.record.lost(),
             bucket_good: self.0.record.last_good(),
             table_good: self.0.table_good.load(Ordering::Relaxed),
+            refused_unproven: self.0.refused_unproven.load(Ordering::Relaxed),
         }
     }
 
@@ -1039,10 +989,17 @@ impl Work for Service {
             Route::Message(number) => self.message(caller, number).await,
             Route::Status(number) => self.status(caller, number).await,
             Route::Report(number) => self.report(caller, number, body).await,
-            Route::Download(number, k) => self.download(caller, number, k).await,
-            Route::Listen => Err(no(Code::BadRequest)),
+            Route::Listen | Route::Upload(_) | Route::Download(..) => Err(no(Code::BadRequest)),
         };
         self.counted(Some(&caller.name), answer)
+    }
+
+    async fn upload(&self, caller: &Caller, upload: uuid::Uuid, body: Arriving) -> Result<Held, Refused> {
+        self.counted(Some(&caller.name), self.take_in(caller, upload, body).await)
+    }
+
+    async fn download(&self, caller: &Caller, number: u64, k: u32, cut: CancellationToken) -> Result<Leaving, Refused> {
+        self.counted(Some(&caller.name), self.give_out(caller, number, k, cut).await)
     }
 
     async fn listen(&self, caller: &Caller) -> Result<Listener, Refused> {
@@ -1056,8 +1013,16 @@ impl Work for Service {
         self.counted(Some(&caller.name), entered)
     }
 
-    fn refused(&self, name: Option<&str>, _ip: IpAddr, code: Code) {
+    fn refused(&self, name: Option<&str>, _from: From, code: Code) {
         lock(&self.0.refusals).count(name, code, self.now());
+    }
+
+    /// Only the bastion's side: what the owner is told about this count is to take a key out of the bastion, and a MicroVM has
+    /// none.
+    fn crowded(&self, from: From) {
+        if from == From::Bastion {
+            self.0.refused_unproven.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

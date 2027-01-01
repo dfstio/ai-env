@@ -13,7 +13,7 @@ use ai_env_worker::agent_lists::RevokedEntry;
 use common::aws::{Service, Trouble};
 use common::keys::test_mldsa_key;
 use common::logs::{hear_the_relay, Written};
-use common::post::{claims, new, none, sha256, sign, Agent, World};
+use common::post::{claims, new, sha256, sign, Agent, World};
 use common::rig::{answered, call, catalog_a, T0};
 use common::worker::{Script, TestWorker};
 use serde_json::json;
@@ -46,7 +46,7 @@ async fn every_request_of_the_wire_does_its_work() {
     assert!(presented.now.abs_diff(world.now()) <= 1 && presented.exp.abs_diff(T0 + TOKEN_TTL_S) <= 5);
 
     let (notes, picture) = (b"# Notes\n\nAll good.\n".to_vec(), [vec![0u8, 1, 2, 0xff], vec![7; 9_000]].concat());
-    let files = vec![a.upload(&world.cloud, "notes.md", &notes).await, a.upload(&world.cloud, "picture.png", &picture).await];
+    let files = vec![a.upload("notes.md", &notes).await, a.upload("picture.png", &picture).await];
     let mut ears = b.listen().await;
     let message = NewMessage { kind: Kind::Markdown, files, ..new(&["vm-2", "vm-3"], "**Done**: see the \"notes\" \u{1f600}") };
     let stored = a.send(&message).await.expect("stored");
@@ -62,10 +62,8 @@ async fn every_request_of_the_wire_does_its_work() {
     let states = |of: ai_env_messenger::wire::Status| of.receivers.into_iter().map(|r| (r.name, r.state)).collect::<Vec<_>>();
     assert_eq!(states(a.status(1).await.expect("a status")), [("vm-2".into(), State::Handed), ("vm-3".into(), State::Stored)]);
     for (k, bytes) in [(1, &notes), (2, &picture)] {
-        let link = b.link(1, k).await.expect("a link");
-        let (status, headers, body) = world.cloud.follow("GET", &link.url, &none(), b"").await;
-        assert_eq!((status, &body), (200, bytes));
-        assert_eq!((headers["content-disposition"].as_str(), headers["content-type"].as_str()), ("attachment", "application/octet-stream"));
+        let (what, body) = b.fetch(1, k).await.expect("the file");
+        assert_eq!((&what, &body[..]), (&got.files[k as usize - 1], &bytes[..]));
     }
 
     // The answer names the message by the number that its receiver knows, and its sender gets his own.
@@ -135,7 +133,7 @@ async fn every_refusal_says_what_it_is_and_sends_nothing() {
     assert!(!refused.text.contains("vm-9"), "{}", refused.text);
     let long = "x".repeat(TEXT_MAX + 1);
     assert_eq!(of(new(&["vm-2"], &long)).await.code, Code::TooLarge);
-    assert_eq!(a.post("/v1/files", &json!({"files": vec![json!({"name": "a", "size": 1, "sha256": sha256(b"a")}); 11]})).await.error().code, Code::BadRequest);
+    assert_eq!(a.post("/v1/files", &json!({"files": vec![json!({"name": "a", "size": 1, "sha256": sha256(b"a")}); 2]})).await.error().code, Code::BadRequest);
     assert_eq!(of(NewMessage { kind: Kind::Json, ..new(&["vm-2"], "{\"a\":") }).await.code, Code::BadJson);
     assert_eq!(of(new(&["vm-2"], &password_line())).await.code, Code::SecretFound);
     assert_eq!(of(new(&["vm-2"], &format!("use this: {}", b.token))).await.code, Code::SecretFound);
@@ -172,10 +170,12 @@ async fn every_refusal_says_what_it_is_and_sends_nothing() {
     let refused = few.send(&new(&["vm-3"], "x")).await.expect_err("it rests");
     assert_eq!((refused.code, refused.name.as_deref()), (Code::Paused, Some("vm-3")));
     assert!(refused.until.is_some_and(|until| until.abs_diff(world.now() + 3_600) <= 5), "{refused:?}");
-    let gigabyte = vec![json!({"name": "a", "size": 100_000_000, "sha256": sha256(b"a")}); 10];
+    let hundred = json!({"files": [{"name": "a", "size": 100_000_000, "sha256": sha256(b"a")}]});
     let big = world.agent("vm-5", &["vm-3"]);
-    assert_eq!(big.post("/v1/files", &json!({"files": gigabyte})).await.status, 200);
-    let refused = big.files(&[("a", b"a")]).await.expect_err("used up");
+    for _ in 0..10 {
+        assert_eq!(big.post("/v1/files", &hundred).await.status, 200);
+    }
+    let refused = big.announce("a", b"a").await.expect_err("used up");
     assert_eq!((refused.code, refused.until), (Code::FilesUsedUp, Some((T0 / 86_400 + 1) * 86_400)));
     world.freeze(true);
     let eager = world.agent("vm-6", &["vm-3"]);
@@ -246,7 +246,7 @@ async fn a_refused_token_learns_no_more_than_that() {
     assert_eq!(a.present().await.expect("all of this changed nothing").waiting, 0);
 }
 
-/// Files: one with a secret, one that changed behind S3's back, one that S3 does not give in time. Nothing is sent, and the
+/// Files: one with a secret, one that changed behind S3's back, one that S3 does not copy in time. Nothing is sent, and the
 /// same message goes with a good file.
 #[tokio::test(start_paused = true)]
 async fn a_message_goes_with_checked_files_or_not_at_all() {
@@ -255,34 +255,89 @@ async fn a_message_goes_with_checked_files_or_not_at_all() {
     let big = |inside: &str| [vec![b'a'; 100_000], b"\n".to_vec(), inside.as_bytes().to_vec(), vec![b'b'; 100_000]].concat();
     let line = password_line();
 
-    let secret = a.upload(&world.cloud, "log.txt", &big(&line)).await;
-    let refused = a.send(&NewMessage { files: vec![secret], ..new(&["vm-2"], "the log") }).await.expect_err("a secret");
+    let secret = a.announce("log.txt", &big(&line)).await.expect("a place").upload;
+    let refused = a.bring(&secret, &big(&line)).await.expect_err("a secret");
     assert_eq!(refused.code, Code::SecretFound);
+    assert!(world.cloud.objects("upload/").is_empty(), "S3 has nothing of it");
+    assert_eq!(a.send(&NewMessage { files: vec![secret], ..new(&["vm-2"], "the log") }).await.expect_err("no such file").code, Code::FileMissing);
     assert!(!refused.text.contains(line.split('=').nth(1).expect("a value").trim()), "{}", refused.text);
 
-    let changed = a.upload(&world.cloud, "a.txt", &big("")).await;
+    let changed = a.upload("a.txt", &big("")).await;
     world.cloud.damage(&format!("upload/vm-1/{changed}"));
     a.send(&NewMessage { files: vec![changed], ..new(&["vm-2"], "x") }).await.expect_err("its copy is not what was announced");
-    let changed = a.upload(&world.cloud, "a.txt", b"before").await;
-    let announced = json!({"file": "a.txt", "size": 6, "sha256": sha256(b"behind"), "ttl": world.now() + 1_000});
+    let changed = a.upload("a.txt", b"before").await;
+    let announced = json!({"file": "a.txt", "size": 6, "sha256": sha256(b"behind"), "ttl": world.now() + 1_000, "found": ""});
     world.cloud.put("UPLOAD#vm-1", &changed, announced);
     assert_eq!(a.send(&NewMessage { files: vec![changed], ..new(&["vm-2"], "x") }).await.expect_err("it changed").code, Code::FileMissing);
     // Another agent's upload is none of this one's.
-    let others = b.upload(&world.cloud, "b.txt", b"b").await;
+    let others = b.upload("b.txt", b"b").await;
     assert_eq!(a.send(&NewMessage { files: vec![others], ..new(&["vm-2"], "x") }).await.expect_err("not his").code, Code::FileMissing);
     // Not one byte more or other than was announced gets in.
-    let up = a.files(&[("a.txt", b"abc")]).await.expect("a link").remove(0);
-    assert_eq!(world.cloud.follow("PUT", &up.url, &up.headers, b"abd").await.0, 400);
+    let up = a.announce("a.txt", b"abc").await.expect("a place").upload;
+    for other in [&b"abd"[..], b"ab", b"abcd"] {
+        assert_eq!(a.bring(&up, other).await.expect_err("not that").code, Code::FileMissing);
+    }
 
-    let good = a.upload(&world.cloud, "good.txt", &big("")).await;
+    let good = a.upload("good.txt", &big("")).await;
     let message = NewMessage { files: vec![good], ..new(&["vm-2"], "good") };
-    world.cloud.trouble(Service::S3, "GET upload/", Trouble::Late(Duration::from_secs(3_600)), 1_000);
+    world.cloud.trouble(Service::S3, "HEAD upload/", Trouble::Late(Duration::from_secs(3_600)), 1_000);
     let (sent, ()) = tokio::join!(a.send(&message), world.pass(125));
     assert_eq!(sent.expect_err("S3 hangs").code, Code::StoreFault);
     assert!(world.received("vm-2").is_empty(), "nothing was sent");
     world.cloud.trouble_ends();
     assert_eq!(a.send(&message).await.expect("stored").number, 1);
     assert_eq!(b.read(1).await.expect("the message").files.len(), 1);
+}
+
+/// The line that a request begins with, and its headers, for a body of `len` bytes.
+fn head(agent: &Agent, line: &str, len: usize) -> String {
+    let length = if len > 0 { format!("content-length: {len}\r\n") } else { String::new() };
+    format!("{line} HTTP/1.1\r\nhost: ai-env-relay\r\nai-env-msg: 1\r\nauthorization: Bearer {}\r\n{length}\r\n", agent.token)
+}
+
+/// An upload and a download that end in their middle, whoever ends them: nothing is taken for the whole file, the place is
+/// free, and the same again goes through.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_breaks_off_is_brought_and_fetched_again() {
+    let world = World::new().await;
+    let (a, b) = (world.agent("vm-1", &["vm-2"]), world.agent("vm-2", &["vm-1"]));
+    let file: Vec<u8> = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
+    let ends = |world: &World| {
+        let log = std::fs::read_to_string(world.dir.path().join("messenger.log")).unwrap_or_default();
+        let lines = log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter(|line| line["ev"] == "transfer");
+        lines.map(|line| (line["way"].as_str().expect("a way").to_string(), line["end"].as_str().expect("an end").to_string())).collect::<Vec<_>>()
+    };
+    let last = async |way: &str, end: &str, n: usize| {
+        world.until("the transfer's line", |w| ends(w).len() == n).await;
+        assert_eq!(ends(&world)[n - 1], (way.to_string(), end.to_string()));
+    };
+
+    let upload = a.announce("a.bin", &file).await.expect("a place").upload;
+    let mut stream = a.dial().await.expect("a connection");
+    stream.write_all(head(&a, &format!("PUT /v1/files/{upload}"), file.len()).as_bytes()).await.expect("sent");
+    stream.write_all(&file[..500_000]).await.expect("sent");
+    drop(stream);
+    last("in", "cut", 1).await;
+    assert!(world.cloud.objects("upload/").is_empty());
+    let message = NewMessage { files: vec![upload.clone()], ..new(&["vm-2"], "see the file") };
+    assert_eq!(a.send(&message).await.expect_err("it is not there").code, Code::FileMissing);
+    a.bring(&upload, &file).await.expect("it is there");
+    last("in", "done", 2).await;
+    assert_eq!(a.send(&message).await.expect("stored").number, 1);
+
+    // S3 breaks off: the receiver has a part of it, and its connection ends.
+    world.cloud.trouble(Service::S3, "GET record/", Trouble::Cut, 1);
+    b.try_fetch(1, 1).await.expect_err("a part of it");
+    last("out", "store", 3).await;
+    // The receiver itself goes away.
+    let mut stream = b.dial().await.expect("a connection");
+    stream.write_all(head(&b, "GET /v1/messages/1/files/1", 0).as_bytes()).await.expect("sent");
+    stream.read_exact(&mut [0; 100_000]).await.expect("a part of it");
+    drop(stream);
+    last("out", "cut", 4).await;
+    let (what, bytes) = b.fetch(1, 1).await.expect("the file");
+    assert!(what.sha256 == sha256(&file) && bytes == file);
+    last("out", "done", 5).await;
 }
 
 /// Each call of a send with a file meets each fault three times, as often as the relay asks. The sender hears that it was
@@ -295,7 +350,7 @@ async fn no_fault_of_aws_loses_a_message_or_brings_it_twice() {
     let mut ears = b.listen().await;
     let message = |upload: String, n: u64| NewMessage { files: vec![upload], ..new(&["vm-2"], &format!("message {n}")) };
 
-    let first = message(a.upload(&world.cloud, "a.txt", b"some text").await, 1);
+    let first = message(a.upload("a.txt", b"some text").await, 1);
     let before = world.cloud.calls().len();
     a.send(&first).await.expect("stored");
     world.until("the first step", |w| w.cloud.calls().iter().any(|c| c.contains("/step-"))).await;
@@ -303,7 +358,7 @@ async fn no_fault_of_aws_loses_a_message_or_brings_it_twice() {
     assert_eq!(ears.message().await.number, 1);
 
     let steps = [
-        (Service::Table, "GetItem SEND#"), (Service::Table, "GetItem UPLOAD#"), (Service::S3, "GET upload/"), (Service::S3, "COPY record/"), (Service::S3, "/message.json"),
+        (Service::Table, "GetItem SEND#"), (Service::Table, "GetItem UPLOAD#"), (Service::S3, "HEAD upload/"), (Service::S3, "COPY record/"), (Service::S3, "/message.json"),
         (Service::Table, "GetItem NAMES/vm-2"), (Service::Table, "GetItem PAIR#"), (Service::Table, "PutItem MSG#"), (Service::Table, "TransactWriteItems"), (Service::S3, "/step-"),
     ];
     let mut n = 1;
@@ -311,7 +366,7 @@ async fn no_fault_of_aws_loses_a_message_or_brings_it_twice() {
         assert!(clean.iter().any(|call| call.contains(step)), "{step} is no call of a send: {clean:#?}");
         for trouble in [Trouble::HangUp, Trouble::Lost, Trouble::Status(500, "InternalError"), Trouble::Garbage] {
             n += 1;
-            let message = message(a.upload(&world.cloud, "a.txt", b"some text").await, n);
+            let message = message(a.upload("a.txt", b"some text").await, n);
             world.cloud.trouble(service, step, trouble.clone(), 3);
             let mut tries = 0;
             let stored = loop {
@@ -748,8 +803,7 @@ fn a_call_to_a_data_source_keeps_its_time_whatever_the_messenger_does() {
             });
         }
         let text = "\"".repeat(TEXT_MAX);
-        // All have their connections before the first one sends: this address gets 20 at once, and the listeners want more
-        // for their reports.
+        // All have their connections before the first one sends.
         let mut loud = Vec::new();
         for n in 0..8 {
             let sender = world.agent_of(ai_env_messenger::token::Claims { per_hour: 3_600, ..claims(&format!("loud-{n}"), &to, world.now()) });
@@ -757,12 +811,12 @@ fn a_call_to_a_data_source_keeps_its_time_whatever_the_messenger_does() {
             loud.push(sender);
         }
         for (n, sender) in loud.into_iter().enumerate() {
-            let (cloud, to, text) = (world.cloud.clone(), names[n % 2..n % 2 + 5].to_vec(), text.clone());
+            let (to, text) = (names[n % 2..n % 2 + 5].to_vec(), text.clone());
             work.spawn(async move {
                 let file = vec![b'a'; 3_000_000];
                 loop {
                     let to: Vec<&str> = to.iter().map(String::as_str).collect();
-                    let files = if n < 2 { vec![sender.upload(&cloud, "a.txt", &file).await] } else { vec![] };
+                    let files = if n < 2 { vec![sender.upload("a.txt", &file).await] } else { vec![] };
                     let _ = sender.try_post("/v1/messages", &NewMessage { files, ..new(&to, &text) }).await;
                 }
             });

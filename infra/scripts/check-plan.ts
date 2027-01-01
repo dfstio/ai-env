@@ -31,22 +31,31 @@
 // attachments or the five stack policies (before it, the bootstrap, as the account root, may replace the three deploy
 // policies once, for their frozen descriptions).
 //
-// S9 (plans/s9-contracts.md §7.1 to §7.4, §7.8): the S3 gateway endpoint (Gateway, the region's S3 service, the proxy's
-// route table only, by URN and by value, its policy policies.ts s3EndpointPolicy), the transcripts bucket (its name the
+// S9 (plans/s9-contracts.md §7.1 to §7.4, §7.8): the S3 gateway endpoint (Gateway, the region's S3 service, the route tables
+// of the proxy and of the private relay only, by URN and by value, its policy policies.ts s3EndpointPolicy), the transcripts bucket (its name the
 // account's, forceDestroy) and its settings (versioning, SSE-S3, BucketOwnerEnforced, the four public access blocks,
 // the lifecycle written out again below), the bucket policy (transcriptsBucketPolicy for the endpoint's id, built from
 // that endpoint by URN), and the exact `allow` value: allow.txt next to --egress-config, then the bucket's host
 // (egress-spec.ts allowValue); allow.txt itself names no AWS host (assertEgressSpec).
 //
-// S13 (plans/s13-contracts.md §I-infra.4.4): the relay's nineteen resources: its instance exactly as the proxy's (in the
-// proxy subnet, its own group, address and profile, IMDSv2 hop limit 1, no key pair), its Elastic IP and the
-// association (that address, the relay instance, by URN and by value), its role, inline policy (relayRolePolicy) and SSM
-// attachment, its log group, its artifact object (the artifacts bucket, a hash-keyed key) and the artifact parameter
-// that pins it (that object's key, the bucket, and the uploaded file's hash when the plan carries it); LD-R56 the
-// twentieth, its boot object (the artifacts bucket, a key of its content's hash, its content and no other property),
-// and the user data that pins it (that key and hash, the instance depending on it); its security
-// group's rules by checkRule; the VM group's second rule and NACL entries by checkRule and checkNacl; ai-env-ops' policy
-// built from the relay instance too.
+// S13 (plans/s13-contracts.md §I-infra.4.4): the relay's role, inline policy (relayRolePolicy), SSM attachment, profile and
+// log group, which both relays share.
+//
+// The private relay (private-relay.ts), from RELAY_ENTRANCES=both on: its instance exactly as the proxy's, but in the relay's
+// own subnet, without a public address, with the two fixed addresses, its own group and the relay's profile; its binary (the
+// artifacts bucket, a hash-keyed key) and the parameter that pins it (that object's key, the bucket, and the uploaded file's
+// hash when the plan carries it); LD-R56 its boot script (a key of its content's hash, its content and no other property), and
+// the user data that pins it (that key and hash, the instance depending on it). Always: its subnet, its route table (::/0 to
+// the egress-only gateway and the bastion's address to the peering connection, each target by URN and by value), its group;
+// with the BASTION_ lines our side of that connection, by its id.
+//
+// The old relay (relay.ts) is frozen: each of its parts takes no step but `same`, or `delete` once RELAY_ENTRANCES is gone from
+// the settings. So what its state holds is what runs, and only its network and identity are compared here. One exception: its
+// rule for port 443 from anywhere goes with =private, and is made again on the way back to =moved.
+//
+// RELAY_ENTRANCES moves by one step at a time, forward or back (the setting of the last deploy is the stack's output
+// relayEntrances; a stack without that output is a `public` one), and a step needs what the one before it made. The deletes of
+// a plan are the ones of its step and no others, except the resources of a worker that left WORKERS.
 //
 // microvm61b (plans/go-live-plan.md W2): the workers of --stack-env's WORKERS and RELAY_CA_PEM (the stack's settings file,
 // config/<stack>.env, read as the program reads it: workers-spec.ts; ops.sh plan-gate passes it; without it, or without
@@ -57,26 +66,28 @@
 // URN and by value where known, nothing else), each created after ai-env-deploy-dns and ai-env-ops.
 //
 // The messenger (messenger-spec.ts), with MESSENGER=on in the same file: its table (two string keys, `ttl`, paid per
-// request, nothing else), its bucket held as the transcripts bucket is (its own lifecycle and policy), its log group, its
-// role (messengerTrustPolicy, messengerRolePolicy), its DynamoDB gateway endpoint held as the S3 one is, the relay group's
-// rule for its port and the budget's three more services; its parts after ai-env-deploy-dns, and the relay instance after
-// all of them. Without that line any of these is outside the inventory.
+// request, nothing else), its bucket held as the transcripts bucket is (its own lifecycle and policy, which names our S3
+// endpoint), its log group, its role (messengerTrustPolicy, messengerRolePolicy), its DynamoDB gateway endpoint held as the
+// S3 one is, on the private relay's route table alone, the rules for its port and the budget's three more services; its parts
+// after ai-env-deploy-dns, and the private relay's instance after all of them. Without that line any of these is outside the
+// inventory.
 //
 // IPv6: the VPC has a block of Amazon's and is made or changed after ai-env-deploy-dns, which gives the right to it. Of that
-// block the proxy subnet has the first /64 and the relay instance its one address (relay-spec.ts relayIpv6), each built
-// from the VPC (by URN, and by value once the plan knows the block; unknown only while the VPC is created, replaced or
-// updated). The VM subnet, its route table, NACL and group, the proxy instance and every rule out have no IPv6.
+// block (egress-spec.ts ipv6Plan) the relay's subnet has a /64 and its instance one address, the VMs' subnet another /64, and
+// with vmNetwork DualStack their group and NACL that one address; each is built from the VPC (by URN, and by value once the
+// plan knows the block; unknown only while the VPC is created, replaced or updated). Nothing else has IPv6, the proxy neither.
 //
 // Exit: 0 the plan matches; 1 it does not (each violation on stderr); 2 bad arguments or not a JSON plan.
 import * as fs from "fs";
 import * as path from "path";
 import {
-    ANYWHERE6, DNS_MODES, DOCUMENT_ROLES, egressNames, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY, NET, NaclRuleSpec,
-    PARAMETER_MAX_BYTES, PROVIDERS, PROVIDER_INPUTS, PROXY_PARAMETERS, PROXY_SG_DESCRIPTION, ProxyDocuments, RELAY_SG_DESCRIPTION, RouteSpec, RuleSpec, SG_KEYS, SgKey,
-    VM_SG_DESCRIPTION, allowValue, assertEgressSpec, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, cidrOf, dnsQueryLogGroup, documentFile, documentNames, egressSpec,
-    loadEgressConfig, readAllowText, readProxyDocuments, ruleOwner, stackInventory,
+    ANYWHERE6, DNS_MODES, DOCUMENT_ROLES, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY, Inventory, Ipv6Plan, NET, NaclRuleSpec,
+    PARAMETER_MAX_BYTES, PROVIDERS, PROVIDER_INPUTS, PROXY_PARAMETERS, ProxyDocuments, RELAY6, RouteSpec, RouteTarget, RtKey, RuleSpec, SG_DESCRIPTIONS, SG_KEYS, SgKey, allowValue,
+    assertEgressSpec, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, cidrOf, dnsQueryLogGroup, documentFile, documentNames, egressSpec, ipv6Plan, loadEgressConfig,
+    readAllowText, readProxyDocuments, ruleOwner, sgKeys, sgName, stackEgressNames, stackInventory, stackTotal, toPort,
 } from "../egress-spec";
-import { MESSENGER_RESOURCES, messengerOn } from "../messenger-spec";
+import { ENTRANCES, Entrances, RelayWay, relayWay } from "../entrances";
+import { messengerOn } from "../messenger-spec";
 import {
     BUCKET_PREFIX, BUILD_ROLE_NAME, CONNECTOR_OPERATOR_POLICY_ARN, DEPLOYER_POLICY_NAME, DEPLOYER_USER_NAME, DEPLOY_DNS_POLICY_NAME, DEPLOY_EGRESS_POLICY_NAME,
     DEPLOY_POLICY_NAME, DYNAMODB_ENDPOINT_SERVICE, EGRESS_CHECK_PREFIX, EXECUTION_ROLE_NAME, MESSENGER_LOG_GROUP, MESSENGER_RECORD_PREFIX, MESSENGER_RESOURCE,
@@ -87,7 +98,7 @@ import {
     transcriptsBucketPolicy, WORKERS_RESOURCE, WORKER_SESSION_SECONDS, messengerBucketName, messengerBucketPolicy, messengerEndpointPolicy, messengerRolePolicy,
     messengerTrustPolicy, rolesAnywhereArn, workerRoleName, workerRolePolicy, workerTrustPolicy,
 } from "../policies";
-import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, relayIpv6, renderRelayUserData } from "../relay-spec";
+import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, renderRelayUserData } from "../relay-spec";
 import { NO_WORKERS, WorkersSpec, loadEnvConfig, loadWorkersSpec, workerResourceCount } from "../workers-spec";
 
 /**
@@ -212,21 +223,26 @@ try {
 } catch (e) {
     bad(`allow.txt next to ${egressConfigFile}: ${(e as Error).message}`);
 }
-// microvm61b: the stack's workers, and whether it has the messenger, from its settings file as the program reads it
-// (workers-spec.ts, messenger-spec.ts). Without --stack-env the stack has neither; a file that cannot be read or judged is
-// refused, and then the plan holds neither.
+// microvm61b: the stack's workers, whether it has the messenger, and where it stands between the two relays, from its settings
+// file as the program reads it (workers-spec.ts, messenger-spec.ts, entrances.ts). Without --stack-env the stack has no worker,
+// no messenger and no bastion, and only the private relay; a file that cannot be read or judged is refused, and then the plan
+// is held to the same.
 const stackEnvFile = args.get("stack-env");
 let workers: WorkersSpec = NO_WORKERS;
 let messenger = false;
+let way: RelayWay = { entrances: "done" };
 if (stackEnvFile !== undefined) {
     try {
         workers = loadWorkersSpec(stackEnvFile);
-        messenger = messengerOn(loadEnvConfig(stackEnvFile), stackEnvFile);
+        const stackEnv = loadEnvConfig(stackEnvFile);
+        messenger = messengerOn(stackEnv, stackEnvFile);
+        way = relayWay(stackEnv, stackEnvFile);
     } catch (e) {
         bad(`--stack-env: ${(e as Error).message}`);
     }
 }
-const spec = egressSpec(cfg, messenger);
+const spec = egressSpec(cfg, messenger, way);
+const parts = spec.parts;
 try {
     assertEgressSpec(spec, allowText);
 } catch (e) {
@@ -285,13 +301,84 @@ for (const s of plan.steps ?? []) {
         bad(`${type} ${name}: a ${s.op} step of ai-env-deployer's identity, which the stack already has (an attached policy cannot be deleted, and the deployer would lose a right mid-deploy): only the bootstrap replaces the deploy policies, once; the account root alone removes the identity`);
     }
 }
+
+// ---- the way from the old relay to the private one ----
+const FINISHED: RelayWay = { entrances: "done" };
+const key = (s: Step) => `${stepType(s)}::${stepName(s)}`;
+/** What `more` has beside `less`, as `<type>::<name>`. */
+const beside = (more: Inventory, less: Inventory) => new Set([...more].flatMap(([t, ns]) => ns.filter((n) => !(less.get(t) ?? []).includes(n)).map((n) => `${t}::${n}`)));
+const inventoryOf = (withMessenger: boolean, w: RelayWay) => stackInventory(cfg, image, NO_WORKERS, withMessenger, w);
+/** The old relay's parts, written as what a stack has with it alone; its public way in is one of them. */
+const oldParts = beside(inventoryOf(false, { entrances: "public" }), inventoryOf(false, FINISHED));
+const oldDoor = [...beside(inventoryOf(false, { entrances: "public" }), inventoryOf(false, { entrances: "private" }))];
+const instanceKey = (name: string) => `aws:ec2/instance:Instance::${name}`;
+const oldState = new Set((plan.steps ?? []).filter((s) => s.oldState !== undefined).map(key));
+const oldOutputs = (plan.steps ?? []).find((s) => stepType(s) === STACK_TYPE)?.oldState?.outputs;
+const WAY: readonly Entrances[] = [...ENTRANCES, "done"];
+const target = way.entrances;
+/**
+ * The setting of the last deploy; undefined for a stack that has never had a relay. A stack from before the setting has the
+ * old one and no such output. `make deploy-policies` writes the output too and deletes nothing: while every part of the old
+ * relay that goes with the last step is still there, that step was not made, and the way back is open.
+ */
+const said = oldOutputs?.relayEntrances ?? (oldState.has(instanceKey(NET.relayInstance)) ? "public" : undefined);
+const before = said === "done" && [...oldParts].every((k) => oldDoor.includes(k) || oldState.has(k)) ? "private" : said;
+if (before === undefined) {
+    if (target !== "done") bad(`RELAY_ENTRANCES=${target}: this stack never had the old relay, which is not made any more: leave the line out`);
+} else if (!(WAY as readonly unknown[]).includes(before)) {
+    bad(`the stack's output relayEntrances is ${json(before)}, none of ${WAY.join(", ")}`);
+} else if (Math.abs(WAY.indexOf(before as Entrances) - WAY.indexOf(target)) > 1) {
+    bad(`RELAY_ENTRANCES goes from ${String(before)} to ${target}: one step at a time, in the order ${WAY.join(", ")} (done: without the line), forward or back`);
+} else if (before === "done" && target !== "done") {
+    bad(`RELAY_ENTRANCES=${target}: the old relay is gone, there is no way back to it`);
+}
+// What the step needs must be there already: the output alone says what was set, not what was made.
+if ((target === "both" || target === "moved" || target === "private") && before !== undefined && !oldState.has(instanceKey(NET.relayInstance))) {
+    bad(`RELAY_ENTRANCES=${target}: the stack does not have the old relay's instance ${NET.relayInstance}`);
+}
+if ((target === "moved" || target === "private") && !oldState.has(instanceKey(NET.privateRelay))) {
+    bad(`RELAY_ENTRANCES=${target}: the stack does not have the private relay's instance ${NET.privateRelay} yet (RELAY_ENTRANCES=both makes it)`);
+}
+if (target === "done") {
+    for (const k of oldDoor.filter((x) => oldState.has(x))) bad(`RELAY_ENTRANCES is absent while the stack still has ${k}: shut the old relay's public way in first (RELAY_ENTRANCES=private)`);
+}
+/** Never replaced: an address, a policy or a store that somebody relies on would be another one, or the way out of the VMs would be open or shut meanwhile. */
+const NEVER_REPLACED = new Set([
+    "aws:ec2/vpc:Vpc", "aws:ec2/subnet:Subnet", "aws:ec2/routeTable:RouteTable", "aws:ec2/routeTableAssociation:RouteTableAssociation", "aws:ec2/networkAcl:NetworkAcl",
+    "aws:ec2/networkAclAssociation:NetworkAclAssociation", "aws:ec2/internetGateway:InternetGateway", "aws:ec2/egressOnlyInternetGateway:EgressOnlyInternetGateway",
+    "aws:ec2/securityGroup:SecurityGroup", "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule",
+    "aws-native:lambda:NetworkConnector", "aws:ec2/eip:Eip", "aws:ec2/eipAssociation:EipAssociation", "aws:iam/user:User", "aws:dynamodb/table:Table", "aws:s3/bucket:Bucket",
+]);
+/** Nor these while the old relay stands, which runs with them: its role and log group, its way to S3, its resolvers. */
+const HELD_BY_THE_OLD = new Set([
+    `aws:iam/role:Role::${RELAY_ROLE_NAME}`, `aws:iam/instanceProfile:InstanceProfile::${RELAY_INSTANCE_PROFILE_NAME}`, `aws:iam/rolePolicy:RolePolicy::${RELAY_ROLE_NAME}`,
+    `aws:iam/rolePolicyAttachment:RolePolicyAttachment::${RELAY_ROLE_NAME}-ssm`, `aws:cloudwatch/logGroup:LogGroup::${NET.relayLogGroup}`, `aws:ec2/vpcEndpoint:VpcEndpoint::${NET.s3Endpoint}`,
+    `aws:ec2/vpcDhcpOptions:VpcDhcpOptions::${NET.dhcp}`, `aws:ec2/vpcDhcpOptionsAssociation:VpcDhcpOptionsAssociation::${NET.dhcp}`,
+]);
+/** What a plan may delete, by its step. */
+const mayGo = target === "public" ? beside(inventoryOf(true, { ...way, entrances: "both" }), inventoryOf(false, way))
+    : target === "private" ? new Set(oldDoor)
+        : target === "done" ? new Set([...oldParts].filter((k) => !oldDoor.includes(k)))
+            : new Set<string>();
+/** A worker that left WORKERS takes its role along, and the last one what all of them share. */
+const workerParts = (s: Step) => /^aws:(iam\/role:Role|iam\/rolePolicy:RolePolicy|rolesanywhere\/trustAnchor:TrustAnchor|rolesanywhere\/profile:Profile)$/.test(stepType(s))
+    && (stepName(s) === WORKERS_RESOURCE || stepName(s).startsWith(workerRoleName("")));
+for (const s of plan.steps ?? []) {
+    const k = key(s), what = `${stepType(s)} ${stepName(s)}`;
+    if (s.op === "delete" && !mayGo.has(k) && !workerParts(s)) bad(`${what}: a delete step, which is none of ${way.entrances === "done" ? "a stack without RELAY_ENTRANCES" : `RELAY_ENTRANCES=${target}`}`);
+    if (oldParts.has(k) && s.op !== "same" && s.op !== "delete" && !(s.op === "create" && target === "moved" && oldDoor.includes(k))) {
+        bad(`${what}: a ${s.op} step on a part of the old relay, which takes none but same until it goes (infra/relay.ts freezes it)`);
+    }
+    if (REPLACING.has(s.op) && NEVER_REPLACED.has(stepType(s))) bad(`${what}: a ${s.op} step: refused, this is never replaced`);
+    if (REPLACING.has(s.op) && HELD_BY_THE_OLD.has(k) && oldState.has(instanceKey(NET.relayInstance))) bad(`${what}: a ${s.op} step: refused while the old relay stands, which runs with it`);
+}
 const all = [...byUrn.values()];
 const stacks = all.filter((r) => r.type === STACK_TYPE);
 if (stacks.length !== 1) bad(`${stacks.length} ${STACK_TYPE} resources, expected 1`);
 const stackUrn = stacks[0]?.urn ?? "";
 
 // ---- inventory: every type and name exactly ----
-const inventory = stackInventory(cfg, image, workers, messenger);
+const inventory = stackInventory(cfg, image, workers, messenger, way);
 const found = new Map<string, Res[]>();
 for (const r of all) if (r.type !== STACK_TYPE) found.set(r.type, [...(found.get(r.type) ?? []), r]);
 const types = [...new Set([...inventory.keys(), ...found.keys()])].sort();
@@ -309,13 +396,10 @@ for (const t of types) {
 }
 console.log(`  ${String(all.length).padStart(3)}  resources in total, the stack included (expected ${expectedTotal})`);
 if (all.length !== expectedTotal) bad(`${all.length} resources, expected ${expectedTotal}`);
-// The inventory's own size is pinned (contracts §7.1: S9 took it from 67 and 72 to 75 and 80; S13 took it from 75, 80
-// and 83 to 94, 99 and 102, the relay's nineteen; LD-R56 to 95, 100 and 103, its boot object; IPv6 to 96, 101 and 104, the
-// relay group's second rule for 443; microvm61b adds the
-// workers' 2 and 2 per worker, none without WORKERS; the messenger 14, none without it): a resource added to the stack
-// changes this pin too, where review sees it.
-const pinnedTotal = (cfg.dnsMode === "firewall" ? (cfg.enableDnsQueryLog ? 104 : 101) : 96) + workerResourceCount(workers) + (messenger ? MESSENGER_RESOURCES : 0);
-if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode}, the pin says ${pinnedTotal} (96 in none, 101 in firewall, 104 with the query log; with WORKERS 2 more and 2 per worker; with MESSENGER=on ${MESSENGER_RESOURCES} more)`);
+// The inventory's own size is pinned, counted by hand in egress-spec.ts stackTotal; the workers add 2 and 2 per worker: a
+// resource added to the stack changes this pin too, where review sees it.
+const pinnedTotal = stackTotal(cfg, messenger, way) + workerResourceCount(workers);
+if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode} with RELAY_ENTRANCES ${target}, the pin says ${pinnedTotal}`);
 
 // ---- every resource: a child of the stack, the pinned provider of its package, unprotected, in the region ----
 const providerUrn = (name: string) => all.find((r) => r.type.startsWith("pulumi:providers:") && r.name === name)?.urn;
@@ -359,7 +443,8 @@ const ref = (r: Res, prop: string, targets: Res[], byValue = true) => {
 
 const T = {
     vpc: "aws:ec2/vpc:Vpc", dhcp: "aws:ec2/vpcDhcpOptions:VpcDhcpOptions", dhcpAssoc: "aws:ec2/vpcDhcpOptionsAssociation:VpcDhcpOptionsAssociation",
-    igw: "aws:ec2/internetGateway:InternetGateway", subnet: "aws:ec2/subnet:Subnet", rt: "aws:ec2/routeTable:RouteTable",
+    igw: "aws:ec2/internetGateway:InternetGateway", eigw: "aws:ec2/egressOnlyInternetGateway:EgressOnlyInternetGateway",
+    peering: "aws:ec2/vpcPeeringConnectionAccepter:VpcPeeringConnectionAccepter", subnet: "aws:ec2/subnet:Subnet", rt: "aws:ec2/routeTable:RouteTable",
     rta: "aws:ec2/routeTableAssociation:RouteTableAssociation", nacl: "aws:ec2/networkAcl:NetworkAcl", naclAssoc: "aws:ec2/networkAclAssociation:NetworkAclAssociation",
     defaultSg: "aws:ec2/defaultSecurityGroup:DefaultSecurityGroup", sg: "aws:ec2/securityGroup:SecurityGroup",
     ingress: "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", egress: "aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule",
@@ -410,7 +495,7 @@ const connectorArnOf = (): string | undefined => {
 const names: Names = {
     accountId, region: REGION, bucket: typeof bucketName === "string" ? bucketName : `${UNKNOWN}`, imageName: image.imageName, logGroup: image.logGroup,
     egress: {
-        ...egressNames(cfg),
+        ...stackEgressNames(cfg, way),
         vmSubnetId: idOf((found.get("aws:ec2/subnet:Subnet") ?? []).find((r) => r.name === NET.vms) ?? EMPTY) ?? UNKNOWN,
         vmSecurityGroupId: idOf((found.get("aws:ec2/securityGroup:SecurityGroup") ?? []).find((r) => r.name === cfg.vmSecurityGroupName) ?? EMPTY) ?? UNKNOWN,
         // The connector's ARN, which the runtime policy names (S7 D5). On an existing stack it is the connector's
@@ -419,8 +504,8 @@ const names: Names = {
         // The proxy instance's id, which the ops policy names (S8 operators): likewise its oldState id, unknown only
         // while the instance is created or replaced (then so is the ops policy's document, which iamDoc accepts).
         proxyInstanceId: idOf(one(T.instance, NET.instance)) ?? UNKNOWN,
-        // S13: the relay instance's id, which the ops policy names too (Instances), the same way.
-        relayInstanceId: idOf(one(T.instance, NET.relayInstance)) ?? UNKNOWN,
+        // S13: the relay instance's id, which the ops policy names too (Instances), the same way: of two relays, the private one's.
+        relayInstanceId: idOf(one(T.instance, parts.server ? NET.privateRelay : NET.relayInstance)) ?? UNKNOWN,
     },
     // S9: the transcripts bucket (the account's), and the S3 gateway endpoint's id, which the bucket policy names: its
     // oldState id on an existing stack, unknown only while the endpoint is created (then so is the bucket policy).
@@ -622,18 +707,29 @@ if (vpc !== EMPTY && vpc.op !== "same" && !vpc.dependencies.includes(blockRights
 // The block of a VPC that stays, as the last deploy read it; empty before the deploy that gives it one.
 const vpcStep = (plan.steps ?? []).find((s) => s.urn === vpc.urn && (s.op === "same" || s.op === "update"));
 const block = vpcStep?.oldState?.outputs?.ipv6CidrBlock;
-let v6: { subnet: string; address: string } | undefined;
+let v6: Ipv6Plan | undefined;
 try {
-    v6 = known(block) ? relayIpv6(block) : undefined;
+    v6 = known(block) ? ipv6Plan(block) : undefined;
 } catch (e) {
     bad(`VPC: ${(e as Error).message}`);
 }
-/** `prop` of `r`, whose value is `v`, is that part of the VPC's IPv6 block. */
-const fromBlock = (r: Res, prop: string, v: unknown, part: "subnet" | "address") => {
-    ref(r, prop, [vpc], false);
+/** `v`, read in `prop` of `r`, is what ipv6Plan makes of the VPC's block. `alone`: that value is all that the input is built from. */
+const fromBlock = (r: Res, prop: string, v: unknown, want: string | undefined, alone = true) => {
+    if (alone) ref(r, prop, [vpc], false);
+    else if (!(r.deps[prop] ?? []).includes(vpc.urn)) bad(`${r.type} ${r.name}: ${prop} does not depend on the VPC, whose IPv6 block it is of`);
     if (v === UNKNOWN) {
         if (!CREATING.has(vpc.op) && vpc.op !== "update") bad(`${r.type} ${r.name}: ${prop} is unknown while the VPC is neither created, replaced nor updated: cannot prove it is of its IPv6 block`);
-    } else if (!known(v) || v !== v6?.[part]) bad(`${r.type} ${r.name}: ${prop} ${json(v)} is not ${v6?.[part] ?? "of the VPC's IPv6 block, which the plan does not know"}`);
+    } else if (!known(v) || v !== want) bad(`${r.type} ${r.name}: ${prop} ${json(v)} is not ${want ?? "of the VPC's IPv6 block, which the plan does not know"}`);
+};
+/** The network of a rule of the VMs' group or NACL: the private relay's IPv6 address as RELAY6, the spec's word for it. */
+const vmPeer = (r: Res, prop: string, v4: unknown, network6: unknown, alone: boolean): string | undefined => {
+    if (set(v4) || !parts.vmIpv6 || !(network6 === UNKNOWN || (typeof network6 === "string" && network6.endsWith("/128")))) return cidrOf(v4, network6);
+    fromBlock(r, prop, network6, v6 && `${v6.address}/128`, alone);
+    return RELAY6;
+};
+/** A step that makes or changes `r` comes after the policy that gives the deployer the right to it. */
+const afterRights = (r: Res) => {
+    if (r !== EMPTY && r.op !== "same" && !r.dependencies.includes(blockRights.urn)) bad(`${r.type} ${r.name}: a ${r.op} step that does not depend on ${DEPLOY_DNS_POLICY_NAME} (its new version gives the deployer the right to it)`);
 };
 const dhcp = one(T.dhcp, NET.dhcp);
 eq("DHCP domainNameServers", dhcp.i.domainNameServers, cfg.resolvers);
@@ -644,15 +740,35 @@ ref(dhcpAssoc, "dhcpOptionsId", [dhcp]);
 const igw = one(T.igw, NET.igw);
 ref(igw, "vpcId", [vpc]);
 
-const subnets = { proxy: one(T.subnet, NET.proxy), vms: one(T.subnet, NET.vms) };
-const tables = { proxy: one(T.rt, NET.proxy), vms: one(T.rt, NET.vms) };
-for (const t of ["proxy", "vms"] as const) {
+// The private relay's way out, over IPv6 and for connections from inside alone; and our side of the connection that the
+// bastion's network asked for, exactly the one of the settings.
+const eigw = one(T.eigw, NET.eigw);
+ref(eigw, "vpcId", [vpc]);
+afterRights(eigw);
+const accepter = one(T.peering, NET.bastion);
+if (way.bastion !== undefined) {
+    eq("the bastion's connection vpcPeeringConnectionId", accepter.i.vpcPeeringConnectionId, way.bastion.peering);
+    eq("the bastion's connection autoAccept", accepter.i.autoAccept, true);
+    for (const k of userKeys(accepter.i)) if (!["vpcPeeringConnectionId", "autoAccept", "tags", "region"].includes(k)) bad(`${accepter.type} ${accepter.name}: input ${k} must be unset`);
+    afterRights(accepter);
+}
+
+const RT_KEYS: readonly RtKey[] = ["proxy", "vms", "relay"];
+const byTable = <X>(f: (t: RtKey) => X): Record<RtKey, X> => ({ proxy: f("proxy"), vms: f("vms"), relay: f("relay") });
+const subnets = byTable((t) => one(T.subnet, NET[t])), tables = byTable((t) => one(T.rt, NET[t])), associations = byTable((t) => one(T.rta, NET[t]));
+const subnetCidrs: Record<RtKey, string> = { proxy: cfg.proxySubnetCidr, vms: cfg.vmSubnetCidr, relay: cfg.relaySubnetCidr };
+/** What a route may lead to: its input, and the resource that it must be. */
+const targets: readonly [RouteTarget, string, Res][] = [["igw", "gatewayId", igw], ["eigw", "egressOnlyGatewayId", eigw], ["peering", "vpcPeeringConnectionId", accepter]];
+const leads: Record<RtKey, Res[]> = { proxy: [igw], vms: [], relay: [eigw, ...(way.bastion === undefined ? [] : [accepter])] };
+for (const t of RT_KEYS) {
     const s = subnets[t];
-    eq(`subnet ${s.name} cidrBlock`, s.i.cidrBlock, t === "proxy" ? cfg.proxySubnetCidr : cfg.vmSubnetCidr);
+    const own6 = t === "proxy" ? undefined : t;
+    eq(`subnet ${s.name} cidrBlock`, s.i.cidrBlock, subnetCidrs[t]);
     eq(`subnet ${s.name} availabilityZoneId`, s.i.availabilityZoneId, cfg.azId);
     eq(`subnet ${s.name} mapPublicIpOnLaunch`, s.i.mapPublicIpOnLaunch, false);
-    absent(s, ["assignIpv6AddressOnCreation", "ipv6Native", "enableDns64", "mapCustomerOwnedIpOnLaunch", "customerOwnedIpv4Pool", "outpostArn", ...(t === "vms" ? ["ipv6CidrBlock"] : [])]);
-    if (t === "proxy") fromBlock(s, "ipv6CidrBlock", s.i.ipv6CidrBlock, "subnet");
+    absent(s, ["assignIpv6AddressOnCreation", "ipv6Native", "enableDns64", "mapCustomerOwnedIpOnLaunch", "customerOwnedIpv4Pool", "outpostArn", ...(own6 === undefined ? ["ipv6CidrBlock"] : [])]);
+    if (own6 !== undefined) fromBlock(s, "ipv6CidrBlock", s.i.ipv6CidrBlock, v6?.[own6]);
+    if (t !== "proxy") afterRights(s);
     ref(s, "vpcId", [vpc]);
     const rt = tables[t];
     ref(rt, "vpcId", [vpc]);
@@ -660,15 +776,20 @@ for (const t of ["proxy", "vms"] as const) {
     const routes = Array.isArray(rt.i.routes) ? (rt.i.routes as Record<string, unknown>[]) : undefined;
     if (routes === undefined) bad(`route table ${rt.name}: routes must be an explicit list`);
     const specRoutes: RouteSpec[] = (routes ?? []).map((r) => {
-        const other = userKeys(r).filter((k) => k !== "cidrBlock" && k !== "ipv6CidrBlock" && k !== "gatewayId");
         const to = cidrOf(r.cidrBlock, r.ipv6CidrBlock);
-        if (other.length > 0 || to === undefined) bad(`route table ${rt.name}: route ${json(r.cidrBlock ?? r.ipv6CidrBlock)} has ${userKeys(r).join(", ")} (only an IPv4 CIDR or ${ANYWHERE6} to the internet gateway)`);
-        return { cidr: String(to), target: "igw" };
+        const via = targets.filter(([, k]) => set(r[k]));
+        if (to === undefined || via.length !== 1 || userKeys(r).length !== 2) {
+            bad(`route table ${rt.name}: route ${json(r.cidrBlock ?? r.ipv6CidrBlock)} has ${userKeys(r).join(", ")} (exactly one network and one target, a gateway or the bastion's connection)`);
+            return { cidr: String(to), target: "igw" };
+        }
+        const [lead, k, res] = via[0];
+        if (known(r[k]) && known(res.id) && r[k] !== res.id) bad(`route table ${rt.name}: route ${to} ${k} ${String(r[k])} is not ${res.type} ${res.name} (${res.id})`);
+        return { cidr: to, target: lead };
     });
-    const rr = checkRoutes(t, specRoutes);
+    const rr = checkRoutes(t, specRoutes, way);
     if (rr) bad(`route table ${rt.name}: ${rr}`);
-    ref(rt, "routes", t === "proxy" ? [igw] : []);
-    const a = one(T.rta, t === "proxy" ? NET.proxy : NET.vms);
+    ref(rt, "routes", leads[t]);
+    const a = associations[t];
     ref(a, "subnetId", [s]);
     ref(a, "routeTableId", [rt]);
     absent(a, ["gatewayId"]);
@@ -681,12 +802,12 @@ const naclRules = (dir: "ingress" | "egress"): NaclRuleSpec[] => {
     const list = nacl.i[dir];
     if (!Array.isArray(list)) { bad(`network ACL ${nacl.name}: ${dir} must be an explicit list`); return []; }
     return (list as Record<string, unknown>[]).map((r) => {
-        const other = userKeys(r).filter((k) => !["ruleNo", "protocol", "action", "cidrBlock", "fromPort", "toPort"].includes(k));
+        const other = userKeys(r).filter((k) => !["ruleNo", "protocol", "action", "cidrBlock", "ipv6CidrBlock", "fromPort", "toPort"].includes(k));
         if (other.length > 0) bad(`network ACL ${nacl.name}: ${dir} rule ${json(r.ruleNo)} has ${other.join(", ")}`);
-        return { ruleNo: r.ruleNo, protocol: r.protocol, action: r.action, cidr: r.cidrBlock, fromPort: r.fromPort, toPort: r.toPort } as NaclRuleSpec;
+        return { ruleNo: r.ruleNo, protocol: r.protocol, action: r.action, cidr: vmPeer(nacl, dir, r.cidrBlock, r.ipv6CidrBlock, true), fromPort: r.fromPort, toPort: r.toPort } as NaclRuleSpec;
     });
 };
-const naclProblem = checkNacl(cfg, naclRules("ingress"), naclRules("egress"));
+const naclProblem = checkNacl(cfg, naclRules("ingress"), naclRules("egress"), messenger, way);
 if (naclProblem) bad(`network ACL ${nacl.name}: ${naclProblem}`);
 const naclAssoc = one(T.naclAssoc, NET.vms);
 ref(naclAssoc, "networkAclId", [nacl]);
@@ -697,13 +818,11 @@ const defaultSg = one(T.defaultSg, NET.defaultSecurityGroup);
 ref(defaultSg, "vpcId", [vpc]);
 eq("default SG ingress", defaultSg.i.ingress, []);
 eq("default SG egress", defaultSg.i.egress, []);
-const sgNames: Record<SgKey, string> = { vm: cfg.vmSecurityGroupName, proxy: cfg.proxySecurityGroupName, relay: cfg.relaySecurityGroupName };
-const sgDescriptions: Record<SgKey, string> = { vm: VM_SG_DESCRIPTION, proxy: PROXY_SG_DESCRIPTION, relay: RELAY_SG_DESCRIPTION };
-const sgs = { vm: one(T.sg, sgNames.vm), proxy: one(T.sg, sgNames.proxy), relay: one(T.sg, sgNames.relay) };
-for (const k of SG_KEYS) {
+const sgs = Object.fromEntries(SG_KEYS.map((k) => [k, one(T.sg, sgName(cfg, k))])) as Record<SgKey, Res>;
+for (const k of sgKeys(spec)) {
     const g = sgs[k];
-    eq(`SG ${g.name} name`, g.i.name, sgNames[k]);
-    eq(`SG ${g.name} description`, g.i.description, sgDescriptions[k]);
+    eq(`SG ${g.name} name`, g.i.name, sgName(cfg, k));
+    eq(`SG ${g.name} description`, g.i.description, SG_DESCRIPTIONS[k]);
     absent(g, ["ingress", "egress", "namePrefix"]);
     ref(g, "vpcId", [vpc]);
 }
@@ -714,16 +833,16 @@ for (const r of [...(found.get(T.ingress) ?? []), ...(found.get(T.egress) ?? [])
     absent(r, ["prefixListId"]);
     const peers = [r.i.cidrIpv4, r.i.cidrIpv6, r.i.referencedSecurityGroupId].filter(set).length;
     if (peers !== 1) { bad(`${r.type} ${r.name}: exactly one peer (cidrIpv4, cidrIpv6 or referencedSecurityGroupId)`); continue; }
-    const from = cidrOf(r.i.cidrIpv4, r.i.cidrIpv6);
-    if (from === undefined && !set(r.i.referencedSecurityGroupId)) { bad(`${r.type} ${r.name}: cidrIpv6 takes ${ANYWHERE6} alone and cidrIpv4 no IPv6, got ${json(r.i.cidrIpv6 ?? r.i.cidrIpv4)}`); continue; }
-    if (r.i.fromPort !== r.i.toPort) { bad(`${r.type} ${r.name}: one port only, got ${json(r.i.fromPort)}-${json(r.i.toPort)}`); continue; }
+    const from = owner === "vm" ? vmPeer(r, "cidrIpv6", r.i.cidrIpv4, r.i.cidrIpv6, true) : cidrOf(r.i.cidrIpv4, r.i.cidrIpv6);
+    if (from === undefined && !set(r.i.referencedSecurityGroupId)) { bad(`${r.type} ${r.name}: cidrIpv6 takes ${ANYWHERE6} or one address (/128), and cidrIpv4 no IPv6, got ${json(r.i.cidrIpv6 ?? r.i.cidrIpv4)}`); continue; }
+    if (r.i.toPort !== toPort({ protocol: r.i.ipProtocol as RuleSpec["protocol"], port: r.i.fromPort as number })) { bad(`${r.type} ${r.name}: one port only, got ${json(r.i.fromPort)}-${json(r.i.toPort)}`); continue; }
     if (set(r.i.referencedSecurityGroupId)) ref(r, "referencedSecurityGroupId", [sgs.vm]);
     else ref(r, "referencedSecurityGroupId", []);
     const rule: RuleSpec = {
         direction: r.type === T.ingress ? "ingress" : "egress", protocol: r.i.ipProtocol as RuleSpec["protocol"], port: r.i.fromPort as number,
         peer: from !== undefined ? { cidr: from } : { sg: "vm" }, description: "",
     };
-    const p = checkRule(cfg, owner, rule, messenger);
+    const p = checkRule(cfg, owner, rule, messenger, way);
     if (p) bad(`${r.type} ${r.name}: ${p}`);
 }
 
@@ -768,110 +887,122 @@ if (!squid.includes(`${cfg.proxyIp}:${cfg.proxyPort}`) || !squid.includes(cfg.vm
 const squidGroup = one(T.logGroup, NET.logGroup);
 eq("squid log group", [squidGroup.i.name, squidGroup.i.retentionInDays], [cfg.logGroup, cfg.logRetentionDays]);
 
-// ---- S13: the relay, as the proxy is checked ----
+// ---- S13: what both relays share ----
 const relayRole = one(T.role, RELAY_ROLE_NAME);
 const relayProfile = one(T.profile, RELAY_INSTANCE_PROFILE_NAME);
 ref(relayProfile, "role", [relayRole]);
-const relayInst = one(T.instance, NET.relayInstance);
-eq("relay instance privateIp", relayInst.i.privateIp, cfg.relayIp);
-eq("relay instance associatePublicIpAddress", relayInst.i.associatePublicIpAddress, true);
-eq("relay instance instanceType", relayInst.i.instanceType, cfg.relayInstanceType);
-const relayMd = (relayInst.i.metadataOptions ?? {}) as Record<string, unknown>;
-eq("relay instance IMDS", [relayMd.httpTokens, relayMd.httpPutResponseHopLimit], ["required", 1]);
-const relayRoot = (relayInst.i.rootBlockDevice ?? {}) as Record<string, unknown>;
-eq("relay instance root volume", [relayRoot.volumeType, relayRoot.volumeSize, relayRoot.encrypted], ["gp3", 8, true]);
-eq("relay instance credits", ((relayInst.i.creditSpecification ?? {}) as Record<string, unknown>).cpuCredits, "standard");
-eq("relay instance userDataReplaceOnChange", relayInst.i.userDataReplaceOnChange, true);
-if (relayInst.i.sourceDestCheck === false) bad("relay instance: sourceDestCheck must stay on");
-for (const k of ["ami", "userData"]) present(relayInst, k);
-absent(relayInst, ["keyName", "networkInterfaces", "ipv6AddressCount", "secondaryPrivateIps", "securityGroups", "launchTemplate"]);
-// One address; the whole list is unknown while the VPC's block is.
-const relayV6 = relayInst.i.ipv6Addresses;
-fromBlock(relayInst, "ipv6Addresses", Array.isArray(relayV6) && relayV6.length === 1 ? relayV6[0] : relayV6, "address");
-ref(relayInst, "subnetId", [subnets.proxy]);
-ref(relayInst, "vpcSecurityGroupIds", [sgs.relay]);
-eq("relay instance security groups", (Array.isArray(relayInst.i.vpcSecurityGroupIds) ? relayInst.i.vpcSecurityGroupIds : []).length, 1);
-ref(relayInst, "iamInstanceProfile", [relayProfile]);
 const relaySsm = one(T.attachment, `${RELAY_ROLE_NAME}-ssm`);
 eq("relay managed policy", relaySsm.i.policyArn, SSM_INSTANCE_POLICY_ARN);
 ref(relaySsm, "role", [relayRole]);
-// Its Elastic IP: a VPC address and nothing else; the association binds exactly it to the relay instance (by URN, and
-// by value where known: a VPC address's id is its allocation id).
-const relayEip = one(T.eip, NET.relayEip);
-eq("relay EIP domain", relayEip.i.domain, "vpc");
-absent(relayEip, ["instance", "networkInterface", "associateWithPrivateIp", "address", "publicIpv4Pool", "customerOwnedIpv4Pool", "ipamPoolId", "networkBorderGroup"]);
-const relayEipAssoc = one(T.eipAssoc, NET.relayEip);
-ref(relayEipAssoc, "allocationId", [relayEip]);
-ref(relayEipAssoc, "instanceId", [relayInst]);
-absent(relayEipAssoc, ["networkInterfaceId", "privateIpAddress", "publicIp", "allowReassociation"]);
 const relayGroup = one(T.logGroup, NET.relayLogGroup);
 eq("relay log group", [relayGroup.i.name, relayGroup.i.retentionInDays], [cfg.relayLogGroup, cfg.relayLogRetentionDays]);
+
+// ---- the old relay: every step on its parts is judged above; here its address, its group and its profile, as its state has them ----
+const oldInst = one(T.instance, NET.relayInstance);
+if (parts.old) {
+    eq("old relay instance privateIp", oldInst.i.privateIp, cfg.relayIp);
+    ref(oldInst, "subnetId", [subnets.proxy]);
+    ref(oldInst, "vpcSecurityGroupIds", [sgs.relay]);
+    ref(oldInst, "iamInstanceProfile", [relayProfile]);
+    absent(oldInst, ["keyName", "networkInterfaces", "ipv6AddressCount", "ipv6Addresses", "secondaryPrivateIps", "securityGroups", "launchTemplate"]);
+    // Its Elastic IP: a VPC address; the association binds exactly it to the old relay (by URN, and by value where known: a
+    // VPC address's id is its allocation id).
+    const eip = one(T.eip, NET.relayEip), eipAssoc = one(T.eipAssoc, NET.relayEip);
+    eq("relay EIP domain", eip.i.domain, "vpc");
+    ref(eipAssoc, "allocationId", [eip]);
+    ref(eipAssoc, "instanceId", [oldInst]);
+}
+
+// ---- the private relay, as the proxy is checked, but never with a public address ----
+const relayInst = one(T.instance, NET.privateRelay);
+/** An input that is not known yet: accepted only while what it is built from is created or replaced, or the VPC gets its IPv6 block. */
+const notYet = (r: Res, prop: string) => r.i[prop] === UNKNOWN && (r.deps[prop] ?? []).some((u) => CREATING.has(byUrn.get(u)?.op ?? "") || (u === vpc.urn && vpc.op === "update"));
+if (parts.server) {
+    eq("private relay instance privateIp", relayInst.i.privateIp, cfg.relayPrivateIp);
+    eq("private relay instance associatePublicIpAddress", relayInst.i.associatePublicIpAddress, false);
+    eq("private relay instance instanceType", relayInst.i.instanceType, cfg.privateRelayInstanceType);
+    const relayMd = (relayInst.i.metadataOptions ?? {}) as Record<string, unknown>;
+    eq("private relay instance IMDS", [relayMd.httpTokens, relayMd.httpPutResponseHopLimit], ["required", 1]);
+    const relayRoot = (relayInst.i.rootBlockDevice ?? {}) as Record<string, unknown>;
+    eq("private relay instance root volume", [relayRoot.volumeType, relayRoot.volumeSize, relayRoot.encrypted], ["gp3", 8, true]);
+    eq("private relay instance credits", ((relayInst.i.creditSpecification ?? {}) as Record<string, unknown>).cpuCredits, "standard");
+    eq("private relay instance userDataReplaceOnChange", relayInst.i.userDataReplaceOnChange, true);
+    if (relayInst.i.sourceDestCheck === false) bad("private relay instance: sourceDestCheck must stay on");
+    for (const k of ["ami", "userData"]) present(relayInst, k);
+    absent(relayInst, ["keyName", "networkInterfaces", "ipv6AddressCount", "secondaryPrivateIps", "securityGroups", "launchTemplate"]);
+    // One address; the whole list is unknown while the VPC's block is.
+    const relayV6 = relayInst.i.ipv6Addresses;
+    fromBlock(relayInst, "ipv6Addresses", Array.isArray(relayV6) && relayV6.length === 1 ? relayV6[0] : relayV6, v6?.address);
+    ref(relayInst, "subnetId", [subnets.relay]);
+    ref(relayInst, "vpcSecurityGroupIds", [sgs.private]);
+    eq("private relay instance security groups", (Array.isArray(relayInst.i.vpcSecurityGroupIds) ? relayInst.i.vpcSecurityGroupIds : []).length, 1);
+    ref(relayInst, "iamInstanceProfile", [relayProfile]);
+    // Its first boot needs its way to S3 and its rights.
+    const early = [associations.relay, one(T.endpoint, NET.s3Endpoint), one(T.rolePolicy, RELAY_ROLE_NAME)].filter((r) => r !== EMPTY && !relayInst.dependencies.includes(r.urn));
+    if (relayInst !== EMPTY && early.length > 0) bad(`${relayInst.type} ${relayInst.name}: does not depend on ${early.map((r) => r.urn.split("::").slice(-2).join("::")).join(", ")} (its first boot fetches its files through them)`);
+}
 // Its boot script (LD-R56): one object of the artifacts bucket, keyed by its content's hash, holding its content and no
 // other property of its type; and the instance that fetches it: depending on it, its user data the rendering of
 // user-data.sh next to --egress-config for that key and hash (a replaced object runs nothing). Unknown only while what
-// it is built from (the artifacts bucket) is created or replaced.
-const relayBoot = one(T.object, NET.relayBoot);
+// it is built from (the artifacts bucket, the VPC's IPv6 block) is created or changed.
+const relayBoot = one(T.object, NET.privateRelayBoot);
 if (relayBoot !== EMPTY) {
     ref(relayBoot, "bucket", [bucketRes]);
-    const key = relayBoot.i.key, content = relayBoot.i.content;
-    if (!(typeof key === "string" && RELAY_BOOT_KEY_RE.test(key))) bad(`relay boot key: ${json(key)} is not relay/ai-env-relay-boot-<sha256[:16]>`);
-    eq("relay boot contentType", relayBoot.i.contentType, "text/x-shellscript");
+    const { key: bootKey, content } = relayBoot.i;
+    const later = notYet(relayBoot, "key") && notYet(relayBoot, "content");
+    if (!later && !(typeof bootKey === "string" && RELAY_BOOT_KEY_RE.test(bootKey))) bad(`private relay boot key: ${json(bootKey)} is not relay/ai-env-relay-boot-<sha256[:16]>`);
+    eq("private relay boot contentType", relayBoot.i.contentType, "text/x-shellscript");
     absent(relayBoot, ["source", "contentBase64", "sourceHash", "etag", "acl", "bucketKeyEnabled", "cacheControl", "checksumAlgorithm", "contentDisposition", "contentEncoding", "contentLanguage",
         "forceDestroy", "kmsKeyId", "metadata", "objectLockLegalHoldStatus", "objectLockMode", "objectLockRetainUntilDate", "overrideProvider", "serverSideEncryption", "storageClass", "websiteRedirect"]);
-    if (!known(content)) bad(`${relayBoot.type} ${relayBoot.name}: content is ${content === UNKNOWN ? "unknown" : "missing"}, not the rendered boot script`);
-    else {
+    if (relayInst !== EMPTY && !relayInst.dependencies.includes(relayBoot.urn)) bad(`${relayInst.type} ${relayInst.name}: does not depend on ${relayBoot.urn.split("::").slice(-2).join("::")}, which its user data fetches`);
+    const userData = relayInst.i.userData;
+    if (relayInst !== EMPTY && !known(userData) && !notYet(relayInst, "userData")) {
+        bad(`${relayInst.type} ${relayInst.name}: userData is ${userData === UNKNOWN ? `unknown on a ${relayInst.op} step whose inputs all exist` : json(userData)}: cannot prove it pins the boot object`);
+    }
+    if (known(content)) {
         const pin = relayBootPin(content);
-        if (key !== pin.bootKey) bad(`relay boot key: ${json(key)} is not its content's, ${pin.bootKey}`);
-        if (relayInst !== EMPTY && !relayInst.dependencies.includes(relayBoot.urn)) bad(`${relayInst.type} ${relayInst.name}: does not depend on ${relayBoot.urn.split("::").slice(-2).join("::")}, which its user data fetches`);
-        const userData = relayInst.i.userData;
+        if (bootKey !== pin.bootKey) bad(`private relay boot key: ${json(bootKey)} is not its content's, ${pin.bootKey}`);
         if (known(userData)) {
-            if (!userData.includes(`'${pin.bootKey}'`) || !userData.includes(`'${pin.bootSha256}'`)) bad(`relay instance userData does not pin the boot object's key and SHA-256 (${pin.bootKey})`);
+            if (!userData.includes(`'${pin.bootKey}'`) || !userData.includes(`'${pin.bootSha256}'`)) bad(`private relay instance userData does not pin the boot object's key and SHA-256 (${pin.bootKey})`);
             else if (typeof bucketName === "string") {
                 let want: string | undefined;
                 try {
-                    want = renderRelayUserData(bucketName, pin, REGION, path.join(path.dirname(egressConfigFile), "relay"));
+                    want = renderRelayUserData(bucketName, pin, REGION, cfg.relayResolvers6, path.join(path.dirname(egressConfigFile), "relay"));
                 } catch (e) {
-                    bad(`relay instance userData: ${(e as Error).message}`);
+                    bad(`private relay instance userData: ${(e as Error).message}`);
                 }
-                if (want !== undefined && userData !== want) bad("relay instance userData is not relay/user-data.sh rendered for the boot object");
+                if (want !== undefined && userData !== want) bad("private relay instance userData is not relay/user-data.sh rendered for the boot object");
             }
-        } else if (relayInst !== EMPTY && userData !== UNKNOWN) {
-            bad(`${relayInst.type} ${relayInst.name}: userData is ${json(userData)}, neither text nor unknown: cannot prove it pins the boot object`);
-        } else if (relayInst !== EMPTY && !(relayInst.deps.userData ?? []).some((u) => CREATING.has(byUrn.get(u)?.op ?? ""))) {
-            bad(`${relayInst.type} ${relayInst.name}: userData is unknown on a ${relayInst.op} step whose inputs all exist: cannot prove it pins the boot object`);
         }
-    }
+    } else if (!later) bad(`${relayBoot.type} ${relayBoot.name}: content is ${content === UNKNOWN ? "unknown" : "missing"}, not the rendered boot script`);
 }
 // Its binary: a hash-keyed object of the artifacts bucket, and the parameter that pins it (the reload unit installs
 // exactly that object, by its SHA-256).
-const relayObject = one(T.object, NET.relayArtifact);
+const relayObject = one(T.object, NET.privateRelayBinary);
 if (relayObject !== EMPTY) {
     ref(relayObject, "bucket", [bucketRes]);
-    if (!(typeof relayObject.i.key === "string" && RELAY_KEY_RE.test(relayObject.i.key))) bad(`relay artifact key: ${json(relayObject.i.key)} is not relay/ai-env-relay-<sha256[:16]>`);
-    eq("relay artifact contentType", relayObject.i.contentType, "application/octet-stream");
+    if (!(typeof relayObject.i.key === "string" && RELAY_KEY_RE.test(relayObject.i.key))) bad(`private relay binary key: ${json(relayObject.i.key)} is not relay/ai-env-relay-<sha256[:16]>`);
+    eq("private relay binary contentType", relayObject.i.contentType, "application/octet-stream");
     present(relayObject, "source");
 }
-const relayParam = one(T.parameter, NET.relayArtifactParameter);
+const relayParam = one(T.parameter, NET.relayBinaryParameter);
 if (relayParam !== EMPTY) {
-    eq("relay artifact parameter name", relayParam.i.name, `${cfg.relayParameterPrefix}/artifact`);
-    eq("relay artifact parameter type/tier", [relayParam.i.type, relayParam.i.tier], ["String", "Standard"]);
+    eq("private relay binary parameter name", relayParam.i.name, `${cfg.relayParameterPrefix}/binary`);
+    eq("private relay binary parameter type/tier", [relayParam.i.type, relayParam.i.tier], ["String", "Standard"]);
     absent(relayParam, ["value", "valueWo", "keyId"]);
     const v = relayParam.i.insecureValue;
     if (!known(v)) {
-        // As iamDoc: unknown only while what it is built from (the artifacts bucket, the object) is created or replaced.
-        if (!(relayParam.deps.insecureValue ?? []).some((u) => CREATING.has(byUrn.get(u)?.op ?? ""))) {
-            bad(`${relayParam.type} ${relayParam.name}: insecureValue is unknown on a ${relayParam.op} step whose inputs all exist: cannot prove it pins the uploaded binary`);
-        }
+        if (!notYet(relayParam, "insecureValue")) bad(`${relayParam.type} ${relayParam.name}: insecureValue is unknown on a ${relayParam.op} step whose inputs all exist: cannot prove it pins the uploaded binary`);
     } else if (Buffer.byteLength(v) > PARAMETER_MAX_BYTES) {
-        bad(`relay artifact parameter: over ${PARAMETER_MAX_BYTES} bytes`);
+        bad(`private relay binary parameter: over ${PARAMETER_MAX_BYTES} bytes`);
     } else {
         const a = parseRelayArtifactValue(v);
-        if (typeof a === "string") bad(`relay artifact parameter: ${a}`);
+        if (typeof a === "string") bad(`private relay binary parameter: ${a}`);
         else {
-            if (a.key !== relayObject.i.key) bad(`relay artifact parameter: key ${a.key} is not the artifact object's key ${json(relayObject.i.key)}`);
-            if (typeof bucketName === "string" && a.bucket !== bucketName) bad(`relay artifact parameter: bucket ${a.bucket} is not the artifacts bucket ${bucketName}`);
+            if (a.key !== relayObject.i.key) bad(`private relay binary parameter: key ${a.key} is not the binary object's key ${json(relayObject.i.key)}`);
+            if (typeof bucketName === "string" && a.bucket !== bucketName) bad(`private relay binary parameter: bucket ${a.bucket} is not the artifacts bucket ${bucketName}`);
             const source = relayObject.i.source as { hash?: unknown } | undefined;
-            if (source !== null && typeof source === "object" && typeof source.hash === "string" && source.hash !== a.sha256) bad("relay artifact parameter: sha256 is not the uploaded file's");
+            if (source !== null && typeof source === "object" && typeof source.hash === "string" && source.hash !== a.sha256) bad("private relay binary parameter: sha256 is not the uploaded file's");
         }
     }
 }
@@ -880,7 +1011,7 @@ if (relayParam !== EMPTY) {
 const conn = one(T.connector, cfg.connectorName);
 const vec = (((conn.i.configuration ?? {}) as Record<string, unknown>).vpcEgressConfiguration ?? {}) as Record<string, unknown>;
 eq("connector name", conn.i.name, cfg.connectorName);
-eq("connector networkProtocol", vec.networkProtocol, "IPv4");
+eq("connector networkProtocol", vec.networkProtocol, parts.vmIpv6 ? "DualStack" : "IPv4");
 eq("connector associatedComputeResourceTypes", vec.associatedComputeResourceTypes, ["MicroVm"]);
 eq("connector subnetIds count", (Array.isArray(vec.subnetIds) ? vec.subnetIds : []).length, 1);
 eq("connector securityGroupIds count", (Array.isArray(vec.securityGroupIds) ? vec.securityGroupIds : []).length, 1);
@@ -927,19 +1058,21 @@ if (cfg.dnsMode === "firewall") {
 
 // ---- S9: the S3 gateway endpoint, the transcripts bucket and its settings, the bucket policy, the allow value ----
 const endpoint = one(T.endpoint, NET.s3Endpoint);
-/** A gateway endpoint of the stack: `what` in the report, its service, its policy. */
-const checkEndpoint = (what: string, r: Res, service: string, fn: string, want: () => PolicyDocument) => {
+/** A gateway endpoint of the stack: `what` in the report, the subnets whose route table it is on, its service, its policy. */
+const checkEndpoint = (what: string, r: Res, on: readonly RtKey[], service: string, fn: string, want: () => PolicyDocument) => {
     if (r === EMPTY) return;
     eq(`${what} endpoint vpcEndpointType`, r.i.vpcEndpointType, "Gateway");
     eq(`${what} endpoint serviceName`, r.i.serviceName, service);
     ref(r, "vpcId", [vpc]);
-    // Exactly the proxy's route table, by URN and by value: on the VM table the VMs would reach the service past squid.
-    ref(r, "routeTableIds", [tables.proxy]);
-    eq(`${what} endpoint routeTableIds count (the proxy's table only)`, (Array.isArray(r.i.routeTableIds) ? r.i.routeTableIds : []).length, 1);
+    // Exactly these route tables, by URN and by value: on the VM table the VMs would reach the service past squid.
+    ref(r, "routeTableIds", on.map((t) => tables[t]));
+    const ids = Array.isArray(r.i.routeTableIds) ? r.i.routeTableIds : [];
+    eq(`${what} endpoint routeTableIds count (the tables of ${on.join(" and ")} only)`, ids.length, on.length);
+    for (const x of ids) if (known(x) && on.every((t) => known(tables[t].id)) && !on.some((t) => tables[t].id === x)) bad(`${r.type} ${r.name}: routeTableIds ${x} is no route table of ${on.join(" or ")}`);
     absent(r, ["subnetIds", "securityGroupIds", "subnetConfigurations", "privateDnsEnabled", "serviceNetworkArn", "resourceConfigurationArn", "serviceRegion"]);
     iamDoc(r, "policy", fn, want);
 };
-checkEndpoint("S3", endpoint, S3_ENDPOINT_SERVICE, "s3EndpointPolicy", () => s3EndpointPolicy(names));
+checkEndpoint("S3", endpoint, ["proxy", "relay"], S3_ENDPOINT_SERVICE, "s3EndpointPolicy", () => s3EndpointPolicy(names));
 const obj = (v: unknown) => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 /** One of the stack's two versioned buckets with its settings: `what` in the report, its Pulumi name, its name in S3, its lifecycle. */
 const checkBucket = (what: string, resource: string, bucket: string | undefined, wantLifecycle: unknown) => {
@@ -971,18 +1104,20 @@ const checkBucket = (what: string, resource: string, bucket: string | undefined,
     eq(`${what} lifecycle rules`, lifecycle, wantLifecycle);
 };
 checkBucket("transcripts", TRANSCRIPTS_RESOURCE, names.transcriptsBucket, TRANSCRIPTS_LIFECYCLE);
-// The bucket policy names the endpoint (aws:SourceVpce), so it must be built from that resource: a program naming any
+// A bucket policy names the endpoint (aws:SourceVpce), so it must be built from that resource: a program naming any
 // other endpoint, or none, would not depend on it (a fresh stack's preview leaves the document unknown).
-const tPolicy = one(T.bucketPolicy, TRANSCRIPTS_RESOURCE);
-iamDoc(tPolicy, "policy", "transcriptsBucketPolicy", () => transcriptsBucketPolicy(names));
-if (tPolicy !== EMPTY && endpoint !== EMPTY && !(tPolicy.deps.policy ?? []).includes(endpoint.urn)) {
-    bad(`${tPolicy.type} ${tPolicy.name}: policy does not depend on ${endpoint.urn.split("::").slice(-2).join("::")} (transcriptsBucketPolicy's aws:SourceVpce names the S3 gateway endpoint)`);
-}
+const checkBucketPolicy = (r: Res, fn: string, want: () => PolicyDocument) => {
+    iamDoc(r, "policy", fn, want);
+    if (r !== EMPTY && endpoint !== EMPTY && !(r.deps.policy ?? []).includes(endpoint.urn)) {
+        bad(`${r.type} ${r.name}: policy does not depend on ${endpoint.urn.split("::").slice(-2).join("::")} (${fn}'s aws:SourceVpce names the S3 gateway endpoint)`);
+    }
+};
+checkBucketPolicy(one(T.bucketPolicy, TRANSCRIPTS_RESOURCE), "transcriptsBucketPolicy", () => transcriptsBucketPolicy(names));
 // The exact allow value: allow.txt, then the transcripts bucket's host (squid serves its virtual-hosted name only).
 const allowParam = one(T.parameter, "ai-env-proxy-allow");
 if (allowParam !== EMPTY && allowText !== undefined) eq("parameter allow (allow.txt, then the transcripts bucket's host)", allowParam.i.insecureValue, allowValue(allowText, names.transcriptsBucket));
 
-// ---- the messenger: its table, bucket, log group and endpoint (its role and the relay group's rule are above) ----
+// ---- the messenger: its table, bucket, log group and endpoint (its role and the rules for its port are above) ----
 if (messenger) {
     const short = (x: Res) => x.urn.split("::").slice(-2).join("::");
     const table = one(T.table, MESSENGER_RESOURCE);
@@ -998,8 +1133,8 @@ if (messenger) {
         if (set(table.i.tableClass)) eq("messenger table class", table.i.tableClass, "STANDARD");
     }
     checkBucket("messenger", MESSENGER_RESOURCE, messengerBucketName(accountId), MESSENGER_LIFECYCLE);
-    iamDoc(one(T.bucketPolicy, MESSENGER_RESOURCE), "policy", "messengerBucketPolicy", () => messengerBucketPolicy(names));
-    checkEndpoint("DynamoDB", one(T.endpoint, MESSENGER_RESOURCE), DYNAMODB_ENDPOINT_SERVICE, "messengerEndpointPolicy", () => messengerEndpointPolicy(names));
+    checkBucketPolicy(one(T.bucketPolicy, MESSENGER_RESOURCE), "messengerBucketPolicy", () => messengerBucketPolicy(names));
+    checkEndpoint("DynamoDB", one(T.endpoint, MESSENGER_RESOURCE), ["relay"], DYNAMODB_ENDPOINT_SERVICE, "messengerEndpointPolicy", () => messengerEndpointPolicy(names));
     const group = one(T.logGroup, NET.messengerLogGroup);
     eq("messenger log group", [group.i.name, group.i.retentionInDays], [MESSENGER_LOG_GROUP, 30]);
     // The deployer's rights to them first, and the relay last: if a part cannot be made, the relay that runs is not replaced.
@@ -1053,9 +1188,9 @@ for (const p of MANAGED_POLICIES) {
     absent(r, ["namePrefix"]);
 }
 const opsPolicyRes = one(T.policy, OPS_POLICY_NAME);
-for (const [target, why] of [[inst, "Instances and ProxyCommands name the proxy instance"], [relayInst, "Instances names the relay instance"]] as const) {
-    if (opsPolicyRes !== EMPTY && target !== EMPTY && !(opsPolicyRes.deps.policy ?? []).includes(target.urn)) {
-        bad(`${opsPolicyRes.type} ${OPS_POLICY_NAME}: policy does not depend on ${target.urn.split("::").slice(-2).join("::")} (opsPolicy's ${why})`);
+for (const [named, why] of [[inst, "Instances and ProxyCommands name the proxy instance"], [parts.server ? relayInst : oldInst, "Instances names the relay instance"]] as const) {
+    if (opsPolicyRes !== EMPTY && named !== EMPTY && !(opsPolicyRes.deps.policy ?? []).includes(named.urn)) {
+        bad(`${opsPolicyRes.type} ${OPS_POLICY_NAME}: policy does not depend on ${named.urn.split("::").slice(-2).join("::")} (opsPolicy's ${why})`);
     }
 }
 // Who holds which: exactly HOLDINGS (the inventory counts them, and policies.ts must agree, above), each binding the
@@ -1109,4 +1244,4 @@ if (problems.length > 0) {
     for (const p of problems) process.stderr.write(`  - ${p}\n`);
     process.exit(1);
 }
-console.log(`check-plan: ok (${all.length} resources, dnsMode ${cfg.dnsMode}: inventory, providers, egress inputs and references by URN, the operator identities and the proxy documents)`);
+console.log(`check-plan: ok (${all.length} resources, dnsMode ${cfg.dnsMode}, RELAY_ENTRANCES ${target}: inventory, providers, egress inputs and references by URN, the operator identities and the proxy documents)`);

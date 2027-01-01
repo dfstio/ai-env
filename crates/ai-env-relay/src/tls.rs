@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::limits::{ConnSlot, TokenBucket};
+use crate::limits::{ConnSlot, Refusal, TokenBucket};
 
 /// Every connection's sequence number, process-unique (R-6 keys on it).
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -38,7 +38,7 @@ static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 /// One listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Face {
-    /// 443, `WorkerTunnel`, the internet.
+    /// 443, `WorkerTunnel`, the workers, who all come through the bastion.
     Public,
     /// 7443, `Relay`, the VMs.
     Private,
@@ -69,10 +69,21 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
+    /// The log lines' `cert` ([`cert_word`]).
+    pub(crate) fn cert_word(&self) -> String {
+        cert_word(self.cert_fp)
+    }
+
     /// The tunnel line's `kx`: its group's word, empty without TLS.
     pub(crate) fn kx_word(&self) -> &'static str {
         self.kx.map_or("", |group| kx_kind(group).0)
     }
+}
+
+/// The log lines' `cert`: the first 12 digits of a client certificate's SHA-256, empty without one. Every worker has the
+/// bastion's address, so this tells one from another.
+pub(crate) fn cert_word(cert_fp: Option<[u8; 32]>) -> String {
+    cert_fp.map_or_else(String::new, |fp| hex::encode(&fp[..6]))
 }
 
 /// A group's word, and whether it is hybrid: ML-KEM joined with an elliptic curve. The match is this file's own because
@@ -732,57 +743,46 @@ impl Drop for Metered {
     }
 }
 
-/// Why `accept` refused a connection (R-2, R-102): the peer line's `reason`, and whether it is a fault of the peer's
-/// (on the public face: every `tls_timeout`, and a `tls_failed` once the client sent a byte; a connection its client
-/// closes before sending any, a bare TCP probe, is none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TlsRefused {
-    /// `tls_timeout` or `tls_failed`.
+/// Why `accept` refused a connection (R-2).
+pub(crate) struct Refused {
+    /// The peer line's `reason`: `tls_timeout`, `tls_failed`, or the word of the limit it met.
     pub(crate) reason: &'static str,
-    /// The client sent a byte, or held its slot to the timeout.
-    pub(crate) fault: bool,
+    /// The client's certificate, once the handshake proved that it has the key.
+    pub(crate) cert_fp: Option<[u8; 32]>,
 }
 
 /// R-2's last step: TLS on an admitted connection within `within`, its slot kept for the connection's life, and the
-/// fingerprint of the client's leaf (R-125) and the group of the key exchange in its `PeerInfo`.
+/// fingerprint of the client's leaf (R-125) and the group of the key exchange in its `PeerInfo`. A newer connection can take
+/// its place until the handshake is done, which ends it at once. With the handshake the slot learns the certificate, and
+/// that certificate's own limits decide.
 pub(crate) async fn accept<IO>(
     config: Arc<rustls::ServerConfig>,
     io: IO,
     ip: std::net::IpAddr,
-    slot: ConnSlot,
+    mut slot: ConnSlot,
     within: Duration,
-) -> Result<Peered<tokio_rustls::server::TlsStream<IO>>, TlsRefused>
+) -> Result<Peered<tokio_rustls::server::TlsStream<IO>>, Refused>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(within, handshake(config, io)).await {
-        Err(_) => Err(TlsRefused { reason: "tls_timeout", fault: true }),
-        Ok(Err(sent)) => Err(TlsRefused { reason: "tls_failed", fault: sent }),
-        Ok(Ok(stream)) => {
-            let conn_seq = CONN_SEQ.fetch_add(1, Ordering::SeqCst);
-            let cert_fp = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|leaf| sha256(leaf));
-            let kx = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
-            Ok(Peered { io: stream, info: PeerInfo { ip, conn_seq, cert_fp, kx }, slot: Some(slot), accepted: Instant::now(), cut: None })
-        }
+    let refused = |reason, cert_fp| Err(Refused { reason, cert_fp });
+    let displaced = slot.displaced();
+    let shaken = tokio::select! {
+        shaken = tokio::time::timeout(within, tokio_rustls::TlsAcceptor::from(config).accept(io)) => shaken,
+        () = displaced.cancelled() => return refused(Refusal::TooManyConnections.word(), None),
+    };
+    let stream = match shaken {
+        Err(_) => return refused("tls_timeout", None),
+        Ok(Err(_)) => return refused("tls_failed", None),
+        Ok(Ok(stream)) => stream,
+    };
+    let cert_fp = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|leaf| sha256(leaf));
+    let kx = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
+    if let Err(limit) = slot.proven(cert_fp, Instant::now()) {
+        return refused(limit.word(), cert_fp);
     }
-}
-
-/// TLS on `io` with `config` (R-102): its first byte is read alone, so a client that closes before sending any is
-/// told from a failed handshake, `Err(false)` from `Err(true)`. rustls's `Acceptor` is then fed that byte and reads
-/// the rest of the ClientHello, and the handshake runs on `config` as `TlsAcceptor::accept` runs it.
-async fn handshake<IO>(config: Arc<rustls::ServerConfig>, mut io: IO) -> Result<tokio_rustls::server::TlsStream<IO>, bool>
-where
-    IO: AsyncRead + AsyncWrite + Unpin,
-{
-    use tokio::io::AsyncReadExt as _;
-    let mut first = [0u8; 1];
-    if !matches!(io.read(&mut first).await, Ok(1)) {
-        return Err(false);
-    }
-    let mut acceptor = rustls::server::Acceptor::default();
-    acceptor.read_tls(&mut &first[..]).map_err(|_| true)?;
-    let start = tokio_rustls::LazyConfigAcceptor::new(acceptor, io).await.map_err(|_| true)?;
-    start.into_stream(config).await.map_err(|_| true)
+    let conn_seq = CONN_SEQ.fetch_add(1, Ordering::SeqCst);
+    Ok(Peered { io: stream, info: PeerInfo { ip, conn_seq, cert_fp, kx }, slot: Some(slot), accepted: Instant::now(), cut: None })
 }
 
 /// A certificate's SHA-256.
@@ -795,7 +795,7 @@ fn sha256(der: &[u8]) -> [u8; 32] {
 
 /// The public face's verifier, given a client's leaf alone (R-124, LD-R61). webpki's path search parses every intermediate of
 /// the client's chain at every node it visits, and only a candidate whose subject matches costs it budget, so one
-/// `Certificate` message of 64 KiB from any allowed address, before any signature is looked at (a leaf, nine self-issued
+/// `Certificate` message of 64 KiB from anybody behind the bastion, before any signature is looked at (a leaf, nine self-issued
 /// certificates of its issuer's name, 1968 minimal others), cost 9 s of one core on an M-series Mac, against 0.3 ms
 /// here. rustls runs that inside one poll, so `accept`'s timeout cannot interrupt it, and two of them stop the runtime's
 /// two threads. The CA signs every leaf itself (pathlen:0), so a worker needs no intermediate: `[leaf, CA]` passes, a
@@ -857,7 +857,7 @@ impl rustls::server::danger::ClientCertVerifier for LeafOnly {
 pub struct TlsConfigs {
     /// 443: a client certificate under the CA is mandatory.
     pub public: Arc<rustls::ServerConfig>,
-    /// 7443: no client certificate (the VM client has none; the security group, `private_peers` and the token gate it).
+    /// 7443: no client certificate (the VM client has none; the security group, `Callers` and the token gate it).
     pub private: Arc<rustls::ServerConfig>,
     /// The messenger's port (`messenger::face`): no client certificate, the token alone opens it. Its clients all speak a
     /// hybrid key exchange, so it takes no other.

@@ -10961,10 +10961,10 @@ mod tests {
         /// A chat that is an agent of the messenger: its name, and Claude's calls of the tools.
         mod messenger {
             use super::*;
-            use crate::bridge::messenger::chat::rig::{call, endless, mcp, owner, stores_in, text_of, usual, Rig, Slow};
+            use crate::bridge::messenger::chat::rig::{call, endless, mcp, owner, text_of, usual, Rig, Slow};
             use crate::bridge::messenger::stand_in::keeping::Keeps;
-            use crate::bridge::messenger::stand_in::server::{json as relay_answer, Answer};
-            use crate::bridge::messenger::tools::rig::{s3_with, upload_links, Shelf};
+            use crate::bridge::messenger::stand_in::server::{json as relay_answer, takes_files, Answer};
+            use crate::bridge::messenger::tools::rig::Shelf;
             use crate::bridge::park::Verdict;
             use crate::bridge::relay::vm_env::agent_tokens::agent_token;
             use crate::temp_values::random_uuid;
@@ -11348,7 +11348,7 @@ mod tests {
             async fn keeping() -> (Rig, Keeps) {
                 let keeps = Keeps::default();
                 let all = keeps.clone();
-                (Rig::start(move |_, asked| if asked.line == "POST /v1/files" { upload_links(asked) } else { all.answer(asked) }).await, keeps)
+                (Rig::start(move |_, asked| takes_files(asked).unwrap_or_else(|| all.answer(asked))).await, keeps)
             }
 
             fn named(rig: &Rig, dir: &Path) -> (tokio::task::JoinHandle<(i32, Pump)>, Rc<RefCell<Hand>>, Host) {
@@ -12091,11 +12091,9 @@ mod tests {
                 let d = tempfile::tempdir().unwrap();
                 on_local(async {
                     let (rig, keeps) = keeping().await;
-                    let s3 = s3_with(std::collections::BTreeMap::new()).await;
                     let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
-                    let mut chat = rig.named_chat();
-                    stores_in(&mut chat, &s3);
-                    pump.messenger = Some(chat);
+                    let uploads = || rig.relay.lines().iter().filter(|line| line.starts_with("PUT /v1/files/")).count();
+                    pump.messenger = Some(rig.named_chat());
                     let shelf = Rc::new(Shelf::default());
                     shelf.put("/p/a.txt", b"built", true);
                     {
@@ -12121,7 +12119,7 @@ mod tests {
                     gen2.line(&send).await;
                     let (_, second) = answered(&mut gen2).await;
                     assert_eq!(second["result"], first["result"], "the same number");
-                    assert_eq!((keeps.sent().len(), s3.lines().len()), (1, 1), "{:?} {:?}", keeps.sent(), s3.lines());
+                    assert_eq!((keeps.sent().len(), uploads()), (1, 1), "{:?} {:?}", keeps.sent(), rig.relay.lines());
                     assert_eq!(keeps.sent()[0]["files"].as_array().map(Vec::len), Some(1));
                     gen2.line(&result_of(&fresh, false)).await;
                     until("the end of the message", || keeps.was("vm-1", 1) == ["handed", "confirmed"]).await;
@@ -12139,7 +12137,7 @@ mod tests {
                     gen3.line(&init_frame(SID)).await;
                     gen3.line(&send).await;
                     answered(&mut gen3).await;
-                    assert_eq!((keeps.sent().len(), s3.lines().len()), (3, 3));
+                    assert_eq!((keeps.sent().len(), uploads()), (3, 3));
                     closed(&host, &mut gen3, task).await;
                 });
             }

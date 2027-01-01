@@ -40,7 +40,7 @@ use crate::bridge::audit::{self, AuditRow};
 use crate::bridge::awscli::{arn_account, aws_json, operator_capture};
 use crate::bridge::config::{is_connector_arn, is_rfc1918, AwsCfg, BridgeConfig, Paths, REGION};
 use crate::bridge::doctor::run_capture_cmd;
-use crate::bridge::egress::{PATCH_DOCUMENT, RELAY_IP, RELAY_LOG_GROUP, RELAY_PARAMETER_PREFIX, RELAY_PORT, RELOAD_DOCUMENT, STATUS_DOCUMENT};
+use crate::bridge::egress::{in_ipv6_network, is_global_ipv6, Ipv6Plan, PATCH_DOCUMENT, PRIVATE_RELAY_IP, RELAY_IP, RELAY_LOG_GROUP, RELAY_PARAMETER_PREFIX, RELAY_PORT, RELOAD_DOCUMENT, STATUS_DOCUMENT, VMS_HAVE_IPV6};
 use crate::bridge::identity::{self, DEPLOYER_USER, OPS_USER};
 use crate::bridge::errors::BridgeError;
 use crate::bridge::logging::open_log_file;
@@ -53,6 +53,7 @@ use crate::wire::time::{rfc3339_utc, unix_now};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -239,6 +240,30 @@ pub struct StackOutputs {
     pub relay_artifact_sha256: Option<String>,
     #[serde(default, deserialize_with = "scalar")]
     pub relay_version: Option<String>,
+    // The private relay (infra/entrances.ts, infra/private-relay.ts): where the stack stands between its two relays, the
+    // VPC and its IPv6 block, the private relay's address, the relay the VMs use, the old relay's instance once the four
+    // `relay…` outputs above are the private one's, and the bastion's side of the way in; `bastionPort` is a number,
+    // recorded as text.
+    #[serde(default, deserialize_with = "scalar")]
+    pub relay_entrances: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub vpc_id: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub vpc_ipv6_block: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub relay_address: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub relay_vm_address: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub relay_old_instance_id: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub bastion_ipv6: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub bastion_ipv4: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub bastion_user: Option<String>,
+    #[serde(default, deserialize_with = "scalar")]
+    pub bastion_port: Option<String>,
     // The messenger (infra/messenger.ts), in a stack with MESSENGER=on: its table, and its gateway endpoint for DynamoDB
     // with the canonical hash of that endpoint's policy.
     #[serde(default, deserialize_with = "scalar")]
@@ -348,12 +373,21 @@ pub fn check_identities(o: &StackOutputs) -> std::result::Result<(), String> {
 /// private address, port, parameter prefix and log group must be the ones this ai-env names (the VMs' rules, `ai-env
 /// relay`), its instance and security group ids of their kinds, its public address a public IPv4 address (workers dial
 /// it), its role the stack's account's `ai-env-relay` and its binary's hash a SHA-256. Absent outputs pass (a stack
-/// before S13).
+/// before S13). Which relay they must be of, and the private relay's own outputs, go by `relayEntrances`
+/// ([`check_entrances`]).
 pub fn check_relay(o: &StackOutputs) -> std::result::Result<(), String> {
     let refuse = |key: &str, v: &str, why: &str| Err(format!("stack output {key} {v:?} is not {why}; nothing written"));
+    let entrances = match o.relay_entrances.as_deref() {
+        None => Entrances::Public,
+        Some(word) => match Entrances::of(word) {
+            Some(e) => e,
+            None => return refuse("relayEntrances", word, "one of public, both, moved, private, done: update ai-env"),
+        },
+    };
     let port = RELAY_PORT.to_string();
+    let relay_ip = entrances.relay_ip();
     let fixed = [
-        ("relayPrivateIp", &o.relay_private_ip, RELAY_IP, format!("{RELAY_IP}, the relay address the VMs' rules name (infra/egress-config.json): update ai-env")),
+        ("relayPrivateIp", &o.relay_private_ip, relay_ip, format!("{relay_ip}, the relay address the VMs' rules name (infra/egress-config.json): update ai-env")),
         ("relayPort", &o.relay_port, port.as_str(), format!("{RELAY_PORT}, the port the VMs' rules name: update ai-env")),
         ("relayParameterPrefix", &o.relay_parameter_prefix, RELAY_PARAMETER_PREFIX, format!("{RELAY_PARAMETER_PREFIX}, the prefix ai-env relay writes: update ai-env")),
         ("relayLogGroup", &o.relay_log_group, RELAY_LOG_GROUP, format!("{RELAY_LOG_GROUP}: update ai-env")),
@@ -373,6 +407,7 @@ pub fn check_relay(o: &StackOutputs) -> std::result::Result<(), String> {
     if let Some(v) = o.relay_public_ip.as_deref().filter(|v| !is_public_ipv4(v)) {
         return refuse("relayPublicIp", v, "a public IPv4 address");
     }
+    check_entrances(o, entrances, VMS_HAVE_IPV6)?;
     let account = o.account_id.as_deref().or_else(|| arn_account(&o.image_arn)).unwrap_or_default();
     let role = format!("arn:aws:iam::{account}:role/ai-env-relay");
     if let Some(v) = o.relay_role_arn.as_deref().filter(|v| *v != role) {
@@ -380,6 +415,82 @@ pub fn check_relay(o: &StackOutputs) -> std::result::Result<(), String> {
     }
     if let Some(v) = o.relay_artifact_sha256.as_deref().filter(|v| !(v.len() == 64 && v.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))) {
         return refuse("relayArtifactSha256", v, "a SHA-256 (64 lowercase hex digits)");
+    }
+    Ok(())
+}
+
+/// The private relay's outputs, for [`check_relay`]: they must fit `entrances` and each other, because rules, tunnels and
+/// commands follow them without asking again. The VPC is the egress one and its IPv6 block a /56 of global addresses; the
+/// relay's address is the block's ([`Ipv6Plan`]); the bastion's four come together, its addresses are public ones outside
+/// the VPC and a stack between its two relays has them; the VMs use the relay of [`Entrances::vm_address`]; the old
+/// relay's instance is named exactly while both relays exist, and its public address never after it.
+fn check_entrances(o: &StackOutputs, entrances: Entrances, dual: bool) -> std::result::Result<(), String> {
+    let refuse = |key: &str, v: &str, why: &str| Err(format!("stack output {key} {v:?} is not {why}; nothing written"));
+    let word = entrances.word();
+    if let Some(v) = o.vpc_id.as_deref() {
+        let hex = |h: &str| matches!(h.len(), 8 | 17) && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+        if !v.strip_prefix("vpc-").is_some_and(hex) {
+            return refuse("vpcId", v, "a VPC id");
+        }
+        if let Some(egress) = o.egress_vpc_id.as_deref().filter(|e| *e != v) {
+            return refuse("vpcId", v, &format!("egressVpcId {egress:?}: the stack has one VPC"));
+        }
+    }
+    let plan = match o.vpc_ipv6_block.as_deref() {
+        None => None,
+        Some(v) => match Ipv6Plan::of(v) {
+            Some(plan) => Some(plan),
+            None => return refuse("vpcIpv6Block", v, "a /56 of global IPv6 addresses"),
+        },
+    };
+    let relay = match (o.relay_address.as_deref(), plan) {
+        (None, _) => None,
+        (Some(v), None) => return refuse("relayAddress", v, "of a known block: vpcIpv6Block is missing"),
+        (Some(v), Some(plan)) if v.parse::<Ipv6Addr>() == Ok(plan.address) => Some(plan.address),
+        (Some(v), Some(plan)) => return refuse("relayAddress", v, &format!("{}, the relay's address in vpcIpv6Block: update ai-env", plan.address)),
+    };
+    let bastion = [("bastionIpv6", &o.bastion_ipv6), ("bastionIpv4", &o.bastion_ipv4), ("bastionUser", &o.bastion_user), ("bastionPort", &o.bastion_port)];
+    let missing: Vec<&str> = bastion.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| *k).collect();
+    if !missing.is_empty() && (missing.len() < bastion.len() || matches!(entrances, Entrances::Both | Entrances::Moved | Entrances::Private)) {
+        return Err(format!("the stack outputs have no {} (relayEntrances {word:?}): the bastion's four come together, and a stack between its two relays has them; nothing written", missing.join(", ")));
+    }
+    if let Some(v) = o.bastion_ipv6.as_deref() {
+        let ours = |ip: Ipv6Addr| o.vpc_ipv6_block.as_deref().and_then(|b| b.strip_suffix("/56")?.parse().ok()).is_some_and(|first| in_ipv6_network(ip, first, 56));
+        if !v.parse::<Ipv6Addr>().is_ok_and(|ip| is_global_ipv6(ip) && !ours(ip)) {
+            return refuse("bastionIpv6", v, "a global IPv6 address outside vpcIpv6Block");
+        }
+    }
+    if let Some(v) = o.bastion_ipv4.as_deref().filter(|v| !is_public_ipv4(v)) {
+        return refuse("bastionIpv4", v, "a public IPv4 address");
+    }
+    // It becomes an argument of ssh: never one that reads as an option.
+    let is_user = |v: &str| (1..=32).contains(&v.len()) && v.starts_with(|c: char| c.is_ascii_lowercase()) && v.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'));
+    if let Some(v) = o.bastion_user.as_deref().filter(|v| !is_user(v)) {
+        return refuse("bastionUser", v, "a user name ([a-z][a-z0-9_-]{0,31})");
+    }
+    if let Some(v) = o.bastion_port.as_deref().filter(|v| !v.parse::<u16>().is_ok_and(|p| p != 0 && p.to_string() == *v)) {
+        return refuse("bastionPort", v, "a port");
+    }
+    if entrances.has_private() {
+        let owed = [("relayInstanceId", &o.relay_instance_id), ("relayPrivateIp", &o.relay_private_ip), ("relaySecurityGroupId", &o.relay_security_group_id), ("vpcId", &o.vpc_id), ("relayAddress", &o.relay_address), ("relayVmAddress", &o.relay_vm_address)];
+        let missing: Vec<&str> = owed.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| *k).collect();
+        if !missing.is_empty() {
+            return Err(format!("the stack outputs have no {} (relayEntrances {word:?}): run make deploy again; nothing written", missing.join(", ")));
+        }
+    }
+    let want = entrances.vm_address(relay, dual);
+    if let Some(v) = o.relay_vm_address.as_deref().filter(|v| want.is_none_or(|w| *v != w.to_string())) {
+        return refuse("relayVmAddress", v, &format!("{}, the relay the VMs use with relayEntrances {word:?}: update ai-env", want.map_or_else(|| "known".to_string(), |w| w.to_string())));
+    }
+    match (o.relay_old_instance_id.as_deref(), entrances.has_old() && entrances.has_private()) {
+        (Some(v), true) if !crate::bridge::doctor::is_instance_id(v) => return refuse("relayOldInstanceId", v, "an EC2 instance id"),
+        (Some(v), true) if o.relay_instance_id.as_deref() == Some(v) => return refuse("relayOldInstanceId", v, "another instance than relayInstanceId"),
+        (Some(v), false) => return refuse("relayOldInstanceId", v, &format!("expected with relayEntrances {word:?}")),
+        (None, true) => return Err(format!("the stack outputs have no relayOldInstanceId (relayEntrances {word:?}): run make deploy again; nothing written")),
+        _ => {}
+    }
+    if let Some(v) = o.relay_public_ip.as_deref().filter(|_| !entrances.has_old()) {
+        return refuse("relayPublicIp", v, "expected with relayEntrances \"done\": the private relay has no public address");
     }
     Ok(())
 }
@@ -760,6 +871,30 @@ pub struct InfraState {
     pub relay_artifact_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_version: Option<String>,
+    /// The private relay's ten outputs (`relayEntrances` … `bastionPort`): where the stack stands between its two relays
+    /// ([`InfraState::entrances`]: a file without the word is a stack before this one), the VPC with its IPv6 block, the
+    /// private relay's address, the relay the VMs use, the old relay's instance while both exist, and the bastion's two
+    /// addresses, user and port, all four or none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_entrances: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpc_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpc_ipv6_block: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_vm_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_old_instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bastion_ipv6: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bastion_ipv4: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bastion_user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bastion_port: Option<String>,
     /// The messenger's table and its gateway endpoint for DynamoDB (outputs `messengerTable`, `dynamodbEndpointId`,
     /// `dynamodbEndpointPolicySha256`), all three or none: with them `egress status` expects its port on the relay and
     /// its endpoint.
@@ -796,7 +931,94 @@ pub struct InfraState {
     pub connector_state_source: Option<String>,
 }
 
+/// Where a stack stands between its two relays (`RELAY_ENTRANCES` in infra/config, output `relayEntrances`): the old one,
+/// which has a public address, and the private one, which only the bastion and the VMs reach. In this order, one at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Entrances {
+    /// The old relay alone.
+    Public,
+    /// Both run; the VMs use the old one.
+    Both,
+    /// Both run; the VMs use the private one.
+    Moved,
+    /// The old one's public port is closed; it still exists.
+    Private,
+    /// The private relay alone.
+    Done,
+}
+
+impl Entrances {
+    pub const ALL: [Entrances; 5] = [Entrances::Public, Entrances::Both, Entrances::Moved, Entrances::Private, Entrances::Done];
+
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Entrances::Public => "public",
+            Entrances::Both => "both",
+            Entrances::Moved => "moved",
+            Entrances::Private => "private",
+            Entrances::Done => "done",
+        }
+    }
+
+    #[must_use]
+    pub fn of(word: &str) -> Option<Entrances> {
+        Entrances::ALL.into_iter().find(|e| e.word() == word)
+    }
+
+    /// The old relay's server, address and security group exist.
+    #[must_use]
+    pub fn has_old(self) -> bool {
+        self != Entrances::Done
+    }
+
+    /// The private relay's server exists: `relay_instance_id` and its three companions are its own from here on.
+    #[must_use]
+    pub fn has_private(self) -> bool {
+        self != Entrances::Public
+    }
+
+    /// The VMs dial the private relay.
+    #[must_use]
+    pub fn vms_moved(self) -> bool {
+        self >= Entrances::Moved
+    }
+
+    /// Nothing outside the VPC reaches a relay but through the bastion.
+    #[must_use]
+    pub fn closed(self) -> bool {
+        self >= Entrances::Private
+    }
+
+    /// The private address of the relay that `relay_instance_id` names.
+    #[must_use]
+    pub fn relay_ip(self) -> &'static str {
+        if self.has_private() { PRIVATE_RELAY_IP } else { RELAY_IP }
+    }
+
+    /// The relay the VMs dial, as the output `relayVmAddress` writes it: the old one's address until they move, then the
+    /// private one's, by IPv6 (`relay`, the output `relayAddress`) when the VMs have it (`dual`), else by IPv4.
+    #[must_use]
+    pub fn vm_address(self, relay: Option<Ipv6Addr>, dual: bool) -> Option<SocketAddr> {
+        let ip = match (self.vms_moved(), dual) {
+            (false, _) => IpAddr::V4(RELAY_IP.parse().ok()?),
+            (true, true) => IpAddr::V6(relay?),
+            (true, false) => IpAddr::V4(PRIVATE_RELAY_IP.parse().ok()?),
+        };
+        Some(SocketAddr::new(ip, RELAY_PORT))
+    }
+}
+
 impl InfraState {
+    /// The recorded [`Entrances`]. A file without the word was written before the private relay: `Public`. A word this
+    /// ai-env does not know is an error: it must not guess which relay is meant.
+    pub fn entrances(&self) -> std::result::Result<Entrances, String> {
+        match self.relay_entrances.as_deref() {
+            None => Ok(Entrances::Public),
+            Some(word) => Entrances::of(word).ok_or_else(|| format!("state/infra.toml's relay_entrances {word:?} is none of public, both, moved, private, done: update ai-env, or make infra-status WRITE=1")),
+        }
+    }
+
     #[must_use]
     pub fn from_outputs(o: &StackOutputs, stack: &str, written: String) -> InfraState {
         InfraState {
@@ -862,6 +1084,16 @@ impl InfraState {
             relay_port: o.relay_port.clone(),
             relay_artifact_sha256: o.relay_artifact_sha256.clone(),
             relay_version: o.relay_version.clone(),
+            relay_entrances: o.relay_entrances.clone(),
+            vpc_id: o.vpc_id.clone(),
+            vpc_ipv6_block: o.vpc_ipv6_block.clone(),
+            relay_address: o.relay_address.clone(),
+            relay_vm_address: o.relay_vm_address.clone(),
+            relay_old_instance_id: o.relay_old_instance_id.clone(),
+            bastion_ipv6: o.bastion_ipv6.clone(),
+            bastion_ipv4: o.bastion_ipv4.clone(),
+            bastion_user: o.bastion_user.clone(),
+            bastion_port: o.bastion_port.clone(),
             messenger_table: o.messenger_table.clone(),
             dynamodb_endpoint_id: o.dynamodb_endpoint_id.clone(),
             dynamodb_endpoint_policy_sha256: o.dynamodb_endpoint_policy_sha256.clone(),
@@ -2027,6 +2259,73 @@ mod g4_tests {
     }
 }
 
+/// A stack in each of [`Entrances`], for this module's tests and the others': the relay's part of `pulumi stack output
+/// --json` and the state it becomes. Documentation addresses; the messenger from `both` on, as only the private relay has
+/// it.
+#[cfg(test)]
+pub(crate) mod relays {
+    use super::{Entrances, InfraState, StackOutputs};
+    use crate::bridge::egress::VMS_HAVE_IPV6;
+    use serde_json::{json, Value};
+
+    pub(crate) const OLD: &str = "i-0123456789abcdef1";
+    pub(crate) const PRIVATE: &str = "i-0123456789abcdef2";
+    pub(crate) const VPC: &str = "vpc-0123456789abcdef0";
+    pub(crate) const BLOCK: &str = "2001:db8:1234:1a00::/56";
+    pub(crate) const ADDRESS: &str = "2001:db8:1234:1a02::20";
+    pub(crate) const BASTION: &str = "2001:db8:77::10";
+
+    /// The outputs a deploy with `RELAY_ENTRANCES=<word>` exports, `done` being the line left out.
+    pub(crate) fn outputs(e: Entrances) -> Vec<(&'static str, Value)> {
+        let mut out = vec![
+            ("relayEntrances", json!(e.word())),
+            ("egressVpcId", json!(VPC)),
+            ("vpcId", json!(VPC)),
+            ("vpcIpv6Block", json!(BLOCK)),
+            ("relayAddress", json!(ADDRESS)),
+            ("bastionIpv6", json!(BASTION)),
+            ("bastionIpv4", json!("198.51.100.7")),
+            ("bastionUser", json!("jump-relay")),
+            ("bastionPort", json!(8022)),
+            ("relayInstanceId", json!(if e.has_private() { PRIVATE } else { OLD })),
+            ("relayPrivateIp", json!(if e.has_private() { "10.42.2.20" } else { "10.42.0.20" })),
+            ("relaySecurityGroupId", json!(if e.has_private() { "sg-0ccc9999dddd0000f" } else { "sg-0ccc9999dddd0000e" })),
+            ("relayRoleArn", json!("arn:aws:iam::123456789012:role/ai-env-relay")),
+            ("relayLogGroup", json!("/ai-env/relay")),
+            ("relayParameterPrefix", json!("/ai-env/relay")),
+            ("relayPort", json!(7443)),
+            ("relayArtifactSha256", json!("0".repeat(64))),
+        ];
+        if e != Entrances::Done {
+            out.push(("relayPublicIp", json!("203.0.113.20")));
+        }
+        if e != Entrances::Public {
+            let vms = match (e, VMS_HAVE_IPV6) {
+                (Entrances::Both, _) => "10.42.0.20:7443",
+                (_, true) => "[2001:db8:1234:1a02::20]:7443",
+                (_, false) => "10.42.2.20:7443",
+            };
+            out.extend([("relayVmAddress", json!(vms)), ("messengerTable", json!("ai-env-messenger")), ("dynamodbEndpointId", json!("vpce-0123456789abcdef1")), ("dynamodbEndpointPolicySha256", json!("1".repeat(64)))]);
+        }
+        if matches!(e, Entrances::Both | Entrances::Moved | Entrances::Private) {
+            out.push(("relayOldInstanceId", json!(OLD)));
+        }
+        out
+    }
+
+    pub(crate) fn stack_outputs(pairs: &[(&str, Value)]) -> StackOutputs {
+        let mut j = json!({"region": "eu-central-1", "accountId": "123456789012", "imageArn": "arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent"});
+        for (k, v) in pairs {
+            j[*k] = v.clone();
+        }
+        super::parse_outputs(&j.to_string()).unwrap()
+    }
+
+    pub(crate) fn state(e: Entrances) -> InfraState {
+        InfraState::from_outputs(&stack_outputs(&outputs(e)), "dev", "2026-12-31T00:00:00Z".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2616,6 +2915,116 @@ mod tests {
         // A stack before S13: no relay output, nothing to refuse.
         check_relay(&parse_outputs(&s5_outputs_json().to_string()).unwrap()).unwrap();
         check_relay(&parse_outputs(&outputs_json().to_string()).unwrap()).unwrap();
+    }
+
+    /// The private relay's ten outputs in each of the five states: accepted, in `state/infra.toml` under their names, read
+    /// back, and the relay the VMs use is the old one until they move. A file written before them reads as `public`, with
+    /// none of them; an unknown word is an error and never guessed.
+    #[test]
+    fn a_stack_between_its_two_relays_reaches_the_state_in_every_stage() {
+        for e in Entrances::ALL {
+            let o = relays::stack_outputs(&relays::outputs(e));
+            check_relay(&o).unwrap_or_else(|why| panic!("{e:?}: {why}"));
+            let s = relays::state(e);
+            assert_eq!(s.entrances(), Ok(e));
+            let text = s.render().unwrap();
+            assert_eq!(toml::from_str::<InfraState>(&text).unwrap(), s, "{e:?} reads back: {text}");
+            for line in ["vpc_id = \"vpc-0123456789abcdef0\"", "vpc_ipv6_block = \"2001:db8:1234:1a00::/56\"", "relay_address = \"2001:db8:1234:1a02::20\"", "bastion_ipv6 = \"2001:db8:77::10\"", "bastion_ipv4 = \"198.51.100.7\"", "bastion_user = \"jump-relay\"", "bastion_port = \"8022\""] {
+                assert!(text.contains(&format!("\n{line}\n")), "{e:?}, {line}: {text}");
+            }
+            assert!(text.contains(&format!("\nrelay_entrances = \"{}\"\n", e.word())), "{text}");
+            assert_eq!((s.relay_public_ip.is_some(), s.relay_old_instance_id.is_some()), (e.has_old(), e.has_old() && e.has_private()), "{e:?}: the old relay's own");
+            assert_eq!((s.relay_instance_id.as_deref(), s.relay_private_ip.as_deref()), if e == Entrances::Public { (Some(relays::OLD), Some("10.42.0.20")) } else { (Some(relays::PRIVATE), Some("10.42.2.20")) }, "{e:?}: the serving relay's");
+        }
+        let of = |e: Entrances| relays::state(e).relay_vm_address;
+        assert_eq!((of(Entrances::Public), of(Entrances::Both).as_deref()), (None, Some("10.42.0.20:7443")), "both relays run: the VMs stay with the old one");
+        let relay = relays::ADDRESS.parse().ok();
+        for (e, dual, want) in [
+            (Entrances::Public, true, "10.42.0.20:7443"),
+            (Entrances::Both, true, "10.42.0.20:7443"),
+            (Entrances::Both, false, "10.42.0.20:7443"),
+            (Entrances::Moved, true, "[2001:db8:1234:1a02::20]:7443"),
+            (Entrances::Moved, false, "10.42.2.20:7443"),
+            (Entrances::Private, true, "[2001:db8:1234:1a02::20]:7443"),
+            (Entrances::Done, true, "[2001:db8:1234:1a02::20]:7443"),
+            (Entrances::Done, false, "10.42.2.20:7443"),
+        ] {
+            assert_eq!(e.vm_address(relay, dual).unwrap().to_string(), want, "{e:?}, {dual}");
+        }
+        assert_eq!(Entrances::Moved.vm_address(None, true), None, "no address recorded: none is guessed");
+        // Without the bastion a finished stack is whole (the VMs alone reach its relay), and so is one before the peering.
+        for e in [Entrances::Public, Entrances::Done] {
+            let without: Vec<_> = relays::outputs(e).into_iter().filter(|(k, _)| !k.starts_with("bastion")).collect();
+            check_relay(&relays::stack_outputs(&without)).unwrap();
+        }
+        // The file of the running stack, written before all this.
+        let old = "stack = \"dev\"\nwritten = \"2026-10-29T10:00:00Z\"\nregion = \"eu-central-1\"\nimage_arn = \"x\"\nrelay_instance_id = \"i-0123456789abcdef1\"\nrelay_private_ip = \"10.42.0.20\"\nrelay_public_ip = \"203.0.113.20\"\n";
+        let read: InfraState = toml::from_str(old).unwrap();
+        assert_eq!(read.entrances(), Ok(Entrances::Public));
+        assert!(read.relay_entrances.is_none() && read.vpc_id.is_none() && read.vpc_ipv6_block.is_none() && read.relay_address.is_none() && read.relay_vm_address.is_none() && read.relay_old_instance_id.is_none());
+        assert!(read.bastion_ipv6.is_none() && read.bastion_ipv4.is_none() && read.bastion_user.is_none() && read.bastion_port.is_none());
+        let newer = InfraState { relay_entrances: Some("sealed".into()), ..InfraState::default() };
+        assert_eq!(newer.entrances().unwrap_err(), "state/infra.toml's relay_entrances \"sealed\" is none of public, both, moved, private, done: update ai-env, or make infra-status WRITE=1");
+        for e in Entrances::ALL {
+            assert_eq!(Entrances::of(e.word()), Some(e));
+        }
+        assert_eq!((Entrances::of(""), Entrances::of("Both")), (None, None));
+    }
+
+    /// One broken output at a time: named, with why, and nothing is written.
+    #[test]
+    fn an_output_that_does_not_fit_the_stage_is_refused() {
+        use serde_json::{json, Value};
+        use Entrances::{Both, Done, Moved, Private, Public};
+        let without = |e: Entrances, gone: &[&str]| relays::stack_outputs(&relays::outputs(e).into_iter().filter(|(k, _)| !gone.contains(k)).collect::<Vec<_>>());
+        let with = |e: Entrances, key: &'static str, v: Value| {
+            let mut pairs = relays::outputs(e);
+            pairs.push((key, v));
+            relays::stack_outputs(&pairs)
+        };
+        for (e, key, bad, why) in [
+            (Both, "relayEntrances", json!("Both"), "is not one of public, both, moved, private, done: update ai-env"),
+            (Public, "relayPrivateIp", json!("10.42.2.20"), "is not 10.42.0.20, the relay address the VMs' rules name (infra/egress-config.json): update ai-env"),
+            (Both, "relayPrivateIp", json!("10.42.0.20"), "is not 10.42.2.20, the relay address the VMs' rules name (infra/egress-config.json): update ai-env"),
+            (Done, "vpcId", json!("vpc-1"), "is not a VPC id"),
+            (Done, "vpcId", json!("vpc-0123456789abcdef1"), "is not egressVpcId \"vpc-0123456789abcdef0\": the stack has one VPC"),
+            (Public, "vpcIpv6Block", json!("2001:db8:1234:1a00::/64"), "is not a /56 of global IPv6 addresses"),
+            (Public, "vpcIpv6Block", json!("fd00:1234:1a00::/56"), "is not a /56 of global IPv6 addresses"),
+            (Public, "vpcIpv6Block", json!("2001:db8:1234:1a01::/56"), "is not a /56 of global IPv6 addresses"),
+            (Public, "relayAddress", json!("2001:db8:1234:1a01::20"), "is not 2001:db8:1234:1a02::20, the relay's address in vpcIpv6Block: update ai-env"),
+            (Moved, "bastionIpv6", json!("2001:db8:1234:1aff::1"), "is not a global IPv6 address outside vpcIpv6Block"),
+            (Moved, "bastionIpv6", json!("fe80::1"), "is not a global IPv6 address outside vpcIpv6Block"),
+            (Moved, "bastionIpv4", json!("10.0.0.1"), "is not a public IPv4 address"),
+            (Moved, "bastionUser", json!("-oProxyCommand=x"), "is not a user name ([a-z][a-z0-9_-]{0,31})"),
+            (Moved, "bastionUser", json!("_jump"), "is not a user name ([a-z][a-z0-9_-]{0,31})"),
+            (Moved, "bastionUser", json!("Jump"), "is not a user name ([a-z][a-z0-9_-]{0,31})"),
+            (Moved, "bastionPort", json!(0), "is not a port"),
+            (Moved, "bastionPort", json!(65536), "is not a port"),
+            (Moved, "bastionPort", json!("+22"), "is not a port"),
+            (Both, "relayVmAddress", json!("[2001:db8:1234:1a02::20]:7443"), "is not 10.42.0.20:7443, the relay the VMs use with relayEntrances \"both\": update ai-env"),
+            (Both, "relayOldInstanceId", json!("i-1"), "is not an EC2 instance id"),
+            (Both, "relayOldInstanceId", json!(relays::PRIVATE), "is not another instance than relayInstanceId"),
+            (Public, "relayOldInstanceId", json!(relays::OLD), "is not expected with relayEntrances \"public\""),
+            (Done, "relayOldInstanceId", json!(relays::OLD), "is not expected with relayEntrances \"done\""),
+            (Done, "relayPublicIp", json!("203.0.113.20"), "is not expected with relayEntrances \"done\": the private relay has no public address"),
+        ] {
+            let shown = match &bad {
+                Value::String(v) => format!("{v:?}"),
+                v => format!("{:?}", v.to_string()),
+            };
+            assert_eq!(check_relay(&with(e, key, bad)).unwrap_err(), format!("stack output {key} {shown} {why}; nothing written"), "{e:?}");
+        }
+        for e in [Moved, Private, Done] {
+            let old = check_relay(&with(e, "relayVmAddress", json!("10.42.0.20:7443"))).unwrap_err();
+            assert!(old.starts_with("stack output relayVmAddress \"10.42.0.20:7443\" is not ") && old.contains(&format!("the relay the VMs use with relayEntrances {:?}", e.word())), "{old}");
+        }
+        assert_eq!(check_relay(&without(Public, &["vpcIpv6Block"])).unwrap_err(), "stack output relayAddress \"2001:db8:1234:1a02::20\" is not of a known block: vpcIpv6Block is missing; nothing written");
+        for (e, gone, named) in [(Public, vec!["bastionUser"], "bastionUser"), (Both, vec!["bastionIpv6", "bastionIpv4", "bastionUser", "bastionPort"], "bastionIpv6, bastionIpv4, bastionUser, bastionPort"), (Done, vec!["bastionPort", "bastionIpv4"], "bastionIpv4, bastionPort")] {
+            assert_eq!(check_relay(&without(e, &gone)).unwrap_err(), format!("the stack outputs have no {named} (relayEntrances {:?}): the bastion's four come together, and a stack between its two relays has them; nothing written", e.word()));
+        }
+        for (e, gone) in [(Both, "relayVmAddress"), (Moved, "relayAddress"), (Private, "relayInstanceId"), (Done, "relayPrivateIp"), (Done, "vpcId"), (Both, "relayOldInstanceId")] {
+            assert_eq!(check_relay(&without(e, &[gone])).unwrap_err(), format!("the stack outputs have no {gone} (relayEntrances {:?}): run make deploy again; nothing written", e.word()));
+        }
     }
 
     /// microvm61b: the workers' four outputs reach the state and read back from its file; each foreign one is

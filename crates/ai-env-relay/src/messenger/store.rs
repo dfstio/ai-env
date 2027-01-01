@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-use ai_env_messenger::limits::{CLOCK_SKEW_S, FILE_BYTES_PER_DAY, KEEP_S, PAUSE_S, WAITING_MAX, WAIT_S};
+use ai_env_messenger::limits::{CLOCK_SKEW_S, FILE_BYTES_PER_DAY, KEEP_S, PAUSE_S, UPLOAD_S, WAITING_MAX, WAIT_S};
 use ai_env_messenger::wire::{FileToUpload, Kind, State};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -207,15 +207,6 @@ pub struct Body {
     pub files: Vec<Kept>,
     /// When it was stored.
     pub at: u64,
-}
-
-/// An upload as a message finds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Announced {
-    /// What was announced.
-    pub file: FileToUpload,
-    /// What the filter found in it, empty for nothing. None: nobody looked yet.
-    pub found: Option<String>,
 }
 
 /// A message on its way into the table. S3 has it already.
@@ -713,18 +704,29 @@ impl Store {
         self.table.write(Write::Put { item, when: Vec::new() }).await.map_err(|why| Stop::from(why).into())
     }
 
-    /// The same, for message `id` that names it. None after a day, if it never was, or if another message took it.
-    pub async fn announced(&self, name: &str, upload: &str, id: &str, now: u64) -> Result<Option<Announced>, Fault> {
+    /// What was announced, for its bytes. None if it never was, or too long ago.
+    pub async fn expected(&self, name: &str, upload: &str, now: u64) -> Result<Option<FileToUpload>, Fault> {
+        let found = self.upload(name, upload).await?;
+        Ok(found.filter(|(_, _, ttl)| now + UPLOAD_KEEP_S < ttl + UPLOAD_S).map(|(_, file, _)| file))
+    }
+
+    /// The same for message `id` that names it. None after a day, if its bytes did not come, or if another message took it.
+    pub async fn brought(&self, name: &str, upload: &str, id: &str, now: u64) -> Result<Option<FileToUpload>, Fault> {
+        let good = |item: &Item| text(item, "found") == Some("") && item.get("id").is_none_or(|taken| *taken == s(id));
+        Ok(self.upload(name, upload).await?.filter(|(item, _, ttl)| *ttl > now && good(item)).map(|(_, file, _)| file))
+    }
+
+    /// An upload's item, what was announced in it, and its end.
+    async fn upload(&self, name: &str, upload: &str) -> Result<Option<(Item, FileToUpload, u64)>, Fault> {
         let Some(item) = self.table.get(&upload_key(name, upload)).await? else { return Ok(None) };
         let read = || Some((FileToUpload { name: text(&item, "file")?.into(), size: number(&item, "size")?, sha256: text(&item, "sha256")?.into() }, number(&item, "ttl")?));
         let (file, ttl) = read().ok_or(Fault::Malformed)?;
-        let free = item.get("id").is_none_or(|taken| *taken == s(id));
-        Ok((ttl > now && free).then(|| Announced { file, found: text(&item, "found").map(str::to_string) }))
+        Ok(Some((item, file, ttl)))
     }
 
-    /// Keeps what the filter found in an upload, so that it is read once, however often messages name it.
-    pub async fn searched(&self, name: &str, upload: &str, file: &FileToUpload, found: &str) -> Result<(), Fault> {
-        let (key, set) = (upload_key(name, upload), vec![("found", s(found))]);
+    /// The bytes of an upload are in the bucket, and the filter found nothing in them.
+    pub async fn arrived(&self, name: &str, upload: &str, file: &FileToUpload) -> Result<(), Fault> {
+        let (key, set) = (upload_key(name, upload), vec![("found", s(""))]);
         let when = vec![When::Is("sha256", s(&file.sha256))];
         self.table.write(Write::Update { key, set, remove: Vec::new(), when }).await.map_err(|why| Stop::from(why).into())
     }

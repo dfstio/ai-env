@@ -138,6 +138,7 @@ impl Green<'_> {
             dns: DNS_NONE.into(),
             dns_rule: DNS_RULE,
             egress_rule: EGRESS_RULE,
+            relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
             connector_facts: ConnectorFacts::from_get(&connector_doc()).unwrap(),
             image_created_at: Some(BUILD),
             ..VerifiedRecord::default()

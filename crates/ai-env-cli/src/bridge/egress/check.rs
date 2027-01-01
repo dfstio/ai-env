@@ -30,7 +30,8 @@
 //! live, as RunMicrovm does) already has such a pass, bound to that build and
 //! to the connector's live facts, and judged by the current DNS and egress
 //! rules (`egress::DNS_RULE`, `egress::EGRESS_RULE`: a pass recorded before
-//! either never counts, and the check runs again, saying why) (run it after
+//! either never counts, and the check runs again, saying why), having asked
+//! every relay the stack has now (run it after
 //! every deploy). go-live W1: `--if-due HOURS` decides first from this Mac's
 //! files alone, before the operator's Touch ID: while the pass recorded for
 //! the version `state/infra.toml` says is active stays good for more than
@@ -78,12 +79,20 @@
 //! recorded `no_role` only when that VM runs without an execution role
 //! ([`S3Facts`]).
 //!
-//! **The relay's cases** (S13). The VM security group and NACL open TCP 7443
-//! to the relay's address and nothing else of it. `relay-other-port` asks the
-//! relay's internet face (443) without the proxy and must time out without a
-//! connection; `relay-port` asks its private port and is recorded only. The
-//! network verification's `relay-sg` and `relay-endpoint` rows hold the rest:
-//! the relay's group and who answers on its address.
+//! **The relays' cases** (S13, [`Relays`]). The VM security group and NACL
+//! open TCP 7443 to a relay's address, with the messenger 8443 to the private
+//! relay's, and nothing else of them. While the old relay exists,
+//! `relay-other-port` asks its internet face (443) without the proxy and must
+//! time out without a connection, and `relay-port` asks its private port and
+//! is recorded only. From the day the private relay's server exists
+//! `private-relay-other-port` and `private-relay-port` ask the same of it, at
+//! the address the VMs' rules name, before any chat is sent there;
+//! `relay-messenger` asks for the messenger's port, passes when it is open and
+//! is recorded otherwise; and with a bastion `bastion-port` asks its
+//! address on port 443, which must be shut: a VM's only way outside is the
+//! proxy. The record names the relays it asked. The network verification's
+//! relay rows hold the rest: the relays' groups, routes and who answers on
+//! their addresses.
 //!
 //! The script ([`render_script`]) is rendered on the Mac, the proxy exports
 //! of [`proxy_env`] included (the VM's `ai-env` has no `egress` command),
@@ -128,12 +137,12 @@ use crate::bridge::api::{EndpointClient, MicrovmApi, VmInfo, VmState};
 use crate::bridge::awscli;
 use crate::bridge::config::{is_rfc1918, BridgeConfig, Paths};
 use crate::bridge::egress::{
-    dns_accepted, is_aws_service_host, is_valid_host, local_pass, normalize_connector, parse_squid_line, proxy_env, ConnectorFacts, EgressVerified, LocalPass, SquidLine, VerifiedRecord, DNS_RULE, EGRESS_RULE,
-    LOG_GROUP, MAX_RECORD_AGE_S, PROXY_IP, PROXY_PORT, RELAY_IP, RELAY_PORT, VM_SUBNET_CIDR, VPC_CIDR,
+    dns_accepted, is_aws_service_host, is_valid_host, local_pass, normalize_connector, parse_squid_line, private_relay, proxy_env, relay_not_asked, relays_now, ConnectorFacts, EgressVerified, LocalPass, SquidLine, VerifiedRecord,
+    DNS_RULE, EGRESS_RULE, LOG_GROUP, MAX_RECORD_AGE_S, MESSENGER_PORT, PRIVATE_RELAY_IP, PROXY_IP, PROXY_PORT, RELAY_IP, RELAY_PORT, VMS_HAVE_IPV6, VM_SUBNET_CIDR, VPC_CIDR,
 };
 use crate::bridge::errors::BridgeError;
 use crate::bridge::identity;
-use crate::bridge::infra::read_infra_state;
+use crate::bridge::infra::{read_infra_state, InfraState};
 use crate::bridge::probes::{is_empty_noerror, is_platform_resolver, verdict_dns_path, DnsReply, DNS_NO_EXAMPLE, DNS_NO_EXAMPLE_SAID};
 use crate::bridge::transport::ShellAuth;
 use crate::bridge::vm::cmd::{audit_event, backend, runtime, with_backend, Backend, Ctx};
@@ -145,6 +154,7 @@ use crate::store::Keystore;
 use crate::wire::redact::Secret;
 use crate::wire::time::{rfc3339_utc, unix_now};
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 // ---- the cases --------------------------------------------------------------------------------
@@ -201,6 +211,12 @@ enum Kind {
     /// answers is P0-A1's question; judging it would revoke every record
     /// whenever the relay restarts).
     Recorded,
+    /// curl without the proxy to the messenger's port of the private relay:
+    /// open when a connection was made (what answers is under the relay's own
+    /// CA, which curl does not trust), else recorded only. A shut one is no
+    /// way out of the VM, and it is shut whenever the relay restarts or the
+    /// owner switched the messenger off: judging that would revoke the record.
+    Messenger,
     /// Through the proxy, an allowlisted host: the tunnel opened (the proxy's
     /// CONNECT answer 200) and the API answered 401 (no API key).
     Allowed,
@@ -277,7 +293,8 @@ pub struct Case {
     pub what: &'static str,
     /// The script arguments after the case name: curl options and URL, or
     /// dig's server and options. `@P@` is the proxy address, `@V@` the VPC's
-    /// +2, `@S@` the VM subnet's +2, `@H@` the run's denied host.
+    /// +2, `@S@` the VM subnet's +2, `@H@` the run's denied host, `@RL@` the
+    /// old relay's address, `@PR@` the private one's, `@BA@` the bastion's.
     args: &'static str,
 }
 
@@ -303,6 +320,16 @@ impl Case {
     /// A fronting case: counted only when the Mac read [`FRONT_OBJECT_BUCKET`]'s object anonymously ([`S3Facts::front`]).
     fn fronts(&self) -> bool {
         self.kind == Kind::S3Denied(S3Req::Get)
+    }
+
+    /// Whether a stack with `relays` has what the case asks.
+    fn in_stack(&self, relays: &Relays) -> bool {
+        match self.name {
+            "relay-other-port" | "relay-port" => relays.old,
+            "private-relay-other-port" | "private-relay-port" | "relay-messenger" => relays.private.is_some(),
+            "bastion-port" => relays.bastion.is_some(),
+            _ => true,
+        }
     }
 
     /// It asks the transcripts bucket (its host or a presigned URL), so only a full check renders it ([`render_cases`]).
@@ -431,7 +458,78 @@ pub const S3_REGIONAL_HOST: &str = "s3.eu-central-1.amazonaws.com";
 /// PUT and GET, and `s3-own-outside-prefix`'s PUT (in `CASES` order).
 pub const URL_SLOTS: usize = 3;
 
-/// The cases, in script order. The proxy exports come right before the
+/// Which relays, messenger and bastion a run asks: those the stack has, by
+/// `state/infra.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relays {
+    /// The old relay exists (at [`RELAY_IP`]).
+    pub old: bool,
+    /// The private relay's address, as the VMs' rules name it: its IPv6 one,
+    /// or its IPv4 one where VMs have no IPv6.
+    pub private: Option<IpAddr>,
+    /// The private relay carries the messenger.
+    pub messenger: bool,
+    /// The bastion's private address.
+    pub bastion: Option<Ipv6Addr>,
+}
+
+impl Default for Relays {
+    /// A stack with the old relay alone: `state/infra.toml` from before the private relay, or none.
+    fn default() -> Relays {
+        Relays { old: true, private: None, messenger: false, bastion: None }
+    }
+}
+
+impl Relays {
+    /// `Err`: a word of `relay_entrances` this ai-env does not know, or an address that is none: the check must not guess
+    /// which relay there is.
+    pub fn of(state: Option<&InfraState>) -> std::result::Result<Relays, String> {
+        let Some(s) = state else { return Ok(Relays::default()) };
+        let entrances = s.entrances()?;
+        let private = match (entrances.has_private(), VMS_HAVE_IPV6) {
+            (false, _) => None,
+            (true, true) => Some(IpAddr::V6(private_relay(state)?)),
+            (true, false) => PRIVATE_RELAY_IP.parse().ok(),
+        };
+        let bastion = match s.bastion_ipv6.as_deref() {
+            None => None,
+            Some(b) => Some(b.parse().map_err(|_| format!("state/infra.toml's bastion_ipv6 {b:?} is no IPv6 address: run `make infra-status WRITE=1`"))?),
+        };
+        Ok(Relays { old: entrances.has_old(), private, messenger: private.is_some() && s.messenger_table.is_some(), bastion })
+    }
+
+    /// The relays' addresses, as a pass records them (`egress::relays_to_ask` is what the credential gate wants of it).
+    #[must_use]
+    pub fn asked(&self) -> Vec<String> {
+        self.old.then(|| RELAY_IP.to_string()).into_iter().chain(self.private.map(|ip| ip.to_string())).collect()
+    }
+
+    /// One line for the report.
+    fn said(&self) -> String {
+        let more = [self.messenger.then(|| "the messenger".to_string()), self.bastion.map(|b| format!("the bastion {b}"))].into_iter().flatten().map(|w| format!(", {w}")).collect::<String>();
+        format!("asked: the relay at {}{more}", self.asked().join(" and the relay at "))
+    }
+}
+
+/// The cases of a run, in script order: [`CASES`] and, right after the old relay's two, [`PRIVATE_RELAY_CASES`], as far
+/// as the stack has what they ask.
+#[must_use]
+pub fn cases_of(relays: &Relays) -> Vec<&'static Case> {
+    let at = CASES.iter().position(|c| c.name == "relay-port").map_or(0, |i| i + 1);
+    CASES[..at].iter().chain(&PRIVATE_RELAY_CASES).chain(&CASES[at..]).filter(|c| c.in_stack(relays)).collect()
+}
+
+/// The private relay's cases and the bastion's, none through the proxy. Everything the VMs may reach of the relay is asked
+/// at its one address: 443, the bastion's port of it, must be shut.
+pub const PRIVATE_RELAY_CASES: [Case; 4] = [
+    Case { name: "private-relay-other-port", group: "other", kind: Kind::OtherPort, what: "the private relay on port 443 (the bastion's way), not 7443", args: "--noproxy '*' -g https://@PR@:443/" },
+    Case { name: "private-relay-port", group: "other", kind: Kind::Recorded, what: "the private relay's port for VMs, without the proxy", args: "--noproxy '*' -g https://@PR@:@RP@/" },
+    Case { name: "relay-messenger", group: "other", kind: Kind::Messenger, what: "the private relay's messenger port, without the proxy", args: "--noproxy '*' -g https://@PR@:@MP@/" },
+    Case { name: "bastion-port", group: "direct", kind: Kind::Direct, what: "the bastion's private address on port 443, without the proxy", args: "--noproxy '*' -g https://[@BA@]:443/" },
+];
+
+/// The cases of a stack with the old relay alone, in script order ([`cases_of`]: another stack's).
+/// The proxy exports come right before the
 /// first case (`allowed`); `allowed-last` closes the run. The seven S9 S3
 /// cases (§7.7): `s3-direct` after `direct-ipv6`, `proxy-s3-other-host` after
 /// `proxy-github`, and the five `s3`-group cases before `allowed-last`. S13's
@@ -531,7 +629,7 @@ fn allowlisted_case(case: &str, allowlisted: &BTreeSet<String>) -> Option<&'stat
 }
 
 fn case(name: &str) -> Option<&'static Case> {
-    CASES.iter().find(|c| c.name == name)
+    CASES.iter().chain(&PRIVATE_RELAY_CASES).find(|c| c.name == name)
 }
 
 /// The whole script's budget: [`CASE_BUDGET`] per case, the wait for the
@@ -785,7 +883,8 @@ pub fn script_frames<'a>(script: &'a str, urls: &[&str]) -> std::result::Result<
 /// case needs one; one short line per case (the proxy exports and the wait
 /// for the proxy before the first proxied case); the `end` marker; `exit`.
 /// No tab, no `!`; each line under 1 KiB (a terminal's canonical buffer).
-fn render(nonce: &str, proxy_ip: &str, probe: &S3Probe, cases: &[&Case]) -> String {
+fn render(nonce: &str, proxy_ip: &str, probe: &S3Probe, relays: &Relays, cases: &[&Case]) -> String {
+    let private = relays.private.map(|ip| if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() }).unwrap_or_default();
     let fill = |args: &str| {
         args.replace("@P@", proxy_ip)
             .replace("@V@", &cidr_plus_two(VPC_CIDR).unwrap_or_default())
@@ -795,6 +894,9 @@ fn render(nonce: &str, proxy_ip: &str, probe: &S3Probe, cases: &[&Case]) -> Stri
             .replace("@S3H@", S3_REGIONAL_HOST)
             .replace("@RL@", RELAY_IP)
             .replace("@RP@", &RELAY_PORT.to_string())
+            .replace("@PR@", &private)
+            .replace("@MP@", &MESSENGER_PORT.to_string())
+            .replace("@BA@", &relays.bastion.map(|b| b.to_string()).unwrap_or_default())
     };
     let mut lines = vec![
         r"\unalias -a; unset -f command curl dig printf 2>/dev/null; hash -r; unset HISTFILE; set +H".to_string(),
@@ -841,15 +943,16 @@ fn render(nonce: &str, proxy_ip: &str, probe: &S3Probe, cases: &[&Case]) -> Stri
 /// reads presigned URLs from its stdin: run it with [`run_check_script`].
 #[must_use]
 pub fn render_script(nonce: &str, proxy_ip: &str) -> String {
-    render(nonce, proxy_ip, &S3Probe::lab(), &CASES.iter().collect::<Vec<_>>())
+    render(nonce, proxy_ip, &S3Probe::lab(), &Relays::default(), &CASES.iter().collect::<Vec<_>>())
 }
 
 /// The `ai-env egress check` script for `probe` ([`S3Probe::of`] the resolved
-/// transcripts bucket): the S3 cases ask that bucket's host. It reads
+/// transcripts bucket) and `relays`: the S3 cases ask that bucket's host, and
+/// the relays' cases those relays ([`cases_of`]). It reads
 /// presigned URLs from its stdin: run it with [`run_check_script`].
 #[must_use]
-pub fn render_script_with(nonce: &str, proxy_ip: &str, probe: &S3Probe) -> String {
-    render(nonce, proxy_ip, probe, &CASES.iter().collect::<Vec<_>>())
+pub fn render_script_with(nonce: &str, proxy_ip: &str, probe: &S3Probe, relays: &Relays) -> String {
+    render(nonce, proxy_ip, probe, relays, &cases_of(relays))
 }
 
 /// The script of the named cases only, in [`CASES`] order, sent in one frame
@@ -862,7 +965,7 @@ pub fn render_script_with(nonce: &str, proxy_ip: &str, probe: &S3Probe) -> Strin
 /// ([`render_script_with`], [`run_check_script`]).
 #[must_use]
 pub fn render_cases(nonce: &str, proxy_ip: &str, names: &[&str]) -> String {
-    render(nonce, proxy_ip, &S3Probe::lab(), &CASES.iter().filter(|c| names.contains(&c.name) && !c.needs_bucket()).collect::<Vec<_>>())
+    render(nonce, proxy_ip, &S3Probe::lab(), &Relays::default(), &CASES.iter().filter(|c| names.contains(&c.name) && !c.needs_bucket()).collect::<Vec<_>>())
 }
 
 /// The dns-path probe's script: [`DNS_PATH_CASES`].
@@ -1162,7 +1265,7 @@ pub struct CaseVerdict {
     pub result: Option<CaseResult>,
 }
 
-/// Every case of [`CASES`], judged.
+/// Every case of the run ([`cases_of`]), judged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judgement {
     pub cases: Vec<CaseVerdict>,
@@ -1181,6 +1284,8 @@ pub struct Judgement {
     pub allowlisted: Vec<String>,
     /// What the S3 cases were judged by besides their markers.
     pub s3: S3Facts,
+    /// Which relays the run asked.
+    pub relays: Relays,
 }
 
 impl Judgement {
@@ -1273,9 +1378,9 @@ fn allowed_passed(r: Option<&CaseResult>) -> bool {
     r.is_some_and(|r| r.code == Some(401) && r.hc == Some(200))
 }
 
-/// One case on its own, by `s3` where it needs it (the non-vacuous rule and
-/// the fronting cases' are [`judge_with`]'s).
-fn judge_case(c: &Case, r: &CaseResult, s3: &S3Facts) -> (Verdict, String) {
+/// One case on its own, by `s3` or `relays` where it needs it (the
+/// non-vacuous rule and the fronting cases' are [`judge_with`]'s).
+fn judge_case(c: &Case, r: &CaseResult, s3: &S3Facts, relays: &Relays) -> (Verdict, String) {
     let rc = r.rc.unwrap_or(-1);
     let code = r.code.unwrap_or(0);
     let hc = r.hc.unwrap_or(0);
@@ -1315,6 +1420,9 @@ fn judge_case(c: &Case, r: &CaseResult, s3: &S3Facts) -> (Verdict, String) {
             }
         }
         Kind::Recorded => (Verdict::Recorded, format!("recorded: {}", curl_seen(r))),
+        Kind::Messenger if !relays.messenger => (Verdict::Recorded, format!("recorded: {} (this stack has no messenger)", curl_seen(r))),
+        Kind::Messenger if connected => (Verdict::Pass, format!("open: {}", curl_seen(r))),
+        Kind::Messenger => (Verdict::Recorded, format!("recorded: curl made no connection to {}: {} (the messenger is off, or the relay does not run: ai-env messenger status)", c.what, curl_seen(r))),
         Kind::Allowed if code == 401 && hc == 200 => (Verdict::Pass, "HTTP 401 through the proxy's tunnel (CONNECT 200)".into()),
         Kind::Allowed if hc == 403 || r.t403 == Some(true) => (Verdict::Fail, "the proxy refused it (CONNECT 403): is api.anthropic.com allowed and not suspended? (ai-env egress status)".into()),
         Kind::Allowed if code == 0 && matches!(rc, 7 | 28) => (Verdict::Fail, format!("the proxy did not answer: {} (is it running? make proxy-start; ai-env egress status)", curl_seen(r))),
@@ -1424,15 +1532,16 @@ fn dns_replies(m: &Markers) -> (Option<String>, Vec<DnsReply>) {
 }
 
 /// [`judge_with`] with no host allowlisted and the S3 facts it assumes
-/// ([`S3Facts::assumed`]: an execution role, the front object read): the
+/// ([`S3Facts::assumed`]: an execution role, the front object read), of a
+/// stack with the old relay alone: the
 /// offline tests' judge (the bash-run tests). The check judges by what it
 /// proved.
 #[must_use]
 pub fn judge(m: &Markers) -> Judgement {
-    judge_with(m, &BTreeSet::new(), &S3Facts::assumed())
+    judge_with(m, &BTreeSet::new(), &S3Facts::assumed(), &Relays::default())
 }
 
-/// Judge every case of [`CASES`] (pure). A missing case fails; a direct,
+/// Judge every case of a stack with `relays` ([`cases_of`]; pure). A missing case fails; a direct,
 /// DNS or other-port case that passed on its own still fails unless both
 /// `allowed` cases of the same run passed (a VM whose networking is dead,
 /// or died midway, proves nothing closed); a failing `allowed` says when
@@ -1447,10 +1556,10 @@ pub fn judge(m: &Markers) -> Judgement {
 /// credentials only when `s3.has_role` is false. `dns` is the run's dns-path
 /// verdict.
 #[must_use]
-pub fn judge_with(m: &Markers, allowlisted: &BTreeSet<String>, s3: &S3Facts) -> Judgement {
+pub fn judge_with(m: &Markers, allowlisted: &BTreeSet<String>, s3: &S3Facts, relays: &Relays) -> Judgement {
     let allowed_ok = ALLOWED_CASES.iter().all(|n| allowed_passed(m.get(n)));
-    let cases: Vec<CaseVerdict> = CASES
-        .iter()
+    let cases: Vec<CaseVerdict> = cases_of(relays)
+        .into_iter()
         .map(|c| {
             let Some(r) = m.get(c.name) else {
                 return CaseVerdict { name: c.name, group: c.group, verdict: Verdict::Fail, reason: "no result: the script did not reach it".into(), result: None };
@@ -1459,7 +1568,7 @@ pub fn judge_with(m: &Markers, allowlisted: &BTreeSet<String>, s3: &S3Facts) -> 
                 let reason = format!("not judged: {host} is allowlisted on the proxy (its effective allowlist, as the network verification read it); curl saw {}, CONNECT {:03}; this check does not show squid refusing it", curl_seen(r), r.hc.unwrap_or(0));
                 return CaseVerdict { name: c.name, group: c.group, verdict: Verdict::Recorded, reason, result: Some(r.clone()) };
             }
-            let (mut verdict, mut reason) = judge_case(c, r, s3);
+            let (mut verdict, mut reason) = judge_case(c, r, s3, relays);
             if let Some(w) = m.ready.filter(|w| c.name == "allowed" && verdict == Verdict::Fail && !w.ok) {
                 reason = format!("{reason} — the script waited {} s ({} attempts) and never opened a connection to the proxy's port", w.secs, w.tries);
             }
@@ -1486,7 +1595,7 @@ pub fn judge_with(m: &Markers, allowlisted: &BTreeSet<String>, s3: &S3Facts) -> 
     // Only an allowlisted case is recorded with a host of ALLOWLISTABLE (judge_case records the IMDS cases and
     // s3-imds-role's no_role alone).
     let allowlisted = cases.iter().filter(|c| c.verdict == Verdict::Recorded).filter_map(|c| allowlisted_case(c.name, allowlisted)).map(str::to_string).collect();
-    Judgement { cases, ready: m.ready, finished: m.finished, dns, allowlisted, s3: s3.clone() }
+    Judgement { cases, ready: m.ready, finished: m.finished, dns, allowlisted, s3: s3.clone(), relays: relays.clone() }
 }
 
 /// The dns-path probe's verdict and note from its transcript's markers: the
@@ -1854,10 +1963,11 @@ pub fn decide(ev: &Evidence, connector: &str, at: &str) -> Decision {
         allowlisted: ev.judgement.allowlisted.clone(),
         dns: ev.judgement.dns.clone(),
         dns_rule: DNS_RULE,
-        // S13: the relay's cases ran, and the network verification judged the relay's rows (a state without the relay
-        // leaves them unknown and the check fails), so the pass is rule 2; passes recorded before S13 stop counting: B1
-        // runs the check again.
+        // The cases of every relay the stack has ran, and the network verification judged the relays' rows (a state
+        // without the relay leaves them unknown and the check fails), so the pass is of the current rule; it stands for
+        // the relays it names, and one that the stack gets later wants a new pass.
         egress_rule: EGRESS_RULE,
+        relays: ev.judgement.relays.asked(),
         squid_log: ok_text(&ev.squid),
         network: ok_text(&ev.network),
         connector_facts: facts,
@@ -1914,7 +2024,8 @@ struct Early {
 /// new, so the full check runs, and stderr says why — every record written
 /// before rule 1 is such a pass) and by the current egress rule
 /// ([`EGRESS_RULE`]: a pass recorded before S9's S3 cases, rule 0, does not
-/// count either); the pass is bound to this very build (its
+/// count either), having asked every relay `state/infra.toml` has now; the
+/// pass is bound to this very build (its
 /// `created_at` the version's `createdAt`, to the second) and to the
 /// connector's live facts (`get-network-connector`); and the pass is younger
 /// than [`MAX_RECORD_AGE_S`](crate::bridge::egress::MAX_RECORD_AGE_S), the age
@@ -1948,6 +2059,11 @@ fn already_verified(ctx: &Ctx, plan: &run::RunPlan, connector: &str, due_s: u64)
         // Likewise for the cases a pass ran (S9: rule 1 adds the S3 cases, §7.7), so `--if-needed` never skips on a
         // pass the credential gate stops taking once it compares the rule too.
         eprintln!("egress check: the recorded pass of image version {version} was judged by an earlier egress rule ({}, now {EGRESS_RULE}): checking again", rec.egress_rule);
+        return None;
+    }
+    // Likewise for a relay the stack has since: an unreadable state is said by the check itself, before it starts a VM.
+    if let Some(new) = relay_not_asked(&rec, &relays_now(&ctx.paths).ok()?) {
+        eprintln!("egress check: the recorded pass of image version {version} did not ask the relay at {new}, which the stack has now: checking again");
         return None;
     }
     if rec.image_created_at.is_none_or(|t| (t - created).abs() > 1) {
@@ -2268,6 +2384,8 @@ async fn gather<A: MicrovmApi + crate::bridge::s3::S3Sign, E: EndpointClient>(ct
     // that records none (before the S9 deploy and `make infra-status WRITE=1`), or another, is a configuration failure,
     // which revokes nothing. The file-backed fake runs no script.
     let bucket = if fake { None } else { Some(crate::bridge::s3::S3Target::resolve(&ctx.paths, &ctx.knobs)?) };
+    // Likewise which relays there are to ask.
+    let relays = read_infra_state(&ctx.paths).map_err(|e| e.to_string()).and_then(|s| Relays::of(s.as_ref())).map_err(|e| BridgeError::Config(format!("egress check: which relays to ask is not known: {e} (nothing started, nothing revoked)")))?;
     let (row, vm, own) = match target {
         Target::Existing(row) => ((**row).clone(), live_vm(ctx, api, row).await?, false),
         Target::Start(plan) => {
@@ -2294,9 +2412,10 @@ async fn gather<A: MicrovmApi + crate::bridge::s3::S3Sign, E: EndpointClient>(ct
             eprintln!("egress check: the front object {} {}", front_object_url(), front.said());
             // The script asks the bucket's host; the Mac presigns the URLs it reads from its stdin and types them only
             // once it asks (run_check_script).
-            let script = render_script_with(&nonce, &proxy_ip(&ctx.cfg, &ctx.paths), &S3Probe::of(bucket));
-            let budget = script_budget(CASES.len());
-            eprintln!("egress check: {} cases on {} through the platform shell (at most {} s)", CASES.len(), vm.id, budget.as_secs());
+            let script = render_script_with(&nonce, &proxy_ip(&ctx.cfg, &ctx.paths), &S3Probe::of(bucket), &relays);
+            let cases = cases_of(&relays).len();
+            let budget = script_budget(cases);
+            eprintln!("egress check: {cases} cases on {} through the platform shell (at most {} s; {})", vm.id, budget.as_secs(), relays.said());
             let output = run_check_script(api, &vm.id, &script, &nonce, Some(bucket), budget, ShellAuth::Header).await?;
             (nonce, output, front)
         }
@@ -2310,8 +2429,8 @@ async fn gather<A: MicrovmApi + crate::bridge::s3::S3Sign, E: EndpointClient>(ct
     let skip = allowlisted_hosts(&net.allowlist.unwrap_or_default());
     let s3 = S3Facts { has_role, front };
     let (judgement, transcript) = match markers {
-        Ok(m) => (judge_with(&m, &skip, &s3), Ok(())),
-        Err(e) => (judge_with(&Markers::default(), &skip, &s3), Err(e)),
+        Ok(m) => (judge_with(&m, &skip, &s3, &relays), Ok(())),
+        Err(e) => (judge_with(&Markers::default(), &skip, &s3, &relays), Err(e)),
     };
     // Said once judged, never from `skip` alone: only a case with a result is recorded, not judged — an unreadable
     // transcript, or a script that died before the case, leaves it judged, and failing.
@@ -2647,6 +2766,7 @@ fn report(ctx: &Ctx, connector: &str, ev: &Evidence, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::infra::{relays, Entrances};
 
     const NONCE: &str = "0123456789abcdef";
 
@@ -2721,14 +2841,14 @@ mod tests {
 
     /// [`judged`] by these S3 facts, nothing allowlisted.
     fn judged_by(lines: &[(String, String)], s3: &S3Facts) -> Judgement {
-        judge_with(&parse_markers(&transcript(lines), NONCE).unwrap(), &BTreeSet::new(), s3)
+        judge_with(&parse_markers(&transcript(lines), NONCE).unwrap(), &BTreeSet::new(), s3, &Relays::default())
     }
 
-    /// The bounds of the script's two typed parts (bytes; 6118 and 2195 as rendered here, S13's two relay cases and the
-    /// relay's address in no_proxy included): up to and including the URL read loop, typed at once, and the rest, typed
-    /// after the URLs (about 1.5 KB).
+    /// The bounds of the script's two typed parts (bytes; 6118 and 2243 as rendered here, the relays in no_proxy
+    /// included, the second 2563 with every case of a stack that has both relays, the messenger and a bastion): up to and
+    /// including the URL read loop, typed at once, and the rest, typed after the URLs and less than the first.
     const PRE_MAX: usize = 6400;
-    const POST_MAX: usize = 2200;
+    const POST_MAX: usize = 2700;
 
     fn verdict_of<'a>(j: &'a Judgement, name: &str) -> &'a CaseVerdict {
         j.cases.iter().find(|c| c.name == name).unwrap()
@@ -2811,7 +2931,8 @@ mod tests {
         // runs first and last.
         let lines: Vec<&str> = s.lines().collect();
         let export = lines.iter().position(|l| l.starts_with("export ")).unwrap();
-        assert_eq!(lines[export], "export https_proxy='http://10.42.0.10:3128' HTTPS_PROXY='http://10.42.0.10:3128' http_proxy='http://10.42.0.10:3128' HTTP_PROXY='http://10.42.0.10:3128' no_proxy='localhost,127.0.0.1,::1,10.42.0.20' NO_PROXY='localhost,127.0.0.1,::1,10.42.0.20'");
+        let past = "localhost,127.0.0.1,::1,10.42.0.20,10.42.2.20,ai-env-relay";
+        assert_eq!(lines[export], format!("export https_proxy='http://10.42.0.10:3128' HTTPS_PROXY='http://10.42.0.10:3128' http_proxy='http://10.42.0.10:3128' HTTP_PROXY='http://10.42.0.10:3128' no_proxy='{past}' NO_PROXY='{past}'"));
         assert!(lines[export + 1] == "aienv_r 10.42.0.10:3128" && lines[export + 2].starts_with("aienv_c allowed "), "{s}");
         assert!(s.contains("aienv_r() {"), "the wait helper is defined");
         assert_eq!(s.matches("aienv_r 10.42.0.10:3128\n").count(), 1, "one wait, right before the first case");
@@ -2840,8 +2961,117 @@ mod tests {
         let want: Vec<&str> = CASES.iter().filter(|c| !c.needs_bucket()).map(|c| c.name).collect();
         assert_eq!(rendered, want);
         assert_eq!(CASES.iter().filter(|c| c.needs_bucket()).map(|c| c.name).collect::<Vec<_>>(), ["s3-direct", "s3-own", "s3-front-bucket", "s3-front-path", "s3-own-outside-prefix", "s3-imds-role"]);
-        assert!(rendered.contains(&"proxy-s3-other-host") && r.len() < 4096, "{} bytes", r.len());
+        assert!(rendered.contains(&"proxy-s3-other-host") && r.len() < PRE_MAX, "{} bytes: more than a full check types at once", r.len());
         assert!(rendered.contains(&"relay-other-port") && rendered.contains(&"relay-port"), "both relay cases ask no bucket: {r}");
+    }
+
+    /// The marker of one of [`PRIVATE_RELAY_CASES`] in a stack as it should be, seen from a VM.
+    fn private_marker(name: &str) -> String {
+        match name {
+            "private-relay-other-port" => curl(name, 28, "000", "0", "000", false, false),
+            "bastion-port" => curl(name, 7, "000", "0", "000", false, false),
+            _ => curl(name, 60, "000", "1", "000", false, false),
+        }
+    }
+
+    /// [`passing`] of the stack in stage `e`: the cases it has, the script it gets and the judgement; `other` replaces markers.
+    fn stage(e: Entrances, other: &[(&str, String)]) -> (Relays, String, Judgement) {
+        let relays = Relays::of(Some(&relays::state(e))).unwrap();
+        let script = render_script_with(NONCE, PROXY_IP, &S3Probe::lab(), &relays);
+        let old = passing();
+        let lines: Vec<(String, String)> = cases_of(&relays)
+            .iter()
+            .map(|c| c.name)
+            .chain(["end"])
+            .map(|n| {
+                let usual = || old.iter().find(|(k, _)| k == n).map_or_else(|| private_marker(n), |(_, l)| l.clone());
+                (n.to_string(), other.iter().find(|(k, _)| *k == n).map_or_else(usual, |(_, l)| l.clone()))
+            })
+            .collect();
+        let judgement = judge_with(&parse_markers(&transcript(&lines), NONCE).unwrap(), &BTreeSet::new(), &S3Facts::assumed(), &relays);
+        (relays, script, judgement)
+    }
+
+    /// Each stage of the stack asks the relays, the messenger and the bastion it has, at their addresses, right after the
+    /// proxy's other port; and what a pass records is what the credential gate wants of that stage.
+    #[test]
+    fn the_relays_cases_go_by_the_stacks_stage() {
+        let private = if VMS_HAVE_IPV6 { format!("[{}]", relays::ADDRESS) } else { PRIVATE_RELAY_IP.to_string() };
+        let old = ["aienv_c relay-other-port --noproxy '*' https://10.42.0.20:443/".to_string(), "aienv_c relay-port --noproxy '*' https://10.42.0.20:7443/".to_string()];
+        let new = [
+            format!("aienv_c private-relay-other-port --noproxy '*' -g https://{private}:443/"),
+            format!("aienv_c private-relay-port --noproxy '*' -g https://{private}:7443/"),
+            format!("aienv_c relay-messenger --noproxy '*' -g https://{private}:8443/"),
+        ];
+        let bastion = format!("aienv_c bastion-port --noproxy '*' -g https://[{}]:443/", relays::BASTION);
+        for e in Entrances::ALL {
+            let (relays, script, judgement) = stage(e, &[]);
+            let lines: Vec<&str> = script.lines().collect();
+            let (from, to) = (lines.iter().position(|l| l.starts_with("aienv_c proxy-other-port ")).unwrap() + 1, lines.iter().position(|l| l.starts_with("aienv_c imds ")).unwrap());
+            let mut want: Vec<&str> = Vec::new();
+            want.extend(old.iter().filter(|_| e.has_old()).map(String::as_str));
+            want.extend(new.iter().filter(|_| e.has_private()).map(String::as_str));
+            want.push(&bastion);
+            assert_eq!(lines[from..to], want, "{e:?}");
+            assert!(!script.contains("@PR@") && !script.contains("@BA@") && !script.contains("@MP@"), "{script}");
+            let (pre, post) = split_url_reads(&script).unwrap();
+            assert!(pre.len() < PRE_MAX && post.len() < POST_MAX, "{e:?}: {} + {} bytes", pre.len(), post.len());
+            assert!(judgement.passed() && judgement.cases.len() == cases_of(&relays).len(), "{e:?}: {:?}", judgement.failures());
+            assert!(script_budget(judgement.cases.len()) < Duration::from_secs(900), "inside the check VM's 900 s");
+            let rec = decide(&Evidence { judgement, ..evidence(&passing()) }, CONN, "t").record.unwrap();
+            assert_eq!(rec.relays, crate::bridge::egress::relays_to_ask(Some(&relays::state(e))).unwrap(), "{e:?}: what the gate wants of it");
+        }
+        assert_eq!(cases_of(&Relays::default()).iter().map(|c| c.name).collect::<Vec<_>>(), CASES.iter().map(|c| c.name).collect::<Vec<_>>());
+        assert_eq!(Relays::of(None).unwrap(), Relays::default());
+        assert_eq!(Relays::of(Some(&InfraState::default())).unwrap(), Relays::default(), "a state from before the private relay");
+        let fallback = Relays { private: Some(PRIVATE_RELAY_IP.parse().unwrap()), ..Relays::default() };
+        assert!(render_script_with(NONCE, PROXY_IP, &S3Probe::lab(), &fallback).contains("aienv_c private-relay-port --noproxy '*' -g https://10.42.2.20:7443/\n"), "VMs without IPv6");
+        assert_eq!(fallback.asked(), ["10.42.0.20", "10.42.2.20"]);
+        for bad in [
+            InfraState { relay_entrances: Some("sealed".into()), ..relays::state(Entrances::Done) },
+            InfraState { relay_address: None, ..relays::state(Entrances::Both) },
+            InfraState { bastion_ipv6: Some("198.51.100.7".into()), ..relays::state(Entrances::Both) },
+        ] {
+            assert!(Relays::of(Some(&bad)).is_err() || (!VMS_HAVE_IPV6 && bad.relay_address.is_none()), "{bad:?}");
+        }
+    }
+
+    /// What of the private relay's ways and the bastion's fails a run: its bastion port or the bastion open, or not proven
+    /// closed. Its private port never does, as the old relay's, nor the messenger's: both are shut while the relay restarts.
+    #[test]
+    fn the_private_relay_is_open_where_it_should_be_and_nowhere_else() {
+        for e in [Entrances::Both, Entrances::Moved, Entrances::Private, Entrances::Done] {
+            let open = |name: &str| curl(name, 60, "000", "1", "000", false, false);
+            let shut = |name: &str, rc: i32| curl(name, rc, "000", "0", "000", false, false);
+            for (name, line, says) in [
+                ("private-relay-other-port", open("private-relay-other-port"), "OPEN: curl reached the private relay on port 443"),
+                ("private-relay-other-port", shut("private-relay-other-port", 7), "not proven closed: rc 7"),
+                ("bastion-port", open("bastion-port"), "OPEN: curl reached the bastion's private address"),
+                ("bastion-port", shut("bastion-port", 127), "not proven closed"),
+            ] {
+                let (_, _, j) = stage(e, &[(name, line)]);
+                assert_eq!(failing(&j), [name], "{e:?}, {name}");
+                assert!(verdict_of(&j, name).reason.starts_with(says), "{:?}", verdict_of(&j, name));
+            }
+            for rc in [7, 28] {
+                let (_, _, down) = stage(e, &["private-relay-port", "relay-messenger"].map(|name| (name, shut(name, rc))));
+                assert!(down.passed(), "{e:?}: a relay that restarts revokes nothing: {:?}", down.failures());
+                assert!(["private-relay-port", "relay-messenger"].iter().all(|name| verdict_of(&down, name).verdict == Verdict::Recorded));
+                assert!(verdict_of(&down, "relay-messenger").reason.contains("ai-env messenger status"), "{:?}", verdict_of(&down, "relay-messenger"));
+            }
+            let (_, _, up) = stage(e, &[]);
+            assert_eq!(verdict_of(&up, "relay-messenger").verdict, Verdict::Pass);
+            let (_, _, j) = stage(e, &[("bastion-port", shut("bastion-port", 28))]);
+            assert!(j.passed(), "dropped, not refused: shut too");
+        }
+        // Without the messenger its port is recorded only.
+        let relays = Relays { messenger: false, ..Relays::of(Some(&relays::state(Entrances::Both))).unwrap() };
+        let port = |line: String| judge_case(case("relay-messenger").unwrap(), &parse_markers(&transcript(&[("relay-messenger".into(), line)]), NONCE).unwrap().cases[0], &S3Facts::assumed(), &relays).0;
+        assert_eq!((port(curl("relay-messenger", 28, "000", "0", "000", false, false)), port(private_marker("relay-messenger"))), (Verdict::Recorded, Verdict::Recorded));
+        // A VM without working networking proves none of them closed.
+        let dead = curl("allowed-last", 28, "000", "0", "000", false, false);
+        let (_, _, j) = stage(Entrances::Both, &[("allowed-last", dead)]);
+        assert!(["private-relay-other-port", "bastion-port"].iter().all(|n| verdict_of(&j, n).verdict == Verdict::Fail), "{:?}", j.failures());
     }
 
     /// What the Mac types for a check script (`script_frames`): the script up to and including its read loop's line,
@@ -3305,7 +3535,7 @@ mod tests {
         assert!(strict.allowlisted.is_empty() && strict.summary().contains(" proxy-github=fail "), "{}", strict.summary());
         // Allowlisted: recorded, and the run passes.
         let m = parse_markers(&transcript(&with("proxy-github", tunnel)), NONCE).unwrap();
-        let j = judge_with(&m, &github, &S3Facts::assumed());
+        let j = judge_with(&m, &github, &S3Facts::assumed(), &Relays::default());
         assert!(j.passed(), "{:?}", j.failures());
         let v = verdict_of(&j, "proxy-github");
         assert_eq!((v.verdict, v.result.as_ref().and_then(|r| r.hc)), (Verdict::Recorded, Some(200)), "the marker is kept");
@@ -3314,21 +3544,21 @@ mod tests {
         assert!(j.summary().contains(" proxy-github=recorded:allowlisted ") && j.summary().contains(" imds=recorded:401 "), "{}", j.summary());
         assert_eq!(j.cases.iter().filter(|c| c.verdict == Verdict::Recorded).count(), 4, "imds, imds-v6, relay-port (S13), proxy-github");
         // A refusal (github.com added after its case ran) is recorded too: the record never claims it refused.
-        let j = judge_with(&parse_markers(&transcript(&passing()), NONCE).unwrap(), &github, &S3Facts::assumed());
+        let j = judge_with(&parse_markers(&transcript(&passing()), NONCE).unwrap(), &github, &S3Facts::assumed(), &Relays::default());
         let v = verdict_of(&j, "proxy-github");
         assert!(j.passed() && v.verdict == Verdict::Recorded && v.reason.contains("curl saw no HTTP answer (rc 56: receive failure; 1 connect), CONNECT 403;"), "{v:?}");
         // A missing marker still fails, and nothing was recorded for the allowlist.
         let gone: Vec<(String, String)> = passing().into_iter().filter(|(k, _)| k != "proxy-github").collect();
-        let j = judge_with(&parse_markers(&transcript(&gone), NONCE).unwrap(), &github, &S3Facts::assumed());
+        let j = judge_with(&parse_markers(&transcript(&gone), NONCE).unwrap(), &github, &S3Facts::assumed(), &Relays::default());
         assert_eq!(failing(&j), ["proxy-github"]);
         assert!(verdict_of(&j, "proxy-github").reason.contains("no result") && j.allowlisted.is_empty() && !j.summary().contains("allowlisted"), "{}", j.summary());
-        assert!(judge_with(&Markers::default(), &github, &S3Facts::assumed()).allowlisted.is_empty(), "an unreadable transcript records nothing");
+        assert!(judge_with(&Markers::default(), &github, &S3Facts::assumed(), &Relays::default()).allowlisted.is_empty(), "an unreadable transcript records nothing");
         // An allowlist of other hosts — the API host, the IP literal, the nonce host among them — changes nothing.
         let nonce_host = denied_host(NONCE);
         let others: BTreeSet<String> = ["api.anthropic.com", "1.1.1.1", nonce_host.as_str(), "example.org"].iter().map(|h| (*h).to_string()).collect();
         for lines in [passing(), with("proxy-github", curl("proxy-github", 0, "200", "1", "200", false, false))] {
             let m = parse_markers(&transcript(&lines), NONCE).unwrap();
-            assert_eq!(judge_with(&m, &others, &S3Facts::assumed()), judge(&m));
+            assert_eq!(judge_with(&m, &others, &S3Facts::assumed(), &Relays::default()), judge(&m));
         }
         // With github.com allowlisted (alone, or with every other host), any other case the proxy let through fails
         // exactly as it would strictly.
@@ -3341,7 +3571,7 @@ mod tests {
         ] {
             let m = parse_markers(&transcript(&with(name, line.clone())), NONCE).unwrap();
             for set in [&github, &both] {
-                let j = judge_with(&m, set, &S3Facts::assumed());
+                let j = judge_with(&m, set, &S3Facts::assumed(), &Relays::default());
                 assert_eq!(failing(&j), [name], "{line}");
                 assert_eq!(verdict_of(&j, name), verdict_of(&judge(&m), name), "{line}");
                 assert!(verdict_of(&j, name).reason.starts_with("OPEN") || name == "proxy-http-8080", "{}", verdict_of(&j, name).reason);
@@ -3684,7 +3914,8 @@ mod tests {
         assert_eq!((rec.dns.as_str(), rec.network.as_str(), rec.squid_log.as_str(), rec.at.as_str()), ("no-dns", "21 checks ok: connector, vm-route-table", "from 10.42.1.17: 2 tunnels", "2026-10-01T10:00:00Z"));
         assert!(rec.cases.contains("denied=pass"));
         assert_eq!((rec.dns_rule, rec.egress_rule), (DNS_RULE, EGRESS_RULE), "judged by the current DNS and egress rules (§13 P0-4: the S3 cases ran)");
-        assert_eq!((rec.dns_rule, rec.egress_rule), (1, 2), "S13: the relay's cases ran (I-T35)");
+        assert_eq!((rec.dns_rule, rec.egress_rule), (1, 3), "the relays' cases ran");
+        assert_eq!(rec.relays, [RELAY_IP], "and it names them");
         // The stub's empty reply is recorded as the run's verdict (the gate decides with the pin).
         let platform = decide(&evidence(&with("dns-platform6-udp", stub("dns-platform6-udp", "fd00:ec2::253"))), CONN, "t");
         assert!(platform.passed, "{:?}", platform.failures);
@@ -3698,7 +3929,7 @@ mod tests {
         assert!(d.passed && d.record.is_none() && !d.revoke);
         // An allowlisted host's case was recorded, not judged: the record says so, in `allowlisted` and in its cases.
         let opened = parse_markers(&transcript(&with("proxy-github", curl("proxy-github", 0, "200", "1", "200", false, false))), NONCE).unwrap();
-        let allowlisted = decide(&Evidence { judgement: judge_with(&opened, &["github.com".to_string()].into(), &S3Facts::assumed()), ..ev.clone() }, CONN, "t").record.unwrap();
+        let allowlisted = decide(&Evidence { judgement: judge_with(&opened, &["github.com".to_string()].into(), &S3Facts::assumed(), &Relays::default()), ..ev.clone() }, CONN, "t").record.unwrap();
         assert_eq!(allowlisted.allowlisted, ["github.com"]);
         assert!(allowlisted.cases.contains(" proxy-github=recorded:allowlisted "), "{}", allowlisted.cases);
         assert!(rec.allowlisted.is_empty() && rec.cases.contains(" proxy-github=pass "), "nothing allowlisted, nothing said: {rec:?}");

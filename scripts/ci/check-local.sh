@@ -23,7 +23,7 @@ ci=.github/workflows/ci.yml
 setup=.github/actions/setup-rust/action.yml
 
 # The two files that the steps below were written for, as git blob ids (git hash-object FILE).
-CI_BLOB=6001a4cb92291958918ba0e4df8bcb29aebb5032
+CI_BLOB=28513217655996a289ef0850d13a4cb79165bfde
 SETUP_BLOB=318ffc1fa6107245cfce1d48effb9db7c3f8f15f
 
 changed=
@@ -197,6 +197,8 @@ npm_lock=$result
 step npm "node npm-lock" make infra-install
 step npm "node npm-lock" make infra-typecheck
 step npm "python node npm-lock" make npm-signatures
+
+step plans "node npm-lock" make infra-plans
 
 step linux "$rust cargo-machete" make check-deps
 step linux "$rust protoc" make relay-proto-check

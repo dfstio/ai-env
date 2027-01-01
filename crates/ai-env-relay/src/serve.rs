@@ -32,14 +32,15 @@ use tokio_util::sync::CancellationToken;
 use crate::calls::Outcome;
 use crate::config::{ms, Config};
 use crate::files::{Entries, Live, Loaded, Poll};
-use crate::limits::{IpSlots, Sessions, TokenBucket};
+use crate::limits::{Sessions, Slots, TokenBucket};
 use crate::lists::{WorkerEntry, Workers};
 use crate::private::PrivateSvc;
 use crate::registry::{holds_key, Registry, TunnelHandle};
 use crate::lists::{AgentKey, AgentRevoked};
 use crate::messenger::{face::House, Messenger};
+use crate::net::Caller;
 use crate::reqlog::{RequestLog, StatusLine};
-use crate::tls::{meter_unauthenticated, unmeter, ConnUse, Conns, Face, KxCounts, PeerInfo, Peered, PrivateBudget, PrivateConn, PrivateConns};
+use crate::tls::{cert_word, meter_unauthenticated, unmeter, ConnUse, Conns, Face, KxCounts, PeerInfo, Peered, PrivateBudget, PrivateConn, PrivateConns};
 use crate::tunnel::{close, TunnelSvc};
 use crate::{files, notify, reqlog};
 
@@ -124,7 +125,7 @@ pub(crate) struct RelayState {
     pub(crate) notifier: notify::Notifier,
     pub(crate) live: Live,
     pub(crate) registry: Registry,
-    pub(crate) slots: IpSlots,
+    pub(crate) slots: Slots,
     /// The public face's connections, each watched from its accept to its close (R-2a, R-6).
     pub(crate) conns: Conns,
     pub(crate) sessions: Sessions,
@@ -167,6 +168,19 @@ impl RelayState {
 
     pub(crate) fn max_stale(&self) -> Duration {
         Duration::from_secs(u64::from(self.cfg.limits.max_stale_s))
+    }
+
+    /// The logs' `peer`: which side the connection came from, `bastion` or `inside`; empty for one that no face would admit
+    /// (the tests').
+    pub(crate) fn side_of(&self, peer: &PeerInfo) -> &'static str {
+        self.cfg.callers.of(peer.ip).map_or("", Caller::word)
+    }
+
+    /// R-102: one fault of whoever holds the connection's certificate, and of nobody without one.
+    pub(crate) fn fault_of(&self, peer: &PeerInfo) {
+        if let Some(cert) = peer.cert_fp {
+            self.slots.fault(cert, Instant::now());
+        }
     }
 
     /// The age of a loaded file's last confirmed fetch, in seconds (0 when unknown).
@@ -216,7 +230,7 @@ impl RelayApp {
             notifier: deps.notifier,
             live: Live::new(&cfg.live_dir),
             registry: Registry::new(),
-            slots: IpSlots::new(l),
+            slots: Slots::new(l),
             conns: Conns::default(),
             sessions: Sessions::new(l),
             in_flight: Arc::new(Semaphore::new(l.calls_in_flight_max as usize)),
@@ -237,10 +251,9 @@ impl RelayApp {
         Ok(RelayApp { state: Arc::new(state) })
     }
 
-    /// One poll of the live directory, with R-18's revocations and R-26's sweep, then R-90's judgement of every live
-    /// tunnel's peer; tests call it instead of waiting for the tick. The access list has no such step: nothing is ever
-    /// closed by it (R-144), and each request reads it (R-145).
-    pub fn poll_files(&self) -> [(&'static str, files::Poll); 8] {
+    /// One poll of the live directory, with R-18's revocations and R-26's sweep; tests call it instead of waiting for the
+    /// tick. The access list has no such step: nothing is ever closed by it (R-144), and each request reads it (R-145).
+    pub fn poll_files(&self) -> [(&'static str, files::Poll); 7] {
         let st = &self.state;
         let now = st.now();
         let outcomes = st.live.poll(now, st.max_stale());
@@ -254,7 +267,6 @@ impl RelayApp {
                 "workers" => described(st, &st.live.workers.loaded()),
                 "token-signers" => described(st, &st.live.signers.loaded()),
                 "grants" => described(st, &st.live.grants.loaded()),
-                "peers" => described(st, &st.live.peers.loaded()),
                 "access" => described(st, &st.live.access.loaded()),
                 "agent-key" => described(st, &st.live.agent_key.loaded()),
                 "agent-revoked" => described(st, &st.live.agent_revoked.loaded()),
@@ -264,33 +276,7 @@ impl RelayApp {
             st.log.reload(now, file, word, &version, entries, age);
         }
         self.apply_whitelist(now);
-        self.apply_peers(now);
         outcomes
-    }
-
-    /// R-90, after R-17, R-18 and R-26 (whose early returns it never shares): every live tunnel against the peers file
-    /// as it is now. Not loaded, `Close{STALE, "the peers list is not loaded"}`; loaded and not fresh, `Close{STALE,
-    /// "the peers list is stale"}`; fresh, and no entry in force holds the tunnel's peer, `Close{REVOKED, "peer
-    /// revoked"}`. A tunnel keeps its first Close (R-27), so a whitelist's verdict of the same poll stands.
-    fn apply_peers(&self, now: SystemTime) {
-        let st = &self.state;
-        let tunnels = st.registry.live();
-        let Some(loaded) = st.live.peers.loaded() else {
-            for t in &tunnels {
-                t.closer.close(close::STALE, "the peers list is not loaded");
-            }
-            return;
-        };
-        if !files::is_fresh(loaded.fresh_at, now, st.max_stale()) {
-            for t in &tunnels {
-                t.closer.close(close::STALE, "the peers list is stale");
-            }
-            return;
-        }
-        let now_unix = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        for t in tunnels.iter().filter(|t| !loaded.value.allows(t.peer_ip, now_unix)) {
-            t.closer.close(close::REVOKED, "peer revoked");
-        }
     }
 
     /// R-17 for every live tunnel against the workers file as it is now; then, the file loaded and fresh, R-18 and
@@ -323,35 +309,29 @@ impl RelayApp {
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let st = &self.state;
-        let ip = ip.to_canonical();
-        let refuse = |reason: &str| {
-            st.log.peer(st.now(), face.word(), &ip.to_string(), reason);
+        let refuse = |peer: &str, cert: &str, reason: &str| {
+            st.log.peer(st.now(), face.word(), peer, cert, reason);
             None
         };
+        // Before any TLS byte, and before it takes anything of a limit: a stranger, and a caller at the other side's door. The
+        // kernel's list and the security group stop them already, so a line with an address here means that both are wrong.
+        let caller = st.cfg.callers.of(ip);
+        match (face, caller) {
+            (Face::Public, Some(Caller::Bastion)) | (Face::Private, Some(Caller::Inside)) => {}
+            (_, Some(other)) => return refuse(other.word(), "", "not_in_peers"),
+            (_, None) => return refuse(&ip.to_canonical().to_string(), "", "not_in_peers"),
+        }
+        let side = caller.map_or("", Caller::word);
         if st.shutdown.is_cancelled() {
-            return refuse("shutting_down");
-        }
-        // R-89: the public face admits the peers file's networks alone, checked before any per-IP state (no bucket
-        // token, no entry) and any TLS byte; with no fresh file nobody (`no_peers`). The private face never reads it.
-        if face == Face::Public {
-            let Some(peers) = st.live.peers.fresh(st.now(), st.max_stale()) else {
-                return refuse("no_peers");
-            };
-            if !peers.allows(ip, st.now_unix()) {
-                return refuse("not_in_peers");
-            }
-        }
-        // R-104 (LD-R42): an address outside `private_peers` takes no token of the private face's one bucket.
-        if face == Face::Private && !st.cfg.private_peers.iter().any(|n| n.contains(&ip)) {
-            return refuse("not_in_peers");
+            return refuse(side, "", "shutting_down");
         }
         // Before any TLS byte: a refusal drops `io`, closing the connection without writing (R-2).
-        let slot = match st.slots.admit(face, ip, Instant::now()) {
+        let slot = match st.slots.admit(face, Instant::now()) {
             Ok(slot) => slot,
-            Err(r) => return refuse(r.word()),
+            Err(r) => return refuse(side, "", r.word()),
         };
         let Some(tls) = st.live.tls.loaded() else {
-            return refuse("no_tls");
+            return refuse(side, "", "no_tls");
         };
         // R-124: the public face requires a client certificate under the CA; the private face asks for none.
         let config = match face {
@@ -363,14 +343,8 @@ impl RelayApp {
                 st.kx.lock().unwrap_or_else(PoisonError::into_inner).add(&peered.info());
                 Some(peered)
             }
-            Err(refused) => {
-                // R-102: on the public face a TLS timeout is a fault, and a failed handshake once the client sent a
-                // byte; a client that closed before sending any (a bare TCP probe) is none.
-                if face == Face::Public && refused.fault {
-                    st.slots.fault(ip, Instant::now());
-                }
-                refuse(refused.reason)
-            }
+            // A handshake that fails proves no certificate, so it is nobody's fault: anybody behind the bastion can cause one.
+            Err(refused) => refuse(side, &cert_word(refused.cert_fp), refused.reason),
         }
     }
 
@@ -636,7 +610,6 @@ impl RelayApp {
         let (workers_version, _, workers_age_s) = described(st, &st.live.workers.loaded());
         let (signers_version, _, signers_age_s) = described(st, &st.live.signers.loaded());
         let (grants_version, _, grants_age_s) = described(st, &st.live.grants.loaded());
-        let (peers_version, _, peers_age_s) = described(st, &st.live.peers.loaded());
         let (access_version, _, access_age_s) = described(st, &st.live.access.loaded());
         let (agent_keys_version, _, agent_keys_age_s) = described(st, &st.live.agent_key.loaded());
         let (revoked_version, _, revoked_age_s) = described(st, &st.live.agent_revoked.loaded());
@@ -658,8 +631,6 @@ impl RelayApp {
             signers_age_s,
             grants_version,
             grants_age_s,
-            peers_version,
-            peers_age_s,
             access_version,
             access_age_s,
             agent_keys_version,
@@ -674,6 +645,7 @@ impl RelayApp {
             unknown_frames: st.unknown_frames.load(Ordering::SeqCst),
             log_dropped: reqlog::dropped(),
             log_suppressed: reqlog::log_suppressed(),
+            refused_unproven: st.slots.refused_unproven(),
             messenger: messenger.word,
             messenger_why: messenger.why,
             messenger_listeners: messenger.numbers.listeners as u64,
@@ -683,6 +655,7 @@ impl RelayApp {
             messenger_bucket_good: messenger.numbers.bucket_good,
             messenger_table_good: messenger.numbers.table_good,
             messenger_keys_until: messenger.keys_until,
+            messenger_refused_unproven: messenger.numbers.refused_unproven,
         }
     }
 }
@@ -714,9 +687,9 @@ async fn watch(st: Arc<RelayState>, conn: Arc<ConnUse>, info: PeerInfo, deadline
     // `expire` loses to an `open()` that came first: then the tunnel lives, and the watch waits for its end.
     if expired && conn.expire() {
         if !st.shutdown.is_cancelled() {
-            st.log.peer(st.now(), Face::Public.word(), &info.ip.to_string(), "open_timeout");
+            st.log.peer(st.now(), Face::Public.word(), st.side_of(&info), &info.cert_word(), "open_timeout");
             // R-102: an `open_timeout` is a fault of the peer's.
-            st.slots.fault(info.ip, Instant::now());
+            st.fault_of(&info);
         }
     } else {
         tokio::select! {
@@ -782,7 +755,7 @@ async fn private_watch(st: Arc<RelayState>, conn: Arc<PrivateConn>, info: PeerIn
                 if let Some((at, reason)) = conn.next_cut(&budget) {
                     if at <= Instant::now() {
                         conn.cut();
-                        st.log.peer(st.now(), Face::Private.word(), &info.ip.to_string(), reason);
+                        st.log.peer(st.now(), Face::Private.word(), st.side_of(&info), "", reason);
                         break;
                     }
                 }

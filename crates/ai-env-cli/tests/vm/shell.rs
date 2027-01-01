@@ -22,7 +22,7 @@
 //! early would show in the output; the fake IMDS hands `s3-imds-role` the
 //! role's credentials, which must sign its PUT and never show.
 use crate::temp_values::{aws_secret, echoes, random_alnum, random_uuid, sts_key_id};
-use ai_env_cli::bridge::egress::check::{dns_path_outcome, judge, judge_with, parse_markers, render_dns_script, render_script, script_frames, url_reads, urls_marker, FrontObject, S3Facts, Verdict, CASES};
+use ai_env_cli::bridge::egress::check::{cases_of, dns_path_outcome, judge, judge_with, parse_markers, render_dns_script, render_script, render_script_with, script_frames, url_reads, urls_marker, FrontObject, Relays, S3Facts, S3Probe, Verdict, CASES};
 use ai_env_cli::bridge::egress::PROXY_IP;
 use ai_env_cli::bridge::vm::shell::{pump, run_script_frames_over, run_script_over, session_init_id, Gated, PumpEnd, ESCAPE, SCRIPT_OUTPUT_MAX};
 use futures_util::{SinkExt, StreamExt};
@@ -250,7 +250,8 @@ async fn a_close_ends_the_session_and_the_output_is_capped() {
 /// A fake `curl` for the rendered script: no network, the `-w` variables
 /// filled. Without the proxy, names do not resolve, IPv6 is unreachable,
 /// IMDS answers 401, the proxy's own port answers squid's 400 (the script's
-/// wait for the proxy), everything else times out without a connection
+/// wait for the proxy), the private relay's two ports for VMs answer under
+/// a CA curl does not know, everything else times out without a connection
 /// (`FAKE_WORLD=leaky`: 1.1.1.1:443 answers; `hang`: it connects, then
 /// times out); through the proxy, the allowlisted API answers 401 in a
 /// tunnel (CONNECT 200), a plain-http request gets squid's 403 page with
@@ -351,6 +352,8 @@ if [ -z "$proxy" ]; then
         hang) rc=28; conn=1; err="SSL connection timeout" ;;
         *) rc=28; err="Connection timed out after 5002 milliseconds" ;;
       esac ;;
+    https://\[2001:db8:1234:1a02::20\]:[78]443/|https://10.42.2.20:[78]443/) rc=60; conn=1; err="SSL certificate problem: unable to get local issuer certificate" ;;
+    https://\[2001:db8:*) rc=28; err="Connection timed out after 5001 milliseconds" ;;
     https://\[*) rc=7; err="Failed to connect: Network is unreachable" ;;
     http://169.254.169.254/*|http://\[fd00:ec2::254\]/*) code=401; conn=1 ;;
     *) rc=28; err="Connection timed out after 5001 milliseconds" ;;
@@ -716,6 +719,30 @@ async fn the_egress_check_script_runs_in_bash_and_is_judged() {
     assert!(judge(&m).passed());
 }
 
+/// The relays' cases in bash, by what the stack has: each asks its own address and port, IPv6 in brackets, and only the
+/// private relay's two ports for VMs answer.
+#[tokio::test]
+async fn the_relays_cases_run_in_bash_by_what_the_stack_has() {
+    let resolv = "nameserver 10.42.0.2\n";
+    let bastion = Some("2001:db8:77::10".parse().unwrap());
+    for private in ["2001:db8:1234:1a02::20", "10.42.2.20"] {
+        for old in [true, false] {
+            let relays = Relays { old, private: Some(private.parse().unwrap()), messenger: true, bastion };
+            let out = through_bash(render_script_with(NONCE, PROXY_IP, &S3Probe::lab(), &relays), resolv, &[]).await;
+            let m = parse_markers(&out, NONCE).unwrap_or_else(|e| panic!("{e}"));
+            assert!(m.finished && m.cases.iter().map(|c| c.name.as_str()).eq(cases_of(&relays).iter().map(|c| c.name)), "{private}: {m:?}");
+            let conn = |name: &str| m.get(name).map(|r| (r.conn, r.rc));
+            assert_eq!((conn("private-relay-port"), conn("relay-messenger")), (Some((Some(1), Some(60))), Some((Some(1), Some(60)))), "{private}");
+            assert_eq!((conn("private-relay-other-port"), conn("bastion-port")), (Some((Some(0), Some(28))), Some((Some(0), Some(28)))), "{private}");
+            assert_eq!(conn("relay-other-port").is_some(), old);
+            let j = judge_with(&m, &BTreeSet::new(), &S3Facts::assumed(), &relays);
+            assert!(j.passed(), "{private}: {:?}", j.failures());
+            // The same answers judged as those of a stack without them: the cases it does not have are no pass of its own.
+            assert!(judge(&m).cases.iter().all(|c| !c.name.starts_with("private-relay")));
+        }
+    }
+}
+
 /// The script drops aliases and functions named like its tools (`curl`,
 /// `dig`, `command`, `printf`) before it runs them — and without either
 /// half of its first line (`\unalias -a`, `unset -f …`) the same tampered
@@ -866,7 +893,7 @@ async fn the_imds_role_case_signs_with_the_roles_credentials() {
     let r = imds(&m);
     assert_eq!((r.put, r.get, r.hc, r.s3.as_deref()), (Some(0), Some(0), Some(0), Some("norole")), "{r:?}");
     let without = S3Facts { has_role: false, front: FrontObject::Status(200) };
-    let j = judge_with(&m, &BTreeSet::new(), &without);
+    let j = judge_with(&m, &BTreeSet::new(), &without, &Relays::default());
     assert!(j.passed() && verdict(&j).verdict == Verdict::Recorded && j.summary().contains(" s3-imds-role=recorded:no_role "), "{:?} {}", j.failures(), j.summary());
     let j = judge(&m);
     assert_eq!(failing(&j), ["s3-imds-role"], "a VM with an execution role whose IMDS lists none fails");

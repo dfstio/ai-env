@@ -35,16 +35,22 @@ const VPC: &str = "vpc-0123456789abcdef0";
 const VM_SUBNET: &str = "subnet-0aaa1111bbbb2222c";
 const VM_SG: &str = "sg-0ddd3333eeee4444f";
 const PROXY_SG: &str = "sg-0fff5555aaaa6666b";
-/// S13: the relay as `make infra-status WRITE=1` records it, and the interface holding its address
+/// S13: the old relay as `make infra-status WRITE=1` records it, and the interface holding its address
 /// (tests/fixtures/egress/ops/ec2.describe-network-interfaces.2.json, the second interface read of a status run).
 const RELAY_INSTANCE: &str = "i-0123456789abcdef1";
 const RELAY_SG: &str = "sg-0ccc9999dddd0000e";
 const RELAY_ENI: &str = "eni-0bbb00000000000b1";
 const RELAY_EIP: &str = "203.0.113.20";
-/// The relay's one IPv6 address: the host part ::20 in the first /64 of the VPC's block.
-const RELAY_IPV6: &str = "2001:db8:1234:1a00::20";
 /// What `egress status` reads for the relay's address (I-R60).
 const RELAY_ENIS: &str = "ec2 describe-network-interfaces --filters Name=vpc-id,Values=vpc-0123456789abcdef0 Name=addresses.private-ip-address,Values=10.42.0.20 ";
+/// The private relay in tests/fixtures/egress/private: its instance, group, interface, addresses and route table, and the
+/// bastion's address there.
+const PRIVATE_INSTANCE: &str = "i-0123456789abcdef2";
+const PRIVATE_SG: &str = "sg-0ccc9999dddd0000f";
+const PRIVATE_ENI: &str = "eni-0bbb00000000000b2";
+const PRIVATE_IPV6: &str = "2001:db8:1234:1a02::20";
+const PRIVATE_RTB: &str = "rtb-0a1b2c3d4e5f60004";
+const BASTION_IPV6: &str = "2001:db8:77::10";
 const STILL_ALLOWED: &str = "STILL ALLOWED on the proxy; `make proxy-stop` to fail closed";
 const STATE_UNKNOWN: &str = "the proxy's state is unknown: `make proxy-stop` to fail closed";
 const SQUID_CONF: &str = "http_port 10.42.0.10:3128\n";
@@ -175,15 +181,14 @@ impl Eg {
 
     /// `ai-env <args>` against this world's fakes, run as `ai-env as ops`
     /// leaves it (S8 operators §11.2: the ops key and its marker), but for
-    /// `egress allow`, which only ai-env-deployer may run (O3), and the edits
-    /// of the relay's peers: the deployer's key and marker. A test that needs
-    /// another identity sets it after this.
+    /// `egress allow`, which only ai-env-deployer may run (O3): the
+    /// deployer's key and marker. A test that needs another identity sets it
+    /// after this.
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = self.w.cmd(args);
         c.env("PATH", &self.path).env("FAKE_AWS_LOG", &self.log).env("FAKE_AWS_ANSWERS", &self.answers).env("FAKE_AWS_SSM_DIR", &self.ssm).env("FAKE_AWS_PIN_ALL", "1");
         use crate::aws_keys::{identity_env, DEPLOYER_TAIL, OPS_TAIL};
-        let deployers = [["egress", "allow"], ["relay", "allow-ip"], ["relay", "revoke-ip"]];
-        let identity = if deployers.iter().any(|d| args.starts_with(d)) { identity_env("deployer", DEPLOYER_TAIL) } else { identity_env("ops", OPS_TAIL) };
+        let identity = if args.starts_with(&["egress", "allow"]) { identity_env("deployer", DEPLOYER_TAIL) } else { identity_env("ops", OPS_TAIL) };
         c.envs(identity);
         c
     }
@@ -375,13 +380,71 @@ impl Eg {
             "VpcEndpointId": VPCE, "VpcEndpointType": "Gateway", "VpcId": VPC, "ServiceName": "com.amazonaws.eu-central-1.s3", "State": "available",
             "PolicyDocument": aws_text, "RouteTableIds": [PROXY_RTB], "SubnetIds": [], "Groups": [], "PrivateDnsEnabled": false, "OwnerId": "123456789012"
         }]}));
+        // AWS writes the endpoint into its table as a route to the service's prefix list.
+        self.mutate("ec2.describe-route-tables.json", |d| {
+            d["RouteTables"][1]["Routes"].as_array_mut().unwrap().push(json!({"DestinationPrefixListId": "pl-0aaa1111bbbb2222c", "GatewayId": VPCE, "Origin": "CreateRoute", "State": "active"}));
+        });
         self.answer("s3api.get-bucket-versioning.json", &json!({"Status": "Enabled"}));
         self.answer("s3api.get-bucket-encryption.json", &json!({"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}, "BucketKeyEnabled": false}]}}));
         self.answer("s3api.get-bucket-ownership-controls.json", &json!({"OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}}));
         self.answer("s3api.get-public-access-block.json", &json!({"PublicAccessBlockConfiguration": {"BlockPublicAcls": true, "IgnorePublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true}}));
         self.answer("s3api.get-bucket-policy.json", &json!({"Policy": BUCKET_POLICY}));
     }
+
+    /// The stack of [`Eg::s9`] with both relays, the messenger on the private one and the VMs moved there
+    /// (`RELAY_ENTRANCES=moved`): the answers of tests/fixtures/egress/private and what the stack records of them.
+    fn moved(&self) {
+        use ai_env_cli::bridge::infra::canonical_policy_sha256;
+        self.s9();
+        for e in fs::read_dir(fixtures().join("private")).unwrap().flatten() {
+            fs::copy(e.path(), self.answers.join(e.file_name())).unwrap();
+        }
+        edit_answer(self, "ec2.describe-vpc-endpoints.json", |d| {
+            d["VpcEndpoints"][0]["RouteTableIds"] = json!([PROXY_RTB, PRIVATE_RTB]);
+            let mut dynamodb = d["VpcEndpoints"][0].clone();
+            dynamodb["VpcEndpointId"] = json!(DYNAMODB_VPCE);
+            dynamodb["ServiceName"] = json!("com.amazonaws.eu-central-1.dynamodb");
+            dynamodb["PolicyDocument"] = json!(MESSENGER_POLICY);
+            dynamodb["RouteTableIds"] = json!([PRIVATE_RTB]);
+            d["VpcEndpoints"].as_array_mut().unwrap().push(dynamodb);
+        });
+        self.edit_state(|s| {
+            s.relay_entrances = Some("moved".into());
+            s.vpc_id = Some(VPC.into());
+            s.vpc_ipv6_block = Some("2001:db8:1234:1a00::/56".into());
+            s.relay_address = Some(PRIVATE_IPV6.into());
+            s.relay_vm_address = Some(format!("[{PRIVATE_IPV6}]:7443"));
+            s.bastion_ipv6 = Some(BASTION_IPV6.into());
+            s.relay_instance_id = Some(PRIVATE_INSTANCE.into());
+            s.relay_security_group_id = Some(PRIVATE_SG.into());
+            s.relay_private_ip = Some("10.42.2.20".into());
+            s.relay_old_instance_id = Some(RELAY_INSTANCE.into());
+            s.messenger_table = Some("ai-env-messenger".into());
+            s.dynamodb_endpoint_id = Some(DYNAMODB_VPCE.into());
+            s.dynamodb_endpoint_policy_sha256 = Some(canonical_policy_sha256(MESSENGER_POLICY).unwrap());
+        });
+    }
+
+    /// `state/infra.toml` as it is, changed by `f`.
+    fn edit_state(&self, f: impl FnOnce(&mut InfraState)) {
+        let mut s = ai_env_cli::bridge::infra::read_infra_state(&self.paths()).unwrap().unwrap();
+        f(&mut s);
+        fs::write(self.paths().infra_state(), toml::to_string(&s).unwrap()).unwrap();
+    }
+
+    /// The rows of a status run that are not ok, `<status> <check>`, and its text; the exit code goes by them.
+    fn not_ok(&self) -> (Vec<String>, String) {
+        let o = self.run(&["egress", "status"]);
+        let bad: Vec<String> = rows(&o).into_iter().filter(|(s, _)| s != "ok").map(|(s, c)| format!("{s} {c}")).collect();
+        let want = if bad.iter().any(|b| b.starts_with("DRIFT")) { 1 } else if bad.is_empty() { 0 } else { 7 };
+        assert_eq!(code(&o), want, "{}\n{}", stdout(&o), stderr(&o));
+        (bad, stdout(&o))
+    }
 }
+
+/// The messenger's endpoint for DynamoDB and its policy.
+const DYNAMODB_VPCE: &str = "vpce-0123456789abcdef1";
+const MESSENGER_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["dynamodb:GetItem","dynamodb:PutItem"],"Resource":["arn:aws:dynamodb:eu-central-1:123456789012:table/ai-env-messenger"]}]}"#;
 
 // ---- S9: the transcript store's endpoint, bucket and allowlist host ----
 
@@ -469,8 +532,8 @@ fn status_all_green_checks_every_part_and_pins_every_call() {
     let vm_enis = calls.iter().position(|l| l.starts_with("ec2 describe-network-interfaces --include-managed-resources ")).unwrap();
     let relay_enis: Vec<usize> = calls.iter().enumerate().filter(|(_, l)| l.starts_with(RELAY_ENIS)).map(|(i, _)| i).collect();
     assert!(relay_enis.len() == 1 && relay_enis[0] > vm_enis, "{calls:?}");
-    assert!(row(&o, "relay-endpoint").contains(&format!("{RELAY_ENI} of {RELAY_INSTANCE}: 10.42.0.20, [{RELAY_SG}], public {RELAY_EIP}, IPv6 {RELAY_IPV6}")), "{}", stdout(&o));
-    assert!(row(&o, "relay-sg").contains(&format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0 and ::/0, tcp 7443 from {VM_SG}")), "{}", stdout(&o));
+    assert!(row(&o, "relay-endpoint").contains(&format!("{RELAY_ENI} of {RELAY_INSTANCE}: 10.42.0.20, [{RELAY_SG}], public {RELAY_EIP}, IPv6 none")), "{}", stdout(&o));
+    assert!(row(&o, "relay-sg").contains(&format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0, tcp 7443 from {VM_SG}")), "{}", stdout(&o));
     assert!(row(&o, "vm-sg").contains("and tcp 7443 → 10.42.0.20/32 only") && row(&o, "vm-nacl").contains("and tcp 7443 to 10.42.0.20/32"), "{}", stdout(&o));
     let send: Vec<&String> = calls.iter().filter(|l| l.starts_with("ssm send-command")).collect();
     assert_eq!(send.len(), 1, "{calls:?}");
@@ -596,64 +659,141 @@ fn status_flags_drift_by_name_and_exits_1() {
     assert_eq!(code(&t.run(&["egress", "status"])), 0, "green again");
 }
 
-/// IPv6 belongs to the relay alone: a stack without it is drift in every row that has it, and so is IPv6 at each other
-/// place. What was not read is unknown (exit 7), never ok.
+/// Before the private relay's network the stack has no IPv6 at all: at each place it is drift, and what was not read is
+/// unknown (exit 7), never ok.
 #[test]
-fn status_flags_any_ipv6_but_the_relays() {
+fn status_flags_any_ipv6_before_the_private_relays_network() {
     let t = Eg::new();
     t.status_answer(" applied=yes");
-    let drifts = || {
-        let o = t.run(&["egress", "status"]);
-        assert_eq!(code(&o), 1, "{}\n{}", stdout(&o), stderr(&o));
-        stderr(&o).trim_end().rsplit("drift in ").next().unwrap().to_string()
-    };
     let route = json!({"DestinationIpv6CidrBlock": "::/0", "GatewayId": "igw-0123456789abcdef0", "Origin": "CreateRoute", "State": "active"});
     // One place at a time: the fixture that holds it, the change, the rows that drift.
     type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
-    let places: [(&str, Change<'_>, &str); 7] = [
-        ("ec2.describe-route-tables.json", Box::new(|d| d["RouteTables"][2]["Routes"].as_array_mut().unwrap().push(route.clone())), "vm-route-table, ipv6-routes"),
-        ("ec2.describe-route-tables.json", Box::new(|d| d["RouteTables"][0]["Routes"].as_array_mut().unwrap().push(route.clone())), "ipv6-routes"),
+    let places: [(&str, Change<'_>, &[&str]); 9] = [
+        ("ec2.describe-vpcs.json", Box::new(|d| d["Vpcs"][0]["Ipv6CidrBlockAssociationSet"] = json!([{"Ipv6CidrBlock": "2001:db8:1234:1a00::/56", "Ipv6CidrBlockState": {"State": "associated"}, "Ipv6Pool": "Amazon"}])), &["vpc"]),
+        ("ec2.describe-route-tables.json", Box::new(|d| d["RouteTables"][2]["Routes"].as_array_mut().unwrap().push(route.clone())), &["vm-route-table", "ipv6-routes"]),
+        ("ec2.describe-route-tables.json", Box::new(|d| d["RouteTables"][1]["Routes"].as_array_mut().unwrap().push(route.clone())), &["ipv6-routes"]),
         (
             "ec2.describe-network-acls.json",
             Box::new(|d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().push(json!({"RuleNumber": 120, "Egress": true, "Protocol": "-1", "RuleAction": "allow", "Ipv6CidrBlock": "::/0"}))),
-            "vm-nacl",
+            &["vm-nacl"],
         ),
-        ("ec2.describe-security-groups.json", Box::new(|d| d["SecurityGroups"][1]["IpPermissionsEgress"][0]["Ipv6Ranges"] = json!([{"CidrIpv6": "::/0"}])), "proxy-sg, ipv6-sgs"),
-        ("ec2.describe-network-interfaces.json", Box::new(|d| d["NetworkInterfaces"][1]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a01::17"}])), "connector-enis"),
-        ("ec2.describe-network-interfaces.2.json", Box::new(|d| d["NetworkInterfaces"][0]["Ipv6Addresses"][0]["Ipv6Address"] = json!("2001:db8:1234:1a00::21")), "relay-endpoint"),
-        ("ec2.describe-instances.json", Box::new(|d| d["Reservations"][0]["Instances"][0]["NetworkInterfaces"][0]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a00::10"}])), "proxy-instance"),
+        ("ec2.describe-security-groups.json", Box::new(|d| d["SecurityGroups"][1]["IpPermissionsEgress"][0]["Ipv6Ranges"] = json!([{"CidrIpv6": "::/0"}])), &["proxy-sg", "ipv6-sgs"]),
+        ("ec2.describe-security-groups.json", Box::new(|d| d["SecurityGroups"][3]["IpPermissions"][0]["Ipv6Ranges"] = json!([{"CidrIpv6": "::/0"}])), &["relay-sg", "ipv6-sgs"]),
+        ("ec2.describe-network-interfaces.json", Box::new(|d| d["NetworkInterfaces"][1]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a01::17"}])), &["connector-enis"]),
+        ("ec2.describe-network-interfaces.2.json", Box::new(|d| d["NetworkInterfaces"][0]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a00::20"}])), &["relay-endpoint"]),
+        ("ec2.describe-instances.json", Box::new(|d| d["Reservations"][0]["Instances"][0]["NetworkInterfaces"][0]["Ipv6Addresses"] = json!([{"Ipv6Address": "2001:db8:1234:1a00::10"}])), &["proxy-instance"]),
     ];
-    for (name, change, rows) in &places {
+    for (name, change, want) in &places {
         t.mutate(name, change);
-        assert_eq!(drifts(), *rows, "{name}");
+        let (bad, text) = t.not_ok();
+        assert_eq!(bad, want.iter().map(|r| format!("DRIFT {r}")).collect::<Vec<_>>(), "{name}: {text}");
         t.restore(name);
-    }
-    // A stack from before this: no IPv6 anywhere.
-    t.mutate("ec2.describe-vpcs.json", |d| d["Vpcs"][0]["Ipv6CidrBlockAssociationSet"] = json!([]));
-    t.mutate("ec2.describe-route-tables.json", |d| {
-        for table in d["RouteTables"].as_array_mut().unwrap() {
-            table["Routes"].as_array_mut().unwrap().retain(|r| r["DestinationIpv6CidrBlock"].is_null());
-        }
-    });
-    t.mutate("ec2.describe-network-acls.json", |d| d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().retain(|e| e["Ipv6CidrBlock"].is_null()));
-    t.mutate("ec2.describe-security-groups.json", |d| {
-        for group in d["SecurityGroups"].as_array_mut().unwrap() {
-            for rule in group["IpPermissions"].as_array_mut().unwrap() {
-                rule["Ipv6Ranges"] = json!([]);
-            }
-        }
-    });
-    t.mutate("ec2.describe-network-interfaces.2.json", |d| d["NetworkInterfaces"][0]["Ipv6Addresses"] = json!([]));
-    assert_eq!(drifts(), "ipv6-routes, relay-sg, vpc, relay-endpoint");
-    for name in ["vpcs", "route-tables", "network-acls", "security-groups", "network-interfaces.2"] {
-        t.restore(&format!("ec2.describe-{name}.json"));
     }
     // Not read: unknown.
     let o = t.run_env(&["egress", "status"], &[("FAKE_AWS_FAIL_OP", "ec2 describe-vpcs")]);
     assert_eq!(code(&o), 7, "{}\n{}", stdout(&o), stderr(&o));
-    for check in ["vm-route-table", "ipv6-routes", "relay-endpoint"] {
+    for check in ["vm-route-table", "ipv6-routes", "vpc"] {
         assert!(row(&o, check).starts_with("unknown"), "{check}: {}", stdout(&o));
     }
+}
+
+/// Both relays side by side: every row of the stack in the stage `moved` is green, the private relay's own rows are
+/// there and the old one's beside them; the VMs' network, the bastion's peering and each relay's group and interface drift
+/// by name; the record of another stage judges the same answers by that stage's rules.
+#[test]
+fn status_judges_the_private_relay_beside_the_old_one() {
+    let t = Eg::new();
+    t.moved();
+    t.status_answer(" applied=yes");
+    let o = t.run(&["egress", "status"]);
+    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
+    let mut want: Vec<&str> = GREEN_ROWS.to_vec();
+    for (after, more) in [("vm-route-table", "proxy-routes"), ("ipv6-routes", "relay-routes"), ("relay-sg", "old-relay-sg"), ("vpc-endpoints", "transcripts-bucket"), ("relay-endpoint", "old-relay-endpoint")] {
+        want.insert(want.iter().position(|c| *c == after).unwrap() + 1, more);
+    }
+    assert_eq!(rows(&o).iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), want);
+    for (check, says) in [
+        ("connector", "DualStack, [MicroVm]".to_string()),
+        ("relay-routes", format!("{PRIVATE_RTB}: ::/0 → eigw-0123456789abcdef0, {BASTION_IPV6}/128 → pcx-0123456789abcdef0")),
+        ("vm-sg", format!("tcp 7443 → 10.42.0.20/32 and tcp 7443 → {PRIVATE_IPV6}/128 and tcp 8443 → {PRIVATE_IPV6}/128 only")),
+        ("relay-sg", format!("{PRIVATE_SG}: ingress tcp 443 from {BASTION_IPV6}/128, tcp 7443 from {VM_SG}")),
+        ("old-relay-sg", format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0, tcp 7443 from {VM_SG}")),
+        ("vpc-peering", "pcx-0123456789abcdef0: active, the bastion's".to_string()),
+        ("relay-endpoint", format!("{PRIVATE_ENI} of {PRIVATE_INSTANCE}: 10.42.2.20, [{PRIVATE_SG}], public none, IPv6 {PRIVATE_IPV6}")),
+        ("old-relay-endpoint", format!("{RELAY_ENI} of {RELAY_INSTANCE}: 10.42.0.20, [{RELAY_SG}], public {RELAY_EIP}, IPv6 none")),
+    ] {
+        assert!(row(&o, check).contains(&says), "{check}: {}", row(&o, check));
+    }
+    // One read of who holds each relay's address, the serving one's first.
+    let held: Vec<String> = t.calls().iter().filter_map(|l| l.split_once("Name=addresses.private-ip-address,Values=").map(|(_, r)| r.split(' ').next().unwrap().to_string())).collect();
+    assert_eq!(held, ["10.42.2.20", "10.42.0.20"]);
+    let drift = |name: &str, f: &dyn Fn(&mut Value), want: &[&str]| {
+        let file = if name.starts_with("lambda-core") { format!("{name}.json") } else { format!("ec2.describe-{name}.json") };
+        let green = fs::read(t.answers.join(&file)).unwrap();
+        edit_answer(&t, &file, f);
+        let (bad, text) = t.not_ok();
+        assert_eq!(bad, want.iter().map(|r| format!("DRIFT {r}")).collect::<Vec<_>>(), "{name}: {text}");
+        fs::write(t.answers.join(&file), green).unwrap();
+    };
+    drift("lambda-core.get-network-connector", &|d| d["Configuration"]["VpcEgressConfiguration"]["NetworkProtocol"] = json!("IPv4"), &["connector"]);
+    drift("route-tables", &|d| d["RouteTables"][3]["Routes"].as_array_mut().unwrap().push(json!({"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-0123456789abcdef0"})), &["relay-routes"]);
+    drift("route-tables", &|d| d["RouteTables"][1]["Routes"].as_array_mut().unwrap().push(json!({"DestinationIpv6CidrBlock": "::/0", "GatewayId": "igw-0123456789abcdef0"})), &["proxy-routes", "ipv6-routes"]);
+    drift("network-interfaces.2", &|d| d["NetworkInterfaces"][0]["Association"] = json!({"PublicIp": "198.51.100.9"}), &["relay-endpoint"]);
+    drift("network-interfaces.3", &|d| d["NetworkInterfaces"][0]["Attachment"]["InstanceId"] = json!(PRIVATE_INSTANCE), &["old-relay-endpoint"]);
+    drift("security-groups", &|d| d["SecurityGroups"][4]["IpPermissions"][0]["Ipv6Ranges"][0]["CidrIpv6"] = json!("::/0"), &["relay-sg"]);
+    drift("security-groups", &|d| d["SecurityGroups"][3]["IpPermissions"][1]["IpRanges"] = json!([{"CidrIp": "0.0.0.0/0"}]), &["old-relay-sg"]);
+    drift("vpc-peering-connections", &|d| d["VpcPeeringConnections"][0]["Status"]["Code"] = json!("pending-acceptance"), &["vpc-peering"]);
+    drift("vpc-endpoints", &|d| d["VpcEndpoints"][1]["RouteTableIds"] = json!([PROXY_RTB, PRIVATE_RTB]), &["vpc-endpoints"]);
+    // The same answers by another stage's record: `private` closes the old relay's way in, `done` has no old relay at all.
+    t.edit_state(|s| s.relay_entrances = Some("private".into()));
+    assert_eq!(t.not_ok().0, ["DRIFT old-relay-sg"]);
+    t.edit_state(|s| {
+        s.relay_entrances = Some("done".into());
+        s.relay_old_instance_id = None;
+        s.relay_public_ip = None;
+    });
+    assert_eq!(t.not_ok().0, ["DRIFT vm-nacl", "DRIFT vm-sg"]);
+    // A word this ai-env does not know judges nothing that depends on it, and passes nothing.
+    t.edit_state(|s| s.relay_entrances = Some("sealed".into()));
+    let (bad, text) = t.not_ok();
+    assert!(bad.iter().all(|b| b.starts_with("unknown ")) && ["connector", "ipv6-routes", "vm-nacl", "relay-sg", "relay-endpoint", "vpc-peering"].iter().all(|c| bad.contains(&format!("unknown {c}"))), "{text}");
+    assert!(text.contains("relay_entrances \"sealed\" is none of public, both, moved, private, done"), "{text}");
+}
+
+/// The network of the private relay made and peered before its server exists (`public`): its group and routes have rows of
+/// their own, everything else is as it was.
+#[test]
+fn status_after_the_network_step_judges_the_empty_place_of_the_private_relay() {
+    let t = Eg::new();
+    t.moved();
+    t.status_answer(" applied=yes");
+    t.write_state(|_| {});
+    t.s9();
+    for name in ["vpcs", "vpc-peering-connections", "route-tables", "security-groups"] {
+        fs::copy(fixtures().join("private").join(format!("ec2.describe-{name}.json")), t.answers.join(format!("ec2.describe-{name}.json"))).unwrap();
+    }
+    for name in ["ec2.describe-network-acls.json", "ec2.describe-network-interfaces.json", "ec2.describe-network-interfaces.2.json"] {
+        t.restore(name);
+    }
+    fs::copy(fixtures().join("lambda-core.get-network-connector.json"), t.answers.join("lambda-core.get-network-connector.json")).unwrap();
+    edit_answer(&t, "ec2.describe-vpc-endpoints.json", |d| d["VpcEndpoints"][0]["RouteTableIds"] = json!([PROXY_RTB, PRIVATE_RTB]));
+    edit_answer(&t, "ec2.describe-route-tables.json", |d| d["RouteTables"][3]["Routes"].as_array_mut().unwrap().retain(|r| r["GatewayId"] != DYNAMODB_VPCE));
+    edit_answer(&t, "ec2.describe-security-groups.json", |d| {
+        d["SecurityGroups"][0]["IpPermissionsEgress"].as_array_mut().unwrap().truncate(2);
+        d["SecurityGroups"][4]["IpPermissions"].as_array_mut().unwrap().retain(|r| r["FromPort"] != 8443);
+    });
+    t.edit_state(|s| {
+        s.relay_entrances = Some("public".into());
+        s.vpc_ipv6_block = Some("2001:db8:1234:1a00::/56".into());
+        s.relay_address = Some(PRIVATE_IPV6.into());
+        s.bastion_ipv6 = Some(BASTION_IPV6.into());
+    });
+    let (bad, text) = t.not_ok();
+    assert_eq!(bad, Vec::<String>::new(), "{text}");
+    let o = t.run(&["egress", "status"]);
+    assert!(row(&o, "private-relay-sg").contains(&format!("{PRIVATE_SG}: ingress tcp 443 from {BASTION_IPV6}/128, tcp 7443 from {VM_SG}, icmpv6 type 2;")), "{text}");
+    assert!(row(&o, "relay-sg").contains(RELAY_SG) && row(&o, "relay-endpoint").contains(RELAY_ENI) && row(&o, "connector").contains("IPv4") && row(&o, "relay-routes").contains(PRIVATE_RTB), "{text}");
+    assert!(row(&o, "old-relay-sg").is_empty() && row(&o, "old-relay-endpoint").is_empty(), "{text}");
 }
 
 /// S13 (I-T42): before the relay's deploy (`state/infra.toml` without its keys, the network as S12 left it: no relay
@@ -695,7 +835,7 @@ fn status_before_the_relay_deploy_keeps_s12s_rules_and_skips_the_relay_rows() {
     t.restore("ec2.describe-network-acls.json");
     let o = t.run(&["egress", "status"]);
     assert_eq!(code(&o), 1, "{}", stdout(&o));
-    assert!(stderr(&o).contains("egress status: drift in vm-nacl, vm-sg, ipv6-sgs\n"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("egress status: drift in vm-nacl, vm-sg\n"), "{}", stderr(&o));
 }
 
 #[test]
@@ -1355,10 +1495,10 @@ fn env_prints_the_proxy_environment_without_any_call() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let url = "http://10.42.0.10:3128";
     // S13 (I-T43): the relay's address is reached directly, never through squid.
-    assert_eq!(stdout(&o), format!("https_proxy={url}\nHTTPS_PROXY={url}\nhttp_proxy={url}\nHTTP_PROXY={url}\nno_proxy=localhost,127.0.0.1,::1,10.42.0.20\nNO_PROXY=localhost,127.0.0.1,::1,10.42.0.20\n"));
+    assert_eq!(stdout(&o), format!("https_proxy={url}\nHTTPS_PROXY={url}\nhttp_proxy={url}\nHTTP_PROXY={url}\nno_proxy=localhost,127.0.0.1,::1,10.42.0.20,10.42.2.20,ai-env-relay\nNO_PROXY=localhost,127.0.0.1,::1,10.42.0.20,10.42.2.20,ai-env-relay\n"));
     let o = t.run(&["egress", "env", "--shell"]);
     assert_eq!(stdout(&o).lines().next(), Some(format!("export https_proxy='{url}'").as_str()));
-    assert_eq!(stdout(&o).lines().last(), Some("export NO_PROXY='localhost,127.0.0.1,::1,10.42.0.20'"));
+    assert_eq!(stdout(&o).lines().last(), Some("export NO_PROXY='localhost,127.0.0.1,::1,10.42.0.20,10.42.2.20,ai-env-relay'"));
     assert!(t.calls().is_empty(), "{:?}", t.calls());
     // [aws].proxy_private_ip wins; without it the state's; without state the stack's constant.
     let toml = fs::read_to_string(t.w.bridge().join("bridge.toml")).unwrap();
@@ -1653,7 +1793,9 @@ fn status_with_the_transcript_store_expects_its_endpoint_and_bucket() {
         .collect();
     let mut want: Vec<&str> = GREEN_ROWS.to_vec();
     want.insert(want.iter().position(|c| *c == "vpc-endpoints").unwrap() + 1, "transcripts-bucket");
+    want.insert(want.iter().position(|c| *c == "vm-route-table").unwrap() + 1, "proxy-routes");
     assert_eq!(checks, want);
+    assert!(row(&o, "proxy-routes").contains(&format!("{PROXY_RTB}: 0.0.0.0/0 to the internet gateway and the S3 endpoint's prefix list")), "{}", stdout(&o));
     assert!(row(&o, "vpc-endpoints").contains(&format!("{VPCE}: the one S3 gateway endpoint, on {PROXY_RTB} only, its policy the stack's")), "{}", stdout(&o));
     assert!(row(&o, "transcripts-bucket").contains(&format!("{BUCKET}: versioned, SSE-S3, owner-enforced, public access blocked, its policy the stack's")), "{}", stdout(&o));
     assert!(row(&o, "parameters").starts_with("ok"), "the bucket's host in allow is the one exemption: {}", stdout(&o));
@@ -1669,7 +1811,7 @@ fn status_with_the_transcript_store_expects_its_endpoint_and_bucket() {
         assert!(line.starts_with("DRIFT") && line.contains(detail), "{check}: {line}");
     };
     edit_answer(&t, "ec2.describe-vpc-endpoints.json", |d| d["VpcEndpoints"][0]["RouteTableIds"] = json!([VM_RTB]));
-    drift("vpc-endpoints", &format!("not exactly the proxy's [{PROXY_RTB}]"));
+    drift("vpc-endpoints", &format!("not exactly [{PROXY_RTB}] (the VM table never)"));
     edit_answer(&t, "ec2.describe-vpc-endpoints.json", |d| {
         d["VpcEndpoints"][0]["RouteTableIds"] = json!([PROXY_RTB]);
         d["VpcEndpoints"][0]["PolicyDocument"] = json!(ENDPOINT_POLICY.replace("ai-env-transcripts-123456789012/v1/*", "*"));
@@ -1690,55 +1832,32 @@ fn status_with_the_transcript_store_expects_its_endpoint_and_bucket() {
     drift("transcripts-bucket", "versioning \"Suspended\"");
 }
 
-/// A stack with the messenger (MESSENGER=on): once `state/infra.toml` records its table and its endpoint, `egress
-/// status` is green with its port on the relay and its DynamoDB endpoint beside S3's. Before `make infra-status WRITE=1`
-/// the same answers are drift in both rows, and so is a stack that lost one of the two.
+/// The messenger (MESSENGER=on) on the private relay: before `make infra-status WRITE=1` records its table and its
+/// endpoint the same answers are drift in every row that has its port or its endpoint, and so is a stack that lost one.
 #[test]
 fn status_with_the_messenger_expects_its_port_and_its_endpoint() {
-    const MESSENGER_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["dynamodb:GetItem","dynamodb:PutItem"],"Resource":["arn:aws:dynamodb:eu-central-1:123456789012:table/ai-env-messenger"]}]}"#;
     let t = Eg::new();
-    t.s9();
+    t.moved();
     t.status_answer(" applied=yes");
-    let groups = t.fixture("ec2.describe-security-groups.json");
-    let relay = groups["SecurityGroups"].as_array().unwrap().iter().position(|g| g["GroupId"] == RELAY_SG).unwrap();
-    let endpoints: Value = serde_json::from_str(&fs::read_to_string(t.answers.join("ec2.describe-vpc-endpoints.json")).unwrap()).unwrap();
-    let port = || {
-        t.mutate("ec2.describe-security-groups.json", |d| {
-            d["SecurityGroups"][relay]["IpPermissions"].as_array_mut().unwrap().push(json!({"IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}], "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}));
-        });
-    };
-    let endpoint = || {
-        let mut both = endpoints.clone();
-        let mut dynamodb = both["VpcEndpoints"][0].clone();
-        dynamodb["VpcEndpointId"] = json!("vpce-0fedcba9876543210");
-        dynamodb["ServiceName"] = json!("com.amazonaws.eu-central-1.dynamodb");
-        dynamodb["PolicyDocument"] = json!(MESSENGER_POLICY);
-        both["VpcEndpoints"].as_array_mut().unwrap().push(dynamodb);
-        t.answer("ec2.describe-vpc-endpoints.json", &both);
-    };
-    let not_ok = || {
-        let o = t.run(&["egress", "status"]);
-        let bad: Vec<String> = rows(&o).into_iter().filter(|(s, _)| s != "ok").map(|(s, c)| format!("{s} {c}")).collect();
-        assert_eq!(code(&o), i32::from(!bad.is_empty()), "{}\n{}", stdout(&o), stderr(&o));
-        (bad, stdout(&o))
-    };
-    port();
-    endpoint();
-    let (bad, text) = not_ok();
-    assert_eq!(bad, ["DRIFT relay-sg", "DRIFT vpc-endpoints"], "the record does not know the messenger yet: {text}");
-    let mut s = ai_env_cli::bridge::infra::read_infra_state(&t.paths()).unwrap().unwrap();
-    s.messenger_table = Some("ai-env-messenger".into());
-    s.dynamodb_endpoint_id = Some("vpce-0fedcba9876543210".into());
-    s.dynamodb_endpoint_policy_sha256 = Some(ai_env_cli::bridge::infra::canonical_policy_sha256(MESSENGER_POLICY).unwrap());
-    fs::write(t.paths().infra_state(), toml::to_string(&s).unwrap()).unwrap();
-    let (bad, text) = not_ok();
+    let recorded = ai_env_cli::bridge::infra::read_infra_state(&t.paths()).unwrap().unwrap();
+    t.edit_state(|s| (s.messenger_table, s.dynamodb_endpoint_id, s.dynamodb_endpoint_policy_sha256) = (None, None, None));
+    let (bad, text) = t.not_ok();
+    assert_eq!(bad, ["DRIFT relay-routes", "DRIFT vm-nacl", "DRIFT vm-sg", "DRIFT relay-sg", "DRIFT ipv6-sgs", "DRIFT vpc-endpoints"], "the record does not know the messenger yet: {text}");
+    t.edit_state(|s| *s = recorded);
+    let (bad, text) = t.not_ok();
     assert_eq!(bad, Vec::<String>::new(), "{text}");
-    assert!(text.contains(", tcp 8443 (the messenger) from 0.0.0.0/0 and ::/0;") && text.contains("vpce-0fedcba9876543210: the one DynamoDB gateway endpoint"), "{text}");
-    t.restore("ec2.describe-security-groups.json");
-    assert_eq!(not_ok().0, ["DRIFT relay-sg"], "the port is gone");
-    port();
-    t.answer("ec2.describe-vpc-endpoints.json", &endpoints);
-    assert_eq!(not_ok().0, ["DRIFT vpc-endpoints"], "the endpoint is gone");
+    assert!(text.contains(&format!("tcp 8443 from {BASTION_IPV6}/128, tcp 8443 from {VM_SG}")) && text.contains(&format!("{DYNAMODB_VPCE}: the one DynamoDB gateway endpoint, on {PRIVATE_RTB} only")), "{text}");
+    let endpoints = fs::read(t.answers.join("ec2.describe-vpc-endpoints.json")).unwrap();
+    edit_answer(&t, "ec2.describe-security-groups.json", |d| d["SecurityGroups"][4]["IpPermissions"].as_array_mut().unwrap().retain(|r| r["FromPort"] != 8443));
+    assert_eq!(t.not_ok().0, ["DRIFT relay-sg"], "the port is gone");
+    fs::copy(fixtures().join("private/ec2.describe-security-groups.json"), t.answers.join("ec2.describe-security-groups.json")).unwrap();
+    edit_answer(&t, "ec2.describe-vpc-endpoints.json", |d| drop(d["VpcEndpoints"].as_array_mut().unwrap().pop()));
+    assert_eq!(t.not_ok().0, ["DRIFT vpc-endpoints"], "the endpoint is gone");
+    fs::write(t.answers.join("ec2.describe-vpc-endpoints.json"), endpoints).unwrap();
+    // A partial record: the rows that depend on it are unknown.
+    t.edit_state(|s| s.dynamodb_endpoint_policy_sha256 = None);
+    let (bad, text) = t.not_ok();
+    assert_eq!(bad, ["unknown relay-routes", "unknown relay-sg", "unknown vpc-endpoints"], "{text}");
 }
 
 /// S7 D2 with S9's one exception (`judge_parameters`): exactly the recorded
@@ -1766,100 +1885,4 @@ fn parameters_exempt_only_the_recorded_buckets_host() {
     t.write_state(|s| s.allow_sha256 = Some(value_sha256(&format!("{ALLOW}{BUCKET_HOST}\n"))));
     let line = param_row(&t);
     assert!(line.starts_with("DRIFT") && line.contains(&format!("allow: AWS service host(s) {BUCKET_HOST}")), "{line}");
-}
-
-// ---- the relay over IPv6: the peers list and `relay status` ----
-
-/// The peers list of the Parameter Store.
-const PEERS: &str = "ai-env/relay/peers";
-
-impl Eg {
-    /// `ec2 describe-instances` answers the relay's instance, which has the IPv6 addresses `ipv6`.
-    fn relay_has(&self, ipv6: &[&str]) {
-        let on: Vec<Value> = ipv6.iter().map(|a| json!({"Ipv6Address": a, "IsPrimaryIpv6": false})).collect();
-        self.mutate("ec2.describe-instances.json", |d| {
-            let i = &mut d["Reservations"][0]["Instances"][0];
-            i["InstanceId"] = json!(RELAY_INSTANCE);
-            i["PrivateIpAddress"] = json!("10.42.0.20");
-            i["PublicIpAddress"] = json!("127.0.0.1");
-            i["NetworkInterfaces"][0]["Ipv6Addresses"] = json!(on);
-        });
-    }
-
-    fn peers(&self) -> Option<String> {
-        fs::read_to_string(self.ssm.join(PEERS)).ok()
-    }
-}
-
-/// `allow-ip` writes an IPv6 network once the relay's instance has an IPv6 address: a relay from before it refuses a list
-/// that names one, and admits nobody. Without the address nothing is written (exit 5). An IPv4 network, an entry that is
-/// in the list already and `revoke-ip` ask nothing.
-#[test]
-fn allow_ip_writes_an_ipv6_network_only_for_a_relay_that_has_ipv6() {
-    let t = Eg::new();
-    let asked = || t.has_op("ec2 describe-instances");
-    t.relay_has(&[]);
-    let o = t.run(&["relay", "allow-ip", "192.0.2.7", "--label", "four"]);
-    assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
-    assert!(!asked(), "nothing is asked for IPv4: {:?}", t.calls());
-    let before = t.peers().unwrap();
-    let o = t.run(&["relay", "allow-ip", "2001:db8::7", "--label", "six"]);
-    assert_eq!(code(&o), 5, "{}\n{}", stdout(&o), stderr(&o));
-    assert!(stderr(&o).contains("relay allow-ip: the relay has no IPv6 address yet: deploy it first; nothing was written"), "{}", stderr(&o));
-    assert!(asked() && !t.has_op("ssm put-parameter") && t.peers().unwrap() == before, "{:?}", t.calls());
-    let o = t.run_env(&["relay", "allow-ip", "2001:db8::7", "--label", "six"], &[("FAKE_AWS_FAIL_OP", "ec2 describe-instances")]);
-    assert_eq!(code(&o), 7, "AWS did not say: {}\n{}", stdout(&o), stderr(&o));
-    assert!(!t.has_op("ssm put-parameter") && t.peers().unwrap() == before, "{:?}", t.calls());
-
-    // With the address: a bare address is its /128, a network is written as its own first address, in one spelling.
-    t.relay_has(&[RELAY_IPV6]);
-    for (given, label, written) in [("2001:DB8:0::7", "six", "2001:db8::7/128"), ("2001:db8:1::9/48", "office", "2001:db8:1::/48")] {
-        let o = t.run(&["relay", "allow-ip", given, "--label", label]);
-        assert_eq!(code(&o), 0, "{given}: {}\n{}", stdout(&o), stderr(&o));
-        assert!(stdout(&o).contains(&format!("allowed peer {label} {written} until ")) && stdout(&o).contains(&format!("({given} is written as {written})")), "{given}: {}", stdout(&o));
-        assert!(t.peers().unwrap().contains(&format!("\"cidr\":\"{written}\"")), "{given}: {:?}", t.peers());
-    }
-    // Wider than /48 needs --wide, before any call.
-    let o = t.run(&["relay", "allow-ip", "2001:db8::/47", "--label", "wide"]);
-    assert_eq!(code(&o), 2, "{}", stderr(&o));
-    assert!(stderr(&o).contains("relay allow-ip: 2001:db8::/47 is wider than /48, which admits much of the internet: pass --wide if that is meant") && t.calls().is_empty(), "{}", stderr(&o));
-    assert_eq!(code(&t.run(&["relay", "allow-ip", "2001:db8::/47", "--label", "wide", "--wide"])), 0);
-    // An IPv4-mapped address or a zone never gets into the list.
-    for given in ["::ffff:192.0.2.7", "fe80::1%eth0", "2001:db8::/129"] {
-        let o = t.run(&["relay", "allow-ip", given, "--label", "x"]);
-        assert_eq!(code(&o), 2, "{given}: {}", stderr(&o));
-        assert!(stderr(&o).contains(&format!("relay allow-ip: {given} is not an IPv6 address or network")) && t.calls().is_empty(), "{given}: {}", stderr(&o));
-    }
-
-    // A relay without the address (an older one deployed again): what is in the list is seen and removed all the same.
-    t.relay_has(&[]);
-    let o = t.run(&["relay", "allow-ip", "2001:db8::7", "--label", "six"]);
-    assert!(code(&o) == 0 && stdout(&o).contains("peer six 2001:db8::7/128 is already allowed until ") && !asked(), "{}\n{}", stdout(&o), stderr(&o));
-    for given in ["2001:db8:0:0::7", "2001:db8:1::/48", "2001:db8::/47"] {
-        let o = t.run(&["relay", "revoke-ip", given]);
-        assert_eq!(code(&o), 0, "{given}: {}\n{}", stdout(&o), stderr(&o));
-        assert!(!asked() && t.has_op("ssm put-parameter"), "{given}: {:?}", t.calls());
-    }
-    assert!(!t.peers().unwrap().contains("2001:") && t.peers().unwrap().contains("192.0.2.7/32"), "{:?}", t.peers());
-    // The audit has each edit's label and prefix length, never an address.
-    let rows: Vec<Value> = ["relay_allow_ip", "relay_revoke_ip"].iter().flat_map(|e| t.audit_rows(e)).collect();
-    let prefix = |label: &str| rows.iter().find(|r| r["detail"]["label"] == label).map(|r| r["detail"]["prefix"].clone());
-    assert_eq!((prefix("six"), prefix("office"), prefix("wide")), (Some(json!("128")), Some(json!("48")), Some(json!("47"))), "{rows:?}");
-    assert!(!t.w.audit().contains("2001:") && !t.w.audit().contains("192.0.2."), "{}", t.w.audit());
-}
-
-/// `relay status` names the relay's IPv6 address beside the public IPv4 one, as a worker's config takes it (ai-env-worker's
-/// tests dial that form); without one the row and the JSON are as they were.
-#[test]
-fn relay_status_names_the_ipv6_address_as_a_worker_dials_it() {
-    let t = Eg::new();
-    let instance = |o: &Output| serde_json::from_str::<Value>(&stdout(o)).unwrap()["instance"].clone();
-    t.relay_has(&[RELAY_IPV6]);
-    let o = t.run(&["relay", "status"]);
-    assert!(stdout(&o).contains(&format!("[ok ] instance {RELAY_INSTANCE}: running (private 10.42.0.20, public 127.0.0.1, IPv6 [{RELAY_IPV6}]:443)\n")), "{}\n{}", stdout(&o), stderr(&o));
-    assert_eq!(instance(&t.run(&["relay", "status", "--json"]))["ipv6"], RELAY_IPV6);
-    t.relay_has(&[]);
-    let o = t.run(&["relay", "status"]);
-    assert!(stdout(&o).contains(&format!("[ok ] instance {RELAY_INSTANCE}: running (private 10.42.0.20, public 127.0.0.1)\n")), "{}\n{}", stdout(&o), stderr(&o));
-    assert!(instance(&t.run(&["relay", "status", "--json"])).get("ipv6").is_none());
 }

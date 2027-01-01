@@ -2,7 +2,7 @@
 //!
 //! Each call has one answer, a JSON object. A refusal is one too: `error` says in a sentence or two what happened and what
 //! the agent can do. No answer holds a token, a link, or a name outside the agent's own list.
-use super::client::{check, Client, Failure, Outgoing, Search};
+use super::client::{check, Client, Failure, Search, Source};
 use super::envelope::{self, INLINE_MAX};
 use super::place::{neutral_name, Found, Place, TEXT};
 use crate::wire::time::rfc3339_utc;
@@ -185,8 +185,8 @@ impl Desk {
             found.push(one);
         }
         let files: Vec<FileToUpload> = found.iter().map(|f| f.file.clone()).collect();
-        if !files.is_empty() {
-            UploadRequest { files: files.clone() }.check().map_err(|code| Failure::of(code, "a file is empty or too large"))?;
+        for file in &files {
+            UploadRequest { files: vec![file.clone()] }.check().map_err(|code| Failure::of(code, format!("the file {:?} is empty or too large", file.name)))?;
         }
         let what = what(&message, &files);
         let before = {
@@ -202,19 +202,21 @@ impl Desk {
         self.deliver(message, Some(what), open).await
     }
 
-    /// Uploads the files, each with a link of its own time; their ids. A text file that holds a secret never gets there whole.
+    /// Uploads the files, one after the other; their ids. A text file that holds a secret never gets there whole.
     async fn upload(&self, found: &[Found]) -> Result<Vec<String>, Failure> {
         let mut ids = Vec::with_capacity(found.len());
         for one in found {
-            let body = self.place.open(one).await?;
             let refused = Arc::new(Mutex::new(None));
-            let body = if one.searched { body } else { Box::new(Searched::new(&one.file.name, body, refused.clone())) };
-            let sent = self.client.upload(vec![Outgoing { file: one.file.clone(), body }]).await;
+            let open = async || {
+                let body = self.place.open(one).await?;
+                Ok(if one.searched { body } else { Box::new(Searched::new(&one.file.name, body, refused.clone())) as Source })
+            };
+            let sent = self.client.upload(&one.file, open).await;
             // The upload only says that it was cut.
             if let Some(failure) = refused.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 return Err(failure);
             }
-            ids.append(&mut sent?);
+            ids.push(sent?);
         }
         Ok(ids)
     }
@@ -402,11 +404,14 @@ impl Desk {
         if let Some(path) = self.place.there(number, &name, &file.sha256).await? {
             return Ok(path);
         }
-        let mut incoming = self.place.create(number, &name, file.size, &file.sha256).await?;
-        if self.client.download(number, file.index, &mut incoming).await? != *file {
-            return Err(Failure::here(format!("the relay gave another file than file {} of message {number}", file.index)));
-        }
-        incoming.keep().await
+        // A try that breaks off leaves nothing: what is made here counts from `keep` on.
+        let create = async |given: &FileInfo| {
+            if given != file {
+                return Err(Failure::here(format!("the relay gave another file than file {} of message {number}", file.index)));
+            }
+            self.place.create(number, &name, file.size, &file.sha256).await
+        };
+        self.client.download(number, file.index, create).await?.1.keep().await
     }
 
     /// Where the text of `message` is now, as a file.
@@ -797,25 +802,21 @@ pub fn instructions(name: Option<&str>, how: How) -> String {
 /// What a chat without a name says of itself.
 pub const NO_NAME: &str = "This chat has no messenger name. The owner gives it one by writing `messenger: NAME` as the first line of a message.";
 
-/// For the tests of the tools and of whoever calls them: a relay and an S3 that a test scripts, and files in memory.
+/// For the tests of the tools and of whoever calls them: a relay that a test scripts, and files in memory.
 #[cfg(test)]
 pub(crate) mod rig {
     use super::*;
     use crate::bridge::messenger::client::{Relay, TokenSource};
     use crate::bridge::messenger::place::{Incoming, Step};
-    use crate::bridge::messenger::stand_in::server::{json as answer, of_host, relays_own, token, Answer, Asked, Server};
-    use crate::temp_values::{random_alnum, random_uuid};
+    use crate::bridge::messenger::stand_in::server::{json as answer, relays_own, takes_files, token, Answer, Asked, Server};
+    use crate::temp_values::random_alnum;
     use crate::wire::redact::Secret;
     use crate::wire::time::unix_now;
     use ai_env_messenger::limits::TOKEN_TTL_S;
     use ai_env_worker::certs::pem;
     use ai_env_worker::tls::relay_provider;
-    use base64::Engine as _;
-    use rustls_pki_types::CertificateDer;
     use std::collections::BTreeMap;
     use tokio::io::AsyncWrite;
-
-    const BUCKET: &str = "messages.s3.eu-central-1.amazonaws.com";
 
     pub(crate) struct Held(pub(crate) String);
 
@@ -905,7 +906,6 @@ pub(crate) mod rig {
     /// The agent `lead`, who may write to `vm-1` and `vm-2`, at its desk.
     pub(crate) struct Bench {
         pub(crate) relay: Server,
-        pub(crate) s3: Server,
         pub(crate) desk: Rc<Desk>,
         pub(crate) shelf: Rc<Shelf>,
     }
@@ -926,55 +926,30 @@ pub(crate) mod rig {
             self.relay.asked().iter().filter(|a| a.line == "POST /v1/messages").map(|a| serde_json::from_slice(&a.body).unwrap()).collect()
         }
 
-        /// The requests for upload links.
-        pub(crate) fn uploads(&self) -> usize {
-            self.relay.lines().iter().filter(|l| *l == "POST /v1/files").count()
+        /// The files that were brought, each try.
+        pub(crate) fn uploads(&self) -> Vec<Asked> {
+            self.relay.asked().into_iter().filter(|a| a.line.starts_with("PUT /v1/files/")).collect()
         }
     }
 
-    /// The relay's answer to a request for upload links.
-    pub(crate) fn upload_links(asked: &Asked) -> Answer {
-        let link = |file: &Value| {
-            let checksum = base64::engine::general_purpose::STANDARD.encode(hex::decode(file["sha256"].as_str().unwrap()).unwrap());
-            json!({"upload": random_uuid(), "url": link("up"), "headers": {"content-length": file["size"].to_string(), "x-amz-checksum-sha256": checksum, "if-none-match": "*"}, "expires_at": unix_now() + 600})
-        };
-        answer(200, &json!({"uploads": asked.json()["files"].as_array().unwrap().iter().map(link).collect::<Vec<_>>()}))
+    /// Uploads are answered here, everything else by `of_relay`.
+    pub(crate) async fn bench(how: How, of_relay: impl Fn(usize, &Asked) -> Answer + Send + Sync + 'static) -> Bench {
+        bench_of(how, move |at, asked| takes_files(asked).unwrap_or_else(|| of_relay(at, asked))).await
     }
 
-    /// An S3 that takes every upload and has `stored`, by the last part of the link's path.
-    pub(crate) async fn s3_with(stored: BTreeMap<String, Vec<u8>>) -> Server {
-        Server::start(of_host(BUCKET), rustls::crypto::aws_lc_rs::default_provider(), move |_, asked| {
-            let name = asked.line.split(['/', '?']).nth(1).unwrap();
-            if asked.line.starts_with("PUT ") { Answer::Whole(200, Vec::new(), Vec::new()) } else { Answer::Whole(200, Vec::new(), stored[name].clone()) }
-        })
-        .await
-    }
-
-    /// `client`, for which `s3` is all of S3.
-    pub(crate) fn at_s3(client: Client, s3: &Server) -> Client {
-        client.with_s3(crate::bridge::tls::aws_client_at(CertificateDer::from(s3.authority.clone()), BUCKET, s3.address))
-    }
-
-    /// Uploads are answered here, everything else by `of_relay`; S3 has `stored`.
-    pub(crate) async fn bench(how: How, stored: BTreeMap<String, Vec<u8>>, of_relay: impl Fn(usize, &Asked) -> Answer + Send + Sync + 'static) -> Bench {
-        let relay = Server::start(relays_own(), relay_provider(), move |at, asked| if asked.line == "POST /v1/files" { upload_links(asked) } else { of_relay(at, asked) }).await;
-        let s3 = s3_with(stored).await;
+    /// `of_relay` answers all.
+    pub(crate) async fn bench_of(how: How, of_relay: impl Fn(usize, &Asked) -> Answer + Send + Sync + 'static) -> Bench {
+        let relay = Server::start(relays_own(), relay_provider(), of_relay).await;
         let known = Relay { address: relay.address.ip(), port: relay.address.port(), relay_id: "ai-env-relay".into(), authority: pem("CERTIFICATE", &relay.authority) };
         let held = Held(token("lead", &["vm-1", "vm-2"], unix_now() + TOKEN_TTL_S));
-        let client = at_s3(Client::quick(&known, Arc::new(held)), &s3);
         let shelf = Rc::new(Shelf::default());
-        Bench { relay, s3, desk: Rc::new(Desk::new(client, shelf.clone(), how)), shelf }
+        Bench { relay, desk: Rc::new(Desk::new(Client::quick(&known, Arc::new(held)), shelf.clone(), how)), shelf }
     }
 
     /// Text in which the filter finds something.
     pub(crate) fn with_a_secret() -> String {
         // With a digit in it: letters alone can pass for a word.
         format!("the {} {}a1", "password:", random_alnum(24))
-    }
-
-    /// A link to `name` in S3.
-    pub(crate) fn link(name: &str) -> String {
-        format!("https://{BUCKET}/{name}?X-Amz-Expires=600&X-Amz-Signature={}", crate::temp_values::random_hex(64))
     }
 
     /// `number` for a message that was stored.
@@ -985,16 +960,11 @@ pub(crate) mod rig {
 
 #[cfg(test)]
 mod tests {
-    use super::rig::{bench, link, stored, with_a_secret, Bench, Held};
+    use super::rig::{bench, bench_of, stored, with_a_secret, Bench, Held};
     use super::*;
-    use crate::bridge::messenger::stand_in::server::{json as answer, refusal as refused, Answer, Asked};
+    use crate::bridge::messenger::stand_in::server::{cut, file, json as answer, refusal as refused, takes_files, Answer, Asked};
     use crate::temp_values::{random_alnum, random_bytes, random_uuid};
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    fn nothing() -> BTreeMap<String, Vec<u8>> {
-        BTreeMap::new()
-    }
 
     fn delivery(number: u64, text: &str) -> Value {
         json!({"number": number, "from": "vm-1", "kind": "markdown", "text": text, "stored_at": 1, "state": "stored"})
@@ -1050,7 +1020,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_argument_that_there_is_not_is_refused_with_the_right_names() {
-        let bench = bench(How::Pushed, nothing(), |_, asked| panic!("{}", asked.line)).await;
+        let bench = bench(How::Pushed, |_, asked| panic!("{}", asked.line)).await;
         for (tool, args, says) in [
             ("send", json!({"receiver": "vm-1", "text": "x"}), "there is no argument \"receiver\": `send` takes `to`, `text`, `kind`, `files`, `reply_to`, `again`."),
             ("read", json!({"done": [1]}), "there is no argument \"done\": `read` takes `number`."),
@@ -1081,7 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_answers_with_its_number_and_takes_one_name_as_a_text() {
-        let bench = bench(How::Asked, nothing(), |_, _| stored(17)).await;
+        let bench = bench(How::Asked, |_, _| stored(17)).await;
         let said = bench.call("send", json!({"to": "vm-1", "text": "please build", "kind": null})).await;
         assert_eq!((said.text.as_str(), said.refused), (r#"{"stored":true,"number":17,"to":["vm-1"]}"#, false));
         let (said, _) = bench.json("send", json!({"to": ["vm-2", "vm-1"], "text": "# b", "kind": "markdown"})).await;
@@ -1095,14 +1065,14 @@ mod tests {
     /// The name itself stays out of the answer.
     #[tokio::test]
     async fn a_receiver_outside_the_list_is_refused_before_a_file_is_looked_at() {
-        let bench = bench(How::Asked, nothing(), |_, asked| panic!("{}", asked.line)).await;
+        let bench = bench(How::Asked, |_, asked| panic!("{}", asked.line)).await;
         let said = bench.call("send", json!({"to": ["vm-1", "gemini-1"], "text": "x", "files": ["missing"]})).await;
         assert!(said.refused && said.text.contains("it may write to vm-1, vm-2") && !said.text.contains("gemini-1"), "{}", said.text);
     }
 
     #[tokio::test]
     async fn all_files_are_looked_at_first_then_uploaded_then_the_message_leaves() {
-        let bench = bench(How::Asked, nothing(), |_, _| stored(7)).await;
+        let bench = bench(How::Asked, |_, _| stored(7)).await;
         let large = random_bytes(3 * PIECE + 5);
         bench.shelf.put("/p/a.txt", b"small", true);
         bench.shelf.put("/p/b.bin", &large, false);
@@ -1112,17 +1082,18 @@ mod tests {
             assert!(bench.call("send", json!({"to": ["vm-1"], "text": text, "files": ["/p/a.txt"]})).await.refused);
         }
         assert!(bench.call("send", json!({"to": ["vm-1"], "text": "x", "files": vec!["/p/a.txt"; FILES_MAX + 1]})).await.refused);
-        assert!(bench.relay.asked().is_empty() && bench.s3.asked().is_empty(), "nothing left");
+        assert!(bench.relay.asked().is_empty(), "nothing left");
         assert!(!bench.call("send", json!({"to": ["vm-1"], "files": ["/p/a.txt", "/p/b.bin"]})).await.refused);
-        assert_eq!(bench.relay.lines(), ["POST /v1/files", "POST /v1/files", "POST /v1/messages"]);
-        assert_eq!(bench.s3.asked().iter().map(|a| a.body.clone()).collect::<Vec<_>>(), [b"small".to_vec(), large]);
-        assert_eq!((bench.sent()[0].files.len(), bench.sent()[0].text.as_str()), (2, ""));
+        let (uploads, sent) = (bench.uploads(), &bench.sent()[0]);
+        assert_eq!(bench.relay.lines(), ["POST /v1/files", &uploads[0].line, "POST /v1/files", &uploads[1].line, "POST /v1/messages"]);
+        assert_eq!(uploads.iter().map(|a| a.body.clone()).collect::<Vec<_>>(), [b"small".to_vec(), large]);
+        assert_eq!((sent.files.iter().map(|id| format!("PUT /v1/files/{id}")).collect::<Vec<_>>(), sent.text.as_str()), (uploads.iter().map(|a| a.line.clone()).collect(), ""));
     }
 
     /// Among several files the agent has to know which one.
     #[tokio::test]
     async fn a_file_whose_name_does_not_go_is_named_with_the_reason() {
-        let bench = bench(How::Pushed, nothing(), |_, asked| panic!("{}", asked.line)).await;
+        let bench = bench(How::Pushed, |_, asked| panic!("{}", asked.line)).await;
         bench.shelf.put("/p/a.txt", b"x", false);
         for name in ["x".repeat(FILE_NAME_MAX + 1), "a\u{202e}b".to_string()] {
             let path = format!("/p/{name}");
@@ -1138,13 +1109,13 @@ mod tests {
     async fn a_file_with_a_secret_is_never_a_whole_upload() {
         let secret = with_a_secret();
         for before in [0, 10, PIECE - 20, PIECE, 2 * PIECE - secret.len(), 5 * PIECE] {
-            let bench = bench(How::Pushed, nothing(), |_, _| stored(1)).await;
+            let bench = bench(How::Pushed, |_, _| stored(1)).await;
             let text = "a line of text\n".repeat(before / 15) + &" ".repeat(before % 15) + &secret;
             bench.shelf.put("/p/notes.txt", text.as_bytes(), false);
             let said = bench.call("send", json!({"to": ["vm-1"], "files": ["/p/notes.txt"]})).await;
             assert!(said.refused && said.text.contains("holds a password, secret or token with its value: it was not sent. Take it out"), "{before}: {}", said.text);
             assert!(!said.text.contains(&secret[14..]) && bench.sent().is_empty());
-            assert!(bench.s3.asked().iter().all(|a| !a.whole && a.body.len() + PIECE.min(text.len()) <= text.len()), "{before}");
+            assert!(bench.uploads().iter().all(|a| !a.whole && a.body.len() + PIECE.min(text.len()) <= text.len()), "{before}");
         }
     }
 
@@ -1236,7 +1207,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_of_unknown_fate_is_repeated_as_it_was_with_its_id() {
-        let bench = bench(How::Asked, nothing(), |_, _| stored(9)).await;
+        let bench = bench(How::Asked, |_, _| stored(9)).await;
         let mut message = NewMessage { id: uuid::Uuid::now_v7().to_string(), to: vec!["vm-1".into()], kind: Kind::Text, text: "x".into(), reply_to: None, files: vec![] };
         let no = refusal(&No { failure: unsure(), again: Some(message.id.clone()) });
         assert!(no.refused && no.text.contains(&message.id) && no.text.contains("Call send with `again`"), "{}", no.text);
@@ -1265,7 +1236,7 @@ mod tests {
     /// Counts the messages of different ids, as the relay does.
     async fn counting(how: How) -> Bench {
         let ids = Mutex::new(Vec::<String>::new());
-        let bench = bench(how, nothing(), move |_, asked| {
+        let bench = bench(how, move |_, asked| {
             let (id, mut ids) = (asked.json()["id"].as_str().unwrap().to_string(), ids.lock().unwrap());
             if !ids.contains(&id) {
                 ids.push(id.clone());
@@ -1289,7 +1260,7 @@ mod tests {
         bench.desk.turn_again();
         // The receivers in another order are the same; each earlier send is there once.
         assert_eq!(number(&bench, &json!({"to": ["vm-2", "vm-1"], "text": "build", "files": []})).await, 1);
-        assert_eq!((number(&bench, &file).await, bench.uploads()), (3, 1), "no new upload");
+        assert_eq!((number(&bench, &file).await, bench.uploads().len()), (3, 1), "no new upload");
         assert_eq!(bench.sent()[2], bench.sent()[4], "the whole request, its upload's id too");
         // Lost once more in the middle: what came again counts again, and what did not come yet still does.
         bench.desk.turn_again();
@@ -1337,7 +1308,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_that_was_cut_off_is_the_same_message_afterwards_and_a_refused_one_is_not() {
         let silent = Arc::new(AtomicBool::new(true));
-        let bench = bench(How::Pushed, nothing(), {
+        let bench = bench(How::Pushed, {
             let silent = silent.clone();
             move |_, asked| match asked.json()["text"].as_str() {
                 Some("no") => refused(Code::InboxFull, "full"),
@@ -1373,7 +1344,7 @@ mod tests {
     #[tokio::test]
     async fn read_reports_the_ends_then_gives_what_fits_and_reports_each_first() {
         let long = "a".repeat(INLINE_MAX / 2);
-        let bench = bench(How::Asked, nothing(), {
+        let bench = bench(How::Asked, {
             let long = long.clone();
             move |_, asked| match asked.line.as_str() {
                 "GET /v1/messages?state=waiting" => answer(200, &json!({"messages": [head(3), head(4), head(5), head(6), head(7), head(8)], "more": false})),
@@ -1403,7 +1374,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_that_was_reported_is_given_whatever_comes_next() {
         for (broken, given) in [("POST /v1/messages/4/state", 1), ("GET /v1/messages/4", 1), ("POST /v1/messages/3/state", 0), ("POST /v1/messages/1/state", 0)] {
-            let bench = bench(How::Asked, nothing(), move |_, asked| match asked.line.as_str() {
+            let bench = bench(How::Asked, move |_, asked| match asked.line.as_str() {
                 line if line == broken => refused(Code::Off, "The messenger is off."),
                 "GET /v1/messages?state=waiting" => answer(200, &json!({"messages": [head(3), head(4)], "more": false})),
                 line if line.starts_with("GET /v1/messages/") => answer(200, &delivery(line.rsplit('/').next().unwrap().parse().unwrap(), "x")),
@@ -1419,7 +1390,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_in_a_chat_lists_what_waits_and_reports_nothing() {
-        let bench = bench(How::Pushed, nothing(), |_, asked| match asked.line.as_str() {
+        let bench = bench(How::Pushed, |_, asked| match asked.line.as_str() {
             "GET /v1/messages?state=waiting" => answer(200, &json!({"messages": (1..=LIST_MAX as u64 + 2).map(head).collect::<Vec<_>>(), "more": false})),
             other => panic!("{other}"),
         })
@@ -1433,7 +1404,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_that_asks_for_a_waiting_message_by_its_number_has_it_from_then_on() {
         for (tool, state, reports) in [("read", "stored", 1), ("get", "stored", 1), ("read", "handed", 0), ("read", "confirmed", 0)] {
-            let bench = bench(How::Asked, nothing(), move |_, asked| match asked.line.as_str() {
+            let bench = bench(How::Asked, move |_, asked| match asked.line.as_str() {
                 "GET /v1/messages/5" => answer(200, &json!({"number": 5, "from": "vm-1", "kind": "text", "text": "hello", "stored_at": 1, "state": state})),
                 "POST /v1/messages/5/state" => answer(200, &json!({"state": asked.json()["state"]})),
                 other => panic!("{other}"),
@@ -1444,7 +1415,7 @@ mod tests {
             assert_eq!(asked[1..].iter().map(Asked::json).collect::<Vec<_>>(), vec![json!({"state": "handed"}); reports], "{tool} {state}");
         }
         // Not reported, not given.
-        let bench = bench(How::Asked, nothing(), |_, asked| if asked.line.starts_with("GET ") { answer(200, &delivery(5, "hello")) } else { refused(Code::Off, "The messenger is off.") }).await;
+        let bench = bench(How::Asked, |_, asked| if asked.line.starts_with("GET ") { answer(200, &delivery(5, "hello")) } else { refused(Code::Off, "The messenger is off.") }).await;
         let said = bench.call("read", json!({"number": 5})).await;
         assert!(said.refused && !said.text.contains("hello"), "{}", said.text);
     }
@@ -1455,7 +1426,7 @@ mod tests {
         for (how, state, shown) in [(How::Pushed, Some("stored"), false), (How::Pushed, Some("handed"), true), (How::Pushed, Some("confirmed"), true), (How::Pushed, None, true)] {
             let mut message = delivery(5, "hello");
             message["state"] = json!(state);
-            let bench = bench(how, nothing(), move |_, asked| if asked.line == "GET /v1/messages/5" { answer(200, &message) } else { panic!("{}", asked.line) }).await;
+            let bench = bench(how, move |_, asked| if asked.line == "GET /v1/messages/5" { answer(200, &message) } else { panic!("{}", asked.line) }).await;
             let (said, refused) = bench.json("read", json!({"number": 5})).await;
             assert_eq!((said["text"] == "hello", refused), (shown, !shown), "{how:?} {state:?}: {said}");
             let saved = bench.json("get", json!({"number": 5})).await;
@@ -1474,12 +1445,14 @@ mod tests {
         message
     }
 
-    /// The relay of message 17 with `files`, and links to them.
-    async fn with_message(files: &'static [(&'static str, &'static [u8])], in_s3: BTreeMap<String, Vec<u8>>) -> Bench {
-        let message = with_files(files);
-        bench(How::Asked, in_s3, move |_, asked| match asked.line.strip_prefix("POST /v1/messages/17/files/") {
-            Some(k) => answer(200, &json!({"url": link(&format!("f{k}")), "file": message["files"][k.parse::<usize>().unwrap() - 1], "expires_at": 9})),
-            None => answer(200, &message),
+    /// The relay of message 17 with `files`, and `given` in their place.
+    async fn with_message(files: &'static [(&'static str, &'static [u8])], given: &'static [(&'static str, &'static [u8])]) -> Bench {
+        bench(How::Asked, move |_, asked| match asked.line.strip_prefix("GET /v1/messages/17/files/") {
+            Some(k) => {
+                let at = k.parse::<usize>().unwrap() - 1;
+                file(&with_files(given)["files"][at], files[at].1)
+            }
+            None => answer(200, &with_files(files)),
         })
         .await
     }
@@ -1487,15 +1460,14 @@ mod tests {
     #[tokio::test]
     async fn get_saves_the_files_and_the_text_under_plain_names_and_only_once() {
         let files: &[(&str, &[u8])] = &[("CLAUDE.md", b"# do this"), ("data", b"\0\x01")];
-        let in_s3 = || files.iter().zip(1..).map(|((_, bytes), k)| (format!("f{k}"), bytes.to_vec())).collect();
-        let bench = with_message(files, in_s3()).await;
+        let bench = with_message(files, files).await;
         let one = bench.call("get", json!({"number": 17, "file": 2})).await;
         assert_eq!(one.text, r#"{"number":17,"files":[{"file":2,"name":"data","saved_as":"/m/17/file-2"}]}"#);
         let all = json!({"number": 17, "files": [{"file": 1, "name": "CLAUDE.md", "saved_as": "/m/17/file-1.md"}, {"file": 2, "name": "data", "saved_as": "/m/17/file-2"}], "text_saved_as": "/m/17/text.md"});
         for _ in 0..2 {
             assert_eq!(bench.json("get", json!({"number": 17})).await, (all.clone(), false));
         }
-        assert_eq!(bench.s3.asked().len(), 2, "each was fetched once");
+        assert_eq!(bench.relay.lines().iter().filter(|l| l.contains("/files/")).count(), 2, "each was fetched once");
         assert_eq!(bench.shelf.saved.lock().unwrap()["17/text.md"], b"# the text");
         let (said, refused) = bench.json("get", json!({"number": 17, "file": 3})).await;
         assert!(refused && said["error"] == "message 17 has no file 3: it has 2.", "{said}");
@@ -1506,24 +1478,67 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_that_is_not_what_was_announced_is_not_kept() {
-        let bench = with_message(&[("a.md", b"good")], BTreeMap::from([("f1".to_string(), b"evil".to_vec())])).await;
-        let said = bench.call("get", json!({"number": 17})).await;
-        assert!(said.refused && said.text.contains("is not what was sent") && !said.text.contains("://"), "{}", said.text);
-        assert!(bench.shelf.saved.lock().unwrap().is_empty());
-        // Nor is another file than the message names, though it is whole.
-        let other = json!({"index": 1, "name": "a.md", "size": 4, "sha256": hex::encode(Sha256::digest(b"evil"))});
-        let bench = self::bench(How::Asked, BTreeMap::from([("f1".to_string(), b"evil".to_vec())]), move |_, asked| match asked.line.as_str() {
-            "POST /v1/messages/17/files/1" => answer(200, &json!({"url": link("f1"), "file": other, "expires_at": 9})),
+        // The message names the one, and the relay gives the other under the first one's name and hash.
+        let bench = bench(How::Asked, |_, asked| match asked.line.as_str() {
+            "GET /v1/messages/17/files/1" => file(&with_files(&[("a.md", b"good")])["files"][0], b"evil"),
             _ => answer(200, &with_files(&[("a.md", b"good")])),
         })
         .await;
         let said = bench.call("get", json!({"number": 17})).await;
+        assert!(said.refused && said.text.contains("is not what was sent") && !said.text.contains("://"), "{}", said.text);
+        assert!(bench.shelf.saved.lock().unwrap().is_empty());
+        // Nor is another file than the message names, though it is whole.
+        let bench = with_message(&[("a.md", b"good")], &[("a.md", b"evil")]).await;
+        let said = bench.call("get", json!({"number": 17})).await;
         assert!(said.refused && said.text.contains("another file than file 1 of message 17") && bench.shelf.saved.lock().unwrap().is_empty(), "{}", said.text);
+    }
+
+    /// What came of the first try is gone, and the second one begins anew.
+    #[tokio::test]
+    async fn a_file_that_breaks_off_is_fetched_again() {
+        let data: &'static [u8] = random_bytes(200_000).leak();
+        let tries = AtomicUsize::new(0);
+        let bench = bench(How::Asked, move |_, asked| {
+            let message = with_files(&[("a.bin", data)]);
+            if asked.line != "GET /v1/messages/17/files/1" {
+                return answer(200, &message);
+            }
+            if tries.fetch_add(1, Ordering::SeqCst) == 0 { cut(&message["files"][0], &data[..150_000]) } else { file(&message["files"][0], data) }
+        })
+        .await;
+        let said = bench.call("get", json!({"number": 17, "file": 1})).await;
+        assert!(!said.refused, "{}", said.text);
+        assert!(bench.shelf.saved.lock().unwrap()["17/file-1.bin"] == data);
+        assert_eq!(bench.relay.lines().iter().filter(|l| l.contains("/files/")).count(), 2);
+    }
+
+    /// Whatever the relay had of the first try, the file is read from its beginning once more, and searched.
+    #[tokio::test]
+    async fn an_upload_that_breaks_off_is_made_again() {
+        let data = "plain words\n".repeat(20_000).into_bytes();
+        let (tries, brought) = (AtomicUsize::new(0), Arc::new(Mutex::new(Vec::new())));
+        let relay = {
+            let brought = brought.clone();
+            move |_: usize, asked: &Asked| match asked.line.as_str() {
+                line if line.starts_with("PUT ") => {
+                    brought.lock().unwrap().push(asked.body.clone());
+                    if tries.fetch_add(1, Ordering::SeqCst) == 0 { refused(Code::StoreFault, "The relay's store did not answer.") } else { takes_files(asked).unwrap() }
+                }
+                "POST /v1/files" => takes_files(asked).unwrap(),
+                _ => stored(1),
+            }
+        };
+        let bench = bench_of(How::Pushed, relay).await;
+        bench.shelf.put("/p/a.txt", &data, false);
+        let said = bench.call("send", json!({"to": ["vm-1"], "files": ["/p/a.txt"]})).await;
+        assert!(!said.refused, "{}", said.text);
+        assert!(*brought.lock().unwrap() == [data.clone(), data]);
+        assert_eq!((bench.sent().len(), bench.uploads()[0].line == bench.uploads()[1].line), (1, true), "one upload, of the same id");
     }
 
     #[tokio::test]
     async fn status_says_where_a_message_stands_and_who_this_agent_is() {
-        let bench = bench(How::Asked, nothing(), |_, asked| match asked.line.as_str() {
+        let bench = bench(How::Asked, |_, asked| match asked.line.as_str() {
             "GET /v1/messages/7/status" => answer(200, &json!({"number": 7, "stored_at": 1, "receivers": [{"name": "vm-1", "state": "waiting_owner", "since": 60}]})),
             "POST /v1/present" => answer(200, &json!({"name": "lead", "now": 5, "exp": 86_400, "waiting": 2})),
             _ => refused(Code::NoSuchMessage, "You have no message or file of this number."),
@@ -1540,11 +1555,11 @@ mod tests {
     async fn a_refusal_says_what_the_agent_can_do() {
         for (code, says) in [(Code::TokenEnded, "ai-env messenger tokens."), (Code::TokenRevoked, "ai-env messenger release and its name, then ai-env messenger tokens."), (Code::Off, "The messenger is off. Only the owner can switch it on"), (Code::SecretFound, "no place for secrets")] {
             let text = if code == Code::Off { "The messenger is off." } else { "no" };
-            let bench = bench(How::Asked, nothing(), move |_, _| refused(code, text)).await;
+            let bench = bench(How::Asked, move |_, _| refused(code, text)).await;
             let (said, refused) = bench.json("send", json!({"to": "vm-1", "text": "x"})).await;
             assert!(refused && said["error"].as_str().unwrap().contains(says) && said.as_object().unwrap().len() == 1, "{said}");
         }
-        let bench = bench(How::Asked, nothing(), |_, _| answer(429, &json!({"error": {"code": "paused", "text": "Too many messages.", "name": "vm-1", "until": 1_800_000_000}}))).await;
+        let bench = bench(How::Asked, |_, _| answer(429, &json!({"error": {"code": "paused", "text": "Too many messages.", "name": "vm-1", "until": 1_800_000_000}}))).await;
         let (said, _) = bench.json("send", json!({"to": "vm-1", "text": "x"})).await;
         assert_eq!((&said["receiver"], &said["until"]), (&json!("vm-1"), &json!("2027-01-15T08:00:00Z")));
         // Without a token in its file there is no list and no request.

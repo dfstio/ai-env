@@ -6,6 +6,7 @@
 //!
 //! - [`face`]: the open port. TLS, HTTP/1.1, the token before any body, the limits.
 //! - [`service`]: what each request does; [`hub`]: who listens.
+//! - [`places`]: how many transfers may run.
 //! - [`store`], [`record`]: the table and the bucket.
 //! - [`room`]: the only memory for texts.
 //! - [`aws`]: the small client for these two services, the only ones this process ever calls.
@@ -19,6 +20,7 @@ pub mod face;
 pub mod health;
 pub mod hub;
 pub mod log;
+pub mod places;
 pub mod record;
 pub mod room;
 pub mod service;
@@ -47,9 +49,11 @@ use crate::serve::Clock;
 pub const REQUESTS_ROOM: usize = 3 * 1_048_576;
 /// The memory for the listeners' lines.
 pub const LINES_ROOM: usize = 2 * 1_048_576;
-/// All that the messenger takes of memory at most, which `config.rs` counts beside the relay's own: the rooms, what the
-/// face, the service and the log hold beside them, and the connections to AWS, each with an answer. The test
-/// `messenger_memory` measures it. The kernel's buffers for the port come on top ([`face::SOCKETS_MAX`]).
+/// The messenger's share of the process's memory, which `config.rs` counts beside the relay's own: [`MEMORY_MAX`], the
+/// transfers ([`service::transfer::MEMORY_MAX`]) and the kernel's buffers for the port ([`face::SOCKETS_MAX`]) are less.
+pub const SHARE: usize = 33_554_432;
+/// What the messenger holds at most for its texts and its calls: the rooms, what the face, the service and the log hold
+/// beside them, and the connections to AWS, each with an answer. The test `messenger_memory` measures it.
 pub const MEMORY_MAX: usize =
     REQUESTS_ROOM + LINES_ROOM + face::MEMORY_MAX + service::MEMORY_MAX + log::MEMORY_MAX + aws::CONNS_MAX * (aws::CONN_MEMORY + aws::dynamo::ANSWER_MAX);
 /// The file with the keys for AWS is read this often.
@@ -217,6 +221,7 @@ impl Messenger {
         if let Start::Held(_) = health.start(record::unix(house.now())) {
             tracing::error!("messenger: held back after two unplanned ends");
         }
+        let callers = settings.callers;
         let log = Log::open(&settings.log).map_err(|e| format!("its log cannot be opened: {e}"))?;
         let place = aws::Place { region: settings.region, table: settings.table, bucket: settings.bucket, file: settings.aws_file };
         let aws = match self.trusting.get() {
@@ -226,7 +231,7 @@ impl Messenger {
         let room = Room::new(REQUESTS_ROOM);
         let service = Service::new(Arc::clone(&house), aws.clone(), log.clone(), room, Room::new(LINES_ROOM));
         let _ = self.parts.set(Parts { service: service.clone(), aws: aws.clone(), log });
-        let face = Face::new(Arc::clone(&house), Arc::new(service.clone()), FaceLimits::default());
+        let face = Face::new(Arc::clone(&house), Arc::new(service.clone()), callers, FaceLimits::default());
         let run = Run { messenger: &self, addr: settings.addr, health, house, aws, service, face, no_keys: Mutex::default() };
         run.read_keys();
         let loops = async { tokio::join!(run.keys(), run.owner(), run.flushes(), run.sweeps()) };
@@ -255,7 +260,7 @@ struct Run<'a> {
     house: Arc<dyn House>,
     aws: Aws,
     service: Service,
-    /// One for every opening, so that it goes on knowing who sent forged tokens.
+    /// One for every opening, so that what each side has used of its new connections goes on counting.
     face: Arc<Face<Service>>,
     /// Why there are no keys for AWS; None while there are.
     no_keys: Mutex<Option<String>>,

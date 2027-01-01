@@ -198,31 +198,11 @@ fn check(env_file: &Path) -> ExitCode {
             println!("{TLS_FILE}: missing");
         }
     }
-    // R-91: the fifth line, the public face's allowlist, after tls.pem's (poll order); loaded and fresh, as the lists.
-    let peers_file = ai_env_relay::lists::PEERS_FILE;
-    match (&polls[4].1, entries_of(&live.peers.loaded())) {
-        (Poll::Refused(text), _) => {
-            ok = false;
-            println!("{peers_file}: refused ({text})");
-        }
-        (_, Some((version, entries, fresh_at))) => {
-            let age = fresh_at.and_then(|t| now.duration_since(t).ok());
-            if age.is_none_or(|a| a > max_stale) {
-                ok = false;
-            }
-            let age = age.map_or_else(|| "none".to_string(), |a| a.as_secs().to_string());
-            println!("{peers_file}: loaded version={version:016x} entries={entries} age_s={age}");
-        }
-        (_, None) => {
-            ok = false;
-            println!("{peers_file}: missing");
-        }
-    }
-    // R-144: the sixth line, then the two lists an agent token is verified with. Refused or stale exits 1, as the lists;
+    // R-144: the fifth line, then the two lists an agent token is verified with. Refused or stale exits 1, as the lists;
     // missing exits 0, the state of each until its first write: without the last two no agent token opens a source.
     let files = [ai_env_relay::lists::ACCESS_FILE, ai_env_relay::lists::AGENT_KEY_FILE, ai_env_relay::lists::AGENT_REVOKED_FILE];
     let loaded = [entries_of(&live.access.loaded()), entries_of(&live.agent_key.loaded()), entries_of(&live.agent_revoked.loaded())];
-    for ((file, (_, poll)), info) in files.iter().zip(&polls[5..]).zip(loaded) {
+    for ((file, (_, poll)), info) in files.iter().zip(&polls[4..]).zip(loaded) {
         match (poll, info) {
             (Poll::Refused(text), _) => {
                 ok = false;
@@ -275,12 +255,6 @@ impl Counted for ai_env_relay::lists::Signers {
 }
 
 impl Counted for ai_env_relay::lists::Grants {
-    fn count(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-impl Counted for ai_env_relay::lists::Peers {
     fn count(&self) -> usize {
         self.entries.len()
     }

@@ -65,7 +65,7 @@ use crate::age_cmd::AgeTool;
 use crate::bridge::api::{EndpointClient, MicrovmApi, VmInfo};
 use crate::bridge::config::{BridgeConfig, CredentialsSource, Paths};
 use crate::bridge::creds::{aws_env_state, AwsEnvState};
-use crate::bridge::egress::{credential_gate, credential_precheck, newest_dns_path, ConnectorAlias, ConnectorFacts, EgressVerified, GatePass, LiveEcho};
+use crate::bridge::egress::{credential_gate, credential_precheck, newest_dns_path, relays_now, ConnectorAlias, ConnectorFacts, EgressVerified, GatePass, LiveEcho};
 use crate::bridge::errors::BridgeError;
 use crate::bridge::setup_token::{combined_state, parse_combined, parse_token_env, sealed_text, CombinedState, RuntimeKey, SetupToken, TOKEN_VAR};
 use crate::bridge::unseal::UnsealJob;
@@ -235,7 +235,7 @@ pub fn check(cfg: &BridgeConfig, paths: &Paths, row: &VmRow, argv: &[String], fl
     }
     let verified = EgressVerified::load(paths)?;
     let dns = newest_dns_path(paths);
-    if let Err(r) = credential_precheck(cfg, row, &verified, &dns, unix_now()) {
+    if let Err(r) = credential_precheck(cfg, row, &verified, &dns, &relays_now(paths), unix_now()) {
         audit_event(paths, crate::bridge::audit::event::CREDENTIAL_GATE, &[("id", row.id.clone()), ("result", "refused".into()), ("condition", r.condition.into()), ("half", "local".into())]);
         return Err(r.policy(&row.id).into());
     }
@@ -430,7 +430,7 @@ pub async fn gate<A: MicrovmApi>(cfg: &BridgeConfig, paths: &Paths, api: &A, row
     let live = LiveEcho { connectors: &vm.egress, ingress: &vm.ingress, image: (&vm.image_arn, &vm.image_version), alias: alias.as_ref(), connector: facts.as_ref(), image_created_at: created };
     let verified = EgressVerified::load(paths)?;
     let dns = newest_dns_path(paths);
-    match credential_gate(cfg, row, &live, &verified, &dns, unix_now()) {
+    match credential_gate(cfg, row, &live, &verified, &dns, &relays_now(paths), unix_now()) {
         Ok(pass) => {
             audit_event(paths, crate::bridge::audit::event::CREDENTIAL_GATE, &[("id", row.id.clone()), ("result", "passed".into()), ("image_version", pass.image_version().to_string())]);
             Ok(pass)

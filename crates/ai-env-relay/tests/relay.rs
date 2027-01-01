@@ -276,6 +276,11 @@ fn reloads(rig: &Rig, file: &str) -> Vec<serde_json::Value> {
     rig.lines("reload").into_iter().filter(|l| l["file"] == file).collect()
 }
 
+/// What the logs call the certificate of a seed.
+fn cert_word(seed: u8) -> String {
+    hex::encode(client_fp(seed))[..12].to_string()
+}
+
 /// R-126 (LD-R33): a connection presenting this seed's certificate, refused at `open()`: 16 `authentication failed`
 /// with no Challenge and no frame (`open_on` takes the first frame or status), and one tunnel line with no worker and
 /// no sdk; its reason.
@@ -285,7 +290,8 @@ async fn refused_reason(rig: &Rig, seed: u8) -> String {
     assert_eq!((status.code(), status.message()), (Code::Unauthenticated, "authentication failed"));
     let line = rig.lines("tunnel").pop().unwrap();
     assert_eq!((line["phase"].as_str(), line["outcome"].as_str()), (Some("auth"), Some("refused")), "{line}");
-    assert_eq!((line["worker"].as_str(), line["sdk"].as_str(), line["peer"].as_str()), (Some(""), Some(""), Some(WORKER_IP)), "{line}");
+    assert_eq!((line["worker"].as_str(), line["sdk"].as_str(), line["peer"].as_str()), (Some(""), Some(""), Some("bastion")), "{line}");
+    assert_eq!(line["cert"], cert_word(seed), "{line}");
     line["reason"].as_str().unwrap().to_string()
 }
 
@@ -714,105 +720,6 @@ async fn a_stopped_worker_past_its_not_after_is_listed_no_more() {
     assert_eq!(names(&list_as(&mut client, &rig.token("g-all"), &[today]).await.unwrap()), vec![("example.beta".to_string(), false)]);
     let s = rig.app.snapshot();
     assert_eq!((s.tunnels, s.sources_live, s.sources_offline), (0, 0, 1));
-}
-
-/// `TestWorker::connect` over a connection from `ip` (`Rig::public_channel_from_as`), once no tunnel is live.
-async fn connect_from(rig: &Rig, ip: &str, worker_id: &str, seed: u8, sources: Vec<ai_env_relay_proto::v1::SourceDescriptor>) -> TestWorker {
-    let before = rig.app.snapshot().sources_live;
-    let n = sources.len() as u64;
-    let (channel, link) = rig.public_channel_from_as(ip.parse().unwrap(), seed).await;
-    let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
-    w.link = Some(link);
-    w.authenticate(worker_id, seed).await.expect("authenticated");
-    w.register(sources).await;
-    rig.until(Duration::from_secs(10), "the catalog installed", |r| r.app.snapshot().sources_live >= before + n).await;
-    w
-}
-
-/// Relay 37 (R-90): every poll judges each live tunnel's peer against the peers file. A (from `WORKER_IP`,
-/// `198.51.100.10`) and C (from `198.51.100.12`) live; the file rewritten with C's `/32` alone and polled: its reload
-/// line says `loaded` with its own version and entries (R-88), A gets `Close{1, "peer revoked"}`, its close line
-/// `peer_revoked`, and C stays. C's entry then lapses while the file stays
-/// unchanged and fresh (an `allow-ip --mine` past its day): C stays through its `not_after` second and gets
-/// `Close{1, "peer revoked"}` (close line `peer_revoked`) one second later. The file removed and polled: C's next
-/// tunnel gets `Close{6, "the peers list is not loaded"}` (close line `stale`). A peers file loaded while the clock is
-/// past its `fetched` + 900 s (the reload's stamp of T0 + 99 with the clock at T0 + 1000, the whitelist still fresh
-/// from T0 + 1000's fetch): C's next tunnel gets `Close{6, "the peers list is stale"}`.
-#[tokio::test]
-async fn a_peer_no_longer_listed_loses_its_tunnel() {
-    let rig = Rig::start().await;
-    let a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::silent());
-    let c = connect_from(&rig, "198.51.100.12", "worker-c", 5, catalog_c()).await.serve(Script::silent());
-    rig.tunnels(2).await;
-    rig.write_peers(&[peer_entry("198.51.100.12/32", "worker-c")]);
-    let polled = rig.poll();
-    assert!(matches!(polled[4], ("peers", Poll::Loaded { .. })), "{polled:?}");
-    // R-88: its reload line names the file's own version and entries.
-    let line = reloads(&rig, "peers").pop().expect("a reload line of peers");
-    assert_eq!(line["outcome"], "loaded");
-    assert_eq!(line["version"], format!("{:016x}", content_version(&rig.read(ai_env_relay::lists::PEERS_FILE))));
-    assert_eq!(line["entries"], 1);
-    let close = a.closed().await;
-    assert_eq!((close.code, close.reason.as_str()), (1, "peer revoked"));
-    let closed = |r: &Rig, worker: &str, reason: &str| r.lines("tunnel").iter().any(|l| l["phase"] == "close" && l["worker"] == worker && l["reason"] == reason);
-    rig.until(Duration::from_secs(10), "A's close line", |r| closed(r, "worker-a", "peer_revoked")).await;
-    rig.tunnels(1).await;
-    rig.poll();
-    let mut client = rig.client().await;
-    let listed = list(&mut client, &rig.token("g-all")).await.unwrap();
-    assert_eq!(names(&listed), vec![("example.gamma".to_string(), true)], "A's sources removed, as a revocation's: {:?}", names(&listed));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(c.closes().is_empty(), "C's /32 is listed: its tunnel stays");
-    assert_eq!(rig.app.snapshot().tunnels, 1);
-
-    // C's entry in force until T0 + 5, then the clock and the reload's fetch moving on while the file stays as it is:
-    // fresh at every poll, C allowed through its not_after second and revoked the second after.
-    const C_NOT_AFTER: &str = "2027-01-15T08:00:05Z";
-    let c_not_after = ai_env_worker::policy::unix_of(C_NOT_AFTER).unwrap();
-    assert_eq!(c_not_after, T0 + 5);
-    rig.write_peers(&[ai_env_worker::policy::PeerEntry { not_after: C_NOT_AFTER.into(), ..peer_entry("198.51.100.12/32", "worker-c") }]);
-    assert!(matches!(rig.poll()[4], ("peers", Poll::Loaded { .. })));
-    rig.clock.set(c_not_after);
-    rig.write_fetched(c_not_after);
-    assert_eq!(rig.poll()[4], ("peers", Poll::Unchanged));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(c.closes().is_empty(), "in force through its not_after second");
-    rig.clock.set(c_not_after + 1);
-    rig.write_fetched(c_not_after + 1);
-    let polled = rig.poll();
-    assert!(polled.iter().all(|(_, p)| *p == Poll::Unchanged), "every file as it was, and fresh: {polled:?}");
-    let close = c.closed().await;
-    assert_eq!((close.code, close.reason.as_str()), (1, "peer revoked"));
-    rig.until(Duration::from_secs(10), "C's close line", |r| closed(r, "worker-c", "peer_revoked")).await;
-    rig.until(Duration::from_secs(10), "no tunnel", |r| r.app.snapshot().tunnels == 0 && r.app.snapshot().sources_live == 0).await;
-
-    // Listed again: C's next tunnel, then the file removed and polled.
-    rig.write_peers(&default_peers());
-    rig.poll();
-    let c = connect_from(&rig, "198.51.100.12", "worker-c", 5, catalog_c()).await.serve(Script::silent());
-    rig.remove(ai_env_relay::lists::PEERS_FILE);
-    assert_eq!(rig.poll()[4].1, Poll::Missing);
-    let close = c.closed().await;
-    assert_eq!((close.code, close.reason.as_str()), (6, "the peers list is not loaded"));
-    rig.until(Duration::from_secs(10), "C's close line", |r| closed(r, "worker-c", "stale")).await;
-    rig.until(Duration::from_secs(10), "no tunnel", |r| r.app.snapshot().tunnels == 0 && r.app.snapshot().sources_live == 0).await;
-
-    // Listed again, then every list fetched at T0 + 1000: C's next tunnel lives.
-    rig.write_peers(&default_peers());
-    rig.poll();
-    let c = connect_from(&rig, "198.51.100.12", "worker-c", 5, catalog_c()).await.serve(Script::silent());
-    rig.clock.set(T0 + 1000);
-    rig.write_fetched(T0 + 1000);
-    rig.poll();
-    assert!(c.closes().is_empty(), "every list fresh");
-    // The peers file rewritten while `fetched` holds T0 + 99: it loads as of that fetch, 901 s before the clock, while
-    // the whitelist keeps T0 + 1000 (a fetch time only ever moves a file's freshness forward, R-16).
-    rig.write_fetched(T0 + 99);
-    rig.write_peers(&[peer_entry("198.51.100.12/32", "worker-c"), peer_entry("203.0.113.0/24", "office")]);
-    let polled = rig.poll();
-    assert!(matches!(polled[0], ("workers", Poll::Unchanged)) && matches!(polled[4], ("peers", Poll::Loaded { .. })), "{polled:?}");
-    let close = c.closed().await;
-    assert_eq!((close.code, close.reason.as_str()), (6, "the peers list is stale"));
 }
 
 /// Relay 13.
@@ -1555,14 +1462,13 @@ async fn the_request_log_carries_ids_and_hashes_only() {
         assert!(agent().split('.').all(|part| !line.contains(&part[..40])), "an agent token in {line}");
         assert!(key_texts.iter().all(|k| !line.contains(k.as_str())), "a key in {line}");
         assert!(!line.contains('*'), "a glob in {line}");
-        assert!(PEER_NETS.iter().all(|net| !line.contains(net)), "a peers network in {line}");
+        assert!(!line.contains(WORKER_IP) && !line.contains(VM_IP), "an address in {line}");
         assert!(!line.contains(CHAT), "a chat's id in {line}");
     }
-    // The status line's values (§RS.3.1, R-146): every key of STATUS_KEYS but `ts` and `ev`, the peers file's and the
-    // access file's among them.
+    // The status line's values (§RS.3.1, R-146): every key of STATUS_KEYS but `ts` and `ev`, the access
+    // file's among them.
     let status = serde_json::to_value(rig.app.snapshot()).unwrap();
     assert_eq!(keys_of(&status), sorted(&STATUS_KEYS[2..]));
-    assert_eq!(status["peers_version"], format!("{:016x}", content_version(&rig.read(ai_env_relay::lists::PEERS_FILE))));
     assert_eq!(status["access_version"], format!("{:016x}", content_version(&rig.read(ACCESS_FILE))));
     assert_eq!(status["agent_keys_version"], format!("{:016x}", content_version(&rig.read(AGENT_KEY_FILE))));
     assert_eq!(status["revoked_version"], format!("{:016x}", content_version(&rig.read(AGENT_REVOKED_FILE))));
@@ -1941,7 +1847,7 @@ async fn the_status_line_counts_and_names_nothing_secret() {
     // R-146: the access list loaded from a fetch 8 s before the rig's, so its age is its own (the rest keep T0, R-16).
     rig.write_fetched(T0 - 8);
     rig.write_access(&[access_entry(CHAT, &["g-example"])]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     let _a = TestWorker::connect(&rig, "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
     let mut client = rig.client().await;
     let token = rig.token("g-all");
@@ -1956,9 +1862,6 @@ async fn the_status_line_counts_and_names_nothing_secret() {
     assert!(line["log_suppressed"].as_u64().is_some(), "F23's count: {line}");
     assert_eq!((line["tunnels"].as_u64(), line["sources_live"].as_u64(), line["calls_in_flight"].as_u64()), (Some(1), Some(2), Some(0)));
     assert_eq!(line["workers_version"], format!("{:016x}", content_version(&rig.read(WORKERS_FILE))));
-    // §RS.3.1: the peers file's version and age, never its networks or labels.
-    assert_eq!(line["peers_version"], format!("{:016x}", content_version(&rig.read(ai_env_relay::lists::PEERS_FILE))));
-    assert_eq!(line["peers_age_s"].as_u64(), Some(42), "fetched at the rig's T0, the wall clock at T0 + 42");
     // R-146: the access file's version and age, never a chat or a grant of it.
     assert_eq!(line["access_version"], format!("{:016x}", content_version(&rig.read(ACCESS_FILE))));
     assert_eq!(line["access_age_s"].as_u64(), Some(50), "fetched at T0 - 8, the wall clock at T0 + 42");
@@ -1969,7 +1872,7 @@ async fn the_status_line_counts_and_names_nothing_secret() {
     let text = line.to_string();
     assert!(!text.contains(CHAT) && !text.contains("g-example"), "an access entry in {text}");
     assert!(!text.contains(&agent_entry(&[], &[]).kid), "an agent key in {text}");
-    assert!(PEER_NETS.iter().all(|net| !text.contains(net)) && !text.contains("test-net-2"), "a peers entry in {text}");
+    assert!(!text.contains(WORKER_IP) && !text.contains(VM_IP), "an address in {text}");
     assert!(!text.contains('*') && !text.contains("ZZ-SENTINEL") && !text.contains(&token[3..40]));
     let key = test_key(1).public_key().b64();
     assert!(!text.contains(&key));
@@ -2088,7 +1991,7 @@ async fn eight_refused_tokens_cut_their_connection() {
     assert_ne!(s.code(), Code::Unauthenticated, "a transport failure, not the relay's 16: {s:?}");
     let peers = rig.lines("peer");
     assert_eq!(peers.len(), 1, "{peers:?}");
-    assert_eq!((peers[0]["face"].as_str(), peers[0]["reason"].as_str(), peers[0]["peer"].as_str()), (Some("private"), Some("bad_tokens"), Some(VM_IP)));
+    assert_eq!((peers[0]["face"].as_str(), peers[0]["reason"].as_str(), peers[0]["peer"].as_str()), (Some("private"), Some("bad_tokens"), Some("inside")));
     let lists = rig.lines("list");
     assert!(lists.len() == 9 && lists.iter().all(|l| l["outcome"] == "unauthenticated" && l["code"] == 16), "{lists:?}");
 
@@ -3102,25 +3005,15 @@ async fn a_caller_that_stops_reading_never_stalls_its_tunnel() {
     assert!(chunks[..5].iter().all(|c| !c.r#final && c.error.is_none()));
 }
 
-/// One public connection through `admit` from the rig's worker address, whose ban is the subject: refused before any TLS
-/// byte, with a peer line `banned`.
-async fn banned_at_admit(rig: &Rig) {
-    let (_client, server) = tokio::io::duplex(1 << 16);
-    assert!(rig.app.admit(ai_env_relay::Face::Public, server, WORKER_IP.parse().unwrap()).await.is_none(), "refused");
-    let line = rig.lines("peer").pop().expect("a peer line");
-    assert_eq!((line["reason"].as_str(), line["peer"].as_str()), (Some("banned"), Some(WORKER_IP)), "{line}");
-}
-
 /// Relay 45 (R-125 to R-128): a certificate serves its own worker only. A's fingerprint with B's key, B's proof sound:
 /// 16 `authentication failed` with no frame after the Challenge, its tunnel line `cert_mismatch` (R-127's fault, after
 /// the signature). A's fingerprint with A's key, and B's with B's, each authenticate. `public_channel_bare()`: 16 with no
 /// Challenge, `no_cert` (R-126). A list entry without `tls_fp` is refused both ways: `unknown_cert` at `open()` for a
-/// certificate nobody holds, `cert_mismatch` for a proof of that entry on another's certificate. Each of the three words
-/// is one fault of its address (R-102): with `ban_faults` 1 the address's next connection is `banned`.
+/// certificate nobody holds, `cert_mismatch` for a proof of that entry on another's certificate. The faults of the words
+/// are tls 18's: a ban is the certificate's, and only a TLS handshake proves whose that is.
 #[tokio::test]
 async fn a_certificate_serves_its_own_worker_only() {
-    let one_fault = || Limits { ban_faults: 1, ..limits() };
-    let rig = Rig::start_with(one_fault()).await;
+    let rig = Rig::start().await;
     let mut w = TestWorker::open(&rig).await;
     let h = hello("worker-b", 2);
     let p = proof(&w.challenge, &h, 2);
@@ -3132,9 +3025,9 @@ async fn a_certificate_serves_its_own_worker_only() {
     assert_eq!((status.code(), status.message()), (Code::Unauthenticated, "authentication failed"));
     let line = rig.lines("tunnel").pop().unwrap();
     assert_eq!((line["phase"].as_str(), line["outcome"].as_str(), line["reason"].as_str()), (Some("auth"), Some("refused"), Some("cert_mismatch")), "{line}");
-    assert_eq!((line["worker"].as_str(), line["peer"].as_str()), (Some("worker-b"), Some(WORKER_IP)), "{line}");
+    assert_eq!((line["worker"].as_str(), line["peer"].as_str()), (Some("worker-b"), Some("bastion")), "{line}");
+    assert_eq!(line["cert"], cert_word(1), "the certificate that the connection has, not the one of the worker it names: {line}");
     assert_eq!(rig.app.snapshot().tunnels, 0);
-    banned_at_admit(&rig).await;
 
     // Each certificate with its own worker.
     let rig = Rig::start().await;
@@ -3142,19 +3035,17 @@ async fn a_certificate_serves_its_own_worker_only() {
     let _b = TestWorker::connect(&rig, "worker-b", 2, catalog_b()).await.serve(Script::silent());
     rig.tunnels(2).await;
 
-    let rig = Rig::start_with(one_fault()).await;
+    let rig = Rig::start().await;
     assert_eq!(refused_reason(&rig, 9).await, "unknown_cert", "a certificate no entry holds");
-    banned_at_admit(&rig).await;
 
-    let rig = Rig::start_with(one_fault()).await;
+    let rig = Rig::start().await;
     let (channel, _link) = rig.public_channel_bare().await;
     let status = TestWorker::open_on(channel).await.err().expect("no certificate, no Challenge");
     assert_eq!((status.code(), status.message()), (Code::Unauthenticated, "authentication failed"));
     let line = rig.lines("tunnel").pop().unwrap();
     assert_eq!((line["phase"].as_str(), line["outcome"].as_str(), line["reason"].as_str()), (Some("auth"), Some("refused"), Some("no_cert")), "{line}");
-    assert_eq!((line["worker"].as_str(), line["sdk"].as_str()), (Some(""), Some("")), "{line}");
+    assert_eq!((line["worker"].as_str(), line["sdk"].as_str(), line["cert"].as_str()), (Some(""), Some(""), Some("")), "{line}");
     assert_eq!(rig.lines("tunnel").len(), 1, "one line");
-    banned_at_admit(&rig).await;
 
     // No client certificate on an entry: its worker cannot connect, whichever certificate it presents.
     let rig = Rig::start().await;
@@ -3269,7 +3160,7 @@ async fn an_access_entry_opens_a_running_token_and_its_removal_closes_it() {
     assert_eq!(a.invokes().len(), 0);
 
     rig.write_access(&[access_entry(CHAT, &["g-alpha-get"]), access_entry(OTHER_CHAT, &["g-all"])]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     let line = reloads(&rig, "access").pop().expect("a reload line of access");
     assert_eq!((line["outcome"].as_str(), line["entries"].as_u64()), (Some("loaded"), Some(2)));
     assert_eq!(line["version"], format!("{:016x}", content_version(&rig.read(ACCESS_FILE))));
@@ -3291,7 +3182,7 @@ async fn an_access_entry_opens_a_running_token_and_its_removal_closes_it() {
     // Two grants, sorted on render: the union of their ops, and a call through the first that allows it.
     hear_the_relay();
     rig.write_access(&[access_entry(CHAT, &["g-example", "g-alpha-get"])]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     let every = [ops_row("example.alpha", &["get", "list"]), ops_row("example.alpha.logs", &["get", "list"]), ops_row("example.beta", &["get", "list"]), ops_row("example.gamma", &["get"])];
     assert_eq!(listed_ops(&list(&mut client, &token).await.unwrap()), every);
     answered(call(&mut client, &token, "example.alpha", "get", b"{}").await).await;
@@ -3310,7 +3201,7 @@ async fn an_access_entry_opens_a_running_token_and_its_removal_closes_it() {
     let invoke = c.invoke(0).await;
     assert_eq!(invoke.caller.as_ref().unwrap().grant_id, "g-example");
     rig.write_access(&[access_entry(OTHER_CHAT, &["g-all"])]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     assert!(list(&mut client, &token).await.unwrap().sources.is_empty(), "removed: nothing");
     assert_eq!(refusal(call(&mut client, &token, "example.alpha", "get", b"{}").await), denied, "removed: not granted");
     c.send(worker_frame::Msg::Chunk(data(&invoke.request_id, 0, b"{}".to_vec(), true))).await;
@@ -3351,13 +3242,13 @@ struct OneChat<'a> {
     link: Link,
     bare: String,
     own: String,
-    others: (String, String, String, String, bool),
+    others: (String, String, String, bool),
 }
 
 impl OneChat<'_> {
-    fn others_now(&self) -> (String, String, String, String, bool) {
+    fn others_now(&self) -> (String, String, String, bool) {
         let s = self.rig.app.snapshot();
-        (s.workers_version, s.signers_version, s.grants_version, s.peers_version, s.tls_loaded)
+        (s.workers_version, s.signers_version, s.grants_version, s.tls_loaded)
     }
 
     /// What holds whatever the list's state: every other file loaded at its version, no tunnel, connection or session lost.
@@ -3406,7 +3297,7 @@ async fn the_access_list_fails_closed_and_alone() {
     let (bare, own) = (rig.chat_token("no-grant", CHAT), rig.chat_token("g-alpha-get", CHAT));
     let mut chat = OneChat { rig: &rig, worker, client, link, bare, own, others: Default::default() };
     chat.others = chat.others_now();
-    assert!(!chat.others.0.is_empty() && !chat.others.1.is_empty() && !chat.others.2.is_empty() && !chat.others.3.is_empty() && chat.others.4);
+    assert!(!chat.others.0.is_empty() && !chat.others.1.is_empty() && !chat.others.2.is_empty() && chat.others.3);
     let last_reload = |r: &Rig| {
         let line = reloads(r, "access").pop().expect("a reload line of access");
         (line["outcome"].as_str().unwrap().to_string(), line["version"].as_str().unwrap().to_string(), line["entries"].as_u64().unwrap())
@@ -3415,13 +3306,13 @@ async fn the_access_list_fails_closed_and_alone() {
     // Never written: reported once, as the rig's first poll found it.
     assert_eq!(reloads(&rig, "access").len(), 1);
     assert_eq!(last_reload(&rig), ("missing".to_string(), String::new(), 0));
-    assert_eq!(rig.poll()[5], ("access", Poll::Unchanged));
+    assert_eq!(rig.poll()[4], ("access", Poll::Unchanged));
     assert_eq!(reloads(&rig, "access").len(), 1, "an absent list is reported once");
     assert_eq!(rig.app.snapshot().access_version, "");
     chat.closed("never written").await;
 
     rig.write_access(&[access_entry(CHAT, &["g-example"])]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     chat.open("loaded").await;
 
     // Refused, whatever refuses it: unloaded, its version gone, and its text no value.
@@ -3437,19 +3328,19 @@ async fn the_access_list_fails_closed_and_alone() {
     for (bytes, text) in cases {
         hear_the_relay();
         rig.write(ACCESS_FILE, bytes);
-        assert_eq!(rig.poll()[5], ("access", Poll::Refused(text.to_string())));
+        assert_eq!(rig.poll()[4], ("access", Poll::Refused(text.to_string())));
         assert_eq!(last_reload(&rig), ("refused".to_string(), String::new(), 0));
         assert_eq!(rig.app.snapshot().access_version, "", "{text}");
         chat.closed(text).await;
         rig.write(ACCESS_FILE, &good);
-        assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })), "{text}");
+        assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })), "{text}");
         assert_eq!(rig.app.snapshot().access_version, format!("{:016x}", content_version(&good)));
         chat.open("restored").await;
     }
 
     // Removed.
     rig.remove(ACCESS_FILE);
-    assert_eq!(rig.poll()[5], ("access", Poll::Missing));
+    assert_eq!(rig.poll()[4], ("access", Poll::Missing));
     assert_eq!(last_reload(&rig), ("missing".to_string(), String::new(), 0));
     chat.closed("removed").await;
     rig.write(ACCESS_FILE, &good);
@@ -3462,10 +3353,10 @@ async fn the_access_list_fails_closed_and_alone() {
     assert_eq!(lapses, T0 + 5);
     let until = |not_after: &str| ai_env_worker::policy::AccessEntry { not_after: not_after.into(), ..access_entry(CHAT, &["g-example"]) };
     rig.write_access(&[until(LAPSES)]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     rig.clock.set(lapses);
     rig.write_fetched(lapses);
-    assert_eq!(rig.poll()[5], ("access", Poll::Unchanged));
+    assert_eq!(rig.poll()[4], ("access", Poll::Unchanged));
     chat.open("through its not_after second").await;
     rig.clock.set(lapses + 1);
     rig.write_fetched(lapses + 1);
@@ -3478,17 +3369,17 @@ async fn the_access_list_fails_closed_and_alone() {
     // would serve it; `fresh` serves nothing.
     rig.clock.set(T0 + 1000);
     rig.write_fetched(T0 + 1000);
-    assert_eq!(rig.poll()[5], ("access", Poll::Unchanged));
+    assert_eq!(rig.poll()[4], ("access", Poll::Unchanged));
     rig.write_fetched(T0 + 99);
     rig.write_access(&[access_entry(CHAT, &["g-example"])]);
     let polled = rig.poll();
-    assert!(polled.iter().all(|(file, p)| *file == "access" || *p == Poll::Unchanged) && matches!(polled[5], ("access", Poll::Loaded { .. })), "{polled:?}");
+    assert!(polled.iter().all(|(file, p)| *file == "access" || *p == Poll::Unchanged) && matches!(polled[4], ("access", Poll::Loaded { .. })), "{polled:?}");
     assert_eq!(rig.app.snapshot().access_age_s, 901);
     chat.closed("stale").await;
-    assert_eq!(rig.poll()[5], ("access", Poll::Unchanged));
+    assert_eq!(rig.poll()[4], ("access", Poll::Unchanged));
     chat.closed("stale, a poll later").await;
     rig.write_fetched(T0 + 1000);
-    assert_eq!(rig.poll()[5], ("access", Poll::Unchanged));
+    assert_eq!(rig.poll()[4], ("access", Poll::Unchanged));
     assert_eq!(rig.app.snapshot().access_age_s, 0);
     chat.open("fresh again").await;
 
@@ -3512,7 +3403,7 @@ async fn a_token_without_a_chat_matches_no_entry() {
     let mut client = rig.client().await;
     rig.write_agent_key(&[agent_entry(&["*/*"], &["*/*"])]);
     rig.write_access(&[access_entry(CHAT, &["g-all"])]);
-    assert!(matches!(rig.poll()[5], ("access", Poll::Loaded { .. })));
+    assert!(matches!(rig.poll()[4], ("access", Poll::Loaded { .. })));
     let denied = (Code::PermissionDenied, "not granted".to_string());
     let with = |chat: Option<&str>, grant: &str| mint(7, &SessionClaims { session_id: CHAT.into(), chat_id: chat.map(str::to_string), ..rig.claims(grant) });
     for grant in ["no-grant", "g-alpha-get"] {

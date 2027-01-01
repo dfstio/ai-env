@@ -17,7 +17,7 @@ use crate::bridge::config::{env_region_warning, is_connector_arn, is_rfc1918, Aw
 use crate::bridge::creds::{aws_env_state, AwsEnvState};
 use crate::bridge::egress::{credential_precheck, EgressVerified};
 use crate::bridge::errors::BridgeError;
-use crate::bridge::infra::{base_image_verdict, read_infra_state, InfraState, CONNECTOR_NOT_IN_OUTPUTS};
+use crate::bridge::infra::{base_image_verdict, read_infra_state, Entrances, InfraState, CONNECTOR_NOT_IN_OUTPUTS};
 use crate::bridge::sibling::{exists_exec, find_sibling, Sibling, INSTALL_HINT};
 use crate::bridge::vm::registry::{list_rows, RowStatus, VmRow, PENDING_STALE_S};
 use crate::commands::{DoctorLine, Tag};
@@ -1399,7 +1399,7 @@ pub fn row_credential_gate(cfg: &BridgeConfig, state: &Result<Option<InfraState>
         shell: false,
         ..VmRow::default()
     };
-    match credential_precheck(cfg, &row, verified, dns_path, now) {
+    match credential_precheck(cfg, &row, verified, dns_path, &crate::bridge::egress::relays_to_ask(Some(s)), now) {
         Ok(()) => DoctorLine::row(Tag::Ok, format!("{name}: in place for image version {version} (a fresh vpc VM is checked again live before any credential)")),
         Err(r) => DoctorLine::row(Tag::Warn, format!("{name}: {} [{}]", r.why, r.condition)),
     }
@@ -1455,7 +1455,7 @@ fn proxy_describe_args(id: &str) -> [&str; 3] {
 /// that is not one `[!! ]` without a call. Running is `[ok ]` with its
 /// private IP (`[!! ]` when that is not the address the VMs are told,
 /// [`effective_proxy_ip`] of `configured_ip` = `[aws].proxy_private_ip`; also when it
-/// has an IPv6 address, which belongs to the relay alone).
+/// has an IPv6 address: it has none).
 /// Stopped, stopping or pending is `[-  ]`, never `[NO ]`: `make
 /// proxy-stop` when idle is the routine, and a vpc VM simply has no way out
 /// until `make proxy-start`. Terminated, shutting-down or an unknown state
@@ -1490,7 +1490,7 @@ pub fn row_proxy(configured_ip: Option<&str>, state: &Result<Option<InfraState>,
         "running" => match (ip, effective_proxy_ip(configured_ip, s)) {
             (Some(ip), (want, from)) if ip != want => DoctorLine::row(Tag::Warn, format!("{name} running at {ip}, but the VMs' proxy address is {want} ({from})  <- {INFRA_STATUS_HINT}")),
             _ if !crate::bridge::egress::ops::ipv6_of(instance).is_empty() => {
-                DoctorLine::row(Tag::Warn, format!("{name} running with an IPv6 address, which belongs to the relay alone  <- ai-env egress status, then redeploy the stack"))
+                DoctorLine::row(Tag::Warn, format!("{name} running with an IPv6 address, and the proxy has none  <- ai-env egress status, then redeploy the stack"))
             }
             (ip, _) => DoctorLine::row(Tag::Ok, format!("{name} running ({})", ip.unwrap_or("no private IP reported"))),
         },
@@ -1516,13 +1516,15 @@ fn relay_describe_args(id: &str) -> [&str; 3] {
 /// S13: the relay (I-R73), from `state/infra.toml`'s `relay_instance_id` and
 /// one `ec2 describe-instances` of it (`described`: `None` when not made, as
 /// the proxy row's). No id recorded is `[-  ]` (a stack before S13), an id
-/// that is not one `[!! ]` without a call. Running is `[ok ]` at
-/// [`RELAY_IP`](crate::bridge::egress::RELAY_IP) and, when recorded, at the
-/// recorded public address (workers dial it); either other address is
+/// that is not one `[!! ]` without a call. Running is `[ok ]` at the address
+/// that `relay_entrances` gives it ([`Entrances::relay_ip`]) and, when
+/// recorded, the old relay at the recorded public address (workers dial it),
+/// the private one at the recorded IPv6 address; any other address is
 /// `[!! ]`. Unlike the proxy, the relay is meant to run all the time: stopped
 /// or stopping is `[!! ]` (workers cannot connect, VM relay calls fail);
 /// pending is `[-  ]`; any other state `[!! ]`; a failed call `[!! ] not
-/// checked`. Never `[NO ]`: nothing local breaks without the relay.
+/// checked`. `[NO ]` is one thing alone: a public address on the private
+/// relay, whatever its state. Nothing else local breaks without the relay.
 #[must_use]
 pub fn row_relay(state: &Result<Option<InfraState>, BridgeError>, described: Option<Result<&str, &str>>) -> DoctorLine {
     let s = match state {
@@ -1537,6 +1539,10 @@ pub fn row_relay(state: &Result<Option<InfraState>, BridgeError>, described: Opt
         return DoctorLine::row(Tag::Warn, format!("relay: relay_instance_id {id:?} in state/infra.toml is not an instance id; not checked  <- {INFRA_STATUS_HINT}"));
     }
     let name = format!("relay {id}");
+    let entrances = match s.map_or(Ok(Entrances::Public), InfraState::entrances) {
+        Ok(e) => e,
+        Err(why) => return DoctorLine::row(Tag::Warn, format!("{name} not checked: {why}")),
+    };
     let json = match described {
         None => return DoctorLine::row(Tag::Skip, format!("{name} not checked ({NO_OPERATOR_ROW})")),
         Some(Err(e)) => return DoctorLine::row(Tag::Warn, format!("{name} not checked: {e}")),
@@ -1550,10 +1556,24 @@ pub fn row_relay(state: &Result<Option<InfraState>, BridgeError>, described: Opt
     let st = instance.get("State").and_then(|s| s.get("Name")).and_then(|n| n.as_str()).unwrap_or("in no state");
     let private = instance.get("PrivateIpAddress").and_then(|x| x.as_str()).unwrap_or("no private address");
     let public = instance.get("PublicIpAddress").and_then(|x| x.as_str());
-    let recorded = s.and_then(|s| s.relay_public_ip.as_deref()).map(str::trim).filter(|p| !p.is_empty());
-    let relay_ip = crate::bridge::egress::RELAY_IP;
+    let relay_ip = entrances.relay_ip();
+    if let Some(public) = public.filter(|_| entrances.has_private()) {
+        return DoctorLine::row(Tag::No, format!("{name} has the public address {public}: nothing but the bastion and the VMs may reach the private relay  <- ai-env egress status, then redeploy the stack"));
+    }
+    // The old relay's: with the private one it is that one's no more.
+    let recorded = s.and_then(|s| s.relay_public_ip.as_deref()).map(str::trim).filter(|p| !p.is_empty() && !entrances.has_private());
+    let same = |a: &str| a.parse::<std::net::Ipv6Addr>().ok();
+    let ipv6 = crate::bridge::egress::ops::ipv6_of(instance);
+    let address = s.and_then(|s| s.relay_address.as_deref()).unwrap_or_default();
     match st {
         "running" if private != relay_ip => DoctorLine::row(Tag::Warn, format!("{name} running at {private}, but the VMs' rules name {relay_ip}  <- redeploy the stack's relay, then {INFRA_STATUS_HINT}")),
+        "running" if entrances.has_private() => match ipv6[..] {
+            [one] if same(one).is_some() && same(one) == same(address) => DoctorLine::row(Tag::Ok, format!("{name} running ({relay_ip}, {one}, no public address)")),
+            _ => {
+                let has = if ipv6.is_empty() { "no IPv6 address".to_string() } else { ipv6.join(" and ") };
+                DoctorLine::row(Tag::Warn, format!("{name} running with {has}, but state/infra.toml records {address:?} (the bastion and the VMs dial it)  <- {INFRA_STATUS_HINT}"))
+            }
+        },
         "running" => match recorded {
             Some(rec) if public != Some(rec) => {
                 DoctorLine::row(Tag::Warn, format!("{name} running at {}, but state/infra.toml records {rec} (workers dial it)  <- {INFRA_STATUS_HINT}", public.unwrap_or("no public address")))
@@ -2146,6 +2166,8 @@ pub fn rows(store: &Keystore) -> BridgeDoctor {
             // S13: the relay row, one more operator call for a recorded relay (a state without it makes none).
             let relay_described = op.and_then(|op| relay_call(true, recorded).map(|id| aws_cmd_as("ec2", &relay_describe_args(id), op).and_then(|cmd| run_capture_cmd(cmd, None, Duration::from_secs(15)))));
             lines.push(row_relay(&state, relay_described.as_ref().map(|r| r.as_deref().map_err(String::as_str))));
+            // This Mac's way to a relay without a public address.
+            lines.extend(crate::bridge::relay::way::rows());
             lines.extend(rows_agent_tokens(&cfg, store, unix_now()));
             let has_messenger = recorded.and_then(|s| s.messenger_table.as_deref()).is_some_and(|table| !table.trim().is_empty());
             lines.push(crate::bridge::messenger::status::doctor_row(has_messenger, store, unix_now()));
@@ -2601,6 +2623,7 @@ mod tests {
                 dns: "no-dns".into(),
                 dns_rule: crate::bridge::egress::DNS_RULE,
                 egress_rule: crate::bridge::egress::EGRESS_RULE,
+                relays: vec![crate::bridge::egress::RELAY_IP.into()],
                 connector_facts: ConnectorFacts { id: "nc-1".into(), network_protocol: "IPv4".into(), subnet_ids: vec!["subnet-1".into()], security_group_ids: vec!["sg-1".into()], ..ConnectorFacts::default() },
                 image_created_at: Some(1_790_000_000),
                 ..VerifiedRecord::default()
@@ -2826,7 +2849,7 @@ mod tests {
         let mut v6: serde_json::Value = serde_json::from_str(&described("running", Some("10.42.0.10"))).unwrap();
         v6["Reservations"][0]["Instances"][0]["NetworkInterfaces"] = serde_json::json!([{"Ipv6Addresses": [{"Ipv6Address": "2001:db8:1234:1a00::10"}]}]);
         let (tag, t) = text(&row_proxy(None, &s, Some(Ok(&v6.to_string()))));
-        assert_eq!((tag, t.as_str()), (Tag::Warn, "egress proxy i-0123456789abcdef0 running with an IPv6 address, which belongs to the relay alone  <- ai-env egress status, then redeploy the stack"));
+        assert_eq!((tag, t.as_str()), (Tag::Warn, "egress proxy i-0123456789abcdef0 running with an IPv6 address, and the proxy has none  <- ai-env egress status, then redeploy the stack"));
 
         // The address the VMs are told wins, as `ai-env egress env` picks it: [aws] first, then the state, then the default.
         let at_99 = described("running", Some("10.42.0.99"));
@@ -2924,6 +2947,46 @@ mod tests {
             assert_eq!(relay_call(true, Some(&InfraState { relay_instance_id: Some(bad.into()), ..relay.clone() })), None, "{bad}: never on the aws command line");
         }
         assert_eq!(relay_describe_args(RELAY_ID), ["describe-instances", "--instance-ids", RELAY_ID]);
+    }
+
+    /// The relay's row by the stack's stage: each address of the relay that serves then, and of the private one that it is
+    /// private, which alone is `[NO ]`.
+    #[test]
+    fn row_relay_goes_by_the_stacks_stage() {
+        use crate::bridge::infra::relays;
+        let described = |id: &str, state: &str, private: &str, ipv6: &[&str], public: Option<&str>| {
+            let mut v: serde_json::Value = serde_json::from_str(&described_relay(state, Some(private), public)).unwrap();
+            let i = &mut v["Reservations"][0]["Instances"][0];
+            i["InstanceId"] = serde_json::json!(id);
+            i["NetworkInterfaces"] = serde_json::json!([{"Ipv6Addresses": ipv6.iter().map(|a| serde_json::json!({"Ipv6Address": a})).collect::<Vec<_>>()}]);
+            v.to_string()
+        };
+        for e in Entrances::ALL {
+            let s = ok(relays::state(e));
+            let row = |json: String| text(&row_relay(&s, Some(Ok(&json))));
+            if e == Entrances::Public {
+                assert_eq!(row(described(relays::OLD, "running", "10.42.0.20", &[], Some("203.0.113.20"))), (Tag::Ok, format!("relay {} running (10.42.0.20, 203.0.113.20)", relays::OLD)));
+                let (tag, t) = row(described(relays::OLD, "running", "10.42.2.20", &[], Some("203.0.113.20")));
+                assert!(tag == Tag::Warn && t.contains("but the VMs' rules name 10.42.0.20"), "{t}");
+                continue;
+            }
+            let new = |state: &str, private: &str, ipv6: &[&str], public: Option<&str>| row(described(relays::PRIVATE, state, private, ipv6, public));
+            assert_eq!(new("running", "10.42.2.20", &[relays::ADDRESS], None), (Tag::Ok, format!("relay {} running (10.42.2.20, {}, no public address)", relays::PRIVATE, relays::ADDRESS)), "{e:?}");
+            for state in ["running", "pending", "stopped"] {
+                let (tag, t) = new(state, "10.42.2.20", &[relays::ADDRESS], Some("203.0.113.21"));
+                assert!(tag == Tag::No && t.contains(" has the public address 203.0.113.21: "), "{e:?}, {state}: {t}");
+            }
+            let (tag, t) = new("running", "10.42.0.20", &[relays::ADDRESS], None);
+            assert!(tag == Tag::Warn && t.contains(" running at 10.42.0.20, but the VMs' rules name 10.42.2.20  <- "), "{e:?}: {t}");
+            for (ipv6, has) in [(&[][..], "no IPv6 address"), (&["2001:db8:1234:1a02::21"][..], "2001:db8:1234:1a02::21"), (&[relays::ADDRESS, "2001:db8:1234:1a02::21"][..], "2001:db8:1234:1a02::20 and 2001:db8:1234:1a02::21")] {
+                let (tag, t) = new("running", "10.42.2.20", ipv6, None);
+                assert!(tag == Tag::Warn && t.contains(&format!(" running with {has}, but state/infra.toml records \"{}\"", relays::ADDRESS)), "{e:?}: {t}");
+            }
+            assert_eq!(new("stopped", "10.42.2.20", &[relays::ADDRESS], None).0, Tag::Warn, "{e:?}");
+        }
+        let odd = ok(InfraState { relay_entrances: Some("sealed".into()), ..relays::state(Entrances::Done) });
+        let (tag, t) = text(&row_relay(&odd, Some(Ok(&described(relays::PRIVATE, "running", "10.42.2.20", &[relays::ADDRESS], None)))));
+        assert!(tag == Tag::Warn && t.contains(" not checked: state/infra.toml's relay_entrances \"sealed\" is none of public, both, moved, private, done"), "{t}");
     }
 
     /// Whether `rows` makes the one call: an identity and a valid recorded id, nothing else.

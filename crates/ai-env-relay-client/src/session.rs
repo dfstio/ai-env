@@ -5,7 +5,7 @@
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::Digest as _;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 
 /// The payload's `v`.
 pub const SESSION_V: u32 = 1;
@@ -21,8 +21,9 @@ pub const SESSION_MAX: usize = 8192;
 /// A relay session, as the client holds it.
 pub struct Session {
     token: zeroize::Zeroizing<String>,
-    /// The relay's private face: a private or loopback IPv4 address, a port that is not 0.
-    pub addr: SocketAddrV4,
+    /// The relay's private face: a private or loopback IPv4 address, or an IPv6 one of the internet or loopback; a port that
+    /// is not 0 ([`relay_addr`]).
+    pub addr: SocketAddr,
     /// The name the relay's certificate must carry: an IPv4 literal or a DNS name.
     pub server_name: String,
     /// The relay CA's certificate (DER): the one trust anchor.
@@ -104,6 +105,18 @@ fn dns_name(s: &str) -> bool {
         && s.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-'))
 }
 
+/// An address a session may name (= `wire::relay::relay_addr`): private or loopback by IPv4; by IPv6 in 2000::/3, the only
+/// kind AWS gives a VPC, or loopback, without a scope; a port that is not 0. TLS under the session's own CA decides who
+/// answers there; this only keeps a mistake from sending the client to a stranger or a neighbour on the link.
+fn relay_addr(addr: &str) -> Option<SocketAddr> {
+    let at: SocketAddr = addr.parse().ok()?;
+    let ok = match at {
+        SocketAddr::V4(a) => a.ip().is_private() || a.ip().is_loopback(),
+        SocketAddr::V6(a) => a.scope_id() == 0 && (a.ip().segments()[0] & 0xe000 == 0x2000 || a.ip().is_loopback()),
+    };
+    (ok && at.port() != 0).then_some(at)
+}
+
 impl Session {
     /// V-R16's checks, in field order: the size, the JSON, `v`, then V-R3's shapes.
     pub fn parse(bytes: &[u8]) -> Result<Session, SessionError> {
@@ -118,10 +131,7 @@ impl Session {
         if token.is_empty() || token.len() > TOKEN_MAX || !token.bytes().all(token_byte) {
             return Err(SessionError::Token);
         }
-        let addr: SocketAddrV4 = addr.parse().map_err(|_| SessionError::Addr)?;
-        if addr.port() == 0 || !(addr.ip().is_private() || addr.ip().is_loopback()) {
-            return Err(SessionError::Addr);
-        }
+        let addr = relay_addr(&addr).ok_or(SessionError::Addr)?;
         if server_name.parse::<Ipv4Addr>().is_err() && !dns_name(&server_name) {
             return Err(SessionError::ServerName);
         }
@@ -183,6 +193,7 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/session-v1.json");
+    const FIXTURE_V6: &str = include_str!("../tests/fixtures/session-v1-ipv6.json");
     /// The fixture's placeholder (GitGuardian: a low-entropy value under `token`).
     const PLACEHOLDER: &str = "0199a1b2-0000-7000-8000-000000000001";
 
@@ -209,6 +220,9 @@ mod tests {
         for addr in [format!("{}:7443", quad(["172", "16", "0", "1"])), format!("{}:7443", quad(["192", "168", "0", "10"])), "127.0.0.1:1".to_string()] {
             assert!(Session::parse(with("addr", &format!("\"{addr}\"")).as_bytes()).is_ok(), "{addr}");
         }
+        for addr in ["[2001:db8:1234:1a02::20]:7443", "[3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535", "[::1]:7443"] {
+            assert_eq!(Session::parse(with("addr", &format!("\"{addr}\"")).as_bytes()).unwrap().addr.to_string(), addr);
+        }
         assert!(Session::parse(with("server_name", "\"relay.internal.test\"").as_bytes()).is_ok());
         assert!(Session::parse(with("token", &format!("\"{}\"", "A".repeat(TOKEN_MAX))).as_bytes()).is_ok(), "2048 bytes");
         assert!(Session::parse(with("ca_der_b64", &b64(&[0x30; CA_DER_MAX])).as_bytes()).is_ok(), "4096 bytes");
@@ -228,7 +242,14 @@ mod tests {
             (with("addr", "\"10.42.0.20\""), SessionError::Addr),
             (with("addr", "\"10.42.0.20:0\""), SessionError::Addr),
             (with("addr", "\"203.0.113.7:443\""), SessionError::Addr),
-            (with("addr", "\"[::1]:7443\""), SessionError::Addr),
+            (with("addr", "\"[2001:db8::20]:0\""), SessionError::Addr),
+            (with("addr", "\"[fe80::20]:7443\""), SessionError::Addr),
+            (with("addr", "\"[2001:db8::20%3]:7443\""), SessionError::Addr),
+            (with("addr", "\"[fd00:1234::20]:7443\""), SessionError::Addr),
+            (with("addr", "\"[::]:7443\""), SessionError::Addr),
+            (with("addr", "\"[::ffff:10.42.0.20]:7443\""), SessionError::Addr),
+            (with("addr", "\"2001:db8::20:7443\""), SessionError::Addr),
+            (with("addr", "\"[2001:db8::20]\""), SessionError::Addr),
             (with("addr", "\"relay.example.test:7443\""), SessionError::Addr),
             (with("server_name", "\"\""), SessionError::ServerName),
             (with("server_name", &format!("\"{}\"", "a".repeat(SERVER_NAME_MAX + 1))), SessionError::ServerName),
@@ -260,8 +281,10 @@ mod tests {
     fn the_session_fixture_parses() {
         let s = Session::parse(FIXTURE.trim_end().as_bytes()).unwrap();
         assert_eq!(s.token(), PLACEHOLDER);
-        assert_eq!(s.addr, "10.42.0.20:7443".parse::<SocketAddrV4>().unwrap());
+        assert_eq!(s.addr, "10.42.0.20:7443".parse::<SocketAddr>().unwrap());
         assert_eq!(s.server_name, "10.42.0.20");
+        let v6 = Session::parse(FIXTURE_V6.trim_end().as_bytes()).unwrap();
+        assert_eq!((v6.addr, v6.server_name.as_str(), v6.token()), ("[2001:db8:1234:1a02::20]:7443".parse().unwrap(), "ai-env-relay", PLACEHOLDER), "the same form, version 1, with the private relay's address and name");
         assert_eq!(s.ca_der, [0x30]);
         assert_eq!(s.ca_fingerprint(), hex::encode(sha2::Sha256::digest([0x30]))[..12]);
         assert_eq!((SESSION_V, TOKEN_MAX, CA_DER_MAX, SERVER_NAME_MAX, SESSION_MAX), (1, 2048, 4096, 253, 8192));

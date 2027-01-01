@@ -4,6 +4,8 @@
 pub const VERSION: u32 = 1;
 /// Its header.
 pub const VERSION_HEADER: &str = "ai-env-msg";
+/// The header of a file's answer that says what the file is ([`crate::wire::FileInfo::to_header`]).
+pub const FILE_HEADER: &str = "ai-env-msg-file";
 /// The messenger's port on the relay.
 pub const PORT: u16 = 8443;
 
@@ -26,33 +28,44 @@ pub const BODY_MAX: usize = 393_216;
 pub const RECEIVERS_MAX: usize = 20;
 /// The most files of one message.
 pub const FILES_MAX: usize = 10;
-/// The largest file.
+/// The largest file of a message.
 pub const FILE_BYTES_MAX: u64 = 100_000_000;
+/// The largest transfer, whatever it is for: a file of a message is smaller.
+pub const TRANSFER_BYTES_MAX: u64 = 1_000_000_000;
+/// The largest piece of a transfer.
+pub const PIECE: usize = 65_536;
 /// The longest name of a file; it is only shown.
 pub const FILE_NAME_MAX: usize = 200;
 /// Bytes of files that one agent may upload in a day (UTC).
 pub const FILE_BYTES_PER_DAY: u64 = 1_000_000_000;
-/// A file counts as at least this many of them: each costs links, calls and entries, however small it is.
+/// A file counts as at least this many of them: each costs calls and entries, however small it is.
 pub const FILE_DAY_MIN: u64 = 100_000;
 /// Messages of one sender that may wait for one receiver.
 pub const WAITING_MAX: u32 = 50;
 
-/// The relay's time for one message: it reads its text files, copies all of them and records it.
+/// The relay's time for one message: it copies its files and records it.
 pub const SEND_S: u64 = 120;
 /// How long a message waits for its receiver.
 pub const WAIT_S: u64 = 604_800;
 /// How long a message and its files can be fetched, and when their deletion starts.
 pub const KEEP_S: u64 = 2_592_000;
-/// How long a link for an upload is good.
-pub const UPLOAD_LINK_S: u64 = 600;
-/// How long a link for a download is good.
-pub const DOWNLOAD_LINK_S: u64 = 300;
+/// How long the bytes of an announced upload can come.
+pub const UPLOAD_S: u64 = 3_600;
+/// A transfer of which nothing moves for this long is cut.
+pub const TRANSFER_STILL_S: u64 = 30;
+/// How long an agent waits for a transfer's place before it gives up.
+pub const TRANSFER_WAIT_S: u64 = 600;
 /// A listening connection gets a sign of life this often.
 pub const TICK_S: u64 = 20;
 /// Without one for this long, the listener connects again.
 pub const TICK_DEAD_S: u64 = 60;
 /// How far two clocks may differ.
 pub const CLOCK_SKEW_S: u64 = 60;
+
+/// How long a transfer of `size` bytes may take in all: 100 KB a second, and two minutes.
+pub const fn transfer_s(size: u64) -> u64 {
+    120 + size / 100_000
+}
 
 #[cfg(test)]
 mod tests {
@@ -62,7 +75,9 @@ mod tests {
     #[test]
     fn the_approved_numbers() {
         assert_eq!((VERSION, VERSION_HEADER, PORT), (1, "ai-env-msg", 8443));
-        assert_eq!((UPLOAD_LINK_S, DOWNLOAD_LINK_S), (10 * 60, 5 * 60), "a link's life");
+        assert_eq!((TRANSFER_BYTES_MAX, PIECE, FILE_HEADER), (1_000_000_000, 64 * 1_024, "ai-env-msg-file"));
+        assert_eq!((UPLOAD_S, TRANSFER_STILL_S, TRANSFER_WAIT_S), (3_600, 30, 600));
+        assert_eq!([0, 99_999, 100_000, FILE_BYTES_MAX, TRANSFER_BYTES_MAX].map(transfer_s), [120, 120, 121, 1_120, 10_120]);
         assert_eq!((TOKEN_TTL_S, WAIT_S, KEEP_S), (7 * 86_400, 7 * 86_400, 30 * 86_400));
         assert_eq!((PER_HOUR_DEFAULT, PER_HOUR_MAX, PAUSE_S, WAITING_MAX), (60, 3_600, 3_600, 50));
         assert_eq!((TO_MAX, RECEIVERS_MAX, FILES_MAX, FILE_NAME_MAX), (64, 20, 10, 200));

@@ -280,7 +280,7 @@ use SessionFrom::{Detail, Envelope, None as NoSession};
 /// Every event, in this order: `remote::audit_event::ALL` (37), `accounts::audit_event::ALL` (6), [`event::ALL`] (59).
 pub static EVENTS: &[EventSpec] = &[
     // ---- remote::audit_event (S8 to S10, A1; then S11 part A's six) ----
-    // S13 (WM-R53): `relay`, the spawn's session-token word (`minted`, `no_agent`, …), unless it is `off`.
+    // S13 (WM-R53): `relay`, the spawn's session-token word (`minted`, `no_agent`, `old_image`, …), unless it is `off`.
     ev("session_remote_start", &["id", "spawn", "gen", "why"], &["account", "relay"], &["id"], NoSession, &[always(Effect::SpanOpen)]),
     ev("session_remote_end", &["vm", "spawn", "gen", "exit", "end", "close_ms", "last_acked_seq"], NO, &["vm"], Envelope, &[always(Effect::SpanClose)]),
     ev("session_remote_failed", &["step", "code", "why"], &["gen", "id"], &["id"], NoSession, NONE),

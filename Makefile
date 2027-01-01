@@ -1,6 +1,6 @@
 # ai-env — build/test driver for the classic tool and the MicroVM bridge.
 # `make help` lists targets from `## comments`.
-.PHONY: help build check-bins check test test-workspace test-worker-shared test-none test-shim test-bridge test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
+.PHONY: help build check-bins check test test-workspace test-worker-shared test-none test-shim test-bridge test-templates test-aws test-aws-readonly test-claude s4-smoke s5-smoke s6-smoke s7-smoke s8-smoke test-cursor doc-test test-egress test-egress-run test-proxy test-relay-memory perf-wrapper install vm-build vm-run check-features check-deps check-msrv coverage fmt fmt-diff clippy lint lint-negative gates acceptance acceptance-run clean \
         claude-pin claude-admit-docker image-stage-scan image-zip image-build-local image-run-local test-docker check-base-image s3-preflight argv-fixtures \
         relay-proto relay-proto-check agent-signer agent-signer-check agent-signer-smoke wycheproof check-advisories update allow check-crates check-deny check-msrv-cli start stop status \
         check-fast check-contention check-build-env check-tracked no-keys
@@ -242,7 +242,7 @@ LAB_KNOBS    := AI_ENV_BRIDGE_LAB_FAKE_API AI_ENV_BRIDGE_LAB_FAKE_API_UNSEAL AI_
                 AI_ENV_BRIDGE_LAB_AGENT_ADDR AI_ENV_BRIDGE_LAB_SYNTHETIC_OAUTH_MS AI_ENV_BRIDGE_LAB_UNSEAL_TIMEOUT_MS AI_ENV_BRIDGE_LAB_TRANSCRIPT AI_ENV_BRIDGE_LAB_EXIT \
                 AI_ENV_BRIDGE_LAB_IGNORE_EOF AI_ENV_BRIDGE_LAB_STDOUT_NOISE AI_ENV_BRIDGE_LAB_DELAY_INIT_MS AI_ENV_BRIDGE_LAB_REPLAY_DEADLINE_MS AI_ENV_BRIDGE_LAB_OSASCRIPT \
                 AI_ENV_BRIDGE_LAB_S3_ADDR AI_ENV_BRIDGE_LAB_CODE_TOKEN_MINUTES AI_ENV_BRIDGE_LAB_PARK_AFTER_MS \
-                AI_ENV_BRIDGE_LAB_RELEASE_CURL AI_ENV_BRIDGE_LAB_GPGV AI_ENV_BRIDGE_LAB_ADMIT_MAKE AI_ENV_BRIDGE_LAB_NOW AI_ENV_BRIDGE_LAB_CHECKIP
+                AI_ENV_BRIDGE_LAB_RELEASE_CURL AI_ENV_BRIDGE_LAB_GPGV AI_ENV_BRIDGE_LAB_ADMIT_MAKE AI_ENV_BRIDGE_LAB_NOW AI_ENV_BRIDGE_LAB_CHECKIP AI_ENV_BRIDGE_LAB_WAY
 LAB_UNSET    := env $(addprefix -u ,$(LAB_KNOBS))
 
 # S10 (F12): `make test-aws S3=1 CHAT=dev` runs the S3 store's gib test alone (live_s3_gib_round_trip_timing) on a
@@ -395,6 +395,10 @@ test-egress-run:
 # allows it); SYSTEMD=0 on the command line leaves it out.
 test-proxy: ## S5: the proxy host in Docker (squid of AL2023 pinned by digest, the reload script, user-data; AI_ENV_PROXY_TESTS=1); SYSTEMD=0 skips the privileged systemd boot
 	AI_ENV_PROXY_TESTS=1 $(if $(filter 0,$(call cmdline,SYSTEMD)),,AI_ENV_PROXY_SYSTEMD=1 )$(CARGO) test -p $(PKG) --features bridge --test proxy_docker -- --include-ignored --test-threads=1
+
+# The files of its second test have BYTES each, 1 GB without it: 100 MB show the same, since nothing of a file stays.
+test-relay-memory: ## What the messenger takes of the relay's memory at most (#[ignore]d: minutes): all its connections with the largest texts, and four files at once; against stand-ins, no AWS. BYTES=100000000 makes the files smaller
+	$(if $(call cmdline,BYTES),AI_ENV_TEST_TRANSFER_BYTES='$(call cmdline,BYTES)' )$(CARGO) test --release -p ai-env-relay --test messenger_memory -- --ignored --nocapture --test-threads=1
 
 # PREWARM=1 on the command line adds T8.6's offline half (S8): auth status in remote mode with the prewarm spawning a
 # stand-in sibling, against the same world with the prewarm off and against a bare exec of the fake (10 ms each).
@@ -670,14 +674,14 @@ clippy: ## clippy -D warnings in every cfg world (bridge+shim, shim-only, shim-o
 	$(CARGO) clippy -p $(RELAY_PKG) --all-targets -- $(CLIPPY_LINTS)
 	$(CARGO) clippy -p $(RELAY_PKG) --lib --bins --target $(TARGET) -- $(CLIPPY_LINTS)
 
-lint: clippy lint-negative ## clippy + grep guards clippy cannot express (Connector::Plain; no raw `ai-env:` line on the remote path, which speaks through bridge::voice; TLS/WS dialing — every client_async form — confined to $(TLS_ALLOW); a listener only in src/shim and src/bridge/panel; every tests/*.rs declared); S13: a Unix listener only in src/bridge/relay/agent.rs; the relay's map-owning modules never await; Peered built only in its tls.rs; every relay test declared; the relay client's TLS config in its tls.rs, its dialing in its dial.rs, its listener in its serve.rs, no TCP listener and no dangerous TLS
+lint: clippy lint-negative ## clippy + grep guards clippy cannot express (Connector::Plain; no raw `ai-env:` line on the remote path, which speaks through bridge::voice; TLS/WS dialing — every client_async form — confined to $(TLS_ALLOW); a listener only in src/shim, src/bridge/panel and src/bridge/relay/way.rs; every tests/*.rs declared); S13: a Unix listener only in src/bridge/relay/agent.rs; the relay's map-owning modules never await; Peered built only in its tls.rs; every relay test declared; the relay client's TLS config in its tls.rs, its dialing in its dial.rs, its listener in its serve.rs, no TCP listener and no dangerous TLS; an ssh that does not check the host key only in src/bridge/relay/way.rs
 	@bad=$$(grep -rn 'Connector::Plain' crates/$(PKG)/src || true); test -z "$$bad" || { echo "$$bad"; echo "lint: Connector::Plain is forbidden"; exit 1; }
 	@bad=$$(grep -nE '(eprintln!|eprint!|say|writeln!|write!)\(.*"ai-env: ' crates/$(PKG)/src/bridge/vm/run.rs crates/$(PKG)/src/bridge/vm/lock.rs crates/$(PKG)/src/bridge/agent/credential.rs crates/$(PKG)/src/bridge/creds.rs crates/$(PKG)/src/bridge/remote/*.rs || true); test -z "$$bad" || { echo "$$bad"; echo "lint: the remote path speaks through bridge::voice (no raw ai-env: line in vm/run.rs, vm/lock.rs, agent/credential.rs, creds.rs, remote/)"; exit 1; }
 	@bad=$$(grep -rlE 'connect_async|client_async|Connector::Rustls|use_preconfigured_tls|ClientConfig::builder|reqwest::(get|Client(Builder)?::(new|builder|default))\(|use reqwest::[^;]*(Client|get)|aws_smithy_http_client' crates/$(PKG)/src | grep -vE '$(TLS_ALLOW)' || true); \
 	  test -z "$$bad" || { echo "$$bad"; echo "lint: TLS/WS/SDK-HTTP dialing must live in $(TLS_ALLOW)"; exit 1; }
-	@bad=$$(for f in $$(grep -rlE 'TcpListener::bind|axum::serve' crates/$(PKG)/src | grep -vE '^crates/$(PKG)/src/(shim/|bridge/panel/)'); do \
+	@bad=$$(for f in $$(grep -rlE 'TcpListener::bind|axum::serve' crates/$(PKG)/src | grep -vE '^crates/$(PKG)/src/(shim/|bridge/panel/|bridge/relay/way\.rs$$)'); do \
 	  awk -v f="$$f" '/^#\[cfg\((all\()?test/{t=1} t&&/^}/{t=0;next} !t&&/TcpListener::bind|axum::serve/{print f":"FNR": "$$0}' "$$f"; done); \
-	  test -z "$$bad" || { echo "$$bad"; echo "lint: a listener (TcpListener::bind, axum::serve) lives only in src/shim and src/bridge/panel (test modules aside)"; exit 1; }
+	  test -z "$$bad" || { echo "$$bad"; echo "lint: a listener (TcpListener::bind, axum::serve) lives only in src/shim, src/bridge/panel and src/bridge/relay/way.rs (test modules aside)"; exit 1; }
 	@for f in crates/$(PKG)/tests/*.rs; do n=$$(basename "$$f" .rs); \
 	  grep -qE "^name *= *\"$$n\"" crates/$(PKG)/Cargo.toml || { echo "lint: $$f has no [[test]] name = \"$$n\" entry (autotests = false: it would silently never run)"; exit 1; }; done
 	@bad=$$(for f in $$(grep -rl 'UnixListener::bind' crates/$(PKG)/src | grep -vE '^crates/$(PKG)/src/bridge/relay/agent\.rs$$'); do \
@@ -693,6 +697,8 @@ lint: clippy lint-negative ## clippy + grep guards clippy cannot express (Connec
 	@bad=$$(grep -rlE 'TcpStream::connect|connect_with_connector' crates/$(RELAY_PKG)/src | grep -vE 'src/dial\.rs$$' || true); test -z "$$bad" || { echo "$$bad"; echo "lint: the relay client dials in src/dial.rs alone"; exit 1; }
 	@bad=$$(grep -rlE 'UnixListener::(bind|from_)|UnixSocket::new_stream|(\.|::)listen\(' crates/$(RELAY_PKG)/src | grep -vE 'src/serve\.rs$$' || true); test -z "$$bad" || { echo "$$bad"; echo "lint: the relay client listens in src/serve.rs alone"; exit 1; }
 	@bad=$$(grep -rnE 'TcpListener|\.dangerous\(' crates/$(RELAY_PKG)/src || true); test -z "$$bad" || { echo "$$bad"; echo "lint: the relay client opens no TCP listener and no dangerous TLS"; exit 1; }
+	@bad=$$(grep -rniE --exclude-dir=target --exclude-dir=node_modules 'StrictHostKeyChecking[ =",]*(no|off|accept-new)' crates image infra scripts templates tools skills README.md | grep -v '^crates/$(PKG)/src/bridge/relay/way\.rs:' || true); \
+	  test -z "$$bad" || { echo "$$bad"; echo "lint: an ssh that does not check the host key stands only in src/bridge/relay/way.rs, for the bastion of state/infra.toml (its ssh_args says why)"; exit 1; }
 	@echo "lint: ok"
 
 lint-negative: ## T0.5: clippy must REJECT examples/tls_lint_negative.rs with one diagnostic per clippy.toml disallowed-methods entry (proves every path still resolves); S13: and the relay's dashmap example with one per dashmap await-holding entry

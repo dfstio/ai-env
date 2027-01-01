@@ -38,13 +38,13 @@ fn turn(h: &mut Harness, text: &str) {
 
 /// The host's EOF, then the exit, which must be 0.
 fn closed(h: &mut Harness) {
-    closed_with(h, 0);
+    closed_with(h, &[0]);
 }
 
-fn closed_with(h: &mut Harness, code: i32) {
+fn closed_with(h: &mut Harness, codes: &[i32]) {
     h.close_stdin();
     let (status, _) = h.wait(T);
-    assert_eq!(status.code(), Some(code), "{}", h.transcript());
+    assert!(status.code().is_some_and(|code| codes.contains(&code)), "{:?}: {}", status.code(), h.transcript());
 }
 
 /// Until `views` turns of session `sid` are in S3, so that the chat can go on elsewhere.
@@ -747,8 +747,9 @@ fn a_killed_wrappers_message_is_given_again_by_the_next_one() {
 fn a_closed_chats_message_is_given_again_when_it_is_opened() {
     given_again_by_the_next_wrapper(|h| {
         // What Cursor does when its tab is closed: Stop, and the end of the input right behind it. Claude's own code is then 1.
+        // It has 1.2 s for its end: on a slow computer the wrapper ends without it, with 0.
         h.send_control("interrupt", "{}");
-        closed_with(h, 1);
+        closed_with(h, &[0, 1]);
     });
 }
 
@@ -805,6 +806,8 @@ fn a_name_that_moves_takes_no_old_message_with_it() {
     let init = other.send_initialize();
     other.expect_out(|v| is_response_to(v, &init), T);
     turn(&mut other, "messenger: vm-1");
+    saw(&mut other, 0, &["answer", "ai-env: this chat did not get the messenger name `vm-1`: another chat has it since ..."]);
+    saw(&mut other, 2, &owners_turn!("[ai-env messenger: this chat did not get the messenger name `vm-1`: ..."));
     turn(&mut other, "messenger: vm-1 move");
     a.sees(&["ai-env: another program receives the messages for `vm-1` now. This chat gets them again when you write `messenger: vm-1` as the first line of a message"]);
     let new = a.gets("test it");
@@ -813,8 +816,6 @@ fn a_name_that_moves_takes_no_old_message_with_it() {
     a.h.answer_permission(&id, true);
     turn(&mut a.h, "go on");
     assert_eq!((a.given(1), a.given(2)), (vec![], vec![(2, false)]));
-    saw(&mut other, 0, &["answer", "ai-env: this chat did not get the messenger name `vm-1`: another chat has it since ..."]);
-    saw(&mut other, 2, &owners_turn!("[ai-env messenger: this chat did not get the messenger name `vm-1`: ..."));
     saw(&mut other, 9, &["ai-env: this chat is the agent `vm-1` of the messenger now. Nothing comes that was sent to a chat of this name before."]);
     saw(&mut other, 10, &owners_turn!("[ai-env messenger: this chat is the agent `vm-1` of the messenger now. ..."));
     saw(&mut other, 17, &[&note(2, 7), "init", "says ok", "result"]);

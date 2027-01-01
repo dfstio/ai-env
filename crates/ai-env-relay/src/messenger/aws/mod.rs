@@ -6,7 +6,8 @@
 //!
 //! A call has its turn at one of [`CONNS_MAX`] connections, of which one is the table's alone, a time limit for each
 //! try, and at most [`REPEATS`] repeats after what can pass: a fault of the service, too many requests, a broken
-//! connection. Whoever drops a call ends it: its connection is closed and nothing is repeated.
+//! connection. Whoever drops a call ends it: its connection is closed and nothing is repeated. A file has a connection of
+//! its own beside those ([`stream`]).
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -17,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
-    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation, SigningInstructions, SigningSettings, UriPathNormalizationMode,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings, UriPathNormalizationMode,
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -30,7 +31,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::RootCertStore;
 use rustls_pki_types::{ServerName, TrustAnchor};
 use serde::Deserialize;
-use tokio::net::TcpStream;
+use tokio::net::TcpSocket;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
@@ -42,6 +43,7 @@ pub mod s3;
 mod script;
 #[cfg(test)]
 mod standin;
+pub mod stream;
 
 use crate::serve::Clock;
 
@@ -56,7 +58,7 @@ pub const REPEATS: u32 = 2;
 const IDLE: Duration = Duration::from_secs(15);
 /// TCP and TLS to one address.
 const CONNECT: Duration = Duration::from_secs(3);
-/// One try of a call, its answer included; and the wait for one piece of an object.
+/// One try of a call, its answer included.
 const SMALL: Duration = Duration::from_secs(10);
 /// A call waits this long for its turn.
 const TURN: Duration = Duration::from_secs(10);
@@ -95,7 +97,7 @@ pub struct Place {
     pub file: PathBuf,
 }
 
-/// Why a call did not do its work. Its text names no key, no link, no address and nothing of a message.
+/// Why a call did not do its work. Its text names no key, no address and nothing of a message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Fault {
     /// There are no keys, or they have ended.
@@ -128,7 +130,7 @@ impl Aws {
     /// For the tests: other roots and another port. The names, the signatures and all the rest stay as they are.
     #[doc(hidden)]
     pub fn trusting(place: Place, clock: Arc<dyn Clock>, roots: RootCertStore, port: u16) -> Result<Aws, String> {
-        let s3 = Host::new(format!("{}.s3.{}.amazonaws.com", label(&place.bucket)?, label(&place.region)?))?;
+        let s3 = Host::of_bucket(&place.bucket, &place.region)?;
         let table = Host::new(format!("dynamodb.{}.amazonaws.com", label(&place.region)?))?;
         let inner = Inner {
             tls: connector(roots)?,
@@ -238,6 +240,10 @@ impl Host {
         let server = ServerName::try_from(name.clone()).map_err(|_| "the messenger's region or bucket makes no host name")?;
         Ok(Host { name, server })
     }
+
+    fn of_bucket(bucket: &str, region: &str) -> Result<Host, String> {
+        Host::new(format!("{}.s3.{}.amazonaws.com", label(bucket)?, label(region)?))
+    }
 }
 
 /// `aws.json`, as the root unit writes it.
@@ -298,12 +304,12 @@ impl Access {
 }
 
 /// A connection and the task that moves its bytes, which ends with it.
-struct Conn {
-    send: SendRequest<Full<Bytes>>,
+struct Conn<B = Full<Bytes>> {
+    send: SendRequest<B>,
     task: JoinHandle<()>,
 }
 
-impl Drop for Conn {
+impl<B> Drop for Conn<B> {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -337,8 +343,6 @@ struct Ask {
     within: Duration,
     /// The longest answer; a longer one is a fault.
     most: usize,
-    /// The caller reads the body of a good answer itself, piece by piece.
-    pieces: bool,
     /// Whether an answer tells of something that can pass.
     passing: fn(&Reply) -> Option<Passing>,
 }
@@ -356,18 +360,9 @@ enum Passing {
 struct Reply {
     status: StatusCode,
     headers: HeaderMap,
-    /// The body; empty if it is in `rest`.
     body: Vec<u8>,
-    rest: Option<Rest>,
     /// An earlier try of this call may have done what was asked, although it brought no answer.
     doubtful: bool,
-}
-
-/// The body of an answer that is still on its way, with its connection, and the turn in the end: the connection goes first.
-struct Rest {
-    body: Incoming,
-    conn: Conn,
-    turn: Option<Turn>,
 }
 
 /// Whoever holds one may have one connection.
@@ -423,7 +418,7 @@ impl Inner {
     /// Asks, and repeats what can pass. The answer may be a refusal.
     async fn call(&self, ask: &Ask) -> Result<Reply, Fault> {
         let access = self.access()?;
-        let turn = self.turn(ask.service).await?;
+        let _turn = self.turn(ask.service).await?;
         let mut doubtful = false;
         for repeat in 0..=REPEATS {
             if repeat > 0 {
@@ -434,9 +429,6 @@ impl Inner {
                 Ok(Ok(mut reply)) => match (ask.passing)(&reply) {
                     None => {
                         reply.doubtful = doubtful;
-                        if let Some(rest) = &mut reply.rest {
-                            rest.turn = Some(turn);
-                        }
                         return Ok(reply);
                     }
                     Some(passing) => doubtful |= passing == Passing::Doubtful,
@@ -454,7 +446,7 @@ impl Inner {
     /// One try. `sent` tells whether the service may have the request.
     async fn once(&self, ask: &Ask, access: &Access, sent: &mut bool) -> Result<Reply, Fault> {
         let mut conn = self.connection(ask.service, access).await?;
-        let request = self.signed(ask, access)?;
+        let request = self.signed(self.host(ask.service), ask, ask.body.len() as u64, Full::new(ask.body.clone()), access)?;
         *sent = true;
         let answer = conn.send.try_send_request(request).await.map_err(|e| {
             // hyper gives a request back that never left, as when the service had closed an idle connection.
@@ -462,14 +454,9 @@ impl Inner {
             Fault::Unavailable
         })?;
         let (head, body) = answer.into_parts();
-        let mut reply = Reply { status: head.status, headers: head.headers, body: Vec::new(), rest: None, doubtful: false };
-        if ask.pieces && reply.status.is_success() {
-            reply.rest = Some(Rest { body, conn, turn: None });
-        } else {
-            reply.body = whole(body, ask.most).await?;
-            self.keep(ask.service, conn);
-        }
-        Ok(reply)
+        let body = whole(body, ask.most).await?;
+        self.keep(ask.service, conn);
+        Ok(Reply { status: head.status, headers: head.headers, body, doubtful: false })
     }
 
     /// An idle connection to the service, or a new one. The caller has its turn.
@@ -479,10 +466,19 @@ impl Inner {
                 return Ok(conn);
             }
         }
+        self.fresh(service, self.host(service), access, None).await
+    }
+
+    /// A new connection, to the first of the service's addresses that answers. `host`: which of the service's names.
+    async fn fresh<B>(&self, service: Service, host: &Host, access: &Access, buffers: Option<u32>) -> Result<Conn<B>, Fault>
+    where
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let addresses = access.addresses(service);
         for _ in addresses {
             let ip = addresses[self.address.load(Ordering::Relaxed) % addresses.len()];
-            if let Ok(Some(conn)) = timeout(CONNECT, self.dial(service, ip)).await {
+            if let Ok(Some(conn)) = timeout(CONNECT, self.dial(host, ip, buffers)).await {
                 return Ok(conn);
             }
             self.address.fetch_add(1, Ordering::Relaxed);
@@ -507,11 +503,21 @@ impl Inner {
         lock(&self.idle).push(Idle { service, conn, since: Instant::now() });
     }
 
-    /// A new connection. The service must show a certificate for its name, whatever the address.
-    async fn dial(&self, service: Service, ip: Ipv4Addr) -> Option<Conn> {
-        let tcp = TcpStream::connect((ip, self.port)).await.ok()?;
+    /// A connection to one address. The service must show a certificate for `host`, whatever the address. `buffers`: what
+    /// the kernel may hold of it in each direction, where by itself it would take megabytes.
+    async fn dial<B>(&self, host: &Host, ip: Ipv4Addr, buffers: Option<u32>) -> Option<Conn<B>>
+    where
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let socket = TcpSocket::new_v4().ok()?;
+        if let Some(bytes) = buffers {
+            socket.set_send_buffer_size(bytes).ok()?;
+            socket.set_recv_buffer_size(bytes).ok()?;
+        }
+        let tcp = socket.connect((ip, self.port).into()).await.ok()?;
         tcp.set_nodelay(true).ok()?;
-        let tls = self.tls.connect(self.host(service).server.clone(), tcp).await.ok()?;
+        let tls = self.tls.connect(host.server.clone(), tcp).await.ok()?;
         let (send, conn) = http1::Builder::new().max_buf_size(BUFFER).handshake(TokioIo::new(tls)).await.ok()?;
         let task = tokio::spawn(async move {
             let _ = conn.await;
@@ -519,49 +525,37 @@ impl Inner {
         Some(Conn { send, task })
     }
 
-    /// `ask` with its signature in the headers.
-    fn signed(&self, ask: &Ask, access: &Access) -> Result<Request<Full<Bytes>>, Fault> {
-        let host = &self.host(ask.service).name;
-        let length = ask.body.len().to_string();
+    /// `ask` with its signature, version 4, in the headers. `body` has `length` bytes, whose hash `ask` has.
+    fn signed<B>(&self, host: &Host, ask: &Ask, length: u64, body: B, access: &Access) -> Result<Request<B>, Fault> {
+        let host = &host.name;
+        let length = length.to_string();
         let mut headers = vec![("host", host.as_str())];
         // hyper leaves the length of an empty body out, and S3 wants it for a PUT.
         if ask.method == Method::PUT || ask.method == Method::POST {
             headers.push(("content-length", &length));
         }
         headers.extend(ask.headers.iter().map(|(name, value)| (*name, value.as_str())));
-        let body = SignableBody::Precomputed(ask.hash.clone());
-        let signature = self.sign(ask.service, ask.method.as_str(), &format!("https://{host}{}", ask.target), &headers, body, access, None)?;
-        let mut request = Request::builder().method(&ask.method).uri(&ask.target);
-        for (name, value) in headers.into_iter().chain(signature.headers()) {
-            request = request.header(name, value);
-        }
-        request.body(Full::new(ask.body.clone())).map_err(unsigned)
-    }
-
-    /// Signature version 4: in the headers, or in the query of a link that is good for `link`.
-    #[allow(clippy::too_many_arguments)]
-    fn sign(
-        &self, service: Service, method: &str, url: &str, headers: &[(&str, &str)], body: SignableBody<'_>, access: &Access, link: Option<Duration>,
-    ) -> Result<SigningInstructions, Fault> {
         let mut settings = SigningSettings::default();
-        if service == Service::S3 {
+        if ask.service == Service::S3 {
             settings.percent_encoding_mode = PercentEncodingMode::Single;
             settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
             settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
         }
-        if link.is_some() {
-            settings.signature_location = SignatureLocation::QueryParams;
-            settings.expires_in = link;
-        }
-        let name = match service {
+        let name = match ask.service {
             Service::S3 => "s3",
             Service::Table => "dynamodb",
         };
         let keys = access.keys.clone().into();
         let params = aws_sigv4::sign::v4::SigningParams::builder().identity(&keys).region(&self.place.region).name(name).time(self.clock.now()).settings(settings);
         let params = params.build().map_err(unsigned)?.into();
-        let request = SignableRequest::new(method, url, headers.iter().copied(), body).map_err(unsigned)?;
-        Ok(aws_sigv4::http_request::sign(request, &params).map_err(unsigned)?.into_parts().0)
+        let url = format!("https://{host}{}", ask.target);
+        let signable = SignableRequest::new(ask.method.as_str(), &url, headers.iter().copied(), SignableBody::Precomputed(ask.hash.clone())).map_err(unsigned)?;
+        let signature = aws_sigv4::http_request::sign(signable, &params).map_err(unsigned)?.into_parts().0;
+        let mut request = Request::builder().method(&ask.method).uri(&ask.target);
+        for (name, value) in headers.into_iter().chain(signature.headers()) {
+            request = request.header(name, value);
+        }
+        request.body(body).map_err(unsigned)
     }
 }
 
@@ -726,7 +720,7 @@ mod tests {
             }
             assert_eq!(script.aws.keys_until(), None, "{what}");
             assert_eq!(script.aws.table().get(&key()).await, Err(Fault::NoKeys), "{what}");
-            assert_eq!(script.aws.bucket().download_link("k", "v", 300), Err(Fault::NoKeys), "{what}");
+            assert_eq!(script.aws.bucket().download("k", "v", 1).await.err(), Some(Fault::NoKeys), "{what}");
         }
         long.truncate(65_536);
         std::fs::write(&path, long).unwrap();
@@ -748,7 +742,7 @@ mod tests {
         assert_eq!(script.aws.keys_until(), None);
     }
 
-    /// The next call signs with the new keys: the service here takes number 1 only.
+    /// The next call signs with the new keys.
     #[tokio::test]
     async fn new_keys_count_from_the_next_look_on() {
         let script = Script::new(nothing).await;
@@ -756,9 +750,11 @@ mod tests {
         assert_eq!(script.aws.keys_until(), Some(NOW + 3_540));
         script.aws.refresh().unwrap();
         assert_eq!(script.aws.keys_until(), Some(NOW + 7_140));
-        let link = script.aws.bucket().download_link("k", "v", 300).unwrap();
-        assert_eq!(script::check_link(&link, "GET", &lent(2), NOW).map(|_| ()), Ok(()));
-        assert!(script::check_link(&link, "GET", &lent(1), NOW).is_err());
+        let ask = s3::ask(Method::GET, "/k".into());
+        let request = script.aws.inner.signed(script.aws.inner.host(ask.service), &ask, 0, (), &script.aws.inner.access().unwrap()).unwrap();
+        let header = |name: &str| request.headers()[name].to_str().unwrap().to_string();
+        assert_eq!(header("x-amz-security-token"), lent(2).token);
+        assert!(header("authorization").contains(&format!("Credential={}/", lent(2).id)));
     }
 
     /// No system connects to 224.0.0.1, an address for groups, and it says so at once.

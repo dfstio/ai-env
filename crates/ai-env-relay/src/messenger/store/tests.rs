@@ -710,22 +710,25 @@ async fn files_have_a_day_and_uploads_a_day() {
 
     let file = FileToUpload { name: "a b.md".into(), size: 7, sha256: "0a".repeat(32) };
     store.announce("lead", "up-1", &file, NOW).await.expect("kept");
-    let nobody_looked = Announced { file: file.clone(), found: None };
-    assert_eq!(store.announced("lead", "up-1", "id-1", NOW + DAY_S - 1).await, Ok(Some(nobody_looked)));
+    // Its bytes have an hour, and no message can take it before they were there and searched.
+    assert_eq!(store.expected("lead", "up-1", NOW + UPLOAD_S - 1).await, Ok(Some(file.clone())));
+    assert_eq!(store.expected("lead", "up-1", NOW + UPLOAD_S).await, Ok(None));
+    assert_eq!(store.expected("vm-1", "up-1", NOW).await, Ok(None), "another name's");
+    assert_eq!(store.expected("lead", "up-2", NOW).await, Ok(None));
+    assert_eq!(store.brought("lead", "up-1", "id-1", NOW).await, Ok(None));
     let other = FileToUpload { sha256: "0b".repeat(32), ..file.clone() };
-    assert!(store.searched("lead", "up-1", &other, "").await.is_err(), "it was announced anew");
-    let clean = Announced { file: file.clone(), found: Some(String::new()) };
-    for found in ["a password", ""] {
-        store.searched("lead", "up-1", &file, found).await.expect("kept");
-        assert_eq!(store.announced("lead", "up-1", "id-1", NOW).await, Ok(Some(Announced { found: Some(found.into()), ..clean.clone() })));
+    assert!(store.arrived("lead", "up-1", &other).await.is_err(), "it was announced anew");
+    assert!(store.arrived("lead", "up-2", &file).await.is_err(), "nothing is made of one that was never announced");
+    for _ in 0..2 {
+        store.arrived("lead", "up-1", &file).await.expect("kept");
     }
-    assert!(store.searched("lead", "up-2", &file, "").await.is_err(), "nothing is made of one that was never announced");
-    assert_eq!(store.announced("lead", "up-1", "id-1", NOW + DAY_S).await, Ok(None));
-    assert_eq!(store.announced("vm-1", "up-1", "id-1", NOW).await, Ok(None), "another name's");
+    assert_eq!(store.brought("lead", "up-1", "id-1", NOW + DAY_S - 1).await, Ok(Some(file.clone())));
+    assert_eq!(store.brought("lead", "up-1", "id-1", NOW + DAY_S).await, Ok(None));
+    assert_eq!(store.brought("vm-1", "up-1", "id-1", NOW).await, Ok(None), "another name's");
     // One message takes it, as often as it wants.
     for (id, taken) in [("id-1", true), ("id-2", false), ("id-1", true)] {
         assert_eq!(store.take_upload("lead", "up-1", id).await, Ok(taken), "{id}");
-        assert_eq!(store.announced("lead", "up-1", id, NOW).await, Ok(taken.then(|| clean.clone())), "{id}");
+        assert_eq!(store.brought("lead", "up-1", id, NOW).await, Ok(taken.then(|| file.clone())), "{id}");
     }
     assert_eq!(store.take_upload("lead", "up-2", "id-1").await, Ok(false));
     assert_eq!(rig.items("UPLOAD#lead"), [("up-1".into(), json!({ "file": "a b.md", "size": 7, "sha256": "0a".repeat(32), "ttl": NOW + DAY_S, "found": "", "id": "id-1" }))]);

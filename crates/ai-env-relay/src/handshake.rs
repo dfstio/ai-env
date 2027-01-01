@@ -87,7 +87,7 @@ impl AuthFault {
         }
     }
 
-    /// R-102: a fault of the peer's, counted toward its address's ban: every fault but the relay's own (`NotLoaded`,
+    /// R-102: a fault of the peer's, counted toward its certificate's ban: every fault but the relay's own (`NotLoaded`,
     /// `Stale`) and `Eof` (the client left; a shutdown yields it too).
     pub fn is_fault(self) -> bool {
         match self {

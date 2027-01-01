@@ -1011,9 +1011,10 @@ async fn shell_check(api: &SdkMicrovmApi, ep: &HttpsEndpoint, live: &Live, id: &
     read_health(api, ep, &live.paths, id, Backoff::HEALTH).await.unwrap_or_else(|e| panic!("/health of {id}: {}", no_account(&e.to_string())));
     let bucket = S3Target::resolve(&live.paths, &VmKnobs::default()).unwrap_or_else(|e| panic!("the transcripts bucket: {}", no_account(&e.to_string())));
     let nonce = check::new_nonce();
-    let script = check::render_script_with(&nonce, &check::proxy_ip(&live.cfg, &live.paths), &check::S3Probe::of(&bucket));
+    let relays = live_relays(live);
+    let script = check::render_script_with(&nonce, &check::proxy_ip(&live.cfg, &live.paths), &check::S3Probe::of(&bucket), &relays);
     let started_s = ai_env_cli::wire::time::unix_now();
-    let out = check::run_check_script(api, id, &script, &nonce, Some(&bucket), check::script_budget(check::CASES.len()), ShellAuth::Header)
+    let out = check::run_check_script(api, id, &script, &nonce, Some(&bucket), check::script_budget(check::cases_of(&relays).len()), ShellAuth::Header)
         .await
         .unwrap_or_else(|e| panic!("the scripted shell on {id}: {}", no_account(&e.to_string())));
     let ended_s = ai_env_cli::wire::time::unix_now();
@@ -1033,6 +1034,12 @@ async fn live_s3_facts(plan: &RunPlan, vm: &ai_env_cli::bridge::api::VmInfo) -> 
 /// effective allowlist as SSM holds it now (`check::live_allowlist`, the operator's aws CLI).
 fn live_allowlisted() -> std::collections::BTreeSet<String> {
     check::allowlisted_hosts(&check::live_allowlist().unwrap_or_else(|e| panic!("the live allowlist: {}", no_account(&e))))
+}
+
+/// The relays the stack has, by the operator's own state/infra.toml, as the command reads them.
+fn live_relays(live: &Live) -> check::Relays {
+    let state = ai_env_cli::bridge::infra::read_infra_state(&live.paths).unwrap_or_else(|e| panic!("state/infra.toml: {}", no_account(&e.to_string())));
+    check::Relays::of(state.as_ref()).unwrap_or_else(|e| panic!("the relays: {}", no_account(&e)))
 }
 
 fn show(test: &str, id: &str, j: &Judgement) {
@@ -1057,7 +1064,7 @@ fn live_egress_direct_closed() {
         let (_, vm, _) = start(&api, &ep, &live, &guard, &plan).await;
         let s3 = live_s3_facts(&plan, &vm).await;
         let m = shell_check(&api, &ep, &live, &vm.id).await.markers;
-        let j = check::judge_with(&m, &live_allowlisted(), &s3);
+        let j = check::judge_with(&m, &live_allowlisted(), &s3, &live_relays(&live));
         show("live_egress_direct_closed", &vm.id, &j);
         assert!(j.finished, "the script did not finish");
         // Direct egress (name, IPv4 on 443 and 80, IPv6), every DNS path and the proxy's other ports closed (nothing
@@ -1084,7 +1091,7 @@ fn live_egress_proxy_allowlist() {
         let s3 = live_s3_facts(&plan, &vm).await;
         let run = shell_check(&api, &ep, &live, &vm.id).await;
         let skip = live_allowlisted();
-        let j = check::judge_with(&run.markers, &skip, &s3);
+        let j = check::judge_with(&run.markers, &skip, &s3, &live_relays(&live));
         show("live_egress_proxy_allowlist", &vm.id, &j);
         // allowed (first and last) → 401 in a tunnel; denied (the nonce host), an IP literal, CONNECT :8443,
         // github.com → the proxy's CONNECT 403; plain http :8080 → squid's 403 — but github.com is recorded, not
@@ -1242,7 +1249,7 @@ fn live_egress_after_resume() {
         // And egress is as closed, and the allowlist as open, as before the suspend.
         let s3 = live_s3_facts(&plan, &after).await;
         let m = shell_check(&api, &ep, &live, &vm.id).await.markers;
-        let j = check::judge_with(&m, &live_allowlisted(), &s3);
+        let j = check::judge_with(&m, &live_allowlisted(), &s3, &live_relays(&live));
         show("live_egress_after_resume", &vm.id, &j);
         assert!(j.passed(), "{:?}", j.failures());
     });
@@ -1579,9 +1586,9 @@ async fn live_credential_gate_passes_for_a_fresh_vpc_vm() {
     eprintln!("live_credential_gate_passes_for_a_fresh_vpc_vm: {} RUNNING after {running_ms} ms; image version {}; ingress {:?}; egress {:?}", row.id, vm.image_version, vm.ingress, no_account(&vm.egress.join(", ")));
     let real = Paths::resolve().expect("the real bridge root");
     let verified = EgressVerified::load(&real).unwrap_or_else(|e| panic!("{}", no_account(&e.to_string())));
-    let dns = newest_dns_path(&real);
+    let (dns, relays) = (newest_dns_path(&real), ai_env_cli::bridge::egress::relays_now(&real));
     let now = ai_env_cli::wire::time::unix_now();
-    match credential_gate(&live.cfg, &row, &echo, &verified, &dns, now) {
+    match credential_gate(&live.cfg, &row, &echo, &verified, &dns, &relays, now) {
         Ok(pass) => {
             eprintln!("live_credential_gate_passes_for_a_fresh_vpc_vm: GatePass for {} (image version {})", pass.vm_id(), pass.image_version());
             assert_eq!(pass.vm_id(), row.id);
@@ -1591,7 +1598,7 @@ async fn live_credential_gate_passes_for_a_fresh_vpc_vm() {
     }
     // The same VM recorded as --shell is refused by its row alone, whatever the live reads say.
     let shell = VmRow { shell: true, ..row.clone() };
-    assert_eq!(credential_gate(&live.cfg, &shell, &echo, &verified, &dns, now).unwrap_err().condition, "shell_row");
+    assert_eq!(credential_gate(&live.cfg, &shell, &echo, &verified, &dns, &relays, now).unwrap_err().condition, "shell_row");
 }
 
 // ---- S7: credentials end to end (AI_ENV_AWS_TESTS=1 AI_ENV_CREDENTIAL_TESTS=1: make test-aws CRED=1) ----

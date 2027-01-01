@@ -6,9 +6,11 @@
 // policies (the deployer the three deploy policies, its supplement and ai-env-ops; ops ai-env-ops), and the proxy's
 // three SSM documents (egress.ts, from infra/proxy/documents). The account root runs the bootstrap deploy once. S9
 // (plans/s9-plan.md §5) adds the transcript store: the bucket ai-env-transcripts-<acct> with its settings
-// (transcripts.ts) and the S3 gateway endpoint on the proxy's route table (egress.ts), with five outputs. S13
-// (plans/s13-contracts.md §I-infra) adds the relay (relay.ts): an always-on instance in the proxy subnet with an Elastic
-// IP, its role, log group, hash-pinned binary and artifact parameter, the egress rules to its private port, and ten outputs.
+// (transcripts.ts) and the S3 gateway endpoint (egress.ts), with five outputs. S13 (plans/s13-contracts.md §I-infra) adds
+// the relay: an always-on instance without a public address in a subnet of its own (private-relay.ts), reached through a
+// bastion, with its role, log group, hash-pinned binary and the parameter that names it; and, until everybody has moved to
+// it, the one before it, which has a public address (relay.ts). RELAY_ENTRANCES and the BASTION_ lines of
+// config/<stack>.env say where the stack stands (entrances.ts).
 // microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own (workers.ts): with WORKERS in
 // config/<stack>.env (workers-spec.ts), an IAM Roles Anywhere trust anchor holding the relay CA's certificate, a profile
 // and one role per worker, and four outputs; without it, nothing. The messenger of the relay (messenger.ts), with
@@ -26,7 +28,8 @@ import * as aws from "@pulumi/aws";
 import * as awsnative from "@pulumi/aws-native";
 import { budgetSettings, createBudget } from "./budget";
 import { createEgress, guardEgress } from "./egress";
-import { assertEgressSpec, assertProxyDocuments, egressNames, egressSpec, loadEgressConfig, readAllowText, readProxyDocuments } from "./egress-spec";
+import { assertEgressSpec, assertProxyDocuments, egressSpec, loadEgressConfig, readAllowText, readProxyDocuments, relayVmAddress as vmAddress, stackEgressNames } from "./egress-spec";
+import { relayWay } from "./entrances";
 import { createDeployDnsPolicy, createIam } from "./iam";
 import { createArtifacts, createImage, loadImageConfig, loadImageJson } from "./image";
 import { messengerOn } from "./messenger-spec";
@@ -46,11 +49,12 @@ for (const pkg of ["aws", "aws-native"]) {
     }
 }
 
-// The stack's settings (config/<stack>.env, workers-spec.ts loadEnvConfig), first of all the messenger, which the egress
-// spec, the policies and the relay's boot script follow.
+// The stack's settings (config/<stack>.env, workers-spec.ts loadEnvConfig), first of all the messenger and the way of the
+// relay, which the egress spec, the policies and the relay's boot script follow.
 const envFile = path.join(__dirname, "config", `${stack}.env`);
 const stackEnv = loadEnvConfig(envFile);
 const messenger = messengerOn(stackEnv, envFile);
+const way = relayWay(stackEnv, envFile);
 
 // The egress spec (S5): refused before any resource is registered, then guarded: the transform checks every resource
 // registered after this line against the stack inventory, wherever in the program it comes from, and later
@@ -59,7 +63,7 @@ const messenger = messengerOn(stackEnv, envFile);
 // refuse. S8 operators: the proxy's SSM documents (infra/proxy/documents) are read once, asserted like the spec, and
 // the guard holds each Document resource to exactly what was read.
 const egressConfig = loadEgressConfig();
-const egress = egressSpec(egressConfig, messenger);
+const egress = egressSpec(egressConfig, messenger, way);
 // S9: allow.txt names no AWS host (the stack adds the transcripts bucket's itself).
 const allowText = readAllowText();
 assertEgressSpec(egress, allowText); // scratch:assert
@@ -73,8 +77,8 @@ const guard = guardEgress(egress, imageConfig, documents, workerSpec);
 
 const budget = budgetSettings(stackEnv, envFile);
 const imageJson = loadImageJson();
-// S13: the relay's binary (make relay-artifact), hashed again like the image zip.
-const relayJson = loadRelayJson();
+// S13: the private relay's binary (make relay-artifact), hashed again like the image zip. The old relay keeps its own.
+const relayJson = egress.parts.server ? loadRelayJson() : undefined;
 
 const tags: Record<string, string> = { Project: PROJECT, Stack: stack };
 const awsProvider = new aws.Provider(`aws-${REGION}`, { region: REGION });
@@ -85,15 +89,15 @@ const accountId = aws.getCallerIdentityOutput({}, { provider: awsProvider }).acc
 guard.track("account", accountId);
 const artifacts = createArtifacts(imageConfig, imageJson, tags, awsProvider);
 const names: pulumi.Output<Names> = pulumi.all([accountId, artifacts.bucket.bucket]).apply(([acct, bucket]) => ({
-    accountId: acct, region: REGION, bucket, imageName: imageConfig.imageName, logGroup: imageConfig.logGroup, egress: egressNames(egressConfig),
+    accountId: acct, region: REGION, bucket, imageName: imageConfig.imageName, logGroup: imageConfig.logGroup, egress: stackEgressNames(egressConfig, way),
     transcriptsBucket: transcriptsBucketName(acct), messenger,
 }));
-// First of the policies: the VPC and the messenger's parts wait for the rights it gives the deployer.
+// First of the policies: the VPC, the relay's network and the messenger's parts wait for the rights it gives the deployer.
 const deployDnsPolicy = createDeployDnsPolicy(names, tags, awsProvider);
 const net = createEgress(egress, guard, names, accountId, documents, deployDnsPolicy, tags, { aws: awsProvider, native: nativeProvider });
 // S9: the bucket's policy names the S3 gateway endpoint (its aws:SourceVpce conditions): built from that resource.
 const transcripts = createTranscripts(guard, accountId, net.s3Endpoint.id, tags, awsProvider);
-// S13: the relay, in the proxy subnet beside the proxy; with the messenger, its parts too.
+// S13: the relay, or on the way from one to the other both; with the messenger, its parts too.
 const relay = createRelay(egress, guard, names, net, artifacts, relayJson, tags, { aws: awsProvider, native: nativeProvider }, messenger ? { accountId, deployDnsPolicy } : undefined);
 // The deploy policy (ai-env-deployer's) waits for the VM subnet and security group (its CreateNetworkConnector
 // condition), as does the operator role's Deny in egress.ts (its NotResource).
@@ -108,7 +112,7 @@ const runtimeNames: pulumi.Output<Names> = pulumi.all([names, net.connector.arn]
 // S8 operators: the ops policy waits for the proxy instance, whose ARN scopes start, stop and SendCommand (never a
 // tag); a replaced proxy gives the policy a new version. `make preview-scratch NEGATIVE=miswired` builds it from another
 // resource's id through the scratch:ops-names marker (check-plan holds the document to that dependency). S13: and for
-// the relay instance (its start and stop, Instances).
+// the relay instance (its start and stop, Instances): of two, the private one.
 const opsNames: pulumi.Output<Names> = pulumi.all([names, net.instance.id, relay.instance.id]).apply(([n, proxyInstanceId, relayInstanceId]) => ({ // scratch:ops-names
     ...n, egress: { ...n.egress, proxyInstanceId, relayInstanceId },
 }));
@@ -177,17 +181,30 @@ export const s3EndpointPolicySha256 = net.s3EndpointPolicy.apply(canonicalPolicy
 export const transcriptsBucketPolicySha256 = transcripts.policyDocument.apply(canonicalPolicySha256);
 export const proxyRouteTableId = net.proxyRouteTable.id;
 // S13 (plans/s13-contracts.md §I; `ai-env infra status` records them in state/infra.toml): the relay, names, ids,
-// addresses and its binary's hash only.
+// addresses and its binary's hash only. From RELAY_ENTRANCES=both on they are the private relay's, before that the old one's.
 export const relayInstanceId = relay.instance.id;
 export const relayPrivateIp = relay.instance.privateIp;
-export const relayPublicIp = relay.eip.publicIp;
-export const relaySecurityGroupId = net.relaySecurityGroup.id;
+export const relaySecurityGroupId = relay.securityGroup.id;
 export const relayRoleArn = relay.role.arn;
 export const relayLogGroup = relay.logGroup.name;
 export const relayParameterPrefix = egressConfig.relayParameterPrefix;
 export const relayPort = egressConfig.relayPort;
-export const relayArtifactSha256 = relayJson.sha256;
-export const relayVersion = relayJson.version;
+export const relayArtifactSha256 = relay.artifactSha256;
+export const relayVersion = relay.version;
+// The way to the relay (entrances.ts): the setting, `done` when there is none; what the bastion's own configuration needs of
+// this network, and what the tunnels need of the bastion; the relay that MicroVMs use, named by the setting; and the old
+// relay, while there is one.
+export const relayEntrances = way.entrances;
+export const vpcId = net.vpc.id;
+export const vpcIpv6Block = net.vpc.ipv6CidrBlock;
+export const relayAddress = net.ipv6.apply((x) => x?.address);
+export const bastionIpv6 = way.bastion?.ipv6;
+export const bastionIpv4 = way.bastion?.ipv4;
+export const bastionUser = way.bastion?.user;
+export const bastionPort = way.bastion?.port;
+export const relayVmAddress = egress.parts.server ? net.ipv6.apply((x) => (x === undefined ? undefined : vmAddress(egressConfig, way, x.address))) : undefined;
+export const relayOldInstanceId = egress.parts.server ? relay.old?.instance.id : undefined;
+export const relayPublicIp = relay.old?.eip.publicIp;
 // The messenger: names, ids and the canonical hashes of its two resource policies. `ai-env infra status` records the table,
 // the endpoint and its policy's hash in state/infra.toml: with them `ai-env egress status` expects the messenger's port on
 // the relay and its endpoint. Absent without MESSENGER=on.

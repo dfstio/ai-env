@@ -2,10 +2,11 @@
 // table ai-env-messenger with every message, account and pause; the bucket ai-env-messenger-<accountId> with the files and
 // the record, and its six settings as the transcripts bucket has them; the log group /ai-env/messenger, which the relay's
 // CloudWatch agent writes; the role ai-env-relay-messenger, which the relay's own role takes; and the DynamoDB gateway
-// endpoint on the proxy's route table, where the relay sits. The messenger itself runs in the relay (relay.ts).
+// endpoint on the private relay's route table. The messenger itself runs in that relay (private-relay.ts), and every file
+// goes through it: the bucket's policy admits the role through our S3 endpoint alone.
 //
-// Why a role of its own: the relay's process is the one that anyone on the internet can talk to. It gets the keys of this
-// role, an hour at a time, and never those of the instance, whose role reads the relay's TLS key.
+// Why a role of its own: the relay's process talks to every agent. It gets the keys of this role, an hour at a time, and
+// never those of the instance, whose role reads the relay's TLS key.
 //
 // Why the endpoint: DynamoDB is then reached without the internet, and its policy admits this role and this table alone.
 // The VMs' route table has no route, as before, and their security group allows no rule to it: no VM reaches the table.
@@ -32,7 +33,7 @@ export interface Messenger {
     /** The two resource policies as the program writes them (index.ts hashes them, the endpoint's for `ai-env egress status`). */
     bucketPolicy: pulumi.Output<string>;
     endpointPolicy: pulumi.Output<string>;
-    /** Everything the messenger needs, for the relay instance to wait for: if one fails, the old relay goes on. */
+    /** Everything the messenger needs, for the relay instance to wait for: if one fails, the relay that runs is not replaced. */
     resources: pulumi.Resource[];
 }
 
@@ -42,7 +43,7 @@ export interface Messenger {
  * these parts, so its new version is written first, and the parts are deleted before it is.
  */
 export function createMessenger(
-    guard: EgressGuard, net: Pick<Egress, "vpc" | "proxyRouteTable">, accountId: pulumi.Output<string>, relayRole: aws.iam.Role, deployDnsPolicy: aws.iam.Policy,
+    guard: EgressGuard, net: Pick<Egress, "vpc" | "s3Endpoint" | "privateRelay">, accountId: pulumi.Output<string>, relayRole: aws.iam.Role, deployDnsPolicy: aws.iam.Policy,
     tags: Record<string, string>, provider: aws.Provider,
 ): Messenger {
     const opts: pulumi.CustomResourceOptions = { provider, dependsOn: inForce(deployDnsPolicy) };
@@ -70,7 +71,7 @@ export function createMessenger(
     }, { provider });
     // Rules about old versions apply to a versioned bucket: versioning first.
     const lifecycle = new aws.s3.BucketLifecycleConfiguration(MESSENGER_RESOURCE, { bucket: bucket.id, rules: MESSENGER_LIFECYCLE }, after(versioning));
-    const bucketPolicy = accountId.apply((acct) => JSON.stringify(messengerBucketPolicy({ accountId: acct })));
+    const bucketPolicy = pulumi.all([accountId, net.s3Endpoint.id]).apply(([acct, s3EndpointId]) => JSON.stringify(messengerBucketPolicy({ accountId: acct, s3EndpointId })));
     const policy = new aws.s3.BucketPolicy(MESSENGER_RESOURCE, { bucket: bucket.id, policy: bucketPolicy }, after(publicAccess, ownership));
 
     const logGroup = new aws.cloudwatch.LogGroup(NET.messengerLogGroup, { name: MESSENGER_LOG_GROUP, retentionInDays: MESSENGER_DAYS, tags }, opts);
@@ -88,7 +89,7 @@ export function createMessenger(
         vpcId: net.vpc.id,
         serviceName: DYNAMODB_ENDPOINT_SERVICE,
         vpcEndpointType: "Gateway",
-        routeTableIds: [net.proxyRouteTable.id],
+        routeTableIds: [net.privateRelay.routeTable.id],
         policy: endpointPolicy,
         tags: { ...tags, Name: MESSENGER_RESOURCE },
     }, { provider });

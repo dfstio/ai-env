@@ -165,7 +165,7 @@ pub fn step(name: &str, entry: &Entry) -> Entered {
     entered(step_key(&entry.id, name, entry.number, entry.since, word), &what)
 }
 
-/// `name` got a link for file `k` of a message.
+/// `name` was given file `k` of a message. Whether all of it arrived, only the log says.
 pub fn fetched(name: &str, entry: &Entry, k: u32, now: u64) -> Entered {
     let what = json!({"id": entry.id, "name": name, "number": entry.number, "fetched": k, "since": now});
     entered(step_key(&entry.id, name, entry.number, now, &format!("fetched-{k}")), &what)

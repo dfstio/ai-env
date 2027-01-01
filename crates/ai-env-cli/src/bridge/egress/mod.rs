@@ -4,8 +4,11 @@
 //! CONNECT allowlist (`infra/egress.ts`, `infra/proxy/*`). S13
 //! (plans/s13-contracts.md §I-infra): and TCP [`RELAY_PORT`] to the relay's
 //! private address [`RELAY_IP`], the VMs' second and last way out, which
-//! [`NO_PROXY`] keeps away from squid; the egress check's rule
-//! ([`EGRESS_RULE`]) is 2 from then on.
+//! [`NO_PROXY`] keeps away from squid. The private relay is a second server
+//! beside that one, at [`PRIVATE_RELAY_IP`] and at one IPv6 address
+//! ([`Ipv6Plan`]): `infra::Entrances` says which of the two a stack has and
+//! which one its VMs use, and the egress check's rule ([`EGRESS_RULE`]) is 3
+//! from then on.
 //!
 //! Here: the constants of `infra/egress-config.json` (a test keeps both in
 //! step), the echo gate's matching rules ([`ExpectedEcho`]: a VM must echo
@@ -28,13 +31,14 @@ pub mod ops;
 use crate::bridge::api::managed_connector_arn;
 use crate::bridge::config::{is_connector_arn, is_platform_address, is_rfc1918, BridgeConfig, EgressCfg, Paths};
 use crate::bridge::errors::BridgeError;
-use crate::bridge::infra::{read_infra_state, write_atomic_mode, InfraState};
+use crate::bridge::infra::{read_infra_state, write_atomic_mode, Entrances, InfraState};
 use crate::bridge::registry::{ensure_private_dir, read_regular_file};
 use crate::bridge::vm::registry::{VmRow, GATE_PASSED};
 use crate::bridge::vm::run::Egress;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 
 // ---- infra/egress-config.json -------------------------------------------------------------
 
@@ -75,8 +79,8 @@ pub const DOCUMENT_VERSION: &str = "$DEFAULT";
 /// Every key of `infra/egress-config.json` with its value as Rust sees it
 /// (numbers and booleans as text, arrays joined with `,`); a unit test reads
 /// the JSON and requires both to agree, key for key. S13 appends the relay's
-/// seven.
-pub const EGRESS_CONSTS: [(&str, &str); 29] = [
+/// seven, the private relay six more.
+pub const EGRESS_CONSTS: [(&str, &str); 35] = [
     ("vpcCidr", VPC_CIDR),
     ("proxySubnetCidr", PROXY_SUBNET_CIDR),
     ("vmSubnetCidr", VM_SUBNET_CIDR),
@@ -106,6 +110,12 @@ pub const EGRESS_CONSTS: [(&str, &str); 29] = [
     ("relayParameterPrefix", RELAY_PARAMETER_PREFIX),
     ("relayLogGroup", RELAY_LOG_GROUP),
     ("relayLogRetentionDays", "90"),
+    ("relaySubnetCidr", RELAY_SUBNET_CIDR),
+    ("relayPrivateIp", PRIVATE_RELAY_IP),
+    ("relayResolvers6", "2606:4700:4700::1111,2620:fe::fe"),
+    ("vmNetwork", VM_NETWORK),
+    ("privateRelayInstanceType", "t4g.micro"),
+    ("privateRelaySecurityGroupName", PRIVATE_RELAY_GROUP),
 ];
 
 /// `<prefix>/<param>` (`/ai-env/proxy/allow`).
@@ -118,24 +128,84 @@ pub fn param_name(param: &str) -> String {
 
 /// S13: the relay's fixed private address in the proxy subnet: the VMs' second and last way out (TCP [`RELAY_PORT`]).
 pub const RELAY_IP: &str = "10.42.0.20";
-/// The relay's host part in the proxy subnet's IPv6 network (infra/relay-spec.ts `RELAY_IPV6_HOST`): the one IPv6 address of the
-/// VPC, for workers and agents.
+/// The security group of the relay at [`RELAY_IP`], by its name: once the private relay serves, `state/infra.toml` has that
+/// one's group id alone.
+pub const RELAY_GROUP: &str = "ai-env-relay";
+/// The private relay's own subnet, and its fixed address there. It has no public address.
+pub const RELAY_SUBNET_CIDR: &str = "10.42.2.0/24";
+pub const PRIVATE_RELAY_IP: &str = "10.42.2.20";
+/// The private relay's security group, by its name: a stack has the group before it has the server.
+pub const PRIVATE_RELAY_GROUP: &str = "ai-env-private-relay";
+/// The only DNS servers the private relay may reach (UDP/TCP 53): [`RESOLVERS`]' own IPv6 addresses.
+pub const RELAY_RESOLVERS6: [&str; 2] = ["2606:4700:4700::1111", "2620:fe::fe"];
+/// The private relay's host part in its subnet's IPv6 network, as in its IPv4 address (infra/egress-spec.ts `ipv6Plan`).
 pub const RELAY_IPV6_HOST: u16 = 0x20;
+/// How a VM reaches the private relay: `DualStack`, by its IPv6 address, or `IPv4`, by [`PRIVATE_RELAY_IP`].
+pub const VM_NETWORK: &str = "DualStack";
+/// [`VM_NETWORK`] as the judges take it, so that a test asks them both ways.
+pub const VMS_HAVE_IPV6: bool = matches!(VM_NETWORK.as_bytes(), b"DualStack");
 /// S13: the relay's private port: the VM security group's second egress rule.
 pub const RELAY_PORT: u16 = 7443;
-/// The messenger's port on the relay, open to agents anywhere in a stack with MESSENGER=on (infra/egress-spec.ts
-/// `MESSENGER_PORT`; a test keeps both in step). No VM reaches it.
+/// The messenger's port on the private relay in a stack with MESSENGER=on (infra/egress-spec.ts `MESSENGER_PORT`; a test
+/// keeps both in step), open to the bastion and to the VMs.
 pub const MESSENGER_PORT: u16 = 8443;
 /// S13: the relay's SSM parameters `<prefix>/<name>` (`ai-env relay` writes them as the deployer; the relay's reload unit reads them).
 pub const RELAY_PARAMETER_PREFIX: &str = "/ai-env/relay";
 /// S13: the relay's log group (its request log, its reload unit's lines, its diagnostics, its patch log).
 pub const RELAY_LOG_GROUP: &str = "/ai-env/relay";
 /// S13: what the relay's reload unit fetches, in its order (infra/relay/reload.py, policies.ts RELAY_PARAMETERS):
-/// `artifact` is the stack's, the rest `ai-env relay`'s; `tls` alone is a SecureString. `peers` (the public face's
-/// allowlist) and `access` (the restricted grants a chat is approved for) are the relay security plan's (R-93, R-147), before `tls`.
-pub const RELAY_PARAMETERS: [&str; 9] = ["artifact", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access", "tls"];
-/// S13: `no_proxy` on vpc spawns: loopback, then the relay, which a VM reaches directly and never through squid.
-pub const NO_PROXY: &str = "localhost,127.0.0.1,::1,10.42.0.20";
+/// `binary` is the stack's, the rest `ai-env relay`'s; `tls` alone is a SecureString. `access` (the restricted grants a chat
+/// is approved for) is R-147's, before `tls`. The old relay reads `artifact` for `binary`, and `peers` too.
+pub const RELAY_PARAMETERS: [&str; 8] = ["binary", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "access", "tls"];
+/// S13: `no_proxy` on vpc spawns: loopback, then the relays, which a VM reaches directly and never through squid. The
+/// private one's IPv6 address is not known when an image is built, and the relay client asks no proxy setting; its name is
+/// for a program that connects to it by a fixed address.
+pub const NO_PROXY: &str = "localhost,127.0.0.1,::1,10.42.0.20,10.42.2.20,ai-env-relay";
+/// The name the relay's certificate carries: what every dialer checks, whatever address it dials.
+pub const RELAY_NAME: &str = "ai-env-relay";
+
+/// What the stack makes of the VPC's one IPv6 block, a /56 (infra/egress-spec.ts `ipv6Plan`; a test keeps both in step): the
+/// network with number 1 is the VMs', number 2 the private relay's, as in their IPv4 networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6Plan {
+    /// The first address of the VMs' /64.
+    pub vms: Ipv6Addr,
+    /// The first address of the relay's /64.
+    pub relay: Ipv6Addr,
+    /// The relay's one address in it.
+    pub address: Ipv6Addr,
+}
+
+impl Ipv6Plan {
+    /// Of `block` as AWS writes one; `None` for anything but a /56 of global addresses, written from its first one.
+    #[must_use]
+    pub fn of(block: &str) -> Option<Ipv6Plan> {
+        let first: Ipv6Addr = block.strip_suffix("/56")?.parse().ok()?;
+        let segments = first.segments();
+        if !is_global_ipv6(first) || segments[3] & 0xff != 0 || segments[4..] != [0; 4] {
+            return None;
+        }
+        let part = |number: u16, host: u16| {
+            let mut s = segments;
+            (s[3], s[7]) = (s[3] | number, host);
+            Ipv6Addr::from(s)
+        };
+        Some(Ipv6Plan { vms: part(1, 0), relay: part(2, 0), address: part(2, RELAY_IPV6_HOST) })
+    }
+}
+
+/// Whether `ip` is in 2000::/3, where every address of the internet is.
+#[must_use]
+pub fn is_global_ipv6(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xe000 == 0x2000
+}
+
+/// Whether `ip` is in the network of `first` and `length`.
+#[must_use]
+pub fn in_ipv6_network(ip: Ipv6Addr, first: Ipv6Addr, length: u8) -> bool {
+    let shift = 128 - u32::from(length.min(128));
+    u128::from(ip).checked_shr(shift).unwrap_or(0) == u128::from(first).checked_shr(shift).unwrap_or(0)
+}
 
 /// `<RELAY_PARAMETER_PREFIX>/<param>` (`/ai-env/relay/workers`).
 #[must_use]
@@ -285,7 +355,7 @@ pub fn proxy_url(ip: &str, port: u16) -> String {
 
 /// The environment a process in a `vpc` VM needs to reach the allowlist:
 /// both spellings of `https_proxy`/`http_proxy` (curl reads `http_proxy` in
-/// lowercase only) and `no_proxy` for loopback and the relay ([`RELAY_IP`]),
+/// lowercase only) and `no_proxy` for loopback and the relays ([`NO_PROXY`]),
 /// which a VM reaches directly, never through squid (S13). S6 sets them at
 /// spawn; `ai-env egress env` prints them.
 #[must_use]
@@ -662,6 +732,13 @@ pub struct VerifiedRecord {
     /// which the credential gate and `--if-needed` never honour.
     #[serde(default)]
     pub egress_rule: u32,
+    /// The addresses of the relays the run asked ([`relays_to_ask`]). The gate
+    /// wants every relay the stack has now among them: a second relay means a
+    /// new rule in the VMs' group, which only a new check has tried. One that
+    /// is gone since is no reason to ask again. Empty for records written
+    /// before the field.
+    #[serde(default)]
+    pub relays: Vec<String>,
     /// What the squid-log cross-check found.
     pub squid_log: String,
     /// The VM-independent network verification the check ran before
@@ -783,14 +860,48 @@ pub const DNS_PLATFORM_PREFIX: &str = "platform-dns:";
 /// gate cannot tell from the new, so it is never honoured.
 pub const DNS_RULE: u32 = 1;
 /// The egress check's rule a record passed by (`VerifiedRecord::egress_rule`):
-/// 2 (S13): the relay's cases ran (`relay-other-port` judged closed,
+/// 3 (the private relay): the cases of both relays and of the bastion ran, as
+/// far as the stack has them, the record names the relays it asked
+/// ([`VerifiedRecord::relays`]) and the network verification judged both
+/// relays' rows, routes and rules; 2 (S13): the relay's cases ran (`relay-other-port` judged closed,
 /// `relay-port` recorded) and the network verification judged the relay's
 /// rows (`relay-sg`, `relay-endpoint`) and the VM security group's and NACL's
 /// relay rules `ok`; 1 (S9): the transcript store's seven cases; 0 (no field):
 /// before S9. A pass by an earlier rule never describes this network: the
 /// credential gate never honours it (condition `egress_rule`,
 /// [`credential_precheck`]) and `--if-needed` checks again.
-pub const EGRESS_RULE: u32 = 2;
+pub const EGRESS_RULE: u32 = 3;
+
+/// The relays a check has to ask and a pass has to name, by `state/infra.toml`: the old one while it exists, the private
+/// one from the day its server does, at the address the VMs' rules name. No file, or one from before the private relay, is
+/// a stack with the old one alone. `Err`: a word this ai-env does not know, or no address of the private relay.
+pub fn relays_to_ask(state: Option<&InfraState>) -> Result<Vec<String>, String> {
+    let entrances = state.map_or(Ok(Entrances::Public), InfraState::entrances)?;
+    let mut relays = Vec::new();
+    if entrances.has_old() {
+        relays.push(RELAY_IP.to_string());
+    }
+    if entrances.has_private() {
+        relays.push(if VMS_HAVE_IPV6 { private_relay(state)?.to_string() } else { PRIVATE_RELAY_IP.to_string() });
+    }
+    Ok(relays)
+}
+
+/// The private relay's IPv6 address (`relay_address`).
+pub fn private_relay(state: Option<&InfraState>) -> Result<Ipv6Addr, String> {
+    let recorded = state.and_then(|s| s.relay_address.as_deref()).unwrap_or_default();
+    recorded.parse().ok().filter(|ip| is_global_ipv6(*ip)).ok_or_else(|| "state/infra.toml has no address of the private relay (relay_address): make infra-status WRITE=1".to_string())
+}
+
+/// [`relays_to_ask`] of this Mac's `state/infra.toml`: what the credential gate takes beside the newest dns-path verdict.
+pub fn relays_now(paths: &Paths) -> Result<Vec<String>, String> {
+    read_infra_state(paths).map_err(|e| e.to_string()).and_then(|s| relays_to_ask(s.as_ref()))
+}
+
+/// The first of `now` that `record` did not ask.
+pub(super) fn relay_not_asked<'a>(record: &VerifiedRecord, now: &'a [String]) -> Option<&'a String> {
+    now.iter().find(|r| !record.relays.contains(r))
+}
 
 /// Does `verdict` let credentials in? `no-dns` always; `platform-dns:` only
 /// followed by a non-empty list in which every entry parses, is a platform
@@ -996,7 +1107,8 @@ impl GatePass {
 /// recorded for the row's image, image version and that connector, no older
 /// than [`MAX_RECORD_AGE_S`], with complete facts and a known build; that record
 /// judged DNS by the current rule ([`DNS_RULE`]), passed the current egress
-/// rule ([`EGRESS_RULE`]: S13's relay cases and rows ran) and its DNS
+/// rule ([`EGRESS_RULE`]: both relays' cases and rows ran), asked every relay
+/// the stack has now (`relays`, as [`relays_now`] read it) and its DNS
 /// verdict is accepted ([`dns_verdict_ok`] with `[egress].accept_platform_dns`); and `dns_path`, the
 /// newest dns-path verdict as [`newest_dns_path`] read it (the network-wide kill
 /// switch), is readable, recorded and accepted too.
@@ -1005,7 +1117,7 @@ impl GatePass {
 /// says what the configuration in force accepts (`EgressCfg::dns_acceptance`).
 /// Passing is necessary, never sufficient: only [`credential_gate`] mints a
 /// [`GatePass`].
-pub fn credential_precheck(cfg: &BridgeConfig, row: &VmRow, verified: &EgressVerified, dns_path: &Result<Option<String>, String>, now_unix: u64) -> Result<(), GateRefusal> {
+pub fn credential_precheck(cfg: &BridgeConfig, row: &VmRow, verified: &EgressVerified, dns_path: &Result<Option<String>, String>, relays: &Result<Vec<String>, String>, now_unix: u64) -> Result<(), GateRefusal> {
     let _ = configured_connector(cfg)?;
     let record = recorded_check(cfg, row, verified, now_unix)?;
     if record.dns_rule < DNS_RULE {
@@ -1018,11 +1130,23 @@ pub fn credential_precheck(cfg: &BridgeConfig, row: &VmRow, verified: &EgressVer
         return Err(GateRefusal::new(
             "egress_rule",
             format!(
-                "the recorded `ai-env egress check` passed by an earlier rule ({}, now {EGRESS_RULE}): before the relay path's cases (S13: the VMs reach {RELAY_IP}:{RELAY_PORT} and nothing else of the relay){}: run `ai-env egress check`",
+                "the recorded `ai-env egress check` passed by an earlier rule ({}, now {EGRESS_RULE}): before {}: run `ai-env egress check`",
                 record.egress_rule,
-                if record.egress_rule == 0 { " and the transcript store's (S9)" } else { "" }
+                match record.egress_rule {
+                    0 => format!("the relay path's cases (S13: the VMs reach {RELAY_IP}:{RELAY_PORT} and nothing else of the relay), the transcript store's (S9) and the private relay's"),
+                    1 => format!("the relay path's cases (S13: the VMs reach {RELAY_IP}:{RELAY_PORT} and nothing else of the relay) and the private relay's"),
+                    _ => "the private relay's cases".to_string(),
+                }
             ),
         ));
+    }
+    match relays {
+        Ok(now) => {
+            if let Some(new) = relay_not_asked(record, now) {
+                return Err(GateRefusal::new("relays", format!("the recorded `ai-env egress check` did not ask the relay at {new}, which the stack has now: run `ai-env egress check`")));
+            }
+        }
+        Err(e) => return Err(GateRefusal::new("relays_unknown", format!("which relays the check had to ask is not known: {e}"))),
     }
     let accepted = cfg.egress.accepted_resolvers();
     if !dns_verdict_ok(&record.dns, &accepted) {
@@ -1053,8 +1177,8 @@ pub fn credential_precheck(cfg: &BridgeConfig, row: &VmRow, verified: &EgressVer
 ///
 /// The [`GatePass`] it mints is the only proof of this, and is what a caller
 /// must hold to put a secret on the wire.
-pub fn credential_gate(cfg: &BridgeConfig, row: &VmRow, live: &LiveEcho<'_>, verified: &EgressVerified, dns_path: &Result<Option<String>, String>, now_unix: u64) -> Result<GatePass, GateRefusal> {
-    credential_precheck(cfg, row, verified, dns_path, now_unix)?;
+pub fn credential_gate(cfg: &BridgeConfig, row: &VmRow, live: &LiveEcho<'_>, verified: &EgressVerified, dns_path: &Result<Option<String>, String>, relays: &Result<Vec<String>, String>, now_unix: u64) -> Result<GatePass, GateRefusal> {
+    credential_precheck(cfg, row, verified, dns_path, relays, now_unix)?;
     let configured = configured_connector(cfg)?;
     // The live image and version must BE the row's, and are compared before the record is looked up by the row's:
     // a row naming another image than the VM runs would otherwise be judged against the wrong recorded check.
@@ -1164,8 +1288,8 @@ pub struct LocalPass {
 /// The pass recorded for the image version a new VM runs, judged from files alone (pure; go-live W1). `want` is
 /// `[aws].image_version`: `active` is the latest active version `state` records for `image_arn` (the provisional
 /// reading the credential gate's precheck and the prewarm take too), `N.M` itself, `N` as `N` or `N.0`. Its record with
-/// `connector` must be judged by the current DNS and egress rules ([`DNS_RULE`], [`EGRESS_RULE`]), bound to a build and
-/// to the connector's facts (that they are this very build's and the connector's live ones, only `--if-needed` reads,
+/// `connector` must be judged by the current DNS and egress rules ([`DNS_RULE`], [`EGRESS_RULE`]), have asked every relay
+/// `state` has ([`relays_to_ask`]), be bound to a build and to the connector's facts (that they are this very build's and the connector's live ones, only `--if-needed` reads,
 /// as the operator) and dated; it is returned however old. Why there is none, otherwise.
 pub fn local_pass(image_arn: &str, want: &str, connector: &str, state: Option<&InfraState>, verified: &EgressVerified) -> Result<LocalPass, String> {
     let want = want.trim();
@@ -1183,6 +1307,9 @@ pub fn local_pass(image_arn: &str, want: &str, connector: &str, state: Option<&I
     };
     if record.dns_rule < DNS_RULE || record.egress_rule < EGRESS_RULE {
         return Err(format!("image version {version}'s pass was judged by an earlier rule (DNS rule {}, now {DNS_RULE}; egress rule {}, now {EGRESS_RULE})", record.dns_rule, record.egress_rule));
+    }
+    if let Some(new) = relay_not_asked(&record, &relays_to_ask(state)?) {
+        return Err(format!("image version {version}'s pass did not ask the relay at {new}, which the stack has now"));
     }
     if record.image_created_at.is_none() || !record.connector_facts.complete() {
         return Err(format!("image version {version}'s pass is bound to no build or to no connector facts"));
@@ -1216,10 +1343,15 @@ mod tests {
             assert_eq!(got, want, "{k}");
         }
         assert_eq!(obj.len(), EGRESS_CONSTS.len(), "every key of egress-config.json has a Rust constant");
-        assert_eq!(EGRESS_CONSTS.len(), 29, "S5's 22, then S13's seven relay keys");
+        assert_eq!(EGRESS_CONSTS.len(), 35, "S5's 22, S13's seven relay keys, the private relay's six");
         assert_eq!(RESOLVERS.join(","), EGRESS_CONSTS.iter().find(|(k, _)| *k == "resolvers").unwrap().1);
         assert_eq!(PROXY_PORT.to_string(), "3128");
         assert_eq!(RELAY_PORT.to_string(), "7443");
+        assert_eq!(RELAY_RESOLVERS6.join(","), EGRESS_CONSTS.iter().find(|(k, _)| *k == "relayResolvers6").unwrap().1);
+        assert!(RELAY_RESOLVERS6.iter().all(|r| r.parse::<Ipv6Addr>().is_ok_and(is_global_ipv6)) && RELAY_RESOLVERS6[0] != RELAY_RESOLVERS6[1]);
+        assert!(matches!(VM_NETWORK, "DualStack" | "IPv4") && VMS_HAVE_IPV6 == (VM_NETWORK == "DualStack"));
+        let of = |key: &str| EGRESS_CONSTS.iter().find(|(k, _)| *k == key).unwrap().1;
+        assert_eq!((of("relaySecurityGroupName"), of("privateRelaySecurityGroupName")), (RELAY_GROUP, PRIVATE_RELAY_GROUP));
         let spec = std::fs::read_to_string(path.with_file_name("egress-spec.ts")).unwrap();
         assert!(spec.contains(&format!("\nexport const MESSENGER_PORT = {MESSENGER_PORT};\n")), "the messenger's port is the program's");
         assert_eq!(relay_param_name("workers"), "/ai-env/relay/workers");
@@ -1363,8 +1495,8 @@ mod tests {
         for k in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"] {
             assert_eq!(get(k), Some("http://10.42.0.10:3128"), "{k}");
         }
-        assert_eq!(get("no_proxy"), Some("localhost,127.0.0.1,::1,10.42.0.20"));
-        assert_eq!(get("NO_PROXY"), Some("localhost,127.0.0.1,::1,10.42.0.20"));
+        assert_eq!(get("no_proxy"), Some(NO_PROXY));
+        assert_eq!(get("NO_PROXY"), Some(NO_PROXY));
         let state = InfraState { proxy_private_ip: Some("10.42.0.11".into()), ..InfraState::default() };
         assert_eq!(effective_proxy_ip(None, None), (PROXY_IP, "the default"));
         assert_eq!(effective_proxy_ip(None, Some(&state)), ("10.42.0.11", "state/infra.toml"));
@@ -1373,15 +1505,15 @@ mod tests {
         assert_eq!(effective_proxy_ip(Some("8.8.4.4"), Some(&public)), (PROXY_IP, "the default"), "never a public address");
     }
 
-    /// S13 (I-T27): `no_proxy` is loopback, then the relay's address (a VM
-    /// reaches it directly, never through squid); `tls` is the relay's one
-    /// secret parameter, fetched last, `peers` (R-93) and `access` (R-147) right before it.
+    /// S13 (I-T27): `no_proxy` is loopback, then both relays' addresses and their name (a VM
+    /// reaches them directly, never through squid); `tls` is the relay's one
+    /// secret parameter, fetched last, `access` (R-147) right before it.
     #[test]
-    fn no_proxy_is_loopback_then_the_relay() {
-        assert_eq!(NO_PROXY, format!("localhost,127.0.0.1,::1,{RELAY_IP}"));
+    fn no_proxy_is_loopback_then_the_relays() {
+        assert_eq!(NO_PROXY, format!("localhost,127.0.0.1,::1,{RELAY_IP},{PRIVATE_RELAY_IP},{RELAY_NAME}"));
         assert_eq!(RELAY_PARAMETERS.iter().filter(|p| **p == "tls").count(), 1);
         assert_eq!(RELAY_PARAMETERS.last(), Some(&"tls"));
-        assert_eq!(RELAY_PARAMETERS[RELAY_PARAMETERS.len() - 3..], ["peers", "access", "tls"]);
+        assert_eq!(RELAY_PARAMETERS[RELAY_PARAMETERS.len() - 3..], ["agent-revoked", "access", "tls"]);
         assert_eq!(relay_param_name("tls"), format!("{RELAY_PARAMETER_PREFIX}/tls"));
         assert_eq!(relay_param_name("peers"), "/ai-env/relay/peers");
         assert_eq!(relay_param_name("access"), "/ai-env/relay/access");
@@ -1576,6 +1708,7 @@ mod tests {
             dns: DNS_NONE.into(),
             dns_rule: DNS_RULE,
             egress_rule: EGRESS_RULE,
+            relays: s(&[RELAY_IP]),
             connector_facts: facts(),
             image_created_at: Some(1_790_000_000),
             ..VerifiedRecord::default()
@@ -1794,6 +1927,92 @@ mod tests {
         LiveEcho { connectors: echo, ingress, image: (&row.image_arn, &row.image_version), alias: None, connector: Some(facts), image_created_at: Some(1_790_000_000) }
     }
 
+    /// The gate's two halves on a stack with the old relay alone: every condition but the relays' own.
+    fn credential_precheck(cfg: &BridgeConfig, row: &VmRow, verified: &EgressVerified, dns_path: &Result<Option<String>, String>, now: u64) -> Result<(), GateRefusal> {
+        super::credential_precheck(cfg, row, verified, dns_path, &relays_to_ask(None), now)
+    }
+
+    fn credential_gate(cfg: &BridgeConfig, row: &VmRow, live: &LiveEcho<'_>, verified: &EgressVerified, dns_path: &Result<Option<String>, String>, now: u64) -> Result<GatePass, GateRefusal> {
+        super::credential_gate(cfg, row, live, verified, dns_path, &relays_to_ask(None), now)
+    }
+
+    /// Which relays a pass must name, by the state's word; then one record on its way through the stack's stages: a pass
+    /// from before the private relay's server stops counting the day that exists, one that asked both stands through the
+    /// VMs' move, the closing and the old one's end. An unknown word or a missing address refuses; it never passes.
+    #[test]
+    fn a_pass_counts_only_for_the_relays_it_asked() {
+        use crate::bridge::infra::relays;
+        let private = if VMS_HAVE_IPV6 { relays::ADDRESS } else { PRIVATE_RELAY_IP };
+        let asks = |e: Entrances| relays_to_ask(Some(&relays::state(e))).unwrap();
+        assert_eq!(relays_to_ask(None).unwrap(), [RELAY_IP]);
+        assert_eq!(asks(Entrances::Public), [RELAY_IP]);
+        for e in [Entrances::Both, Entrances::Moved, Entrances::Private] {
+            assert_eq!(asks(e), [RELAY_IP, private], "{e:?}");
+        }
+        assert_eq!(asks(Entrances::Done), [private]);
+
+        let cfg = BridgeConfig::parse(&format!("[aws]\negress_connector_arn = \"{CONN}:1\"\n")).unwrap();
+        let row = vpc_row();
+        let (echo, ingress, facts) = (s(&[CONN]), http_ingress(), facts());
+        let live = live_of(&echo, &ingress, &facts, &row);
+        for (asked, stands) in [(vec![RELAY_IP], &[Entrances::Public][..]), (vec![RELAY_IP, private], &Entrances::ALL[..]), (vec![private], &[Entrances::Done][..]), (vec![], &[][..])] {
+            let mut verified = EgressVerified::default();
+            verified.record(VerifiedRecord { at: REC_AT.into(), relays: s(&asked), ..rec("2.0", CONN) }, 100);
+            for e in Entrances::ALL {
+                let state = relays::state(e);
+                let now = relays_to_ask(Some(&state));
+                let pre = super::credential_precheck(&cfg, &row, &verified, &at(DNS_NONE), &now, NOW);
+                let gate = super::credential_gate(&cfg, &row, &live, &verified, &at(DNS_NONE), &now, NOW);
+                let local = local_pass(&row.image_arn, "2.0", CONN, Some(&state), &verified);
+                if stands.contains(&e) {
+                    assert!(pre.is_ok() && gate.is_ok() && local.is_ok(), "{asked:?}, {e:?}: {pre:?}");
+                } else {
+                    let (pre, gate, local) = (pre.unwrap_err(), gate.unwrap_err(), local.unwrap_err());
+                    assert!(pre.condition == "relays" && gate.condition == "relays" && pre.why.ends_with("which the stack has now: run `ai-env egress check`"), "{asked:?}, {e:?}: {pre:?}");
+                    assert!(local.contains("did not ask the relay at "), "{asked:?}, {e:?}: {local}");
+                }
+            }
+        }
+        let mut verified = EgressVerified::default();
+        verified.record(VerifiedRecord { at: REC_AT.into(), relays: s(&[RELAY_IP, private]), ..rec("2.0", CONN) }, 100);
+        let unknown = InfraState { relay_entrances: Some("sealed".into()), ..relays::state(Entrances::Done) };
+        let r = super::credential_precheck(&cfg, &row, &verified, &at(DNS_NONE), &relays_to_ask(Some(&unknown)), NOW).unwrap_err();
+        assert!(r.condition == "relays_unknown" && r.why.contains("\"sealed\""), "{r:?}");
+        assert!(local_pass(&row.image_arn, "2.0", CONN, Some(&unknown), &verified).unwrap_err().contains("\"sealed\""));
+        for bad in [None, Some("fe80::20"), Some("10.42.2.20")] {
+            let state = InfraState { relay_address: bad.map(str::to_string), ..relays::state(Entrances::Done) };
+            assert_eq!(private_relay(Some(&state)).unwrap_err(), "state/infra.toml has no address of the private relay (relay_address): make infra-status WRITE=1", "{bad:?}");
+        }
+        // The file, read with the gate.
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root_and_env(d.path().join("b"), None);
+        std::fs::create_dir_all(paths.infra_state().parent().unwrap()).unwrap();
+        assert_eq!(relays_now(&paths).unwrap(), [RELAY_IP], "no file");
+        std::fs::write(paths.infra_state(), relays::state(Entrances::Moved).render().unwrap()).unwrap();
+        assert_eq!(relays_now(&paths).unwrap(), [RELAY_IP, private]);
+        std::fs::write(paths.infra_state(), "relay_entrances = [").unwrap();
+        assert!(relays_now(&paths).is_err());
+        // A record written before the field reads as one that asked none.
+        let old: VerifiedRecord = toml::from_str("image_arn = \"x\"\negress_rule = 2\n").unwrap();
+        assert!(old.relays.is_empty());
+    }
+
+    /// The VPC's block as the stack divides it: the VMs' network, the relay's and the relay's address, and what no /56 of
+    /// Amazon's is.
+    #[test]
+    fn the_ipv6_plan_is_the_stacks() {
+        let ip = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        assert_eq!(Ipv6Plan::of("2001:db8:1234:1a00::/56"), Some(Ipv6Plan { vms: ip("2001:db8:1234:1a01::"), relay: ip("2001:db8:1234:1a02::"), address: ip("2001:db8:1234:1a02::20") }));
+        assert_eq!(Ipv6Plan::of("2001:db8::/56").map(|p| p.address), Some(ip("2001:db8:0:2::20")));
+        for bad in ["", "2001:db8:1234:1a00::", "2001:db8:1234:1a00::/64", "2001:db8:1234:1a00::/48", "2001:db8:1234:1a01::/56", "2001:db8:1234:1a00::1/56", "fd00:1234:5678::/56", "fe80::/56", "10.42.0.0/16", "x/56"] {
+            assert_eq!(Ipv6Plan::of(bad), None, "{bad}");
+        }
+        assert!(is_global_ipv6(ip("2000::1")) && is_global_ipv6(ip("3fff::1")) && !is_global_ipv6(ip("4000::1")) && !is_global_ipv6(ip("::1")) && !is_global_ipv6(ip("fd00::1")));
+        let block = ip("2001:db8:1234:1a00::");
+        assert!(in_ipv6_network(ip("2001:db8:1234:1aff::1"), block, 56) && !in_ipv6_network(ip("2001:db8:1234:1b00::1"), block, 56) && !in_ipv6_network(ip("2001:db8:1234:1900::1"), block, 56));
+        assert!(in_ipv6_network(ip("::1"), block, 0) && in_ipv6_network(block, block, 128) && !in_ipv6_network(ip("2001:db8:1234:1a00::1"), block, 128));
+    }
+
     /// Both halves of the gate, and the conditions each refuses by (S7).
     #[test]
     fn the_credential_gate_needs_every_condition() {
@@ -1851,19 +2070,23 @@ mod tests {
         old_rule.record(VerifiedRecord { dns_rule: 0, at: REC_AT.into(), ..rec("2.0", CONN) }, 100);
         assert_eq!(pre(&cfg, &row, &old_rule, &at(DNS_NONE), NOW).condition, "dns_rule");
         // S9: a pass from before the transcript store's cases (a record without the field reads as rule 0) never
-        // counts, whatever its DNS; S13 (I-T26): nor does one of S9's rule 1, before the relay's cases; the current
-        // rule's does.
-        assert_eq!(EGRESS_RULE, 2);
+        // counts, whatever its DNS; S13 (I-T26): nor does one of S9's rule 1, before the relay's cases, nor one of rule 2,
+        // before the private relay's; the current rule's does.
+        assert_eq!(EGRESS_RULE, 3);
         let mut pre_s9 = EgressVerified::default();
         pre_s9.record(VerifiedRecord { egress_rule: 0, at: REC_AT.into(), ..rec("2.0", CONN) }, 100);
         let r = pre(&cfg, &row, &pre_s9, &at(DNS_NONE), NOW);
-        assert!(r.condition == "egress_rule" && r.why.contains("(0, now 2)") && r.why.contains("transcript store") && r.why.contains("run `ai-env egress check`"), "{r:?}");
+        assert!(r.condition == "egress_rule" && r.why.contains("(0, now 3)") && r.why.contains("transcript store") && r.why.contains("run `ai-env egress check`"), "{r:?}");
         assert_eq!(gate(&cfg, &row, &live, &pre_s9, &at(DNS_NONE)).condition, "egress_rule", "the gate's too");
         let mut pre_s13 = EgressVerified::default();
         pre_s13.record(VerifiedRecord { egress_rule: 1, at: REC_AT.into(), ..rec("2.0", CONN) }, 100);
         let r = pre(&cfg, &row, &pre_s13, &at(DNS_NONE), NOW);
-        assert!(r.condition == "egress_rule" && r.why.contains("(1, now 2)") && r.why.contains("10.42.0.20:7443") && !r.why.contains("transcript store"), "{r:?}");
+        assert!(r.condition == "egress_rule" && r.why.contains("(1, now 3)") && r.why.contains("10.42.0.20:7443") && !r.why.contains("transcript store"), "{r:?}");
         assert_eq!(gate(&cfg, &row, &live, &pre_s13, &at(DNS_NONE)).condition, "egress_rule", "a rule-1 pass is refused by the gate too");
+        let mut one_relay = EgressVerified::default();
+        one_relay.record(VerifiedRecord { egress_rule: 2, at: REC_AT.into(), ..rec("2.0", CONN) }, 100);
+        let r = pre(&cfg, &row, &one_relay, &at(DNS_NONE), NOW);
+        assert!(r.condition == "egress_rule" && r.why.contains("(2, now 3): before the private relay's cases: run `ai-env egress check`"), "{r:?}");
         assert_eq!(rec("2.0", CONN).egress_rule, EGRESS_RULE);
         credential_precheck(&cfg, &row, &verified, &at(DNS_NONE), NOW).unwrap();
         let mut leaky = EgressVerified::default();
@@ -2010,8 +2233,8 @@ mod tests {
             v
         };
         for (r, says) in [
-            (VerifiedRecord { dns_rule: 0, ..rec("2.0", CONN) }, "an earlier rule (DNS rule 0, now 1; egress rule 2, now 2)"),
-            (VerifiedRecord { egress_rule: 1, ..rec("2.0", CONN) }, "an earlier rule (DNS rule 1, now 1; egress rule 1, now 2)"),
+            (VerifiedRecord { dns_rule: 0, ..rec("2.0", CONN) }, "an earlier rule (DNS rule 0, now 1; egress rule 3, now 3)"),
+            (VerifiedRecord { egress_rule: 1, ..rec("2.0", CONN) }, "an earlier rule (DNS rule 1, now 1; egress rule 1, now 3)"),
             (VerifiedRecord { image_created_at: None, ..rec("2.0", CONN) }, "bound to no build or to no connector facts"),
             (VerifiedRecord { connector_facts: ConnectorFacts::default(), ..rec("2.0", CONN) }, "bound to no build or to no connector facts"),
             (VerifiedRecord { at: "whenever".into(), ..rec("2.0", CONN) }, "has no readable time (\"whenever\")"),

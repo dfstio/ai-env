@@ -1,5 +1,5 @@
-//! For the messenger's tests: the relay and S3's signed links, each a small HTTP/1.1 server over TLS 1.3 on loopback,
-//! with certificates made at run time. What it answers, each test says itself, and it can be late, cut or wrong.
+//! For the messenger's tests: the relay and AWS, each a small HTTP/1.1 server over TLS 1.3 on loopback, with certificates
+//! made at run time. What it answers, each test says itself, and it can be late, cut or wrong.
 
 #[cfg(test)]
 pub(crate) mod server {
@@ -42,6 +42,8 @@ pub(crate) mod server {
         Whole(u16, Vec<(&'static str, String)>, Vec<u8>),
         /// These bytes, then the end of the connection.
         Raw(Vec<u8>),
+        /// These bytes and nothing more, on a connection that stays.
+        Stops(Vec<u8>),
         /// Nothing, on a connection that stays.
         Silent,
         /// This one, but only after a while.
@@ -70,6 +72,39 @@ pub(crate) mod server {
     /// A refusal of the relay.
     pub(crate) fn refusal(code: ai_env_messenger::wire::Code, text: &str) -> Answer {
         json(code.status(), &serde_json::json!({"error": {"code": code, "text": text}}))
+    }
+
+    /// The relay's answer to `asked`, if that is about an upload: it has a place for each, and takes the bytes.
+    pub(crate) fn takes_files(asked: &Asked) -> Option<Answer> {
+        if asked.line == "POST /v1/files" {
+            return Some(json(200, &serde_json::json!({"uploads": [{"upload": uuid::Uuid::now_v7().to_string(), "expires_at": unix_now() + 3_600}]})));
+        }
+        Some(json(200, &serde_json::json!({"upload": asked.line.strip_prefix("PUT /v1/files/")?})))
+    }
+
+    fn file_head(info: &Value) -> Vec<(&'static str, String)> {
+        let info: ai_env_messenger::wire::FileInfo = serde_json::from_value(info.clone()).unwrap();
+        [relays(), vec![("ai-env-msg-file", info.to_header())]].concat()
+    }
+
+    /// The relay gives `bytes` as the file `info`.
+    pub(crate) fn file(info: &Value, bytes: &[u8]) -> Answer {
+        Answer::Whole(200, file_head(info), bytes.to_vec())
+    }
+
+    /// The same file, which ends with its connection after `bytes`.
+    pub(crate) fn cut(info: &Value, bytes: &[u8]) -> Answer {
+        Answer::Raw(beginning(info, bytes))
+    }
+
+    /// The same file, which stands still after `bytes`.
+    pub(crate) fn stuck(info: &Value, bytes: &[u8]) -> Answer {
+        Answer::Stops(beginning(info, bytes))
+    }
+
+    fn beginning(info: &Value, bytes: &[u8]) -> Vec<u8> {
+        let head: String = file_head(info).iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        [format!("HTTP/1.1 200 X\r\n{head}content-length: {}\r\n\r\n", info["size"]).as_bytes(), bytes].concat()
     }
 
     /// SigV4 by its description, not by the crate that signed: the headers that came are the ones that were signed.
@@ -269,6 +304,12 @@ pub(crate) mod server {
                 None
             }
             // Until the other side goes.
+            Answer::Stops(bytes) => {
+                tls.write_all(&bytes).await.ok()?;
+                tls.flush().await.ok()?;
+                let _ = tls.read_u8().await;
+                None
+            }
             Answer::Silent => {
                 let _ = tls.read_u8().await;
                 None

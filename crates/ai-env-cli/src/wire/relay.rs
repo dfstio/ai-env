@@ -1,15 +1,16 @@
 //! S13 (plans/s13-contracts.md §V-vm): the relay's VM side as the wire and the image name it. A spawn may carry a
-//! relay session ([`RelaySpawn`], `Frame::Spawn.relay`, sent only to a shim naming `frame::CAP_RELAY_V1`). The shim
+//! relay session ([`RelaySpawn`], `Frame::Spawn.relay`, sent only to a shim naming its [`RelaySpawn::cap`]). The shim
 //! hands it, as [`RelaySpawn::session`]'s JSON on fd 3 alone, to the relay client it starts as `ai-env-net` for that
 //! spawn, and gives a `claude` argv[0] [`mcp_config_arg`] as its argv[1]. claude then starts the image's MCP server
 //! ([`MCP_BIN`], [`MCP_SERVER`] in [`MCP_CONFIG`]), which reaches the client at [`socket_path`] under
 //! [`SOCKET_DIR`]. The token is opaque here (the Mac mints it, the relay checks it); it never reaches the agent, an
 //! argv, an environment, a file or a log line. Not S11's claude relay (`shim::claudebin::relay`), which moves claude
 //! binaries between VMs.
+use crate::wire::frame::{CAP_RELAY_V1, CAP_RELAY_V2};
 use crate::wire::redact::Secret;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 /// The MCP server's name in [`MCP_CONFIG_JSON`]: claude names its tools `mcp__ai-env-relay__relay_catalog` and
@@ -66,12 +67,31 @@ pub fn socket_path(dir: &Path, leader: u32) -> PathBuf {
 pub struct RelaySpawn {
     /// The Mac-minted session token, opaque here: 1 to [`TOKEN_MAX`] bytes of [`TOKEN_BYTES`].
     pub token: Secret<String>,
-    /// The relay's private face, `<IPv4>:<port>`: a private or loopback address, a port that is not 0.
+    /// The relay's private face, `<IPv4>:<port>` or `[<IPv6>]:<port>` ([`relay_addr`]).
     pub addr: String,
-    /// The name the relay's certificate must carry: an IPv4 literal (an IP SAN) or a DNS name.
+    /// The name the relay's certificate must carry: an IPv4 literal (an IP SAN) or a DNS name. The Mac sends the relay's
+    /// one name (`egress::RELAY_NAME`), whatever the address.
     pub server_name: String,
     /// The relay CA's certificate, DER, standard base64 with padding: the client's one trust anchor.
     pub ca_der_b64: String,
+}
+
+/// An address a session may name: a private or loopback IPv4 address, or an IPv6 one of the internet (2000::/3: AWS gives
+/// a VPC no other kind, and the relay's takes no connection from outside it) or loopback; no scope, a port that is not 0.
+/// What it must not name is a public IPv4 address, which only a mistake would, nor a neighbour on the link.
+pub fn relay_addr(addr: &str) -> Result<SocketAddr, String> {
+    let at: SocketAddr = addr.parse().map_err(|_| "addr is not <IPv4>:<port> or [<IPv6>]:<port>".to_string())?;
+    if at.port() == 0 {
+        return Err("addr has port 0".into());
+    }
+    let ok = match at {
+        SocketAddr::V4(a) => a.ip().is_private() || a.ip().is_loopback(),
+        SocketAddr::V6(a) => a.scope_id() == 0 && (a.ip().segments()[0] & 0xe000 == 0x2000 || a.ip().is_loopback()),
+    };
+    if !ok {
+        return Err("addr is not a private or loopback IPv4 address, nor an internet or loopback IPv6 one".into());
+    }
+    Ok(at)
 }
 
 /// One byte of [`TOKEN_BYTES`].
@@ -94,6 +114,13 @@ fn dns_name(s: &str) -> bool {
 }
 
 impl RelaySpawn {
+    /// The cap a shim must name to get this session: [`CAP_RELAY_V2`] for an IPv6 address, which an older image's client
+    /// refuses, else [`CAP_RELAY_V1`]. Every place that sends or withholds a session asks here.
+    #[must_use]
+    pub fn cap(&self) -> &'static str {
+        if self.addr.parse::<SocketAddr>().is_ok_and(|a| a.is_ipv6()) { CAP_RELAY_V2 } else { CAP_RELAY_V1 }
+    }
+
     /// The `bad_request` rules (V-R3), in field order; the message names the field, never a value.
     pub fn check(&self) -> Result<(), String> {
         let token = self.token.expose().as_bytes();
@@ -103,13 +130,7 @@ impl RelaySpawn {
         if !token.iter().all(|&b| token_byte(b)) {
             return Err(format!("token holds a byte outside {TOKEN_BYTES}"));
         }
-        let addr: SocketAddrV4 = self.addr.parse().map_err(|_| "addr is not <IPv4>:<port>".to_string())?;
-        if addr.port() == 0 {
-            return Err("addr has port 0".into());
-        }
-        if !(addr.ip().is_private() || addr.ip().is_loopback()) {
-            return Err("addr is not a private or loopback IPv4 address".into());
-        }
+        relay_addr(&self.addr)?;
         if self.server_name.parse::<Ipv4Addr>().is_err() && !dns_name(&self.server_name) {
             return Err(format!("server_name is not an IPv4 address or a DNS name of at most {SERVER_NAME_MAX} bytes"));
         }
@@ -178,6 +199,47 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
+    /// An IPv6 session's bytes, as the client's second fixture has them.
+    const FIXTURE_V6: &str = include_str!("../../../ai-env-relay-client/tests/fixtures/session-v1-ipv6.json");
+
+    fn fixture_v6() -> RelaySpawn {
+        RelaySpawn { addr: "[2001:db8:1234:1a02::20]:7443".into(), server_name: "ai-env-relay".into(), ..fixture() }
+    }
+
+    /// The addresses a session may name, by family, and the cap each one asks of the shim: only an IPv6 address needs the
+    /// newer word, so an older image keeps its relay while that has an IPv4 address.
+    #[test]
+    fn a_session_names_an_ipv4_or_an_ipv6_relay_and_the_cap_it_needs() {
+        for (addr, cap) in [
+            ("10.42.0.20:7443", "relay_v1"),
+            ("10.42.2.20:7443", "relay_v1"),
+            ("127.0.0.1:1", "relay_v1"),
+            ("[2001:db8:1234:1a02::20]:7443", "relay_v2"),
+            ("[3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535", "relay_v2"),
+            ("[::1]:7443", "relay_v2"),
+        ] {
+            let r = RelaySpawn { addr: addr.into(), ..fixture_v6() };
+            assert_eq!((r.check(), r.cap()), (Ok(()), cap), "{addr}");
+        }
+        assert_eq!((fixture().cap(), CAP_RELAY_V1, CAP_RELAY_V2), (CAP_RELAY_V1, "relay_v1", "relay_v2"));
+        let not_ours = "addr is not a private or loopback IPv4 address, nor an internet or loopback IPv6 one";
+        for (addr, why) in [
+            ("[2001:db8::20]:0", "addr has port 0"),
+            ("[fe80::20]:7443", not_ours),
+            ("[fe80::20%3]:7443", not_ours),
+            ("[2001:db8::20%3]:7443", not_ours),
+            ("[fd00:1234::20]:7443", not_ours),
+            ("[ff02::1]:7443", not_ours),
+            ("[::]:7443", not_ours),
+            ("[4000::1]:7443", not_ours),
+            ("[::ffff:10.42.0.20]:7443", not_ours),
+            ("2001:db8::20:7443", "addr is not <IPv4>:<port> or [<IPv6>]:<port>"),
+            ("[2001:db8::20]", "addr is not <IPv4>:<port> or [<IPv6>]:<port>"),
+        ] {
+            assert_eq!(RelaySpawn { addr: addr.into(), ..fixture_v6() }.check().unwrap_err(), why, "{addr}");
+        }
+    }
+
     /// V-R3 in field order: the fixture's values are `Ok`, and so are a loopback, 172.16/12 and 192.168/16 address
     /// (built at run time, P-R89's pattern) and a DNS server name; each bad field is `Err` naming its field, and no
     /// message holds the token.
@@ -198,10 +260,9 @@ mod tests {
             (with_token(&"A".repeat(TOKEN_MAX + 1)), "token is 2049 bytes (1 to 2048)"),
             (with_token(&format!("{token} x")), "token holds a byte outside A-Za-z0-9._~+/=-"),
             (with_token(&format!("{token}\"")), "token holds a byte outside A-Za-z0-9._~+/=-"),
-            (RelaySpawn { addr: "10.42.0.20".into(), ..fixture() }, "addr is not <IPv4>:<port>"),
+            (RelaySpawn { addr: "10.42.0.20".into(), ..fixture() }, "addr is not <IPv4>:<port> or [<IPv6>]:<port>"),
             (RelaySpawn { addr: "10.42.0.20:0".into(), ..fixture() }, "addr has port 0"),
             (RelaySpawn { addr: "203.0.113.7:443".into(), ..fixture() }, "addr is not a private or loopback IPv4 address"),
-            (RelaySpawn { addr: "[::1]:7443".into(), ..fixture() }, "addr is not <IPv4>:<port>"),
             (RelaySpawn { addr: "relay.example.test:7443".into(), ..fixture() }, "addr is not <IPv4>:<port>"),
             (RelaySpawn { server_name: String::new(), ..fixture() }, "server_name is not an IPv4 address or a DNS name of at most 253 bytes"),
             (RelaySpawn { server_name: "a".repeat(SERVER_NAME_MAX + 1), ..fixture() }, "server_name is not an IPv4 address or a DNS name of at most 253 bytes"),
@@ -227,9 +288,12 @@ mod tests {
     fn the_session_payload_is_the_clients_fixture() {
         assert!(FIXTURE.ends_with("}\n"), "{FIXTURE:?}");
         assert_eq!(fixture().session().as_slice(), FIXTURE.trim_end_matches('\n').as_bytes());
+        assert_eq!(fixture_v6().session().as_slice(), FIXTURE_V6.trim_end_matches('\n').as_bytes(), "the same form with an IPv6 address: only one value has more kinds");
         assert!(FIXTURE.trim_end_matches('\n').len() <= SESSION_MAX);
         // The largest valid session still fits the client's bound.
-        let big = RelaySpawn { token: Secret::new("A".repeat(TOKEN_MAX)), addr: "10.42.255.255:65535".into(), server_name: "a".repeat(63), ca_der_b64: b64(&[0x30; CA_DER_MAX]) };
+        let big = RelaySpawn { token: Secret::new("A".repeat(TOKEN_MAX)), addr: "[3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".into(), server_name: "a".repeat(63), ca_der_b64: b64(&[0x30; CA_DER_MAX]) };
+        assert_eq!(big.check(), Ok(()));
+        assert_eq!(big.addr.len(), 47, "the longest address a session can name");
         assert!(big.session().len() <= SESSION_MAX, "{}", big.session().len());
     }
 

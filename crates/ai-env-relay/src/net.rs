@@ -1,9 +1,73 @@
-//! What the two open ports, the workers' and the messenger's, do about IPv6: how each is opened, and what is one address to
-//! the counts. The allowlist and the logs have the whole address.
+//! Who may knock at the relay's ports, and how a port is opened.
+//!
+//! The relay has no public address. The workers and the Mac come through the bastion, so all of them have its one address,
+//! and all MicroVMs have the one interface of their connector. An address therefore says which of the two sides a caller is
+//! on ([`Callers`]) and nothing more: no limit counts by it, and the logs have the side's word.
 
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use crate::config::{BASTION, PRIVATE_PEERS};
+
+/// The networks of [`Callers`] at most.
+const INSIDE_MAX: usize = 8;
+
+/// The side that a connection comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// The SSH server in front of the relay: a worker, or the Mac.
+    Bastion,
+    /// The MicroVMs' subnet.
+    Inside,
+}
+
+impl Caller {
+    /// What the logs and the status call it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Caller::Bastion => "bastion",
+            Caller::Inside => "inside",
+        }
+    }
+}
+
+/// The two sides, as the relay's settings name them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callers {
+    bastion: Option<Ipv6Addr>,
+    inside: Vec<ipnet::IpNet>,
+}
+
+impl Callers {
+    /// From `get`, the environment: `AI_ENV_RELAY_PRIVATE_PEERS`, 1 to 8 networks with commas between them, and
+    /// `AI_ENV_RELAY_BASTION`, one IPv6 address. Without the second nobody is the bastion.
+    pub fn read(get: impl Fn(&str) -> Option<String>) -> Result<Callers, String> {
+        let peers = get(PRIVATE_PEERS).ok_or_else(|| format!("{PRIVATE_PEERS} is missing"))?;
+        let parts: Vec<&str> = peers.split(',').map(str::trim).collect();
+        if parts.len() > INSIDE_MAX || parts.iter().any(|p| p.is_empty()) {
+            return Err(format!("{PRIVATE_PEERS}: 1 to {INSIDE_MAX} comma-separated networks"));
+        }
+        let network = |p: &str| p.parse::<ipnet::IpNet>().map(|n| n.trunc()).map_err(|_| format!("{PRIVATE_PEERS}: {p:?} is not a network (a.b.c.d/n or a:b::/n)"));
+        let inside = parts.into_iter().map(network).collect::<Result<_, _>>()?;
+        let bastion = match get(BASTION) {
+            None => None,
+            // A mapped address is an IPv4 one to `of`, so the bastion would never be known by it.
+            Some(v) => Some(v.trim().parse::<Ipv6Addr>().ok().filter(|ip| !ip.is_unspecified() && ip.to_ipv4_mapped().is_none()).ok_or_else(|| format!("{BASTION}: {v:?} is not one IPv6 address"))?),
+        };
+        Ok(Callers { bastion, inside })
+    }
+
+    /// Whose address `ip` is; an IPv4 one that a socket for both families gives as `::ffff:a.b.c.d` is that IPv4 address.
+    /// None: a stranger, whose connection is closed before TLS.
+    pub fn of(&self, ip: IpAddr) -> Option<Caller> {
+        let ip = ip.to_canonical();
+        if self.bastion.is_some_and(|bastion| ip == bastion) {
+            return Some(Caller::Bastion);
+        }
+        self.inside.iter().any(|n| n.contains(&ip)).then_some(Caller::Inside)
+    }
+}
 
 /// What the kernel answers when it has no such family of addresses at all (EAFNOSUPPORT); std has no name for it.
 const NO_SUCH_FAMILY: i32 = if cfg!(target_os = "linux") { 97 } else { 47 };
@@ -26,59 +90,57 @@ fn is_no_ipv6(e: &io::Error) -> bool {
     e.raw_os_error() == Some(NO_SUCH_FAMILY) || e.kind() == io::ErrorKind::AddrNotAvailable
 }
 
-/// What `ip` is to every limit, ban, bucket, count and "known" mark: an IPv4 address itself, an IPv6 address its /64. The
-/// smallest network that a host gets is a /64, so by its whole address it would be somebody new with each connection.
-pub(crate) fn counted_as(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
-        v4 => v4,
-    }
-}
-
-/// The /48 that an IPv6 address is in, for the bucket that all strangers of a /48 have together; none for an IPv4 address.
-/// One customer can have a whole /48, so its host could come from the next of 65,536 /64 with each connection. The /48 is
-/// written as its `::1`, which [`counted_as`] gives for no address: both can be keys of one map.
-pub(crate) fn site_of(ip: IpAddr) -> Option<IpAddr> {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => Some(Ipv6Addr::from_bits(v6.to_bits() >> 80 << 80 | 1).into()),
-        IpAddr::V4(_) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    #[test]
-    fn an_ipv6_address_counts_as_its_slash_64_and_an_ipv4_one_as_itself() {
-        let ip = |s: &str| s.parse::<IpAddr>().expect("an address");
-        for (given, counted) in [
-            ("198.51.100.7", "198.51.100.7"),
-            ("::ffff:198.51.100.7", "198.51.100.7"),
-            ("2001:db8:1:2::", "2001:db8:1:2::"),
-            ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"),
-            ("2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::"),
-            ("2001:db8:1:3::1", "2001:db8:1:3::"),
-            ("::1", "::"),
-        ] {
-            assert_eq!(counted_as(ip(given)), ip(counted), "{given}");
-        }
+    fn read(peers: Option<&str>, bastion: Option<&str>) -> Result<Callers, String> {
+        Callers::read(|name| match name {
+            PRIVATE_PEERS => peers.map(str::to_string),
+            BASTION => bastion.map(str::to_string),
+            _ => panic!("{name} is none of its two names"),
+        })
     }
 
+    /// The bastion is one address and not its network: a neighbour in the same /64 is a stranger.
     #[test]
-    fn an_ipv6_address_has_its_slash_48_and_an_ipv4_one_none() {
-        let ip = |s: &str| s.parse::<IpAddr>().expect("an address");
-        for (given, site) in [
-            ("198.51.100.7", None),
-            ("::ffff:198.51.100.7", None),
-            ("2001:db8:1::", Some("2001:db8:1::1")),
-            ("2001:db8:1:ffff:ffff:ffff:ffff:ffff", Some("2001:db8:1::1")),
-            ("2001:db8:2::", Some("2001:db8:2::1")),
+    fn a_caller_is_the_bastion_or_a_microvm_or_a_stranger() {
+        let callers = read(Some("2001:db8:0:1::/64, 10.42.1.0/24"), Some("2001:db8:0:9::17")).expect("good");
+        for (ip, who) in [
+            ("2001:db8:0:9::17", Some(Caller::Bastion)),
+            ("2001:db8:0:9::18", None),
+            ("2001:db8:0:9::", None),
+            ("2001:db8:0:1::17", Some(Caller::Inside)),
+            ("2001:db8:0:1:ffff:ffff:ffff:ffff", Some(Caller::Inside)),
+            ("2001:db8:0:2::17", None),
+            ("10.42.1.10", Some(Caller::Inside)),
+            ("::ffff:10.42.1.10", Some(Caller::Inside)),
+            ("::ffff:10.42.2.10", None),
+            ("10.42.0.10", None),
+            ("127.0.0.1", None),
+            ("::1", None),
         ] {
-            assert_eq!(site_of(ip(given)), site.map(ip), "{given}");
-            assert_ne!(site_of(ip(given)), Some(counted_as(ip(given))), "{given}");
+            assert_eq!(callers.of(ip.parse().expect("an address")), who, "{ip}");
         }
+        assert_eq!([Caller::Bastion, Caller::Inside].map(Caller::word), ["bastion", "inside"]);
+    }
+
+    /// Without a bastion its door admits nobody, and a bad setting never opens one.
+    #[test]
+    fn the_two_settings_of_the_callers_are_checked() {
+        let none = read(Some("10.42.1.0/24"), None).expect("good");
+        assert_eq!((none.of("2001:db8:0:9::17".parse().expect("an address")), none.of("::".parse().expect("an address"))), (None, None));
+        for bad in ["", "10.42.0.9", "::ffff:10.42.0.9", "::", "2001:db8:0:9::17/128", "2001:db8:0:9::17,2001:db8:0:9::18", "[2001:db8:0:9::17]", "bastion"] {
+            let why = read(Some("10.42.1.0/24"), Some(bad)).expect_err(bad);
+            assert!(why.starts_with(BASTION), "{bad}: {why}");
+        }
+        let nine = (1..=9).map(|i| format!("10.42.{i}.0/24")).collect::<Vec<_>>().join(",");
+        for bad in [None, Some(""), Some("10.42.1.0/33"), Some("10.42.1.0/24,"), Some("10.42.1.10"), Some(nine.as_str())] {
+            let why = read(bad, Some("2001:db8:0:9::17")).expect_err("refused");
+            assert!(why.starts_with(PRIVATE_PEERS), "{bad:?}: {why}");
+        }
+        assert!(read(Some(nine.rsplit_once(',').expect("nine").0), None).is_ok(), "eight");
     }
 
     /// A machine without IPv6: the socket cannot be made, or `::` is nobody's address there. Every other fault, and every

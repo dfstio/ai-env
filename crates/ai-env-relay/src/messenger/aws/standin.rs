@@ -1,7 +1,6 @@
 //! The calls against the stand-ins for S3 and DynamoDB (`tests/common/aws.rs`), which know the services' rules: that what
 //! the client asks is understood, and what each trouble leaves behind.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +10,7 @@ use bytes::Bytes;
 use super::dynamo::{Item, Key, NotWritten, Page, Query, Value, When, Write};
 use super::s3::Put;
 use super::script::{pass, until, At, NOW};
+use super::s3::Bucket;
 use super::{Aws, Fault, Place};
 use crate::serve::Clock;
 use crate::test_aws::{Cloud, Service, Trouble, BUCKET, REGION, TABLE};
@@ -73,6 +73,33 @@ fn set(sk: &str, n: u64, when: Vec<When>) -> Write {
 
 fn hash(bytes: &[u8]) -> String {
     hex::encode(super::sha256(bytes))
+}
+
+/// Brings `bytes`, which were announced as `file`: whether that is there now.
+async fn bring(bucket: &Bucket, key: &str, file: &[u8], bytes: &[u8]) -> Result<bool, Fault> {
+    let mut upload = bucket.upload(key, file.len() as u64, &hash(file)).await?;
+    for piece in bytes.chunks(65_536) {
+        if !upload.piece(Bytes::copy_from_slice(piece)).await {
+            break;
+        }
+    }
+    bucket.uploaded(upload, key, &hash(file)).await
+}
+
+/// All of an object, or what came before the fault.
+async fn fetch(bucket: &Bucket, key: &str, version: &str, size: usize) -> (Vec<u8>, Option<Fault>) {
+    let mut bytes = Vec::new();
+    let mut download = match bucket.download(key, version, size as u64).await {
+        Ok(download) => download,
+        Err(fault) => return (bytes, Some(fault)),
+    };
+    loop {
+        match download.next().await {
+            Ok(Some(piece)) => bytes.extend_from_slice(&piece),
+            Ok(None) => return (bytes, None),
+            Err(fault) => return (bytes, Some(fault)),
+        }
+    }
 }
 
 #[tokio::test]
@@ -194,41 +221,30 @@ async fn the_bucket_understands_every_call() {
     let rig = Rig::new().await;
     let (bucket, file) = (rig.aws.bucket(), (0..200_000u32).map(|n| (n % 251) as u8).collect::<Vec<_>>());
     assert_eq!(bucket.head("upload/a/1").await, Ok(None));
-    let link = bucket.upload_link("upload/a/1", file.len() as u64, &hash(&file), 600).unwrap();
-    // The link takes these bytes only, and only once.
-    assert_eq!(rig.cloud.follow("PUT", &link.url, &link.headers, &vec![0; file.len()]).await.0, 400);
-    assert_eq!(rig.cloud.follow("PUT", &link.url, &link.headers, &file).await.0, 200, "{:?}", rig.cloud.refused());
-    assert_eq!(rig.cloud.follow("PUT", &link.url, &link.headers, &file).await.0, 412);
+    // It takes the bytes that were announced only, and only once.
+    assert_eq!(bring(&bucket, "upload/a/1", &file, &vec![0; file.len()]).await, Ok(false));
+    assert_eq!(bucket.head("upload/a/1").await, Ok(None));
+    assert_eq!(bring(&bucket, "upload/a/1", &file, &file).await, Ok(true), "{:?}", rig.cloud.refused());
+    assert_eq!(bring(&bucket, "upload/a/1", &file, &file).await, Ok(true));
+    assert_eq!(bring(&bucket, "upload/a/1", b"other", b"other").await, Ok(false));
+    assert_eq!(rig.cloud.refused().iter().filter(|r| r.contains("412")).count(), 2, "{:?}", rig.cloud.refused());
     let head = bucket.head("upload/a/1").await.unwrap().unwrap();
     assert_eq!((head.size, head.sha256.as_deref()), (200_000, Some(hash(&file).as_str())));
-    let read = async |most: Option<u64>| {
-        let mut pieces = bucket.read("upload/a/1", &head.version, most).await.unwrap();
-        let mut bytes = Vec::new();
-        while let Some(piece) = pieces.next().await.unwrap() {
-            bytes.extend_from_slice(&piece);
-        }
-        bytes
-    };
-    assert!(read(None).await == file && read(Some(300_000)).await == file);
-    assert_eq!(read(Some(8_192)).await, &file[..8_192]);
+    assert!(fetch(&bucket, "upload/a/1", &head.version, file.len()).await == (file.clone(), None));
+    assert_eq!(fetch(&bucket, "upload/a/1", &head.version, file.len() - 1).await, (vec![], Some(Fault::Malformed)), "another size");
+    assert_eq!(fetch(&bucket, "upload/a/1", "another", file.len()).await, (vec![], Some(Fault::Refused("NoSuchVersion".into()))));
     let (put, version) = bucket.copy("upload/a/1", &head.version, "record/x/file-1", &hash(&file)).await.unwrap();
     let copy = bucket.head("record/x/file-1").await.unwrap().unwrap();
     assert_eq!((put, version.as_str(), copy.sha256), (Put::Written, copy.version.as_str(), head.sha256.clone()));
     assert_eq!(bucket.copy("upload/a/1", &head.version, "record/x/file-1", &hash(&file)).await, Ok((Put::Same, version.clone())));
-    let link = bucket.download_link("record/x/file-1", &version, 300).unwrap();
-    let (status, headers, bytes) = rig.cloud.follow("GET", &link.url, &link.headers, b"").await;
-    assert!((status, headers["content-disposition"].as_str(), headers["content-type"].as_str()) == (200, "attachment", "application/octet-stream") && bytes == file);
-    rig.cloud.set_now(NOW + 301);
-    assert_eq!(rig.cloud.follow("GET", &link.url, &link.headers, b"").await.0, 403, "its time is over");
-    rig.cloud.set_now(NOW);
+    assert!(fetch(&bucket, "record/x/file-1", &version, file.len()).await == (file, None));
     let text = Bytes::from_static(b"{}");
     assert_eq!(bucket.put("record/x/message.json", text.clone(), "application/json").await, Ok(Put::Written));
     assert_eq!(bucket.put("record/x/message.json", text, "application/json").await, Ok(Put::Same));
     assert_eq!(bucket.put("record/x/message.json", Bytes::new(), "application/json").await, Ok(Put::Other));
     assert_eq!(bucket.put("record/x/empty", Bytes::new(), "text/plain").await, Ok(Put::Written));
-    let empty = bucket.head("record/x/empty").await.unwrap().unwrap();
-    assert_eq!(bucket.read("record/x/empty", &empty.version, Some(10)).await.unwrap().next().await, Ok(None));
     assert_eq!(bucket.put("elsewhere", Bytes::new(), "text/plain").await, Err(Fault::Refused("AccessDenied".into())));
+    assert_eq!(bring(&bucket, "elsewhere", b"file", b"file").await, Err(Fault::Refused("AccessDenied".into())));
     rig.all_understood();
 }
 
@@ -271,31 +287,47 @@ async fn a_put_and_a_copy_come_to_the_same_end_through_every_trouble() {
     assert_eq!(bucket.copy("record/source", "another", "record/none", &hash(b"file")).await, Err(Fault::Refused("NoSuchVersion".into())));
 }
 
+/// A file is moved once: what goes wrong is said, and nothing is tried again. What S3 has afterwards is a whole file or none.
 #[tokio::test]
-async fn a_read_that_is_cut_is_a_fault_and_one_that_never_began_repeats() {
+async fn a_file_on_its_way_meets_every_trouble_once() {
     let rig = Rig::new().await;
-    let bucket = rig.aws.bucket();
-    bucket.put("record/source", vec![7; 100_000].into(), "text/plain").await.unwrap();
+    let (bucket, file) = (rig.aws.bucket(), vec![7; 300_000]);
+    bucket.put("record/source", file.clone().into(), "text/plain").await.unwrap();
     let version = bucket.head("record/source").await.unwrap().unwrap().version;
-    rig.trouble(Service::S3, "S3 GET", &Trouble::Status(503, "SlowDown"), 1);
-    rig.trouble(Service::S3, "S3 GET", &Trouble::HangUp, 1);
-    rig.trouble(Service::S3, "S3 GET", &Trouble::Cut, 1);
-    let mut pieces = bucket.read("record/source", &version, None).await.unwrap();
-    let mut bytes = 0;
-    let end = loop {
-        match pieces.next().await {
-            Ok(Some(piece)) => bytes += piece.len(),
-            other => break other,
-        }
-    };
-    assert_eq!((bytes, end), (50_000, Err(Fault::Unavailable)));
+    let denied = || Fault::Refused("AccessDenied".into());
+    for (n, (trouble, up, down)) in [
+        (Trouble::Status(500, "InternalError"), Err(Fault::Unavailable), (0, Some(Fault::Unavailable))),
+        (Trouble::Status(403, "AccessDenied"), Err(denied()), (0, Some(denied()))),
+        (Trouble::Early(500, "InternalError"), Err(Fault::Unavailable), (0, Some(Fault::Unavailable))),
+        (Trouble::Early(403, "AccessDenied"), Err(denied()), (0, Some(denied()))),
+        (Trouble::Throttle, Err(Fault::Unavailable), (0, Some(Fault::Unavailable))),
+        (Trouble::HangUp, Err(Fault::Unavailable), (0, Some(Fault::Unavailable))),
+        // The file is there, and the next try finds it.
+        (Trouble::Lost, Err(Fault::Unavailable), (0, Some(Fault::Unavailable))),
+        (Trouble::Garbage, Err(Fault::Malformed), (0, Some(Fault::Malformed))),
+        (Trouble::Huge, Err(Fault::Malformed), (0, Some(Fault::Malformed))),
+        (Trouble::Cut, Ok(true), (150_000, Some(Fault::Unavailable))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (key, before) = (format!("upload/a/{n}"), rig.cloud.calls().len());
+        rig.trouble(Service::S3, "S3 PUT", &trouble, 1);
+        assert_eq!(bring(&bucket, &key, &file, &file).await, up, "{trouble:?}");
+        rig.trouble(Service::S3, "S3 GET", &trouble, 1);
+        let (bytes, fault) = fetch(&bucket, "record/source", &version, file.len()).await;
+        assert_eq!((bytes.len(), fault), down, "{trouble:?}");
+        assert_eq!(rig.cloud.calls().len() - before, 2, "{trouble:?}: one try each");
+        assert_eq!(bring(&bucket, &key, &file, &file).await, Ok(true), "{trouble:?}");
+        assert!(rig.cloud.object(&key).unwrap() == file);
+    }
+    rig.all_understood();
 }
 
-/// The stand-in ends the keys at the time in the file; the client a minute before, and a link of theirs ends with them.
+/// The stand-in ends the keys at the time in the file; the client a minute before.
 #[tokio::test]
 async fn new_keys_are_used_as_soon_as_they_are_read() {
     let rig = Rig::new().await;
-    let link = rig.aws.bucket().download_link("record/a", "v", 600).unwrap();
     for minute in [59, 118, 177] {
         rig.clock.0.store(NOW + minute * 60, Ordering::SeqCst);
         rig.cloud.set_now(NOW + minute * 60);
@@ -305,7 +337,6 @@ async fn new_keys_are_used_as_soon_as_they_are_read() {
         rig.clock.0.store(NOW + minute * 60 + 3_540, Ordering::SeqCst);
         assert_eq!(rig.aws.keys_until(), None);
     }
-    assert_eq!(rig.cloud.follow("GET", &link.url, &BTreeMap::new(), b"").await.0, 400);
 }
 
 /// The answer is late by more than a try's time: the work was done, and the repeats say so.

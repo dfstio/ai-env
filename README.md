@@ -344,12 +344,14 @@ ai-env relay  allow ID --key KEY --sources GLOBS [--tls-key P256]|--token-signer
                                                           #   whitelist and token signers, as ai-env-deployer only (S13); --tls-key also issues
                                                           #   the worker's client certificate, printed on stdout (one Touch ID); --grants binds a
                                                           #   token signer to the grants it may mint tokens for
-ai-env relay  allow-ip CIDR --label ID [--not-after YYYY-MM-DD] [--wide] | allow-ip --mine [--hours N] | revoke-ip CIDR|--label ID   # the networks the
-                                                          #   relay's public face admits, as ai-env-deployer only; --mine: this Mac's address, 24 h
+ai-env relay  allow-ip CIDR --label ID [--not-after YYYY-MM-DD] [--wide] | allow-ip --mine [--hours N] | revoke-ip CIDR|--label ID   # the IPv4 networks
+                                                          #   that a relay with a public address admits, as ai-env-deployer only; retired (exit 2) with that relay
 ai-env relay  grant GRANT RULE… | grant GRANT --remove | tls init [--force] | tls rotate   # the grants' rules (which open nothing by themselves), the relay CA and
                                                           #   its certificate, as ai-env-deployer only (tls rotate: one Touch ID; S13)
 ai-env relay  status [--json] [--local] | start | stop    # the relay instance, as ai-env-ops (--local: this Mac's keys and agent only,
                                                           #   no AWS, no Touch ID; S13)
+ai-env relay  way key | start | stop | status             # this Mac's tunnel to the relay: its key for the bastion, made once, and its program, which
+                                                          #   the messenger starts by itself (a worker on this Mac: `start` once); no AWS, no Touch ID
 ai-env relay  access SESSION --allow G [--days N] | access SESSION --remove G | access --list [--json]   # a chat's approvals in the relay, which a
                                                           #   [relay].restricted source needs beside an agent token, as ai-env-ops: applied within
                                                           #   about 70 s, with no restart (S13); such a grant only to a chat of a sole_vm workspace,
@@ -652,15 +654,19 @@ knob) instead of `"sdk"`. The live Makefile targets drop all three; `make s4-smo
 
 `--egress vpc` VMs get the stack's network connector `ai-env-egress` (the default once
 `make infra-status WRITE=1` wrote `[aws] egress_connector_arn`). Its subnet, 10.42.1.0/24 of a dedicated
-VPC, has no route but `local`; its security group allows only TCP 3128 to the proxy's address and,
-since S13, TCP 7443 to the relay's (10.42.0.20), and its network ACL only those and the replies. So a VM
-has two ways out. The first is a squid proxy (t4g.nano, 10.42.0.10) that
+VPC, has no route but `local`; its security group allows only TCP 3128 to the proxy's address and TCP
+7443 to the relay's one address (with the messenger also 8443), and its network ACL only those and the
+replies. So a VM has two ways out. The first is a squid proxy (t4g.nano, 10.42.0.10) that
 tunnels CONNECT to port 443 of exactly the allowlisted hosts — the stack's `allow` list plus
 per-workspace extras, minus suspended hosts — and refuses everything else: plain HTTP, other ports, IP
 literals, names that resolve to private, loopback or link-local addresses, clients outside the VM
-subnet. The second (S13) is the relay's private port, 10.42.0.20:7443, which answers only the relay's
-catalog and calls, behind TLS 1.3 and a session token the Mac minted (stage S13, below); a vpc spawn's
-`no_proxy` holds that address, so it never goes through squid. The VPC has no Amazon DNS
+subnet. The second (S13) is the relay's port for VMs, 7443, which answers only the relay's catalog and
+calls, behind TLS 1.3 and a session token the Mac minted (stage S13, below); a vpc spawn's `no_proxy`
+holds the relay's two private IPv4 addresses, the old relay's and the new one's, and its name, so it never
+goes through squid. VMs reach the relay over IPv6: each has an address of the VPC's own block, no route
+leads out of the VPC, and the one rule for IPv6 names the relay's address alone (`vmNetwork` in
+`infra/egress-config.json`: `DualStack`, or `IPv4`, which reaches it at 10.42.2.20 and gives the VMs no
+IPv6). The VPC has no Amazon DNS
 (`enableDnsSupport` off; DHCP hands out public resolvers that only the proxy may reach), so a VM
 resolves nothing itself; its tools go through the proxy
 (`ai-env egress env` prints `https_proxy` and friends). The only DNS a VM reaches is the platform's
@@ -698,7 +704,7 @@ still get created).
   and nowhere else; S9's transcripts bucket is the one AWS host the stack's own `allow` list holds, see
   "S3 through the proxy"), `egress reload [--if-changed]`, `egress status` (connector, ENIs, routes,
   security groups, NACL, VPC DNS and DHCP, no endpoint but S9's S3 gateway endpoint on the proxy's route
-  table, no NAT or peering, no IPv6 but the relay's, the transcripts bucket's settings, the proxy serving exactly the
+  table, no NAT, no peering but the bastion's, IPv6 only where the relay needs it (stage S13, "**Egress.**"), the transcripts bucket's settings, the proxy serving exactly the
   parameters the stack rendered; any drift is exit 1), `egress env` (no AWS call), `proxy stop|start|patch`.
   `egress allow` (adding or `--remove`) writes `extras`, which widens what every vpc VM may reach, so
   it needs the deployer: as ai-env-ops it is refused before any Touch ID or AWS call (exit 9, naming
@@ -709,8 +715,8 @@ still get created).
 - **`egress check`** starts its own `--egress vpc --shell` VM and runs, through the platform shell,
   curl and dig cases: direct egress and DNS must be closed, the allowlist must answer (401 from the API)
   and refuse the rest; since S9, S3 must take our transcripts bucket alone (seven more cases: "S3
-  through the proxy"); since S13, a VM must not reach the relay's internet face (two more, 36 in all:
-  stage S13). The case markers are VM-reported, so a pass also needs the VM-independent
+  through the proxy"); a VM must reach nothing of the relay but its two ports for VMs, and nothing of the
+  bastion (stage S13). The case markers are VM-reported, so a pass also needs the VM-independent
   network verification of `egress status` and squid's own log lines (from CloudWatch) for the run's
   tunnels and denials. A pass is recorded in `state/egress-verified.toml` for that image version and
   connector and bound to the connector as the network verification judged it (its Id, network
@@ -745,6 +751,8 @@ still get created).
 make test-proxy                # squid on AL2023 in Docker: the allowlist, rebinding, reload, rollback (+ real systemd); no AWS
 make preview-scratch [EGRESS_MODE=firewall] [NEGATIVE=…]   # read-only Pulumi preview + the plan check and its negatives
                                #   (this shell's own credentials, an agent's account)
+make infra-plans               # keyless and offline, a few minutes: the program and the plan check over made-up plans, from the live
+                               #   stack's resources through every RELAY_ENTRANCES, forward and back; then what both must refuse
 make deploy                    # (the stack's passphrase: one Touch ID unless set; then the deployer: one paste) plan check +
                                #   replacement guard, pulumi up, connector-wait, proxy reload, egress status (its preview runs
                                #   --non-interactive: it unseals the sealed passphrase, and refuses without one: Identities)
@@ -2630,10 +2638,10 @@ make test-aws S12=1   # S12's live tests (live_s12_*): DeleteObjects' checksum, 
 ### The relay: data sources for remote chats (stage S13)
 
 **What changes.** A remote chat can now read data the developer gives it an agent token for (service logs,
-metrics, a SQL database, an HTTP API) through the relay, a small EC2 instance in the stack. VMs reach it
-privately, on 10.42.0.20:7443; workers, small programs beside each data source (on a server inside
-its private network, or on this Mac), dial it from the internet on port 443 of its Elastic IP or its IPv6 address, from
-addresses on its allowlist, and answer its calls. Each source's credential stays on its worker: the
+metrics, a SQL database, an HTTP API) through the relay, a small EC2 instance in the stack with no public
+address. VMs reach it privately, on its port 7443; workers, small programs beside each data source (on a
+server inside its private network, or on this Mac), reach its port 443 through a bastion, each over an SSH
+connection of its own, and answer its calls. Each source's credential stays on its worker: the
 relay and the VM hold none. ai-env
 holds only the protocol, a public SDK and generic code; the workers that reach real sources live in
 private repositories, and ai-env never names a private source, host or grant. S13's second track, work
@@ -2654,11 +2662,15 @@ request by `source` too, since the client filters that same list: the cure is to
 (a new chat, a retry, a move; never a reattach) asks this Mac's `ai-env relay agent` for a session
 token within 2 s. It brings the chat to the relay and opens no source. The token names the VM, the spawn, the chat
 and the grant (the workspace's `relay_grant`, else `[relay].grant`), and lives at most 8 h, never past the VM's wall.
-With no grant, a VM whose shim does not name `relay_v1`, no `state/relay-ca.der` (`ai-env relay tls init` never ran
+With no grant, a VM whose shim does not name what the relay's address needs (`relay_v1` for an IPv4 address,
+`relay_v2` for an IPv6 one), no `state/relay-ca.der` (`ai-env relay tls init` never ran
 here) or no agent, the chat starts as before, without the tools (the ask never delays a spawn past
 its 2 s); `session_remote_start` records the outcome (`relay=WORD`: `minted`, `no_cap`, `no_ca`,
-`no_agent`, …), and with a grant set a missing agent gives the chat one note
-(`relay: no relay agent answers on this Mac …`). The wrapper asks no Touch ID for it: the agent holds
+`old_image`, `no_agent`, …), and with a grant set a missing agent gives the chat one note
+(`relay: no relay agent answers on this Mac …`). A chat in a VM of an image from before the relay's IPv6
+address gets one too (`relay: this VM's image is older than the relay: end it, the next one has the relay
+again`). A chat keeps the relay's address that it started with: `relay_vm_address` in `state/infra.toml`,
+which `make infra-status WRITE=1` writes. The wrapper asks no Touch ID for it: the agent holds
 the keys.
 
 **Agent tokens: what opens a source.** No call succeeds without one, at the relay or at the worker, and no setting
@@ -2926,7 +2938,7 @@ keygen --force` and allow its session key instead.
 the spawn's credential delivery to its own VM only, behind the credential gate. The shim hands it on
 fd 3 to `ai-env-relay-client`, started as ai-env-net (uid 999), one per spawn: it serves
 `/run/ai-env/relay/<pid>.sock` to that spawn's processes alone (the agent's uid, under that claude),
-dials 10.42.0.20:7443 over TLS 1.3 with a hybrid key exchange (the relay's TLS, below) and the relay CA
+dials port 7443 of the address in its session over TLS 1.3 with a hybrid key exchange (the relay's TLS, below) and the relay CA
 as its one trust anchor, and ends with its
 claude. The shim adds `--mcp-config=/etc/ai-env/relay-mcp.json` to such a spawn's claude, which starts
 `ai-env-relay-mcp`, a stdio MCP server that finds its chat's socket and never holds the session token: no process of
@@ -2934,97 +2946,207 @@ the agent, and no file, argv, environment, log or audit row, holds it. An agent 
 lies in the project's `.env`, where the MCP server and every other process of the agent read it, so whoever runs in the VM
 can use it until it ends. That is why it names few sources and lasts hours, or 7 days at most. The image gains these
 three files (the two programs in `/usr/local/bin`; MANIFEST, the Dockerfile's gate and `/validate`
-check them), and a shim that finds the client and the config names the cap `relay_v1`; the Mac sends
-a relay session to no other. The version is 0.12.0 and an image deploy is due; until it has run, doctor says
+check them), and a shim that finds the client and the config names the caps `relay_v1` and `relay_v2` (it
+takes an IPv6 address); the Mac sends a relay session only to a shim that names the one its address needs. The
+relay's certificate is checked against the name `ai-env-relay`, whatever address the session has. The version is 0.12.0 and an image deploy is due; until it has run, doctor says
 `[NO ] image shim 0.11.0 ≠ ai-env 0.12.0  <- make deploy, then make infra-status WRITE=1`. The shim's
 hidden `--relay-client` and `--relay-mcp-config` are test flags (no help text).
 
-**The instance.** `ai-env-relay`, a t4g.nano in the proxy subnet at 10.42.0.20 with an Elastic IP and one IPv6 address for
-the workers, costs about $8 a month and runs all the time (`make proxy-stop` leaves it up). Its
-security group admits 443 from anywhere and 7443 from the VM security group only (and 8443 from anywhere with the
-messenger, whose part of the stack has a section of its own below); the allowlist (below)
-narrows 443 on the instance itself, so changing it takes no deploy. It is administered
-through SSM only: its configuration reaches it as SSM parameters; it has no key pair and no port 22,
-no SSM command or session reaches it, IMDSv2 has a hop limit of 1 and neither of its boot scripts holds a secret.
+**The instance.** `ai-env-private-relay`, a t4g.micro in a subnet of its own (10.42.2.0/24) at two fixed addresses:
+10.42.2.20, and one IPv6 address, host `::20` of the third /64 of the block that AWS gave the VPC. It costs about $8 a
+month and runs all the time (`make proxy-stop` leaves it up). It has no public IPv4 address, not even for its first
+boot, and nothing on the internet can open a connection to it:
+
+- its route table has `::/0` to an egress-only gateway, which lets answers in and never a new connection, and one more
+  route, to the bastion's one address. It has no IPv4 route: IPv4 is for the two gateway endpoints (S3 and DynamoDB) alone;
+- its security group `ai-env-private-relay` admits port 443 (and 8443 with the messenger) from the bastion's one address,
+  port 7443 (and 8443) from the VMs' security group, and ICMPv6 "packet too big". No rule names a network;
+- it is administered through SSM only: its configuration reaches it as SSM parameters; it has no key pair and no port 22,
+  no SSM command or session reaches it, IMDSv2 has a hop limit of 1 and neither of its boot scripts holds a secret.
+
 Its binary is hash-pinned: `make relay-artifact` cross-builds it (aarch64, the shim's glibc ceiling;
 `--locked`, so from the reviewed `Cargo.lock`)
 into `target/relay/` with `relay.json` (`make deploy`, `make preview` and `make deploy-policies` run it
-first), and the deploy uploads it and pins its SHA-256 in the parameter `artifact`. The reload unit
+first), and the deploy uploads it and pins its SHA-256 in the parameter `binary`. The reload unit
 (`ai-env-relay-reload`, every minute) fetches
-`/ai-env/relay/{artifact,workers,grants,token-signers,agent-key,agent-revoked,peers,access,tls}` in one call, checks
-each value, swaps them into the relay's live directory, loads the allowlist into the kernel and installs the pinned
-binary when it changed, going back to the previous one if it does not start. The weekly patch
+`/ai-env/relay/{binary,workers,grants,token-signers,agent-key,agent-revoked,access,tls}` in one call, checks
+each value, swaps them into the relay's live directory and installs the pinned binary when it changed, going back to
+the previous one if it does not start. The weekly patch
 (`ai-env-relay-patch`, Sundays from 03:30 UTC) runs `dnf upgrade --security`, then restarts the relay,
 or reboots when dnf says so. The relay fails closed while a list or its certificate is missing or
-stale, never calls AWS (only its messenger does, below), and logs ids and hashes (one request line per call, with the agent token's id as `jti`, never the
-token, a parameter or a result), with the peer's address on its peer and tunnel lines alone. A tunnel line's `kx` is
+stale, never calls AWS (only its messenger does, below), and logs ids and hashes (one request line per call, with the
+agent token's id as `jti`, never the token, a parameter or a result). A line names the side that a connection came
+from, `bastion` or `inside` (the MicroVMs), and not its address, which is the same for everybody on that side. A tunnel
+line and a line about port 443 have the first 12 digits of the certificate's SHA-256 as `cert`, so a refused server
+can still be told from the others. A tunnel line's `kx` is
 the key exchange of the worker's connection: `secp384r1mlkem1024` or `x25519mlkem768`, which are hybrid, or `x25519`,
 `secp384r1` or `other`, which count as classical. The status line, every 5 minutes, counts the TLS handshakes
 completed on both faces since the relay started, `kx_hybrid` and `kx_classic`. `make relay-logs` tails its log
-group `/ai-env/relay` (ops: one Touch ID; `SINCE=1h`, `FOLLOW=1`), whose streams are `reload`, `relay`
-and `requests`, and `patch` after its first weekly run. The CloudWatch agent runs as `cwagent`, never
+group `/ai-env/relay` (ops: one Touch ID; `SINCE=1h`, `FOLLOW=1`), whose streams are `reload`, `relay`,
+`requests` and `proof`, and `patch` after its first weekly run. The CloudWatch agent runs as `cwagent`, never
 root, and logrotate every 5 minutes, so a log past its 20 MB waits at most that long. The reload's line
 ends `why=…` for anything it found: `disk` with the root volume over 90 % full and `swap` (below) fail
-nothing; any other item, such as `peers.nft: …` (the allowlist, below), makes the run `FAILED`.
+nothing; any other item makes the run `FAILED`.
 Doctor's relay row, under `ai-env as ops -- ai-env doctor`, says
-`[ok ] relay i-… running (10.42.0.20, 203.0.113.20)`, `[!! ]` when it is stopped (workers cannot
-connect and VM relay calls fail), `[-  ]` before S13's deploy, never `[NO ]`.
+`[ok ] relay i-… running (10.42.2.20, 2001:db8:…::20, no public address)`, `[!! ]` when it is stopped (workers cannot
+connect and VM relay calls fail) or runs at another address than `state/infra.toml` records, `[NO ]` when it has a
+public address, and `[-  ]` before the relay's first deploy. Below it stand the rows of this Mac's tunnel
+(`ai-env relay way status`).
+
+**The bastion.** Servers and Macs reach the relay through a small server of another network, which has a public address and
+only passes their connections on. That network asks for a VPC peering connection; this stack accepts exactly the one that
+its settings name. The bastion is not part of this stack. Its five lines are in `infra/config/<stack>.env`, which is not in
+git, and come together or not at all:
+
+```sh
+BASTION_PEERING=pcx-0123456789abcdef0   # the peering connection that the bastion's network asked for
+BASTION_IPV6=2001:db8:1:2::10           # the bastion's IPv6 address in that connection: the one source that 443 and 8443 admit
+BASTION_IPV4=203.0.113.10               # its public address, for the tunnels
+BASTION_USER=tunnel                     # the login of the tunnels
+BASTION_PORT=8022                       # its port for listed networks: 443 or 8022
+```
+
+Without them only MicroVMs reach the relay. Another bastion is these five lines and a deploy: it replaces the accepted
+connection and the relay's server (the bastion's address is in its boot script), and nothing else.
+
+**From the relay with a public address to the private one.** A stack from before this has the relay `ai-env-relay`: a server
+in the proxy's subnet with an Elastic IP. The private relay is a second server beside it, so everybody moves while both
+run, and each step can be taken back. One line of `infra/config/<stack>.env` says where the stack stands:
+
+| `RELAY_ENTRANCES=` | The stack |
+|---|---|
+| `public` | the old relay serves everybody; the private relay's network is there, still empty |
+| `both` | both relays run; new VMs still use the old one |
+| `moved` | the same; new VMs use the private one |
+| `private` | the old relay's port 443 is shut |
+| no line | finished: the old relay is gone. A new stack starts here |
+
+The steps go one at a time, forward and back; the plan check refuses any other step, by what the last deploy recorded. The
+last one, without the line, has no way back. **Write `RELAY_ENTRANCES=public` before the first deploy of this version on a
+stack that has the old relay**: without it the plan check refuses the deploy, since that would take the old relay away at
+once.
+
+What each step makes and deletes, for a stack with the messenger and without workers (their resources come on top):
+
+| Step | Made | Deleted | In all |
+|---|---|---|---|
+| before | | | 95 |
+| `public` | 13: the private relay's subnet, routes, gateway, group and rules | | 108 |
+| `public` with the `BASTION_` lines | 2: the accepted connection, the rule for its port 443 | | 110 |
+| `both`, `MESSENGER=on` | 20: the server with its three files, the VMs' rule for 7443, the messenger's 15 | | 130 |
+| `moved` | none, and nothing changes but one output | | 130 |
+| `private` | | 1: the old relay's rule for 443 from anywhere | 129 |
+| no line | | 14: the old relay's other parts | 115 |
+
+Until the last step the old relay is frozen: the program holds its server, its two objects and its parameter to the values
+that Pulumi's state has, whatever this checkout contains, so no deploy replaces it or changes its binary. The plan check
+refuses any plan that does. `make infra-plans` walks through all of this without AWS.
+
+No step needs `make deploy-policies` before it: `ai-env-deploy-dns` gets the rights to the private relay's network in the
+deploy that makes this network, and what needs them waits for it. If you run it at the step to `both`, leave `ai-env-ops` out
+(`ONLY="ai-env-deploy ai-env-deploy-egress ai-env-deploy-dns ai-env-deployer"`): its new text names the private relay's
+server, which that deploy makes, and the gate refuses a targeted update of a text that it cannot know.
 
 **Two boot scripts.** The user data is small (about 1.3 KB of EC2's 16 384 bytes). It makes the swapfile,
 fetches the boot object from the artifacts bucket (`relay/ai-env-relay-boot-…`, named for the first 16 hex
 digits of its SHA-256; the deploy puts it there), compares the file's SHA-256 with the hash rendered into the
 user data, and runs it only if they match. The boot object, `infra/relay/boot.sh` rendered, does everything else:
-the relay's user and directories, the reload and the weekly patch, the units and timers, the IMDS guard,
-the packages and the CloudWatch agent, so the boot's size has no limit. Only the deployer can write the
+the relay's user and directories, the reload, the weekly patch and the proof, the units and timers, the IMDS guard and the
+list of who may connect, the packages and the CloudWatch agent, so the boot's size has no limit. Only the deployer can write the
 object, and a replaced one runs nothing. A change to either script, or to anything the boot object embeds,
 changes the user data, so the next `make deploy` replaces the instance: its ten minutes or so are an outage, the
-Elastic IP moves to the new instance and workers dial again by themselves. Neither script runs again on a
+new instance has the same two addresses and workers dial again by themselves. Neither script runs again on a
 stop, a start or a reboot.
 
 The fetch retries for about 5 minutes (the S3 endpoint and the role's first credentials), each try cut at
 60 s. After that, or on another hash, the bootstrap stops with nothing fetched run, and it stays stopped:
 the instance runs with its swap and nothing else, no units, no timers, no relay and no CloudWatch agent,
 and `make deploy` sees no diff. A stopped bootstrap looks like this: doctor still says `running`,
-`ai-env relay status` shows the instance running, its probe not accepted and no status line, and 15 minutes
+`ai-env relay status` shows the instance running and no status line, and 15 minutes
 after the deploy `make relay-logs` holds no `ai-env-relay-reload:` line from it. The reason is on the
-script's stderr, which only the instance's system log holds, and reading that needs the account root, at
-EC2's console: no policy of the stack grants `ec2:GetConsoleOutput`, and no ai-env identity may open a session
-on the instance. With the cause fixed, a new instance brings it back: a change to `boot.sh` and `make deploy`,
+script's stderr, which only the instance's system log holds, and the deployer may read it: `ai-env as deployer -- aws ec2
+get-console-output --latest --instance-id i-… --region eu-central-1`. No ai-env identity may open a session on the
+instance or run a command there. With the cause fixed, a new instance brings it back: a change to `boot.sh` and `make deploy`,
 or `pulumi up --replace` of the instance as the deployer. A console session as the account root may also run
 the user data again, since both scripts are safe to run twice.
 
+**A server without IPv4.** The relay reaches AWS and the package mirrors over IPv6, through a gateway that lets nobody in.
+Only S3 and DynamoDB keep their IPv4 names, because their free endpoints have no other. So the user data does two things
+before it fetches the boot object. It stops systemd-resolved and writes `/etc/resolv.conf` as a plain file with the two name
+servers of `relayResolvers6` (`infra/egress-config.json`). And it sets the SSM agent to AWS's names with IPv6, so a boot that
+fails can still be looked at. Everything else here (`reload.py`, `messenger-aws.py`, the CloudWatch agent) uses those names
+too.
+
+**What a start proves.** Nobody may run a command on the relay, so after each start it says by itself what it has.
+`ai-env-relay-proof` asks for five things every 10 seconds until each is good, for 10 minutes at most, and writes a line for
+each to the log group's stream `proof`:
+
+| Item | Good when |
+|---|---|
+| `resolvers` | `/etc/resolv.conf` has the two name servers, and SSM's IPv6 name is found |
+| `lists` | the reload's last line is `ok`, of this start and at most 2 minutes old, with the certificate and the right binary |
+| `kernel` | both nftables files are loaded |
+| `packages` | the package mirrors answer |
+| `ssm` | the SSM agent holds a connection over IPv6 |
+
+```text
+ai-env-relay-proof: boot=0d4f1a2b lists=ok
+ai-env-relay-proof: boot=0d4f1a2b packages=FAILED dnf check-update ended with 1
+ai-env-relay-proof: boot=0d4f1a2b end
+```
+
+`end` is always the last line. The first 8 digits of the boot id tell one start from the next. No line has a value in it.
+
 **The swap is for good.** The user data's first step makes the 512 MiB `/swapfile`, turns it on and adds it
-to `/etc/fstab`, and nothing removes it; the root volume is encrypted, so swapped pages are too. The unit
-states `MemoryMax=320M` and `MemorySwapMax=256M` (about twice the worst overrun; the rest stays for dnf and
-the agents): at the limit the kernel moves the relay's pages to swap and OOM-kills only when none is left,
-so the worst a VM holding a token can do to the relay's memory, about 441 MiB against the 316 MiB it budgets,
-is a slowdown for those seconds and no restart. Every reload run reads `/proc/swaps` and turns the swapfile
+to `/etc/fstab`, and nothing removes it; the root volume is encrypted, so swapped pages are too. The unit states
+`MemoryMax=512M` and `MemorySwapMax=256M` (the rest stays for dnf and the agents). The worst that a VM holding a token can
+do to the relay's memory is about 455 MiB, of which the messenger may take 32, so 57 MiB are left. Beyond the limit the
+kernel moves the relay's pages to swap and ends it only when none is left: a slowdown, and no restart. Every reload run
+reads `/proc/swaps` and turns the swapfile
 on again if it is off; if it stays off, `swap` joins the line's `why=`. With the messenger, an encrypted swap of the
 same size takes the swapfile's place soon after each start (below), and counts as on.
 
-**Egress.** The VM security group and the VM subnet's network ACL gain TCP 7443 to 10.42.0.20/32 (and
-its replies), and nothing else of the relay. `egress status` checks them and adds the rows `relay-sg`
-and `relay-endpoint` (who answers on 10.42.0.20). IPv6 is the relay's alone, and only inward: a way out of a VM over IPv6
-would go around the web proxy. So `egress status` wants one IPv6 block of Amazon's on the VPC (`vpc`), `::/0` in the
-proxy's route table and no other (`ipv6-routes`), `::/0` on the relay's public ports (`relay-sg`) and in no other group
-(`ipv6-sgs`), and one address on the relay, host `::20` of the block's first /64 (`relay-endpoint`). Any other IPv6 address of
-the VMs or the proxy, route, rule or network ACL entry is drift, and so is a stack from before it, until the next `make
-deploy`. It does not read the subnets' own IPv6 blocks: the plan check refuses a program that gives the VMs' subnet one, and one
-given by hand shows once an address, a route or a rule uses it. `egress check` adds two cases, 36 in all:
-`relay-other-port` (the relay's internet face, asked from the VM without the proxy) must time out
-without a connection, and `relay-port` (its private port) is recorded, never judged. The check's rule
-is now 2 and the credential gate counts no pass of rule 1 (doctor's credential gate row says
-`passed by an earlier rule (1, now 2)`), so **after S13's deploy and `make infra-status WRITE=1`, run
+**Egress.** The VM security group and the VM subnet's network ACL let TCP 7443 (with the messenger also 8443) out to the
+relay's one address, and the replies in, and nothing else of it. A way out of a VM over IPv6 would go around the web proxy,
+so IPv6 is only where the relay needs it: the VPC has one block of Amazon's; the relay's subnet has its third /64 and the
+VMs' subnet its second one, for the way to the relay alone (the subnet keeps it also while no VM has an address of it: AWS
+takes none from a subnet in use). The VMs' route table has no route at all, the proxy's only
+`0.0.0.0/0`, the proxy's subnet no IPv6, and `::/0` goes to the egress-only gateway from the relay's subnet alone. Choose
+`vmNetwork` before `RELAY_ENTRANCES=both`: it is in the names of rules, so a later change would replace them, which the plan
+check refuses.
+
+`egress status` reads which relays the stack has from `relay_entrances` in `state/infra.toml` (no line: the old relay alone;
+`done`: the new one alone; `both`, `moved` and `private` stand between) and judges by it. These rows are what a finished
+stack may have, and any other address, route, rule or network ACL entry is drift:
+
+| Row | What it wants |
+|---|---|
+| `vpc` | one IPv6 block, Amazon's, the recorded one |
+| `ipv6-routes` | one `::/0`, in the relay's route table, to the egress-only gateway, which lets nobody in |
+| `ipv6-sgs` | IPv6 ranges in no group but the relay's, and in the VMs' the relay's address alone |
+| `peering` | none, or the bastion's alone, active; one that nobody accepted carries nothing and is only named |
+| `connector`, `enis` | the network protocol of `vmNetwork`, and at most one IPv6 address on each interface |
+| `endpoints` | S3's on the proxy's and the relay's route tables, with the messenger DynamoDB's on the relay's |
+| `relay-sg` | 443 and 8443 from the bastion's address, 7443 and 8443 from the VMs |
+| `relay-endpoint` | the relay at its private address, with its one IPv6 address and no public one |
+
+It does not read the subnets' own IPv6 blocks: the plan check does, and a block given by hand shows once an address, a route
+or a rule uses it. `egress check` asks, all without the proxy: the relay's port 443, which must time out (`relay-other-port`,
+for the new relay `private-relay-other-port`), its port 7443, recorded and never judged (`relay-port`, `private-relay-port`),
+the messenger's port (`relay-messenger`), which passes when it is open and is only recorded while the messenger is off or the
+relay restarts, and the bastion's port 443, which must be shut (`bastion-port`). A pass records the relays that it asked, and the credential gate counts none that
+did not ask the one a new chat gets. The check's rule is now 3, and the gate counts no pass of an earlier one (doctor's
+credential gate row says `passed by an earlier rule (2, now 3)`), so **after S13's deploy and `make infra-status WRITE=1`, run
 `ai-env egress check` before any remote chat**. Not before both: until `state/infra.toml` records the
 relay, its rows stay unknown and the new 7443 rules of the VM group and network ACL read as drift, so
 the check fails, and a failed check revokes the connector's records. `make deploy` itself says to run
 `ai-env egress check` (`new image version: …`) before its `make infra-status WRITE=1` hint: keep the
 order below.
 
-**Who may use it.** Seven SSM String parameters under `/ai-env/relay`, each a JSON list, created at the
+**Who may use it.** Six SSM String parameters under `/ai-env/relay`, each a JSON list, created at the
 first write and never by Pulumi (grants name private sources, which stay out of the repository and of
-Pulumi's state). The first five only the deployer writes (`ai-env relay allow`, `revoke`, `grant`,
-`allow-ip`, `revoke-ip`, `token-key publish` and `token-key promote`: as ai-env-ops, or with no runner, they are refused
+Pulumi's state). The first four only the deployer writes (`ai-env relay allow`, `revoke`, `grant`,
+`token-key publish` and `token-key promote`: as ai-env-ops, or with no runner, they are refused
 before any Touch ID or AWS call, exit 9), and ai-env-ops also writes the last two (`ai-env relay access` and `ai-env relay
 token revoke`, which have no such refusal: IAM decides):
 
@@ -3038,7 +3160,6 @@ token revoke`, which have no such refusal: IAM decides):
 - `grants`: each grant is a list of `SOURCE-GLOB/OP-GLOB` rules, a name for the sources they match. It opens none of
   them: a restricted grant says which sources need an approval, and an approval names one. A session token must name
   a grant too, which the list need not hold;
-- `peers`, the public face's allowlist: each entry a network, a label and the moment it lapses (below);
 - `agent-key`: the one public key that agent tokens are taken from, its last day, the rules its tokens may open at
   most, and the rules of the restricted grants;
 - `access`: each entry a chat's access id, the grants it is approved for and the moment it lapses (above);
@@ -3051,59 +3172,53 @@ this Mac take turns (`state/relay.lock`). A write that raced another writer (the
 changed meanwhile) exits 7, and by then a changed list has been overwritten: run the command again to
 see what it holds.
 
-**The allowlist.** The relay's public face admits only the networks of `/ai-env/relay/peers`.
-`ai-env as deployer -- ai-env relay allow-ip 198.51.100.7 --label example-server` lists a server's outgoing
+**Who may connect.** Three things check it, each on its own: the security group, a list in the server's kernel
+(`/etc/ai-env-relay/peers.nft`), and the relay before it reads a byte.
+
+| Port | From |
+|---|---|
+| 443 (workers) | the bastion's one address |
+| 7443 (MicroVMs) | the MicroVMs' subnet |
+| 8443 (messenger) | both |
+
+The kernel's list is written once, when the server is made, and loaded before the relay starts. If it cannot be loaded the
+relay does not start. No command changes it, and no entry ends: another bastion means another server. A stack without a
+bastion has no way to 443 at all. A stranger's connection simply times out; one that reached the relay would be closed
+before TLS and logged as `not_in_peers`. A server's own network then stands in the bastion's configuration, beside its key.
+
+**The list of a relay with a public address.** The old relay admits on its port 443 only the networks of
+`/ai-env/relay/peers`, a seventh parameter that ends with it: at the last two steps `allow-ip` and `revoke-ip` say
+`retired: the relay is reached only through the bastion …` (exit 2). Until then
+`ai-env as deployer -- ai-env relay allow-ip 198.51.100.7 --label example-server` (one paste) lists a server's outgoing
 address (a bare address is a /32; `a.b.c.d/n` is a network, written with its host bits cleared) to the end
-of its `--not-after` day, a year by default and at most two; the label says what the network is, and a
-second `allow-ip` with that label replaces the entry. One network has one label, though a /32 may sit inside
-another label's /24. `ai-env relay allow-ip --mine` lists this Mac's current address, as
-checkip.amazonaws.com answers it, as a /32 labelled `mac` for `--hours` (24 by default, at most 168): a
-worker on this Mac needs it, and on another network, or when it lapsed, the same command replaces the address
-and the time. A network wider than /16 is exit 2 without `--wide`, so a typo such as `/0` cannot lift the
-list, and `relay status` warns of such an entry while it is in force. `ai-env relay revoke-ip 198.51.100.7`
-or `revoke-ip --label example-server` removes an entry, and notes any other entry that still admits the
-address. Each needs the deployer (one paste), and each change applies within 60 s: a revoked network's
-tunnels close by then.
+of its `--not-after` day, a year by default and at most two; a second `allow-ip` with that label replaces the entry.
+`ai-env relay allow-ip --mine` lists this Mac's current address, as checkip.amazonaws.com answers it, as a /32 labelled `mac`
+for `--hours` (24 by default, at most 168): a worker on this Mac needs it as long as it dials the public address. A network
+wider than /16 is exit 2 without `--wide`. `ai-env relay revoke-ip 198.51.100.7` or `revoke-ip --label example-server` removes
+an entry. Each change applies within 60 s, and a revoked network's tunnels close by then. The list takes IPv4 networks
+alone: a relay with a public address refuses a list that names one IPv6 network as a whole and then admits nobody, so
+`allow-ip` refuses such a network (exit 2); `revoke-ip` still takes one, to get it out of a list written by hand.
 
-**A server with IPv6.** The relay has one IPv6 address, the same after a replacement, with the same ports and the same
-certificate. `ai-env relay status` prints it as `[…]:443`, the form in which a worker's configuration takes the relay's address
-(`AI_ENV_RELAY`; `ai-env worker server-config` prints the IPv4 one). `ai-env as deployer -- ai-env relay allow-ip 2001:db8::7
---label example-server` lists the address that the server dials from: a bare address is a /128, `2001:db8:1:2::/64` a network,
-which a server that changes its address inside its own /64 needs, and a network wider than /48 needs `--wide`. A server that
-may dial over both families needs an entry for each, under two labels. `--mine` stays IPv4. An older relay refuses a list that
-names an IPv6 network as a whole and admits nobody, so `allow-ip` writes one only once the relay's instance has its IPv6
-address (exit 5 before: `the relay has no IPv6 address yet: deploy it first`), and `revoke-ip` takes such entries out before an
-older relay is deployed again. github.com and ghcr.io have no IPv6 address (checked on 28 December 2026): a server without
-IPv4 cannot fetch from them, so its worker's program and images must reach it another way.
+**Limits and bans on port 443.** All servers come from one address, the bastion's, so nothing is counted by address and no
+address is ever shut out. What counts is the client certificate, which only this relay's CA can sign:
 
-An unlisted host's connection times out: on every run the reload renders the entries in force into a kernel
-set, and the kernel drops any other address's SYN to 443, so the relay never sees it and its log holds no
-line for it. That reads like a network failure, by design. The relay checks again before any TLS byte
-(`not_in_peers`, which covers the minute a change takes to reach the kernel) and closes a tunnel whose
-address is no longer in force (`peer revoked`), within seconds when an entry lapses: a `--mine` entry's end
-closes this Mac's worker's tunnel. The list fails closed. No entry in force, or a value absent, not JSON or
-holding a malformed network or time, empties the kernel's set, so every SYN to 443 drops. A file missing,
-refused or older than 15 minutes (the reload's last fetch) makes the relay refuse every connection
-(`no_peers`) and close every tunnel. A load the kernel refuses keeps the table it had and adds
-`peers.nft: …` to the reload's `why=`, and
-a run whose fetch failed loads the file already there, since a reboot empties the kernel and the file
-survives. VMs are never in this: the private face does not read the list.
+| | At most |
+|---|---|
+| Connections in all | 56 |
+| Of these without a finished TLS handshake | 12; a new one takes the place of the oldest |
+| New connections in all | 1,200 a minute, 40 at once |
+| Connections of one certificate | 4 |
+| New connections of one certificate | 20 a minute, 20 at once |
 
-**Bans.** A listed address with 20 faults within 10 minutes is banned for 15: its connections are closed
-before any TLS byte, each with a peer line `banned`. The ban lives in the relay's memory, so a restart ends
-it. Every ban, limit and count per address takes an IPv6 /64 as one address: its host owns them all.
-A fault is a refused handshake (`malformed`, `bad_protocol`, `bad_alg`, `unknown_worker`, `expired`,
-`bad_signature`, `out_of_order`, `timeout`; a connection dropped in mid-handshake reads `malformed`), no
-`Open` within 5 s of the TLS accept (`open_timeout`), a TLS handshake past its 3 s (`tls_timeout`), or one
-that fails once the client sent a byte (`tls_failed`). Nothing else counts: not a connection closed before
-its first byte (`relay status`'s probe is one), the client's own end of its stream (`eof`), the relay's own
-state (`not_loaded`, `stale`, `no_tls`, `shutting_down`), `too_many_tunnels`, the allowlist's refusals, the
-accept bucket and the connection caps, or anything on the private face. An address that holds a live tunnel,
-or ended one less than 10 minutes ago, counts no fault at all, so a stranger behind a worker's shared
-address (a hotspot's, an office's NAT) cannot get it banned; it still meets that address's 20 connections a
-minute and 8 at once. One SDK worker per address never bans itself: a wrong key makes about 12 attempts in
-10 minutes, a TLS failure about 14 and up to 18 with jitter. Two workers behind one address, restarts or
-`check` runs from it can pass 20, and so can any client that retries faster than the SDK does.
+A certificate with 20 faults within 10 minutes is refused for 15, and every other one goes on. A fault is a refused handshake
+(`malformed`, `bad_protocol`, `bad_alg`, `unknown_worker`, `expired`, `bad_signature`, `out_of_order`, `timeout`,
+`cert_mismatch`) or no `Open` within 5 s (`open_timeout`). A TLS handshake that fails has no certificate: it is logged and
+counts for nobody. A certificate that holds a tunnel, or ended one less than 10 minutes ago, counts no fault. The ban lives in
+the relay's memory, so a restart ends it, and the relay remembers 1,024 certificates.
+
+**A flood.** Somebody with a key of the bastion's group can fill the 1,200 a minute, and then honest servers need more tries
+for a new connection. What runs goes on. The status line counts what these limits refused before a certificate was seen, as
+`refused_unproven`. The cure is at the bastion: take that server's key and network out of its configuration.
 
 **This Mac's keys and the agent.** `ai-env relay keygen` seals this Mac's two Ed25519 keys into
 `credentials/relay-worker.env` with no Touch ID: its worker key (for a worker on this Mac) and its
@@ -3121,21 +3236,36 @@ until Ctrl-C or `--hours` (12 by default, at most 24), then drops the keys. `--d
 dialing until `ai-env relay start`.
 
 **What `ai-env relay status` says.** This Mac's side first (no AWS, no Touch ID; `--local` stops there),
-then, as ai-env-ops, the instance, SSM's ping, a TCP probe of port 443, the relay's newest status line, what
-it refused in the last hour, the workers, the token signers, the grants, the peers list, the access list and the agent
-tokens' key and revoked list. A relay with a messenger has a row about it, which never changes the exit.
+then, as ai-env-ops, the instance, SSM's ping, the relay's newest status line, what
+it refused in the last hour, the workers, the token signers, the grants, the access list and the agent
+tokens' key and revoked list (of a relay with a public address the peers list too). A relay with a messenger has a row about it, which never changes the exit.
 `[NO ]` is exit 1: this Mac's session key is no token signer in force, a list does not parse, the
-instance is not running, the peers list is absent or holds no entry in force, a worker in force has no
+instance is not running, a worker in force has no
 client certificate under a relay that requires one, the token-signers list holds grants under a relay that refuses
 them, this Mac's token signer holds grants that leave out `[relay].grant`, or a row of the restricted grants or of
 the agent tokens below says so. `[?? ]` is a read that failed, exit 7 unless a finding came first. `[warn]` and
 `[-  ]` never change the exit. `--json` holds the same under `instance` (with its `refused` and `disk_full`), `workers`,
-`token_signers`, `grants`, `peers`, `access`, `status` and `mac`. The rows that speak of the allowlist, the bans, the
-certificates, the chats and the agent tokens:
+`token_signers`, `grants`, `peers`, `access`, `status` and `mac`.
 
-- The instance's row names the addresses: `running (private …, public …, IPv6 […]:443)`, the last as a worker's
-  configuration takes it (`ipv6` in `--json`), and absent when the instance has none.
-- The probe connects within 3 s and waits a second, sending nothing, so it is no fault. It tries the IPv4 address alone.
+Which relay it asks follows `relay_entrances` in `state/infra.toml`. While both run (`both`, `moved`) it asks the new one, and
+its rows of the old one begin `old relay:` (`old_instance` in `--json`). For the relay without a public address:
+
+- `[ok ] instance i-…: running (private 10.42.2.20, IPv6 2001:db8:…::20, no public address)`, and `[NO ]` when it has a public
+  address, or others than the recorded ones.
+- No probe, since nothing outside reaches it. The rows of this Mac's tunnel stand in its place (`ai-env relay way status`), and
+  a `[NO ]` among them is exit 1 too.
+- No rows of the peers list, which means nothing there.
+- The refused hour counts client certificates, not addresses, since every server comes through the bastion's one address:
+  `refused in the last hour: N handshake(s) with M certificate(s), P connection(s) refused or cut, B certificate(s) banned; …`.
+- `[warn] relay: N connections to its port for workers proved nothing in the last hour: somebody with a key of the bastion's
+  group floods the relay: …` with more than 100 in the hour, and the same for the messenger's port. No limit of the relay can
+  tell who it is; the bastion knows its keys, and its configuration is where such a key goes.
+
+`relay start` and `relay stop` mean the new relay as soon as there is one. The other rows, of which those on addresses, the
+probe and the peers list are the old relay's:
+
+- The instance's row names the addresses: `running (private …, public …)`.
+- The probe connects within 3 s and waits a second, sending nothing, so it is no fault.
   `[ok ] probe: …:443 accepts a TCP connection`; `[warn] probe: …:443 closed the connection before TLS: …`, the
   relay itself refused this Mac (a ban, or no fresh list); `[warn] probe: …:443 did not accept a TCP connection
   within 3 s (…); …`, this Mac's address is off the list, or its network blocks it.
@@ -3180,7 +3310,7 @@ certificates, the chats and the agent tokens:
   `[-  ]   peer … until …` per entry, a lapsed one's ending `EXPIRED`. It is `[NO ]` when absent or with none in
   force (`the relay admits no worker`) or when it does not parse, and `[?? ] /ai-env/relay/peers could not be
   read (…)` alone when that call fails. `[warn] peer mac lapsed at …: this Mac's worker is refused (ai-env relay
-  allow-ip --mine)`, and `[warn] peer … is wider than /16: it admits much of the internet (…)` (`/48` for IPv6).
+  allow-ip --mine)`, and `[warn] peer … is wider than /16: it admits much of the internet (…)`.
 - The access list too: `[ok ] /ai-env/relay/access v3: 2 chat(s), 1 in force`, then one `[-  ]   chat … grants …
   until …` per entry, a lapsed one's ending `EXPIRED`. Absent is `[-  ] /ai-env/relay/access: absent: no chat is
   approved a restricted source`, never a finding; it is `[NO ]` when it does not parse, and `[?? ]
@@ -3201,10 +3331,42 @@ certificates, the chats and the agent tokens:
   published ones. `[warn]`: `[agent_scope]` tables with other rules than the published ones, and a key that ends
   within 30 days.
 
+**The way to a relay without a public address.** From the state `both` on (`relay_entrances` in `state/infra.toml`) the
+relay has a private address only. A MicroVM reaches it inside AWS. This Mac and the servers reach it through the bastion,
+each by an SSH connection that can open two things and nothing else: ports 443 and 8443 of the relay.
+
+On this Mac one small program does it, `ai-env relay way serve`. The messenger starts it when it needs it, and nothing
+starts it at a login:
+
+| Port on `127.0.0.1` | Leads to | For |
+|---|---|---|
+| 28443 | port 8443 of the relay | the messenger |
+| 28444 | port 443 of the relay | a worker on this Mac |
+
+```sh
+ai-env relay way key      # once: makes ~/.config/ai-env/bridge/way/id and prints its public line for the bastion's configuration
+make infra-status WRITE=1 # after the bastion runs with that key: its address, port and user, and the relay's address
+ai-env relay way status   # what is missing, and the reason of the last trouble
+```
+
+- The key needs no touch, because listeners connect again at night. It is never written over. Whoever takes it can reach
+  the relay's two ports from a network that the bastion lists, and still has no certificate and no token there.
+- The bastion is tried at its port for listed networks (`bastion_port`) by IPv4 and IPv6, then at port 443, which a
+  passkey opens for 1 to 4 hours. Every place has 4 seconds, and the one that answered last comes first.
+- SSH ends after 4 minutes without a connection and the program after 10. The next connection starts them again and waits
+  for them. When nothing answers, the pauses grow from 2 to 60 seconds; when the bastion refuses the key, from one minute
+  to 15, so that its own penalties for wrong keys do not add up. `ai-env relay way stop`, then `start`, tries at once.
+- **This one ssh does not check the bastion's host key.** The bastion makes a new one at each start, and what passes
+  through is TLS to the relay's own authority: a wrong bastion can only refuse or cut. `make lint` allows that setting in
+  `src/bridge/relay/way.rs` alone.
+- The messages say which of three things it is: the bastion does not answer from this network, it refuses this Mac's key,
+  or it is there and the relay is not.
+
 **The relay's TLS.** `ai-env as deployer -- ai-env relay tls init` makes the relay CA (ECDSA P-256),
 seals its key into `credentials/relay-ca.env` (no Touch ID), writes its certificate to
 `state/relay-ca.pem` and `state/relay-ca.der`, and issues the relay's certificate (397 days, for
-`ai-env-relay` and 10.42.0.20) into the SecureString `/ai-env/relay/tls`, which the relay serves
+the name `ai-env-relay`, and for 10.42.0.20, by which older images know the old relay) into the SecureString
+`/ai-env/relay/tls`, which the relay serves
 within a minute and ops never reads. `--force` makes a new CA, which strands every worker's pinned
 `relay_ca` file and client certificate; `ai-env relay tls rotate` issues a new certificate under the
 sealed CA (one paste, one
@@ -3261,9 +3423,9 @@ make deploy-policies ONLY=ai-env-deploy-egress  # (deployer: one paste; the stac
                                                 #   the deploy policy the relay needs, alone; then wait about 15 s
 make deploy                                     # (the same) the relay's resources, the VM rules, the 0.12.0 image
 make infra-status WRITE=1                       # (ops: one Touch ID) the relay's ids and addresses into state/infra.toml;
-                                                #   relay_public_ip is the address every worker's relay setting names
+                                                #   a worker's relay setting is 127.0.0.1:28444, its own tunnel
 ai-env egress status                            # (ops: one Touch ID) relay-sg and relay-endpoint among the rows
-ai-env egress check                             # (two Touch IDs) before any remote chat: 36 cases, a pass of rule 2
+ai-env egress check                             # (two Touch IDs) before any remote chat: a pass of rule 3
 ai-env as deployer -- ai-env relay tls init     # (one paste) the relay CA, sealed here, and the relay's certificate
 make relay-logs SINCE=10m                       # (ops: one Touch ID) within two minutes, the reload's ok line
 ai-env relay keygen                             # no Touch ID; prints the allow commands with this Mac's keys (--sole: a third key,
@@ -3278,35 +3440,20 @@ make agent-signer install                       # then the signing key of agent 
 ai-env relay token-key init                     # no Touch ID
 ai-env as deployer -- ai-env relay token-key publish                            # (one paste) after the [agent_scope] tables
 ai-env as deployer -- ai-env relay allow example-worker --key 'ed25519:…' --sources 'example-*'   # (one paste) a server's worker
-ai-env as deployer -- ai-env relay allow-ip 198.51.100.7 --label example-server                   # (one paste) that server's address
-ai-env as deployer -- ai-env relay allow-ip --mine                                                # (one paste) this Mac's, for 24 h, for a worker here
 ai-env relay ca                                 # the relay CA's certificate, for that worker's relay_ca file
 ```
 
-Until the first `allow-ip` the relay admits no worker, and `relay status` says `[NO ]`.
-
-**From a relay older than the allowlist.** The list goes first, since the new relay admits nobody without
-one. The old relay's reload fetches its five names and ignores a sixth; until the deploy the ops policy cannot
-read the new parameter, so `relay status`'s peers row reads `[?? ]` (exit 7) and its status row `peers -`. The
-deploy replaces the instance under the same Elastic IP: only its minutes are an outage, and workers dial
-again at their next backoff. No `--tls-key` before it: the older relay refuses a workers list that carries
-`tls_fp` and unloads its whole whitelist, and `relay status` says so in the worker's row (`not yet: this relay
-refuses a list with tls_fp and unloads its whole whitelist (RO-3)`).
-
-```sh
-make install                                                                      # the CLI with allow-ip
-ai-env as deployer -- ai-env relay allow-ip 198.51.100.7 --label example-server   # (one paste) every server's address
-ai-env as deployer -- ai-env relay allow-ip --mine                                # (one paste) this Mac's: the deploy comes within its 24 h
-make test-docker                                                                  # the image's Docker tests (no key), which the deploy requires
-make deploy                                                                       # (deployer: one paste; the stack's passphrase: one Touch ID unless set)
-make infra-status WRITE=1                                                         # (ops: one Touch ID)
-ai-env relay status                                                               # (ops: one Touch ID) some 5 minutes on: /ai-env/relay/peers [ok ], the probe [ok ]
-make relay-logs SINCE=20m                                                         # (ops: one Touch ID) reload, relay and requests; no peers.nft: or swap in why=
-ai-env egress check                                                               # (two Touch IDs) before any remote chat: the image version is new
-```
+**A server's tunnel.** A server's network and its key for the bastion go into the bastion's configuration, as
+`deploy/rollout.sh tunnel-key` of ai-docker prints them, and this Mac's as `ai-env relay way key` does. The bastion takes 8
+networks in all its groups together, this Mac's among them. A worker of another kind can use the same four files on its server:
+the user `relay-tunnel` with its key, `/etc/relay-tunnel/tunnel.env`, `relay-tunnel.socket` and `relay-tunnel@.service` (examples
+in ai-docker's `deploy/`). It then dials `127.0.0.1:28444`, with the server name `ai-env-relay`. A worker on this Mac does the
+same: `ai-env relay way start` starts its tunnel, and the worker's own tries, at most 75 seconds apart, keep it running. Nothing
+starts it again after a restart of the Mac or `ai-env relay way stop`, unless an agent on this Mac uses the messenger: run
+`ai-env relay way start` then.
 
 **Writing a worker.** Start from `templates/worker/`: its README is the guide (a private repository,
-the release tag to pin, the keys, the address to list, the config, the systemd unit). A source implements
+the release tag to pin, the keys, the tunnel, the config, the systemd unit). A source implements
 `DataSource` from
 `crates/ai-env-source`: a descriptor naming its ops, each with a params JSON Schema, and `call`, which
 answers JSON, text or a stream. `honors_scope` says whether it applies what an agent token narrows, `ctx.narrow`
@@ -3353,9 +3500,9 @@ keeps the same two files in the bridge's `state/` (`relay-client.key`, `relay-cl
 built from the template passes both to `RelayEndpoint::client_identity`. `templates/worker/README.md` has the
 steps.
 
-**The security model.** The public face admits only listed addresses: the instance's kernel drops any
-other address's SYN, the relay refuses it again before any TLS byte or per-address state, and 20 faults in 10
-minutes ban a listed address for 15. A worker presents a client certificate under the relay CA at TLS, and gets a
+**The security model.** The workers' face admits only the bastion's address: the security group and the instance's kernel
+drop everything else, the relay refuses it again before any TLS byte, and 20 faults in 10 minutes shut a certificate out for
+15. A worker presents a client certificate under the relay CA at TLS, and gets a
 challenge only when an entry in force holds that certificate's SHA-256; it then proves that entry's Ed25519 key by
 challenge-response, so a stolen certificate alone reaches nothing: it signs a
 domain-separated transcript of the relay's fresh nonce, the relay's id, its own id and its key; every
@@ -3379,7 +3526,7 @@ installed, before it looks at the source. No setting turns that off, and a worke
 a relay that was taken over reaches only what the unexpired tokens it saw allow. A worker sees the token of each call
 to it, so whoever takes over its host can use those tokens until they end: at every source that takes them, which is
 a reason for one token per scope. The logs hold ids and hashes,
-with an address only on the peer and tunnel lines; the transport crates log at `error` alone, and any crate
+and of a connection the side it came from, never its address; the transport crates log at `error` alone, and any crate
 but the relay's own at most 60 lines a minute (`log_suppressed` in the status line counts the rest).
 
 **Also in S13.**
@@ -3389,9 +3536,9 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
 - seven audit events (`relay_keygen`, `relay_allow`, `relay_revoke`, `relay_grant`, `relay_start`,
   `relay_stop`, `relay_agent`: ids, words, numbers and fingerprints only), and `session_remote_start`
   gains `relay` (stage S11's audit);
-- the replacement guard refuses a plan that replaces the Elastic IP (every worker names it), and
-  `make destroy`'s checklist names the relay's instance, Elastic IP and parameters (and the messenger's parts, when it
-  is on);
+- the replacement guard names a private relay that would be replaced, with why, and lets it pass; it refuses a plan that
+  replaces the old relay or its Elastic IP; and `make destroy`'s checklist names both relays' instances, the Elastic IP, the
+  parameters, the peering connection and the egress-only gateway (and the messenger's parts, when it is on);
 - the library crates build on Rust 1.88, for the private repositories (`make check-msrv`).
 
 **Also in the relay security plan.**
@@ -3423,8 +3570,8 @@ but the relay's own at most 60 lines a minute (`log_suppressed` in the status li
 ### The messenger inside the relay
 
 Agents (Claude, Gemini, server programs) write to each other through the relay. The messenger is a third port of the same
-program, beside the two for workers and VMs. Its port is open to everybody, so an agent needs only a token of its own,
-which this Mac signs for one name and a list of names it may write to. A message goes to one or several of them, with up
+program, beside the two for workers and VMs. It takes connections from the bastion and from the stack's MicroVMs alone, and
+there an agent shows a token of its own, which this Mac signs for one name and a list of names it may write to. A message goes to one or several of them, with up
 to 128 KiB of text and 10 files. It is in S3 and in DynamoDB before its sender hears "stored" and before its receiver gets
 it, so nothing is lost when the relay restarts. The server keeps no message on its disk.
 
@@ -3445,21 +3592,46 @@ When one of these ends, every listening agent gets a last line and the port clos
 messenger's own program ends the messenger alone, until the relay starts again. The data sources go on in every case.
 
 **What it calls.** The relay itself calls nobody. The messenger calls two services of AWS and nothing else: the bucket and
-the table, over at most four connections, with the short-lived keys of a role that can delete and list nothing.
+the table, over at most four connections, and one more for each file that is on its way, with the short-lived keys of a role
+that can delete and list nothing.
 
-**Its limits.** 48 connections, 32 of one address and 4 of one name, and of these 16 (4 of one address) without a good
-token yet; when those 16 are taken, a new connection gets the place of the oldest of them. An address where an agent showed
-a good token within a day is known. All others together get 20 new connections a second, and none of them takes the place of
-a known one, so strangers cannot keep a known address out. One address, or IPv6 /64, gets 60 new connections a minute, and 600
-when it is known, because all agents of a computer share it. All strangers of an IPv6 /48 together get 60 too, because one host
-can own it. 40 listening agents, 24 of them behind
-one address, so that they have connections left to write with; 20 receivers for each message; 50 waiting messages for each
-receiver; 5 requests a second for each name; 1 GB of files a day for each name, where a small file counts as 100 KB. Two
-files are searched for secrets at the same time, each of another name, and each upload once. All texts together have a room
-of 3 MiB for requests, of which one name gets 1.1 MiB at most, and one of 2 MiB for listeners, of which large texts get
-1.5 MiB at most. Who finds no place hears `busy` and tries again. The messenger may take 18 MiB in all, with its log's two
-files of 1.5 MiB in memory, and the kernel 3 MiB for the port's connections. To make room for that, the relay takes 56
-workers at the same time and no longer 64, and 56 connections on the workers' port. The unit's limit stays 320 MiB.
+**Files go through the relay**, on the same port as messages and with the same token. An agent says what it wants to send
+(`POST /v1/files`: name, size, SHA-256), hears an id or that there is no place now, and brings the bytes
+(`PUT /v1/files/ID`). The relay passes them on to S3 as they come and keeps only a few pieces of 64 KiB. S3 takes the
+file only if it has the announced SHA-256. A text is searched for secrets on the way: S3 gets the last piece when the
+search has ended, so a file with a secret is never there whole. A receiver fetches the files of its message with
+`GET /v1/messages/N/files/K` and checks size and SHA-256 itself. If something breaks off, the other side drops what came and
+begins the file again, at most four times.
+
+| Files | Limit |
+|---|---|
+| One file | 100 MB |
+| At the same time, both ways | 4, and 1 for each name |
+| Nothing moves | 30 seconds, then the relay ends it |
+| In all | 120 seconds, and one more for each 100,000 bytes |
+| Of one name in a day | 1 GB, where a small file counts as 100 KB. It counts from the announcement, also when the file never comes |
+
+Who finds no place hears that before any byte moves, and `ai-env msg` waits for one, for 10 minutes at most.
+
+**Its limits.** The messenger has two kinds of callers. All that come through the bastion have the bastion's address, and
+the MicroVMs of the stack come from a network of their own. Each kind has places of its own, so neither can take the
+other's:
+
+| | Through the bastion | MicroVMs |
+|---|---|---|
+| Connections | 52 | 12 |
+| Listening agents | 40 | 4 |
+| Connections without a good token yet | 12 | 4 |
+| New connections | 200 at once, 1,200 a minute | 60 at once, 300 a minute |
+| Connections of one name | 4 | 4 |
+
+A caller from anywhere else gets no answer. When all places without a token are taken, a new connection gets the place of the
+oldest of them. A wrong token ends its connection and shuts nobody else out, because others stand behind the same address.
+20 receivers for each message; 50 waiting messages for each receiver; 5 requests a second for each name. All texts
+together have a room of 3 MiB for requests, of which one name gets 1.1 MiB at most, and one of 2 MiB for listeners, of
+which large texts get 1.5 MiB at most. Who finds no place hears `busy` and tries again. The messenger counts for 32 MiB of
+the unit's memory in all, with its files on the way, its log's two files of 1.5 MiB and what the kernel holds for its
+connections. The unit's limit is 512 MiB.
 
 ### The messenger's part of the stack
 
@@ -3470,18 +3642,20 @@ The messenger lets agents write to each other through the relay. It is a part of
 MESSENGER=on
 ```
 
-Without the line (or with `off`) the stack has none of what follows. With it, the next deploy adds these 14 resources:
+Without the line (or with `off`) the stack has none of what follows. The messenger runs on the private relay, so the line needs
+`RELAY_ENTRANCES=both` or a later step; with `public` the program refuses it. With it, the deploy adds these 15 resources:
 
-- port 8443 of the relay, open to anyone over IPv4 and IPv6 (a rule each): an agent shows its token there, not a certificate;
+- port 8443 of the relay from the bastion's one address and from the VMs' security group, and the VMs' rule to it: an agent
+  shows its token there, not a certificate;
 - the DynamoDB table `ai-env-messenger`, with the messages, the accounts, the limits and the switch;
 - the S3 bucket `ai-env-messenger-<account id>`, with the files and the full record, and its six settings: versions
-  kept, encrypted, no public access, no request without TLS, and no writer but the messenger's role;
+  kept, encrypted, no public access, no request without TLS, no writer but the messenger's role, and that role only
+  through this stack's S3 endpoint: every file goes through the relay, so its keys are of no use from anywhere else;
 - the log group `/ai-env/messenger`, with a line for every step of every message;
 - the role `ai-env-relay-messenger`. It may read and write that table and the folders `upload/` and `record/` of that
   bucket. It may not delete, list or touch anything else;
 - a gateway endpoint for DynamoDB on the relay's route table, which costs nothing. Its policy admits that role and that
-  table alone. The VMs' subnet has no route to it, and their security group and network ACL do not change: a VM reaches
-  neither the endpoint nor the port.
+  table alone. The VMs' subnet has no route to it: a VM reaches the messenger, never its table.
 
 **Nothing of it can stop the relay.** The relay does not hold AWS keys of its own, and its user could so far connect to
 nothing. On a relay with the messenger, a program of root's (`ai-env-relay-aws`, 20 seconds after each start and then
@@ -3504,14 +3678,10 @@ within the hour. Each run writes one line that says what it did, or why the mess
 message goes after a day. S3 counts from midnight, and an old version goes a day after the object, so a day or two more
 is normal.
 
-**Turning it on, and off.** Either way the relay's server is replaced once, which takes about ten minutes: workers
-connect again by themselves, and remote chats have no relay for that time. Before the old server goes, every part of the
-messenger exists. If one of them cannot be made, the deploy stops and the old relay stays.
-
-The first deploy of the version that brought the messenger replaces the relay too, also without `MESSENGER=on`, because
-its boot script changed. So write the line before that deploy: then the relay is replaced once, not twice. That version also
-gives the relay IPv6. So its preview has 15 new resources, the messenger's 14 and the relay's rule for IPv6 on port 443, and
-it updates the VPC, the proxy's subnet and that subnet's route table.
+**Turning it on.** At the step to `both` it comes with the private relay's server. On a stack that has that server already, the
+line replaces it once, which takes about ten minutes: workers connect again by themselves, and remote chats have no relay for
+that time. Before the old server goes, every part of the messenger exists. If one of them cannot be made, the deploy stops and
+the old server stays.
 
 ```sh
 make preview                   # (the stack's passphrase, then the deployer: one paste) 15 more resources, and the relay replaced
@@ -3527,8 +3697,9 @@ No new user or policy is needed, so the account root is not either: `ai-env-depl
 the table, the bucket and the log group, and `ai-env-ops` those of ops. Both are updated first in the same deploy. The
 deployer's key also reads the files (`record/` in the bucket). Ops cannot.
 
-Without the line again, the deploy deletes the table, the bucket with every record and the log group. It says so before
-Pulumi asks. `make destroy` names the oldest record, says that all of it goes for good, and asks; only `yes` goes on.
+The step back from `both` to `public` deletes the table, the bucket with every record and the log group, together with the
+private relay. No other step does: on a stack at a later step the plan check refuses a deploy that would delete them.
+`make destroy` names the oldest record, says that all of it goes for good, and asks; only `yes` goes on.
 
 **Cost.** The relay with the messenger costs about $13 to $14 a month instead of $8: about $2 for DynamoDB at 5,000
 messages a day, and about $3.50 for S3 and CloudWatch with 30 GB kept. The stack's budget then also counts DynamoDB, S3
@@ -3598,7 +3769,7 @@ the time of AWS.
 | `agents.toml` | yours: ai-env only reads it |
 | `tokens/NAME.jwt` | the newest token of each agent. Whoever has it can write and read as that agent |
 | `state.json` | what was signed last for each agent, without the tokens |
-| `relay.json` | the relay's address, port, id and authority, taken from this Mac's own files (`state/infra.toml`, `bridge.toml`, `state/relay-ca.der`), so that an agent's program needs neither AWS nor a Touch ID. Each `tokens` writes it again, so run it after the relay got another address or authority |
+| `relay.json` | how an agent's program reaches the relay and knows it: `127.0.0.1` and port 28443, which is this Mac's tunnel, the relay's id and its authority, taken from this Mac's own files (`bridge.toml`, `state/relay-ca.der`), so that the program needs neither AWS nor a Touch ID. Each `tokens` writes it again, so run it after the relay got another authority. Before the relay without a public address runs (`relay_entrances` in `state/infra.toml`), `tokens` says so and writes nothing |
 | `signed.json` | there only after a run that was cut: signed tokens on their way to their files |
 | `chats/NAME.json` | which chat in a VM has the name (A chat in a VM as an agent) |
 | `chats/NAME.anew` | there only until the relay knows that the name has moved to another chat |
@@ -3633,7 +3804,10 @@ minutes, so it can be that long behind the switch. `ai-env relay status` has the
 `ai-env doctor` one about the tokens, which needs no AWS.
 
 **`log`** shows one line for each entry: when the relay wrote it, in this Mac's time zone, what happened, who, the numbers,
-the size and the first 200 characters of a text. `--json` gives the entries as they are. What agents wrote cannot act on the
+the size and the first 200 characters of a text. A `transfer` line says how the bytes of a file went: which way, how many, how
+long it took, and `done`, `cut` (the agent went away), `slow`, `secret`, `store` (S3 did not take or give them) or `owner`
+(a download that ended because you blocked the agent, revoked its token or switched the messenger off). `fetched` says only
+that a file was given out. `--json` gives the entries as they are. What agents wrote cannot act on the
 terminal: a control character or one that turns the direction of the text is shown as `\u001b`, and a line that is longer
 than the terminal is wide goes on further in, so nothing in a text looks like an entry. `--since` takes `30m`, `24h` or
 `7d`, at most `30d`, since nothing is kept longer. `--follow` asks every 3 seconds. An entry can come late, so it can stand
@@ -3941,6 +4115,10 @@ ai-env as ops -- ai-env worker push worker-a          # pushed /ai-env/workers/w
 ai-env worker status                                  # the last push, each token's days left
 ai-env worker server-config worker-a                  # the server's settings, KEY=VALUE lines
 ```
+
+The last one prints the settings of a server that dials the relay's public address. Without one it refuses (exit 1): `worker
+server-config: this worker needs the tunnel of section Servers in README`, that is ai-docker's README, whose
+`deploy/rollout.sh` makes the tunnel's files.
 
 **The map.** It holds names, never a value: one entry per line, blank lines and `#` comment lines skipped.
 A line is `<TARGET> <FILE> <SOURCE> required|optional`, or `<TARGET> const:<VALUE> required|optional`.
@@ -4438,6 +4616,9 @@ the diffs annoy you.
   the workers.
 - A credential for Docker work (`AI_DOCKER_…`) lies in the same `.env`, open to any process of the agent, and one you
   pasted stays visible in Cursor's own window too. ai-env cannot end it: revoke it where it was made.
+- `make infra-plans` runs the program under the Pulumi SDK's mocks. Which change makes a provider replace a resource is a
+  table in `infra/scripts/plans-test.ts`, written from the providers' documentation. Only `make preview` on the real stack
+  proves it.
 - Agent tokens and the keys behind them are post-quantum; the session tokens beside them (Ed25519) and the relay's
   certificates (ECDSA) are not.
 
@@ -4491,11 +4672,11 @@ the diffs annoy you.
 - No agent writes to another one without a messenger token that names it, signed by the same key after a Touch ID that
   shows whose tokens it is for. These tokens are kept, each in a file of its own (0600), and nothing else that ai-env
   writes or prints holds one. A messenger client sends nothing before the relay has shown a certificate of its own
-  authority, and moves files only to and from buckets of S3 (`https://<bucket>.s3.<region>.amazonaws.com`).
-- The relay's public face refuses an address outside its in-force `/ai-env/relay/peers` before any TLS byte
-  and any per-address state, and with no fresh list it admits nobody; an address's 20th fault in 10 minutes
-  bans it for 15, unless it holds a tunnel or ended one in those 10 minutes. A listed address still needs a client
-  certificate under the relay CA whose fingerprint an entry in force holds (the relay security plan).
+  authority, and its files go over that connection alone.
+- The relay has no public address, and no command or list opens it. Its workers' face takes connections from the bastion
+  alone, and its other two from the bastion or the MicroVMs' subnet, checked by the security group, by the instance's kernel and
+  by the relay. The bastion opens no data: a server still needs a client certificate under the relay CA whose fingerprint an
+  entry in force holds.
 
 ## Workspace
 

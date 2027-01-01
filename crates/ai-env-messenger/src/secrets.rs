@@ -414,6 +414,14 @@ fn given(s: &[u8]) -> bool {
     s.len() >= 6 && !placeholder(s) && !is_plain(s)
 }
 
+/// Whether `s` is a number as programs write it, `0x` and its digits. A password can begin the same way and go on otherwise.
+fn hex_number(s: &[u8]) -> bool {
+    s.strip_prefix(b"0x").is_some_and(|rest| {
+        let digits = run(rest, |b| b.is_ascii_hexdigit() || b == b'_');
+        digits > 0 && !rest[digits..].first().is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
 /// Whether `s`, the value of a password's name, is a password and no word, type or name: letters with digits or signs, or
 /// drawn ones.
 fn password(s: &[u8], place: Place) -> bool {
@@ -424,7 +432,7 @@ fn password(s: &[u8], place: Place) -> bool {
         b'*' | b';' | b'|' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' => place == Place::Variable,
         _ => false,
     });
-    letters && (more || random(s)) && !holds(s, "://") && !s.starts_with(b"0x") && given(s)
+    letters && (more || random(s)) && !holds(s, "://") && !hex_number(s) && given(s)
 }
 
 // ---- the rules ------------------------------------------------------------------
@@ -1388,6 +1396,20 @@ mod tests {
                 let missed = missed(|| format!("{before}DB_PASSWORD={}\n", made::password_with(sign)));
                 assert!(missed <= 60, "{missed} of 1000 with {sign} in it, behind {before}");
             }
+        }
+    }
+
+    /// A number is no password, and a password may look like one at its start.
+    #[test]
+    fn a_password_can_begin_as_a_number_does() {
+        for _ in 0..200 {
+            for start in ["0xz", "0xA1z"] {
+                let password = format!("{start}{}", made::password());
+                assert!(find(&format!("DB_PASSWORD={password}\n")).is_some(), "{password}");
+            }
+        }
+        for number in ["0x1F", "0xA1B2C3D4", "0xA1B2_C3D4", "0xa1b2c3d4, \"x\"", "0xA1B2C3D4;"] {
+            assert!(find(&format!("PASSWORD_MASK={number}\n")).is_none(), "{number}");
         }
     }
 

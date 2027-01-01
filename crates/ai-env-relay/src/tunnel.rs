@@ -87,10 +87,10 @@ impl WorkerTunnel for TunnelSvc {
         // R-126: the connection's one use is taken; its certificate must be an in-force worker's before any Challenge,
         // so an ex-worker reaches no gRPC byte past here, whatever state the lists are in.
         if let Err(fault) = certificate_in_force(st, &peer) {
-            let line = TunnelFields { peer: peer.ip.to_string(), kx: peer.kx_word(), phase: "auth", outcome: "refused", reason: fault.word(), ..TunnelFields::default() };
+            let line = TunnelFields { peer: st.side_of(&peer), cert: peer.cert_word(), kx: peer.kx_word(), phase: "auth", outcome: "refused", reason: fault.word(), ..TunnelFields::default() };
             st.log.tunnel(st.now(), &line);
             if fault.is_fault() {
-                st.slots.fault(peer.ip, Instant::now());
+                st.fault_of(&peer);
             }
             // R-2a: the connection's use ends at once, and its watch cuts it after the grace.
             drop(TunnelEnd::new(&conn));
@@ -244,7 +244,7 @@ async fn next_before(inbound: &mut tonic::Streaming<WorkerFrame>, budget: Instan
 impl Tunnel {
     async fn run(self, mut inbound: tonic::Streaming<WorkerFrame>) {
         let st = Arc::clone(&self.st);
-        let mut line = TunnelFields { peer: self.peer.ip.to_string(), kx: self.peer.kx_word(), phase: "auth", ..TunnelFields::default() };
+        let mut line = TunnelFields { peer: st.side_of(&self.peer), cert: self.peer.cert_word(), kx: self.peer.kx_word(), phase: "auth", ..TunnelFields::default() };
         // The entry's key is the one the proof was verified with; every entry of a parsed list has one.
         let checked = self.handshake(&mut inbound, &mut line).await.and_then(|a| match a.entry.key_ref() {
             Some(key) => Ok((a, key)),
@@ -256,9 +256,9 @@ impl Tunnel {
                 line.outcome = "refused";
                 line.reason = fault.word();
                 st.log.tunnel(st.now(), &line);
-                // R-102: every fault but the relay's own and the client's leaving counts toward its address's ban.
+                // R-102: every fault but the relay's own and the client's leaving counts toward its certificate's ban.
                 if fault.is_fault() {
-                    st.slots.fault(self.peer.ip, Instant::now());
+                    st.fault_of(&self.peer);
                 }
                 let status = if st.shutdown.is_cancelled() && fault == AuthFault::Eof {
                     tonic::Status::unavailable("the relay is shutting down")
@@ -281,8 +281,8 @@ impl Tunnel {
         let tunnel_id = uuid::Uuid::now_v7();
         let ok = AuthOk { tunnel_id: tunnel_id.to_string(), whitelist_version: authed.whitelist_version };
         let _ = self.tx.try_send(Ok(frame(relay_frame::Msg::AuthOk(ok))));
-        // R-98: an authenticated tunnel exempts its address from bans until `ban_window_s` after its end.
-        let _exempt = Exempt::new(&st, self.peer.ip);
+        // R-98: an authenticated tunnel exempts its certificate from bans until `ban_window_s` after its end.
+        let _exempt = self.peer.cert_fp.map(|cert| Exempt::new(&st, cert));
         line.tunnel = tunnel_id.to_string();
         line.outcome = "ok";
         st.log.tunnel(st.now(), &line);
@@ -297,7 +297,6 @@ impl Tunnel {
             closer: self.closer.clone(),
             last_seen_ms: Arc::new(AtomicI64::new(st.now_ms())),
             since_unix: st.now_unix(),
-            peer_ip: self.peer.ip.to_canonical(),
         };
         let authed_at = Instant::now();
         let (end, installed) = self.serve(&mut inbound, &handle, &authed).await;
@@ -572,23 +571,23 @@ impl Tunnel {
     }
 }
 
-/// R-98: one authenticated tunnel of its address, from its AuthOk to its task's end (`IpSlots::authenticated`, then
-/// `IpSlots::tunnel_ended` on drop, whatever ends the task).
+/// R-98: one authenticated tunnel of its certificate, from its AuthOk to its task's end (`Slots::authenticated`, then
+/// `Slots::tunnel_ended` on drop, whatever ends the task).
 struct Exempt {
     st: Arc<RelayState>,
-    ip: std::net::IpAddr,
+    cert: [u8; 32],
 }
 
 impl Exempt {
-    fn new(st: &Arc<RelayState>, ip: std::net::IpAddr) -> Exempt {
-        st.slots.authenticated(ip, Instant::now());
-        Exempt { st: Arc::clone(st), ip }
+    fn new(st: &Arc<RelayState>, cert: [u8; 32]) -> Exempt {
+        st.slots.authenticated(cert, Instant::now());
+        Exempt { st: Arc::clone(st), cert }
     }
 }
 
 impl Drop for Exempt {
     fn drop(&mut self) {
-        self.st.slots.tunnel_ended(self.ip, Instant::now());
+        self.st.slots.tunnel_ended(self.cert, Instant::now());
     }
 }
 
@@ -599,7 +598,6 @@ fn close_word(code: u32, reason: &str) -> &'static str {
         close::REVOKED => match reason {
             "expired" => "expired",
             "sources narrowed" => "narrowed",
-            "peer revoked" => "peer_revoked",
             _ => "revoked",
         },
         close::SUPERSEDED => "superseded",

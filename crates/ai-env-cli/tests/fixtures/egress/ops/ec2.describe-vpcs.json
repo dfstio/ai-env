@@ -3,17 +3,7 @@
         {
             "OwnerId": "123456789012",
             "InstanceTenancy": "default",
-            "Ipv6CidrBlockAssociationSet": [
-                {
-                    "AssociationId": "vpc-cidr-assoc-0123456789abcdef6",
-                    "Ipv6CidrBlock": "2001:db8:1234:1a00::/56",
-                    "Ipv6CidrBlockState": {
-                        "State": "associated"
-                    },
-                    "NetworkBorderGroup": "eu-central-1",
-                    "Ipv6Pool": "Amazon"
-                }
-            ],
+            "Ipv6CidrBlockAssociationSet": [],
             "CidrBlockAssociationSet": [
                 {
                     "AssociationId": "vpc-cidr-assoc-0123456789abcdef0",

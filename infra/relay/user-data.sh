@@ -9,7 +9,21 @@ if [ ! -f /swapfile ]; then
 fi
 swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
 grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap defaults 0 0' >> /etc/fstab
-printf 'precedence %s\n' '::1/128  50' '::/0  40' '2002::/16  30' '::/96  20' '::ffff:0:0/96  100' > /etc/gai.conf
+
+systemctl mask --now systemd-resolved.service || true
+printf '%s\n' @RESOLVERS@ 'options timeout:2 attempts:3' > /etc/resolv.conf.new
+chmod 0644 /etc/resolv.conf.new
+mv -f /etc/resolv.conf.new /etc/resolv.conf
+
+ssm=/etc/amazon/ssm/amazon-ssm-agent.json
+python3 -I - "$ssm" <<'AIENV_RELAY_SSM_EOF' && systemctl restart amazon-ssm-agent.service || echo 'ai-env-relay-user-data: the SSM agent was not set up for IPv6: no session can open' >&2
+import json, sys
+with open(sys.argv[1] + ".template") as f:
+    settings = json.load(f)
+settings.setdefault("Agent", {}).update(Region="@REGION@", UseDualStackEndpoint=True)
+with open(sys.argv[1], "w") as f:
+    json.dump(settings, f, indent=4)
+AIENV_RELAY_SSM_EOF
 
 boot=/root/ai-env-relay-boot.sh
 stop=$(($(date +%s) + 300))

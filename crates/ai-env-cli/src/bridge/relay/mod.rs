@@ -19,8 +19,10 @@
 //! - `tls` (WM-R59 to WM-R62): the relay CA, its key sealed on this Mac, and the relay's certificate in the
 //!   SecureString `/ai-env/relay/tls` (`ai-env relay tls init|rotate`, as ai-env-deployer; `ai-env relay ca`).
 //! - `ops` (WM-R47 to WM-R49): the relay instance as ai-env-ops (`ai-env relay status|start|stop`).
+//! - `way`: this Mac's tunnel through the bastion to a relay without a public address (`ai-env relay way`).
 //! - `mint` (WM-R50 to WM-R53): the VM session token each remote spawn asks the agent for, which rides the
 //!   spawn's credential delivery to its own VM only.
+//! - `way`: this Mac's tunnel through the bastion to a relay without a public address (`ai-env relay way`).
 //!
 //! The shared formats (ids, keys, session tokens, the lists, the agent's protocol, the certificates) are
 //! `ai-env-worker`'s, taken without its runtime. Values, keys and tokens never reach an argument list, a log,
@@ -38,3 +40,4 @@ pub mod tls;
 pub mod token;
 pub mod token_key;
 pub mod vm_env;
+pub mod way;

@@ -133,11 +133,6 @@ pub const fn code_of(fault: Fault) -> Code {
     }
 }
 
-/// Whether it can only be a forgery. Every other fault can be an honest holder's old, foreign or damaged token.
-pub const fn is_attack(fault: Fault) -> bool {
-    matches!(fault, Fault::BadSignature)
-}
-
 /// A refusal. The name and the id are there once the signature was found good and they have their form: nobody else can
 /// put a text into a log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -656,7 +651,6 @@ mod tests {
                 _ => Code::TokenRefused,
             };
             assert_eq!((code_of(fault), code_of(fault).status()), (code, 401), "{fault}");
-            assert_eq!(is_attack(fault), fault == Fault::BadSignature, "{fault}");
         }
     }
 

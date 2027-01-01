@@ -20,7 +20,11 @@ pub struct Asked<'a> {
     pub path: &'a str,
     pub query: &'a str,
     pub headers: &'a HeaderMap,
+    /// Empty if there was too much of it.
     pub body: &'a [u8],
+    pub size: u64,
+    /// The body's SHA-256.
+    pub sum: [u8; 32],
 }
 
 /// Why a request is not from the holder of the keys, in the order of the checks.
@@ -212,7 +216,7 @@ pub fn check(asked: &Asked, service: &str, region: &str, links: bool, keys: &[Ke
     let mut query: Vec<(String, String)> = query.iter().filter(|(n, _)| !in_link || n != "X-Amz-Signature").map(|(n, v)| (encode(n, false), encode(v, false))).collect();
     query.sort_unstable();
     let query: Vec<String> = query.into_iter().map(|(n, v)| format!("{n}={v}")).collect();
-    let real = hex::encode(sha256(asked.body));
+    let real = hex::encode(asked.sum);
     let payload = match header(asked.headers, "x-amz-content-sha256") {
         Some(told) if links => told,
         None if in_link => "UNSIGNED-PAYLOAD",

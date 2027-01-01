@@ -104,6 +104,25 @@ jobs:
       - name: make infra-install infra-typecheck npm-signatures
         run: make infra-install infra-typecheck npm-signatures
 
+  # The way from the relay with a public address to the private one, and each wrong thing that the stack's guard and the
+  # plan check must refuse. It takes the live stack's program out of git's history, which a clone has not by default.
+  plans:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: infra/.nvmrc
+      # The npm job runs beside this one, so it would stop nothing here.
+      - name: make npm-check infra-install
+        run: make npm-check infra-install
+      - name: make infra-plans
+        run: make infra-plans
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -245,7 +264,7 @@ jobs:
   # for a passed one, and only `success` passes: a job that was skipped or cancelled fails it.
   ci:
     if: always()
-    needs: [toolchain, hygiene, deny, npm, linux, linux-test, mac-build, mac-test, mac-lint]
+    needs: [toolchain, hygiene, deny, npm, plans, linux, linux-test, mac-build, mac-test, mac-lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

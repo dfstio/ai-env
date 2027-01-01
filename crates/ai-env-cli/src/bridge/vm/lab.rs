@@ -4093,7 +4093,7 @@ mod tests {
         cfg.aws.image_version = version.into();
         let now = crate::wire::time::unix_now();
         let at = |ago: u64| crate::wire::time::rfc3339_utc(now - ago);
-        let records = records.iter().map(|(v, ago)| VerifiedRecord { image_arn: FAKE_IMAGE_ARN.into(), image_version: (*v).into(), connector: normalize_connector(CONNECTOR), at: at(*ago), dns: DNS_NONE.into(), dns_rule: DNS_RULE, egress_rule: crate::bridge::egress::EGRESS_RULE, ..VerifiedRecord::default() }).collect();
+        let records = records.iter().map(|(v, ago)| VerifiedRecord { image_arn: FAKE_IMAGE_ARN.into(), image_version: (*v).into(), connector: normalize_connector(CONNECTOR), at: at(*ago), dns: DNS_NONE.into(), dns_rule: DNS_RULE, egress_rule: crate::bridge::egress::EGRESS_RULE, relays: vec![crate::bridge::egress::RELAY_IP.into()], ..VerifiedRecord::default() }).collect();
         EgressVerified { records, ..EgressVerified::default() }.save(&paths).unwrap();
         if dns {
             std::fs::create_dir_all(paths.probes().parent().unwrap()).unwrap();

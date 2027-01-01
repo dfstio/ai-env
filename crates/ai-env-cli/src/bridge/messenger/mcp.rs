@@ -184,7 +184,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
     async fn desk() -> Bench {
-        bench(How::Asked, std::collections::BTreeMap::new(), |_, asked| match asked.line.as_str() {
+        bench(How::Asked, |_, asked| match asked.line.as_str() {
             "GET /v1/messages/1" => super::super::stand_in::server::Answer::Late(
                 Duration::from_millis(400),
                 Box::new(of_relay(200, &json!({"number": 1, "from": "vm-1", "kind": "text", "text": "late", "stored_at": 1}))),
@@ -361,7 +361,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let slow = std::sync::Arc::new(AtomicBool::new(true));
         let still = slow.clone();
-        let bench = bench(How::Asked, std::collections::BTreeMap::new(), move |_, _| {
+        let bench = bench(How::Asked, move |_, _| {
             if still.load(Ordering::SeqCst) { Answer::Silent } else { refused(ai_env_messenger::wire::Code::NoSuchMessage, "no such message") }
         })
         .await;

@@ -104,9 +104,10 @@ pub const SESSION_ARGV: [&str; 16] = [
 /// every knob of the harness's fakes (`tests/fakes/claude-v2.sh`, `claude.sh`,
 /// `age.sh`, `git.sh`) but the four logs a spawn sets before this removal
 /// (`tests/infra/image.rs` checks both).
-pub const REMOVED_ENV: [&str; 122] = [
+pub const REMOVED_ENV: [&str; 123] = [
     "AI_ENV_BRIDGE_LOCAL",
     "AI_ENV_BRIDGE_LAB_EXIT",
+    "AI_ENV_BRIDGE_LAB_WAY",
     "AI_ENV_BRIDGE_CONFIG",
     "AI_ENV_BRIDGE_MODE",
     "AI_ENV_BRIDGE_VM",

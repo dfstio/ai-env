@@ -1966,6 +1966,7 @@ fn egress_check_if_needed_starts_nothing_for_a_version_already_verified() {
         dns: "no-dns".into(),
         dns_rule: DNS_RULE,
         egress_rule: EGRESS_RULE,
+        relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
         connector_facts: facts,
         image_created_at: Some(1_789_804_800),
         ..VerifiedRecord::default()
@@ -2183,6 +2184,7 @@ fn egress_check_if_needed_never_skips_for_a_padded_image_version() {
         dns: "no-dns".into(),
         dns_rule: DNS_RULE,
         egress_rule: EGRESS_RULE,
+        relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
         connector_facts: ai_env_cli::bridge::egress::ConnectorFacts::from_get(&golden).unwrap(),
         image_created_at: Some(1_789_804_800),
         ..VerifiedRecord::default()
@@ -2221,6 +2223,7 @@ fn if_due_world(age_s: u64) -> (World, String) {
         dns: "no-dns".into(),
         dns_rule: DNS_RULE,
         egress_rule: EGRESS_RULE,
+        relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
         connector_facts: ai_env_cli::bridge::egress::ConnectorFacts::from_get(&golden).unwrap(),
         image_created_at: Some(1_789_804_800),
         ..VerifiedRecord::default()
@@ -2274,7 +2277,7 @@ fn egress_check_if_due_asks_no_touch_id_while_the_record_is_fresh() {
     };
     due(&w, &["egress", "check", "--if-due", "130"], "130 h, more than the pass's 5 days left");
     let seeded = fs::read_to_string(w.bridge().join("state/egress-verified.toml")).unwrap();
-    for (from, to, what) in [("dns_rule = 1", "dns_rule = 0", "an earlier DNS rule"), ("egress_rule = 2", "egress_rule = 1", "an earlier egress rule"), ("image_created_at = 1789804800\n", "", "no build")] {
+    for (from, to, what) in [("dns_rule = 1", "dns_rule = 0", "an earlier DNS rule"), ("egress_rule = 3", "egress_rule = 2", "an earlier egress rule"), ("relays = [\"10.42.0.20\"]", "relays = []", "a relay it did not ask"), ("image_created_at = 1789804800\n", "", "no build")] {
         assert!(seeded.contains(from), "{what}: {seeded}");
         fs::write(w.bridge().join("state/egress-verified.toml"), seeded.replacen(from, to, 1)).unwrap();
         due(&w, &["egress", "check", "--if-due", "24"], what);

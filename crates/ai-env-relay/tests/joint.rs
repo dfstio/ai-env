@@ -18,7 +18,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +40,7 @@ use ai_env_worker::{agent_lists, policy, AgentRing, Dial, Io, RelayEndpoint, Tun
 use common::certs;
 use common::clock::ManualClock;
 use common::keys::{key_seed, test_key, test_mldsa_key};
-use common::rig::{agent, agent_claims, agent_entry, agent_for, mac_signer, mldsa_entry, sign_agent, worker_entry, AGENT_KEY_N, NOT_AFTER, PEERS_NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP};
+use common::rig::{agent, agent_claims, agent_entry, agent_for, callers, mac_signer, mldsa_entry, sign_agent, worker_entry, AGENT_KEY_N, NOT_AFTER, KEY_NOT_AFTER, RELAY_ID, T0, VM_ID, VM_IP, WORKER_IP};
 use serde_json::json;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot};
@@ -60,13 +59,6 @@ const LINKS: usize = 32;
 const SESSIONS: u64 = 4;
 /// Worker A serves two sources, worker B one; (a) cycles through them so each worker gets about half the calls.
 const ROUTES: [(&str, &str); 4] = [("example.alpha", "worker-a"), ("example.beta", "worker-b"), ("example.alpha.logs", "worker-a"), ("example.beta", "worker-b")];
-/// The workers' addresses on the public face (a documentation range).
-const IP_A: &str = "198.51.100.10";
-const IP_B: &str = "198.51.100.11";
-const IP_C: &str = "198.51.100.12";
-/// A worker's address that holds no client certificate.
-const IP_BARE: &str = "198.51.100.13";
-
 type PublicTx = mpsc::UnboundedSender<Result<Peered<TlsStream<DuplexStream>>, io::Error>>;
 type PrivateTx = mpsc::UnboundedSender<Result<Peered<DuplexStream>, io::Error>>;
 
@@ -162,15 +154,12 @@ async fn start() -> Relay {
     write_live(dir.path(), AGENT_KEY_FILE, agent_lists::render_agent_key(&[agent_entry(&["*/*"], &[])]).unwrap().as_bytes());
     write_live(dir.path(), AGENT_REVOKED_FILE, agent_lists::render_revoked(&[]).unwrap().as_bytes());
     write_live(dir.path(), TLS_FILE, certs::tls_pem(&leaf, &ca).as_bytes());
-    // The public face admits the peers file's networks alone (R-89): the workers' addresses' documentation range.
-    let peers = [policy::PeerEntry { cidr: "198.51.100.0/24".into(), label: "workers".into(), not_after: NOT_AFTER.into() }];
-    write_live(dir.path(), ai_env_relay::lists::PEERS_FILE, policy::render_peers(&peers).unwrap().as_bytes());
     write_live(dir.path(), FETCHED_FILE, format!("{T0}\n").as_bytes());
     let cfg = Config {
         relay_id: RELAY_ID.into(),
         public_addr: "127.0.0.1:0".parse().unwrap(),
         private_addr: "127.0.0.1:0".parse().unwrap(),
-        private_peers: vec!["10.42.1.0/24".parse().unwrap()],
+        callers: callers(WORKER_IP, "10.42.1.0/24"),
         live_dir: dir.path().to_path_buf(),
         request_log: dir.path().join("requests.log"),
         messenger: Default::default(),
@@ -181,7 +170,7 @@ async fn start() -> Relay {
     let app = RelayApp::new(cfg, deps).expect("the config is valid");
     // R's I-L2 note: the in-process relay needs one poll before any handshake (the poll tick is `run`'s alone).
     let polled = app.poll_files();
-    assert_eq!(polled.iter().map(|(file, _)| *file).collect::<Vec<_>>(), ["workers", "token-signers", "grants", "tls", "peers", "access", "agent-key", "agent-revoked"]);
+    assert_eq!(polled.iter().map(|(file, _)| *file).collect::<Vec<_>>(), ["workers", "token-signers", "grants", "tls", "access", "agent-key", "agent-revoked"]);
     for (file, outcome) in polled {
         // R-144: the access list is absent until the first approval, and nothing here waits for it.
         if file == "access" {
@@ -220,10 +209,9 @@ async fn until(within: Duration, what: &str, f: impl Fn() -> bool) {
 }
 
 /// W's `Dial` seam: each dial is a new duplex whose relay end the public face admits (R-2's admission, then TLS
-/// 1.3 from the live `tls.pem`) and serves; each dial's instant is kept.
+/// 1.3 from the live `tls.pem`) and serves; each dial's instant is kept. Every worker comes from the bastion.
 struct DuplexDial {
     app: RelayApp,
-    ip: IpAddr,
     public: PublicTx,
     dials: Arc<Mutex<Vec<Instant>>>,
 }
@@ -232,9 +220,9 @@ impl Dial for DuplexDial {
     fn dial(&self) -> ai_env_worker::BoxFuture<'static, io::Result<Box<dyn Io>>> {
         self.dials.lock().unwrap().push(Instant::now());
         let (client, server) = tokio::io::duplex(1 << 20);
-        let (app, ip, public) = (self.app.clone(), self.ip, self.public.clone());
+        let (app, public) = (self.app.clone(), self.public.clone());
         tokio::spawn(async move {
-            if let Some(admitted) = app.admit(Face::Public, server, ip).await {
+            if let Some(admitted) = app.admit(Face::Public, server, WORKER_IP.parse().unwrap()).await {
                 let _ = public.send(Ok(admitted));
             }
         });
@@ -302,7 +290,7 @@ impl Running {
 
 /// The ring file's keys on a worker's own host: the public half of agent key `n`.
 fn ring(n: u8) -> AgentRing {
-    AgentRing::of(&[agent_lists::key_entry("mac", test_mldsa_key(n).public_key(), PEERS_NOT_AFTER, agent_lists::ACTIVE)]).expect("a ring")
+    AgentRing::of(&[agent_lists::key_entry("mac", test_mldsa_key(n).public_key(), KEY_NOT_AFTER, agent_lists::ACTIVE)]).expect("a ring")
 }
 
 /// W's builder: the worker id, the relay under the run-time CA (`expect_relay_id` too), the worker's client
@@ -310,14 +298,14 @@ fn ring(n: u8) -> AgentRing {
 /// an `EchoSource` per name;
 /// the default `Tuning`; a wall clock in step with tokio's paused one. The sleep check (WM-R17) compares the two: with
 /// the real clock, a machine that needs half a minute for (a) seems to have slept, and the worker dials again.
-fn build_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -> Built {
-    build_worker_of(relay, id, test_key(seed).into(), AGENT_KEY_N, ip, sources)
+fn build_worker(relay: &Relay, id: &str, seed: u8, sources: &[&str]) -> Built {
+    build_worker_of(relay, id, test_key(seed).into(), AGENT_KEY_N, sources)
 }
 
 /// `build_worker` with this key, of either algorithm, and the ring of agent key `ring_of`.
-fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ring_of: u8, ip: &str, sources: &[&str]) -> Built {
+fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ring_of: u8, sources: &[&str]) -> Built {
     let dials = Arc::new(Mutex::new(Vec::new()));
-    let dial = DuplexDial { app: relay.app.clone(), ip: ip.parse().unwrap(), public: relay.public.clone(), dials: dials.clone() };
+    let dial = DuplexDial { app: relay.app.clone(), public: relay.public.clone(), dials: dials.clone() };
     let mut endpoint = RelayEndpoint::new("ai-env-relay:443")
         .unwrap()
         .ca_pem(relay.ca_pem.as_bytes())
@@ -343,8 +331,8 @@ fn build_worker_of(relay: &Relay, id: &str, key: WorkerKey, ring_of: u8, ip: &st
 }
 
 /// A worker of `build_worker`, then `run_until` its stop.
-fn spawn_worker(relay: &Relay, id: &str, seed: u8, ip: &str, sources: &[&str]) -> Running {
-    spawn(build_worker(relay, id, seed, ip, sources))
+fn spawn_worker(relay: &Relay, id: &str, seed: u8, sources: &[&str]) -> Running {
+    spawn(build_worker(relay, id, seed, sources))
 }
 
 fn spawn(built: Built) -> Running {
@@ -442,8 +430,8 @@ async fn listed(link: &RelayLink) -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn a_worker_behind_the_real_relay() {
     let relay = start().await;
-    let a = spawn_worker(&relay, "worker-a", 1, IP_A, &["example.alpha", "example.alpha.logs"]);
-    let b = spawn_worker(&relay, "worker-b", 2, IP_B, &["example.beta"]);
+    let a = spawn_worker(&relay, "worker-a", 1, &["example.alpha", "example.alpha.logs"]);
+    let b = spawn_worker(&relay, "worker-b", 2, &["example.beta"]);
     until(Duration::from_secs(10), "both tunnels and their three sources", || {
         let s = relay.app.snapshot();
         s.tunnels == 2 && s.sources_live == 3
@@ -458,9 +446,9 @@ async fn a_worker_behind_the_real_relay() {
     assert_eq!((status.kx_hybrid, status.kx_classic), (2, 0), "W's endpoint has a hybrid key exchange");
     assert!(auth.iter().all(|l| l["kx"] == "secp384r1mlkem1024"), "the relay's own first group: {auth:?}");
     // R-124: a worker with no client certificate fails TLS on this relay, and W says so (R-121).
-    let bare = build_worker(&relay, "worker-d", 6, IP_BARE, &["example.delta"]).worker.check().await;
+    let bare = build_worker(&relay, "worker-d", 6, &["example.delta"]).worker.check().await;
     assert!(matches!(&bare, Err(WorkerError::Tls(text)) if text == "the relay requires a client certificate"), "a worker without a certificate: {bare:?}");
-    until(Duration::from_secs(5), "its peer line", || lines(&relay.sink, "peer").iter().any(|l| l["peer"] == IP_BARE && l["reason"] == "tls_failed")).await;
+    until(Duration::from_secs(5), "its peer line", || lines(&relay.sink, "peer").iter().any(|l| l["peer"] == "bastion" && l["cert"] == "" && l["reason"] == "tls_failed")).await;
 
     // (a) A thousand interleaved calls over both workers' sources, all in flight together: each answer is its own.
     let tokens: Vec<String> = (1..=SESSIONS).map(|n| token(7, &claims("mac", n))).collect();
@@ -527,7 +515,7 @@ async fn a_worker_behind_the_real_relay() {
     // (b) A revoke: worker-a leaves the whitelist while its tunnel is live, and so does worker-c, whose W `check`
     // (WM-R33) hands the test the Close a worker receives; worker-b keeps serving. The revoke comes well inside
     // check's 3 s wait, and the relay's first Ping is 15 s away.
-    let worker_c = build_worker(&relay, "worker-c", 5, IP_C, &["example.gamma"]).worker;
+    let worker_c = build_worker(&relay, "worker-c", 5, &["example.gamma"]).worker;
     let check = tokio::spawn(async move { worker_c.check().await });
     until(Duration::from_secs(2), "worker-c's tunnel and its source", || {
         let s = relay.app.snapshot();
@@ -569,8 +557,9 @@ async fn a_worker_behind_the_real_relay() {
     let gap = a.dials()[1] - revoked_at;
     assert!(gap >= floor && gap < floor + Duration::from_secs(1), "worker-a dialed again {gap:?} after the revoke (floor {floor:?})");
     // No entry in force holds its certificate now: refused at `open()` (R-126), with no Challenge, so no worker id.
+    let certificate = &relay.clients["worker-a"].tls_fp[..12];
     until(Duration::from_secs(10), "the refused handshake's line", || {
-        lines(&relay.sink, "tunnel").iter().any(|l| l["phase"] == "auth" && l["peer"] == IP_A && l["reason"] == "unknown_cert")
+        lines(&relay.sink, "tunnel").iter().any(|l| l["phase"] == "auth" && l["cert"] == certificate && l["reason"] == "unknown_cert")
     })
     .await;
     until(floor + Duration::from_secs(10), "worker-a's third dial", || a.dials().len() >= 3).await;
@@ -625,7 +614,7 @@ async fn a_worker_with_an_ml_dsa_key_behind_the_real_relay() {
         write_live(relay.dir.path(), WORKERS_FILE, policy::render_workers(&[entry]).unwrap().as_bytes());
         relay.app.poll_files();
     };
-    let built = || build_worker_of(&relay, "worker-a", test_mldsa_key(1).into(), AGENT_KEY_N, IP_A, &["example.alpha"]);
+    let built = || build_worker_of(&relay, "worker-a", test_mldsa_key(1).into(), AGENT_KEY_N, &["example.alpha"]);
 
     name_key(2);
     let refused = built().worker.check().await;
@@ -650,8 +639,8 @@ async fn a_worker_with_an_ml_dsa_key_behind_the_real_relay() {
 async fn a_source_is_reached_only_with_a_token_both_ends_verify() {
     let relay = start().await;
     // Its ring holds the relay's agent key; worker-b's another one.
-    let a = spawn_worker(&relay, "worker-a", 1, IP_A, &["example.alpha", "example.alpha.logs"]);
-    let b = spawn(build_worker_of(&relay, "worker-b", test_key(2).into(), AGENT_KEY_N + 1, IP_B, &["example.beta"]));
+    let a = spawn_worker(&relay, "worker-a", 1, &["example.alpha", "example.alpha.logs"]);
+    let b = spawn(build_worker_of(&relay, "worker-b", test_key(2).into(), AGENT_KEY_N + 1, &["example.beta"]));
     until(Duration::from_secs(10), "three sources", || relay.app.snapshot().sources_live == 3).await;
     let link = RelayLink::over(vm_channel(&relay).await, &token(7, &claims("mac", 1))).expect("a link over the duplex");
     let text = json!({ "text": "nonce" });

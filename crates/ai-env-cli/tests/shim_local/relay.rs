@@ -1,10 +1,10 @@
 //! S13 (plans/s13-contracts.md §V-vm.8.2): a spawn's relay session on native shims. A shim with no relay programs
-//! names no `relay_v1` and refuses a relay spawn; one with `--fs-root` and both relay files (the fake relay client,
-//! `tests/fakes/relay-client.sh`, a copy with its knobs file, and a planted MCP config) names it last, gives a relay
+//! names no relay cap and refuses a relay spawn; one with `--fs-root` and both relay files (the fake relay client,
+//! `tests/fakes/relay-client.sh`, a copy with its knobs file, and a planted MCP config) names both last, gives a relay
 //! `claude` the config as its argv[1] and starts the fake with the session on fd 3. `/validate` checks the relay files
 //! when the tree holds them (V3, V4); the image's MANIFEST and Dockerfile bake them (V-R36, V-R37).
 use super::{bare_caps, fake_claude, hello_view, next_frame, opts, plant_vm_tree, send_frame, serve_app, serve_code, serve_hooks_at, spawn_refused, state_with, HookSource, ShimOpts, Stack, WAIT};
-use ai_env_cli::wire::frame::{Deliver, Frame, SpawnErrCode, SpawnId, CAP_RELAY_V1};
+use ai_env_cli::wire::frame::{Deliver, Frame, SpawnErrCode, SpawnId, CAP_RELAY_V1, CAP_RELAY_V2};
 use ai_env_cli::wire::redact::Secret;
 use ai_env_cli::wire::relay::{RelaySpawn, MCP_CONFIG_JSON};
 use std::collections::BTreeMap;
@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 const RELAY_FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fakes/relay-client.sh");
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// A run-time relay session (its token low-entropy parts, never a committed value).
+/// A run-time relay session with the private relay's IPv6 address (its token low-entropy parts, never a committed value).
 fn relay_session() -> RelaySpawn {
     let token = format!("relay-test-{:08x}-0001", std::process::id());
-    RelaySpawn { token: Secret::new(token), addr: "10.42.0.20:7443".into(), server_name: "10.42.0.20".into(), ca_der_b64: "MA==".into() }
+    RelaySpawn { token: Secret::new(token), addr: "[2001:db8:1234:1a02::20]:7443".into(), server_name: "ai-env-relay".into(), ca_der_b64: "MA==".into() }
 }
 
 /// A `spawn` frame of `argv` carrying `relay`.
@@ -40,7 +40,7 @@ async fn a_relay_spawn_is_refused_where_no_relay_is_served() {
 }
 
 /// A shim with `--fs-root`, `--relay-client` a copy of the fake (its knobs file beside it), `--relay-mcp-config` a
-/// planted file, and a stand-in claude printing its argv: the caps end `relay_v1` (and with either file missing, the
+/// planted file, and a stand-in claude printing its argv: the caps end `relay_v1`, `relay_v2` (and with either file missing, the
 /// same shim names none); the relay spawn of `["claude", "--print"]` prints `--mcp-config=<cfg> --print`; the fake's
 /// `.session` is the session JSON; `<root>/run/ai-env/relay` is 0750; after the spawn's exit the fake's `.term` exists
 /// (the contract: within 2 s; here: before the shim's KILL can end the fake in its place). Kills M-V9, M-V12, M-V16.
@@ -65,17 +65,18 @@ async fn a_relay_spawn_through_the_agent_starts_the_fake_client() {
     std::fs::write(&claude, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.283 (Claude Code)'; exit 0; fi\necho \"$*\"\n{waits}")).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let o = ShimOpts { fs_root: Some(vm.clone()), home: home.clone(), relay_client: client.clone(), relay_mcp_config: config.clone(), ..opts(None, HookSource::Log, 0) };
-    // The same shim with either relay file missing names no relay_v1 (M-V9: one blind to their presence would).
+    // The same shim with either relay file missing names no relay cap (M-V9: one blind to their presence would).
     for missing in [ShimOpts { relay_client: root.join("no-relay-client"), ..o.clone() }, ShimOpts { relay_mcp_config: root.join("no-relay-mcp.json"), ..o.clone() }] {
         let without = state_with(claude.clone(), missing).await;
-        assert!(!without.serves_relay() && !without.caps().iter().any(|c| c == CAP_RELAY_V1), "{:?}", without.caps());
+        assert!(!without.serves_relay() && !without.caps().iter().any(|c| c.starts_with("relay_")), "{:?}", without.caps());
     }
     let state = state_with(claude, o).await;
     let (hooks, app, code) = (serve_hooks_at(state.clone(), "127.0.0.1").await, serve_app(state.clone()).await, serve_code(state.clone()).await);
     let s = Stack { state, hooks, app, code, _dir: tempfile::tempdir().unwrap() };
     s.run(true).await;
     let (mut w, _, caps, _) = hello_view(s.app).await;
-    assert_eq!(caps.last().map(String::as_str), Some(CAP_RELAY_V1), "relay_v1 last: {caps:?}");
+    assert_eq!(caps[caps.len() - 2..], [CAP_RELAY_V1, CAP_RELAY_V2], "relay_v2 last: {caps:?}");
+    assert_eq!(relay_session().cap(), CAP_RELAY_V2, "the session of this test needs it");
     let relay = relay_session();
     let session = relay.session();
     let id = SpawnId::new_v7();

@@ -143,11 +143,14 @@ fn grants(w: &World) -> Vec<Grant> {
     lists::parse_grants(value(w, policy::GRANTS).as_bytes()).unwrap_or_else(|e| panic!("R's loader refuses M's grants: {e}")).entries
 }
 
-/// The live directory's `peers.json` (relay-security R-89, R-93): loopback, where these tests dial from, in force for
-/// 30 days, rendered with W/M's `policy::render_peers` (M's `allow-ip` writes the parameter from wave 3).
-fn peers_json() -> String {
-    let loopback = policy::PeerEntry { cidr: "127.0.0.0/8".into(), label: "loopback".into(), not_after: format!("{}T23:59:59Z", day_in(30)) };
-    policy::render_peers(&[loopback]).expect("W/M's render")
+/// Who may call: the workers through the bastion, which is `::1` here, the MicroVMs from 127.0.0.0/8.
+fn callers() -> ai_env_relay::net::Callers {
+    ai_env_relay::net::Callers::read(|name| match name {
+        ai_env_relay::config::PRIVATE_PEERS => Some("127.0.0.0/8".into()),
+        ai_env_relay::config::BASTION => Some("::1".into()),
+        _ => None,
+    })
+    .expect("the relay's settings")
 }
 
 /// WM-J3 (with R): each render of `allow`, `revoke` and `grant` (workers and token signers added, by the default
@@ -184,8 +187,6 @@ fn the_lists_m_writes_are_the_lists_r_reads() {
     for (file, body) in &bodies {
         fs::write(dir.path().join(file), body).unwrap();
     }
-    let peers = peers_json();
-    fs::write(dir.path().join(lists::PEERS_FILE), &peers).unwrap();
     let (now, now_unix) = (SystemTime::now(), unix_now());
     fs::write(dir.path().join(FETCHED_FILE), format!("{now_unix}\n")).unwrap();
     let live = Live::new(dir.path());
@@ -194,8 +195,6 @@ fn the_lists_m_writes_are_the_lists_r_reads() {
     for (i, (name, (_, body))) in ["workers", "token-signers", "grants"].iter().zip(&bodies).enumerate() {
         assert_eq!(polled[i], (*name, Poll::Loaded { version: content_version(body.as_bytes()) }), "{name}");
     }
-    assert_eq!(polled[4], ("peers", Poll::Loaded { version: content_version(peers.as_bytes()) }), "the fifth file, peers");
-    assert!(live.peers.fresh(now, max).is_some_and(|p| p.allows("127.0.0.1".parse().unwrap(), now_unix)), "the loopback peer in force");
     let (live_workers, live_signers, live_grants) = (live.workers.fresh(now, max).unwrap(), live.signers.fresh(now, max).unwrap(), live.grants.fresh(now, max).unwrap());
     assert!(live_workers.in_force("worker-a", now_unix).is_some_and(|e| e.allows_source("example-x") && !e.allows_source("example.beta-1")));
     assert!(live_workers.in_force("worker-b", now_unix).is_some_and(|e| e.allows_source("example.beta-1") && e.allows_source("other-x") && !e.allows_source("example-x")));
@@ -318,8 +317,6 @@ fn the_tls_value_m_writes_serves_both_faces() {
     for (file, name) in [(TLS_FILE, tls_name.as_str()), (WORKERS_FILE, policy::WORKERS), (SIGNERS_FILE, policy::TOKEN_SIGNERS), (GRANTS_FILE, policy::GRANTS), (AGENT_KEY_FILE, AGENT_KEY), (AGENT_REVOKED_FILE, AGENT_REVOKED)] {
         fs::write(live.path().join(file), value(&w, name)).unwrap();
     }
-    // The public face admits the peers file's networks alone (R-89): the worker dials from loopback.
-    fs::write(live.path().join(lists::PEERS_FILE), peers_json()).unwrap();
     fs::write(live.path().join(FETCHED_FILE), format!("{}\n", unix_now())).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(serve_both_faces(&w, live.path(), &client, &point, &ring, &agent_token));
@@ -331,9 +328,9 @@ async fn serve_both_faces(w: &World, live: &Path, client: &ClientCert, point: &c
     let sink = Arc::new(MemorySink::default());
     let cfg = Config {
         relay_id: "ai-env-relay".into(),
-        public_addr: "127.0.0.1:0".parse().unwrap(),
+        public_addr: "[::1]:0".parse().unwrap(),
         private_addr: "127.0.0.1:0".parse().unwrap(),
-        private_peers: vec!["127.0.0.0/8".parse().unwrap()],
+        callers: callers(),
         live_dir: live.to_path_buf(),
         request_log: live.join("requests.log"),
         messenger: Default::default(),
@@ -489,7 +486,6 @@ fn the_two_signers_m_allows_split_a_chats_catalog() {
     }
     let entry = policy::AccessEntry { chat: SOLE_CHAT.into(), grants: vec!["g-open".into(), "g-closed".into()], not_after: format!("{}T23:59:59Z", day_in(30)) };
     fs::write(live.path().join(lists::ACCESS_FILE), policy::render_access(&[entry]).expect("W/M's render")).unwrap();
-    fs::write(live.path().join(lists::PEERS_FILE), peers_json()).unwrap();
     fs::write(live.path().join(FETCHED_FILE), format!("{}\n", unix_now())).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(split_catalog(&w, live.path(), &client, ring, &tokens));
@@ -515,9 +511,9 @@ async fn split_catalog(w: &World, live: &Path, client: &ClientCert, ring: AgentR
     let ca_b64 = ca_der_b64(&w.paths()).expect("state/relay-ca.der");
     let cfg = Config {
         relay_id: "ai-env-relay".into(),
-        public_addr: "127.0.0.1:0".parse().unwrap(),
+        public_addr: "[::1]:0".parse().unwrap(),
         private_addr: "127.0.0.1:0".parse().unwrap(),
-        private_peers: vec!["127.0.0.0/8".parse().unwrap()],
+        callers: callers(),
         live_dir: live.to_path_buf(),
         request_log: live.join("requests.log"),
         messenger: Default::default(),

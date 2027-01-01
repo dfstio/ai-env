@@ -915,7 +915,7 @@ pub enum RelayCmd {
     },
     /// Allow a network on the relay's public face (as ai-env-deployer); --mine allows this Mac's current address
     AllowIp {
-        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, n 0 to 32; or an IPv6 address (read as /128) or network, once the relay has an IPv6 address
+        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, n 0 to 32: IPv4 only
         #[arg(value_name = "CIDR", required_unless_present = "mine", conflicts_with = "mine")]
         cidr: Option<String>,
         /// The entry's id: what the network is (an entry with this label is replaced)
@@ -924,7 +924,7 @@ pub enum RelayCmd {
         /// The last valid day, UTC (default: a year from today; at most two years ahead)
         #[arg(long, value_name = "YYYY-MM-DD", conflicts_with = "mine")]
         not_after: Option<String>,
-        /// A network wider than /16 (a prefix 0 to 15), or than /48 of IPv6, is meant: it admits much of the internet
+        /// A network wider than /16 (a prefix 0 to 15) is meant: it admits much of the internet
         #[arg(long, conflicts_with = "mine")]
         wide: bool,
         /// This Mac's current address, as checkip.amazonaws.com answers it, as a /32 labelled mac (again: refreshed)
@@ -1017,6 +1017,11 @@ pub enum RelayCmd {
         /// Its DER in standard base64 rather than PEM
         #[arg(long)]
         der: bool,
+    },
+    /// This Mac's tunnel to a relay without a public address, through the bastion: its key, start, stop and status
+    Way {
+        #[command(subcommand)]
+        cmd: crate::bridge::relay::way::WayCmd,
     },
 }
 

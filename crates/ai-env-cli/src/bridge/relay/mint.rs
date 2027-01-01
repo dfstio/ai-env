@@ -1,21 +1,22 @@
 //! The VM session token of a remote spawn (S13, WM-R50 to WM-R53, WM-R62; LD-WM2 to LD-WM5). Each new spawn (a
 //! new chat, a retry, a move; never a reattach) asks this Mac's `ai-env relay agent` for a token naming its VM,
 //! its spawn id, its chat's access id (R-148), and the workspace's grant, within 2 s; a minted token becomes the
-//! spawn's relay session (`wire::relay::RelaySpawn`: the token, the relay's private face from the constants
-//! `RELAY_IP` and `RELAY_PORT`, `RELAY_IP` as the name its certificate carries, and `state/relay-ca.der`), which
-//! rides the spawn's credential delivery to its own VM only (`agent::Delivery::with_relay`).
+//! spawn's relay session (`wire::relay::RelaySpawn`: the token, the relay the VMs use as `state/infra.toml` has it
+//! (`relay_vm_address`; without it the old one's, `RELAY_IP` and `RELAY_PORT`), `RELAY_NAME` as the name its certificate
+//! carries, and `state/relay-ca.der`), which rides the spawn's credential delivery to its own VM only (`agent::Delivery::with_relay`).
 //!
 //! Nothing here fails or delays a spawn past its 2 s: every other outcome is a word for `session_remote_start`
 //! (`relay=<word>`, none for `off`) and the chat runs without relay tools. The wrapper's own Touch ID stays its
 //! only one: the agent, not the wrapper, holds the session key.
 use crate::bridge::config::{BridgeConfig, Paths};
-use crate::bridge::egress::{RELAY_IP, RELAY_PORT};
+use crate::bridge::egress::{RELAY_IP, RELAY_NAME, RELAY_PORT};
+use crate::bridge::infra::read_infra_state;
 use crate::bridge::vm::registry::VmRow;
 use crate::bridge::voice;
 use crate::bridge::workspace::{workspace_cfg, WorkspaceRef};
-use crate::wire::frame::{SpawnId, CAP_RELAY_V1};
+use crate::wire::frame::{SpawnId, CAP_RELAY_V1, CAP_RELAY_V2};
 use crate::wire::redact::Secret;
-use crate::wire::relay::RelaySpawn;
+use crate::wire::relay::{relay_addr, RelaySpawn};
 use ai_env_worker::agent::{request, MintRequest, Request, Response};
 use ai_env_worker::globs::valid_id;
 use ai_env_worker::session::SESSION_MAX_S;
@@ -29,7 +30,7 @@ const MINT_MIN_S: u64 = 60;
 /// What [`for_spawn`] made: a relay session, or the word saying why there is none.
 pub enum MintOutcome {
     Minted(RelaySpawn),
-    /// `off` (no grant), `bad_config`, `no_cap`, `wall`, `no_ca`, `no_agent` or `agent_error`.
+    /// `off` (no grant), `bad_config`, `no_cap`, `old_image`, `wall`, `no_ca`, `no_agent` or `agent_error`.
     Skipped(&'static str),
 }
 
@@ -66,11 +67,12 @@ impl std::fmt::Debug for MintOutcome {
 /// The token of the spawn `spawn_id` on the VM of `row` (WM-R50 to WM-R52), asked of this Mac's agent in this
 /// order, the first that applies its word: the grant (`[[workspace]].relay_grant`, else `[relay].grant`) empty
 /// `off`; the grant or `[relay].worker_id` not an id, or the grant one of `[relay].restricted` (R-155: never a token's
-/// own, which `validate_relay` refuses and the agent would too), `bad_config`; the VM's shim without `relay_v1` `no_cap`;
-/// less than a minute before `min(now + 8 h, the VM's wall)` `wall`; no `state/relay-ca.der` `no_ca`; no agent
+/// own, which `validate_relay` refuses and the agent would too), or a `relay_vm_address` no session can name or a
+/// `state/infra.toml` that does not read (the relay is not guessed), `bad_config`; the VM's shim without either relay cap
+/// `no_cap`, without the one the relay's address needs `old_image`; less than a minute before `min(now + 8 h, the VM's wall)` `wall`; no `state/relay-ca.der` `no_ca`; no agent
 /// socket `no_agent`; then one `mint_session` within 2 s: a token is `minted`, no answer `no_agent`, a refusal
-/// `agent_error`. With a grant set, `no_agent` and `agent_error` say one note (WM-R53): its refusal's code is
-/// known only here.
+/// `agent_error`. With a grant set, `old_image`, `no_agent` and `agent_error` say one note (WM-R53): its refusal's code
+/// is known only here.
 pub async fn for_spawn(cfg: &BridgeConfig, paths: &Paths, ws: &WorkspaceRef, row: &VmRow, spawn_id: &SpawnId, chat: Option<&str>, now: u64) -> MintOutcome {
     let (outcome, code) = ask(cfg, paths, ws, row, spawn_id, chat, now).await;
     if let Some(note) = note_of(&outcome, code.as_deref()) {
@@ -80,13 +82,21 @@ pub async fn for_spawn(cfg: &BridgeConfig, paths: &Paths, ws: &WorkspaceRef, row
 }
 
 /// WM-R53's note for `outcome` (`code`: the agent's refusal beside an `agent_error`), when it says one: only
-/// `no_agent` and `agent_error`, which arise with a grant set.
+/// `old_image`, `no_agent` and `agent_error`, which arise with a grant set and which the user can do something about.
 fn note_of(outcome: &MintOutcome, code: Option<&str>) -> Option<String> {
     match outcome {
+        MintOutcome::Skipped("old_image") => Some("relay: this VM's image is older than the relay: end it, the next one has the relay again".to_string()),
         MintOutcome::Skipped("no_agent") => Some("relay: no relay agent answers on this Mac (ai-env relay agent): this chat runs without relay tools".to_string()),
         MintOutcome::Skipped("agent_error") => Some(format!("relay: the relay agent refused this chat's token ({}): this chat runs without relay tools", code.unwrap_or("no token"))),
         _ => None,
     }
+}
+
+/// The relay the VMs use: `relay_vm_address` of `state/infra.toml`, else (no file, or a stack without the private relay) the
+/// old one's. `Err` when the file does not read or names an address no session can have.
+fn vm_relay(paths: &Paths) -> Result<String, String> {
+    let recorded = read_infra_state(paths).map_err(|e| e.to_string())?.and_then(|s| s.relay_vm_address).unwrap_or_else(|| format!("{RELAY_IP}:{RELAY_PORT}"));
+    relay_addr(&recorded).map(|at| at.to_string()).map_err(|why| format!("relay_vm_address in state/infra.toml: {why}"))
 }
 
 /// [`for_spawn`]'s steps; beside an `agent_error`, the agent's code when it named one (a word only).
@@ -99,8 +109,17 @@ async fn ask(cfg: &BridgeConfig, paths: &Paths, ws: &WorkspaceRef, row: &VmRow, 
     if !valid_id(&grant) || !valid_id(&cfg.relay.worker_id) || cfg.relay.is_restricted(&grant) {
         return skip("bad_config");
     }
-    if !row.caps.as_ref().is_some_and(|caps| caps.iter().any(|c| c == CAP_RELAY_V1)) {
-        return skip("no_cap");
+    let addr = match vm_relay(paths) {
+        Ok(addr) => addr,
+        Err(why) => {
+            tracing::warn!("relay: no session for this spawn: {why}");
+            return skip("bad_config");
+        }
+    };
+    let mut spawn = RelaySpawn { token: Secret::new(String::new()), addr, server_name: RELAY_NAME.to_string(), ca_der_b64: String::new() };
+    let names = |cap: &str| row.caps.as_ref().is_some_and(|caps| caps.iter().any(|c| c == cap));
+    if !names(spawn.cap()) {
+        return skip(if names(CAP_RELAY_V1) || names(CAP_RELAY_V2) { "old_image" } else { "no_cap" });
     }
     let exp = row.wall_deadline.map_or(now + SESSION_MAX_S, |wall| wall.min(now + SESSION_MAX_S));
     if exp < now + MINT_MIN_S {
@@ -116,7 +135,7 @@ async fn ask(cfg: &BridgeConfig, paths: &Paths, ws: &WorkspaceRef, row: &VmRow, 
     let req = Request::MintSession(MintRequest { vm_id: row.id.clone(), session_id: spawn_id.to_string(), chat_id: chat.map(str::to_string), grant_id: grant, exp });
     match request(&socket, &req, MINT_BUDGET).await {
         Ok(Response::Minted { token, .. }) => {
-            let spawn = RelaySpawn { token: Secret::new(token), addr: format!("{RELAY_IP}:{RELAY_PORT}"), server_name: RELAY_IP.to_string(), ca_der_b64 };
+            (spawn.token, spawn.ca_der_b64) = (Secret::new(token), ca_der_b64);
             match spawn.check() {
                 Ok(()) => (MintOutcome::Minted(spawn), None),
                 Err(why) => {
@@ -224,7 +243,7 @@ mod tests {
     const RELAY: &[&str] = &["credential_cache_v1", "relay_v1"];
 
     /// WM-T36: the mint asks only with a grant, a cap, a wall and an agent, in WM-R51's order, and its token's
-    /// relay session names the private face, the IP as the server name and the CA; a workspace's grant wins;
+    /// relay session names the private face, the relay's name and the CA; a workspace's grant wins;
     /// `no_agent` and `agent_error` say WM-R53's notes, the refusal's code in its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_mint_asks_only_with_a_grant_a_cap_a_wall_and_an_agent() {
@@ -253,7 +272,7 @@ mod tests {
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD.encode(b)
         };
-        assert_eq!((session.addr.as_str(), session.server_name.as_str(), session.ca_der_b64.clone()), ("10.42.0.20:7443", "10.42.0.20", base64(&ca_der())));
+        assert_eq!((session.addr.as_str(), session.server_name.as_str(), session.ca_der_b64.clone()), ("10.42.0.20:7443", "ai-env-relay", base64(&ca_der())));
         assert!(session.token.expose().starts_with("v1.") && session.check().is_ok());
         let req = agent3.lock().unwrap().pop().unwrap();
         let Request::MintSession(m) = req else { panic!("not a mint: {req:?}") };
@@ -291,6 +310,62 @@ mod tests {
         assert_eq!(m.grant_id, "ws-grant");
         let (_t7, p7, ws7) = world("[relay]\ngrant = \"default\"\n\n[[workspace]]\npath = \"@W@\"\nrelay_grant = \"\"\n", true);
         assert_eq!(word(&for_spawn(&cfg_of(&p7), &p7, &ws7, &row(Some(RELAY), None), &spawn, None, now).await), "off");
+    }
+
+    /// Which relay a new chat's session names, by `state/infra.toml`: the old one's address without the file, without the
+    /// key and until the VMs move, then the private one's. An IPv6 address needs `relay_v2`: a VM of an older image gets no
+    /// session, nothing is asked of the agent, and the chat says how to have the relay again; by IPv4 `relay_v1` is enough.
+    /// A file that does not read, or an address no session can name, is `bad_config`: the relay is not guessed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_relay_is_the_one_the_vms_use_and_an_old_image_gets_no_ipv6_session() {
+        use crate::bridge::infra::{relays, Entrances, InfraState};
+        const V2: &[&str] = &["credential_cache_v1", "relay_v1", "relay_v2"];
+        let now = crate::wire::time::unix_now();
+        let spawn = SpawnId::new_v7();
+        let v6 = "[2001:db8:1234:1a02::20]:7443";
+        let moved = |e: Entrances, dual: bool| InfraState { relay_vm_address: e.vm_address(relays::ADDRESS.parse().ok(), dual).map(|a| a.to_string()), ..relays::state(e) };
+        type Case<'a> = (&'a str, Option<InfraState>, &'a [&'a str], Result<&'a str, &'a str>);
+        let cases: Vec<Case<'_>> = vec![
+            ("no file", None, RELAY, Ok("10.42.0.20:7443")),
+            ("a file of before", Some(InfraState { relay_entrances: None, relay_vm_address: None, ..relays::state(Entrances::Public) }), RELAY, Ok("10.42.0.20:7443")),
+            ("public", Some(relays::state(Entrances::Public)), RELAY, Ok("10.42.0.20:7443")),
+            ("both", Some(relays::state(Entrances::Both)), RELAY, Ok("10.42.0.20:7443")),
+            ("both, a new image", Some(relays::state(Entrances::Both)), V2, Ok("10.42.0.20:7443")),
+            ("moved", Some(moved(Entrances::Moved, true)), V2, Ok(v6)),
+            ("private", Some(moved(Entrances::Private, true)), V2, Ok(v6)),
+            ("done", Some(moved(Entrances::Done, true)), V2, Ok(v6)),
+            ("moved, an old image", Some(moved(Entrances::Moved, true)), RELAY, Err("old_image")),
+            ("moved, no relay client", Some(moved(Entrances::Moved, true)), &["credential_cache_v1"], Err("no_cap")),
+            ("moved by IPv4, an old image", Some(moved(Entrances::Moved, false)), RELAY, Ok("10.42.2.20:7443")),
+            ("a neighbour's address", Some(InfraState { relay_vm_address: Some("[fe80::20]:7443".into()), ..relays::state(Entrances::Moved) }), V2, Err("bad_config")),
+            ("a public IPv4 address", Some(InfraState { relay_vm_address: Some("203.0.113.20:443".into()), ..relays::state(Entrances::Moved) }), V2, Err("bad_config")),
+        ];
+        for (name, state, caps, want) in cases {
+            let (_t, paths, ws) = world(GRANTED, true);
+            let agent = fake_agent(&paths, Script::Mint);
+            if let Some(state) = &state {
+                std::fs::write(paths.infra_state(), state.render().unwrap()).unwrap();
+            }
+            let (out, _) = ask(&cfg_of(&paths), &paths, &ws, &row(Some(caps), None), &spawn, None, now).await;
+            let note = note_of(&out, None);
+            match want {
+                Ok(addr) => {
+                    assert_eq!((out.word(), note), ("minted", None), "{name}");
+                    let session = out.into_spawn().unwrap();
+                    assert_eq!((session.addr.as_str(), session.server_name.as_str(), session.check()), (addr, "ai-env-relay", Ok(())), "{name}");
+                }
+                Err(word) => {
+                    assert_eq!(out.word(), word, "{name}");
+                    let said = (word == "old_image").then(|| "relay: this VM's image is older than the relay: end it, the next one has the relay again".to_string());
+                    assert_eq!(note, said, "{name}");
+                    assert!(agent.lock().unwrap().is_empty(), "{name}: nothing asked of the agent");
+                }
+            }
+        }
+        let (_t, paths, ws) = world(GRANTED, true);
+        let _agent = fake_agent(&paths, Script::Mint);
+        std::fs::write(paths.infra_state(), "relay_vm_address = [").unwrap();
+        assert_eq!(ask(&cfg_of(&paths), &paths, &ws, &row(Some(V2), None), &spawn, None, now).await.0.word(), "bad_config", "a file that does not read");
     }
 
     /// R-155: a token's own grant that `[relay].restricted` names (`[relay].grant` or the workspace's `relay_grant`, a file

@@ -160,8 +160,8 @@ pub fn messenger_client(authority: CertificateDer<'static>, address: SocketAddr,
         .map_err(|e| format!("cannot build the HTTPS client: {e}"))
 }
 
-/// [`reqwest_client`] with a limit for a connection: the messenger's for S3 and DynamoDB. Its other time limits are its
-/// caller's, who knows how much there is to move.
+/// [`reqwest_client`] with a limit for a connection: for the owner's commands of the messenger, which ask S3 and DynamoDB.
+/// Its other time limits are its caller's, who knows how much there is to move.
 pub fn aws_client(connect: Duration) -> Result<reqwest::Client, String> {
     aws_builder((*client_config()).clone(), connect).build().map_err(|e| format!("cannot build the HTTPS client: {e}"))
 }
@@ -170,9 +170,8 @@ fn aws_builder(config: ClientConfig, connect: Duration) -> reqwest::ClientBuilde
     builder_with(config).https_only(true).connect_timeout(connect)
 }
 
-/// [`aws_client`] for a stand-in: `authority` in the place of Amazon's roots, and `host` at `address`. For the tests alone:
-/// no setting leads here, and a release build does not have it.
-#[cfg(any(test, debug_assertions))]
+/// [`aws_client`] for a stand-in: `authority` in the place of Amazon's roots, and `host` at `address`.
+#[cfg(test)]
 pub(crate) fn aws_client_at(authority: CertificateDer<'static>, host: &str, address: SocketAddr) -> reqwest::Client {
     let mut roots = RootCertStore::empty();
     roots.add(authority).unwrap();
@@ -284,6 +283,19 @@ mod tests {
         assert_eq!(dialled.load(Ordering::SeqCst), 0, "the Location target was dialled");
         let refused = reqwest_client().unwrap().get(format!("http://{redirector_addr}/health")).send().await;
         assert!(refused.is_err(), "https_only: plaintext is refused before any connection");
+    }
+
+    /// A stand-in's own authority is trusted by nothing but the test's client.
+    #[tokio::test]
+    async fn the_clients_for_aws_trust_amazons_roots_only() {
+        use crate::bridge::messenger::stand_in::server::{of_host, Answer, Server};
+        let host = "dynamodb.eu-central-1.amazonaws.com";
+        let server = Server::start(of_host(host), rustls::crypto::aws_lc_rs::default_provider(), |_, _| Answer::Whole(200, Vec::new(), Vec::new())).await;
+        let of = |client: reqwest::Client| client.get(format!("https://{host}/")).send();
+        assert!(of(aws_client_at(CertificateDer::from(server.authority.clone()), host, server.address)).await.is_ok());
+        let refused = format!("{:?}", of(aws_client_of_amazon_at(host, server.address)).await.unwrap_err());
+        assert!(refused.contains("InvalidCertificate"), "{refused}");
+        assert_eq!(server.asked().len(), 1);
     }
 
     /// Each published key hash is one anchor of webpki-roots and no other, the root of that name; the four, in their

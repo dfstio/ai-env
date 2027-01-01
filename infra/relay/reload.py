@@ -3,7 +3,6 @@
 # value. Exit 0 ok, 1 a failure, 2 a bad environment. Test knobs only with AI_ENV_RELAY_ROOT (a prefix of every path).
 import grp
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -13,33 +12,14 @@ import sys
 import time
 
 SELF = "ai-env-relay-reload"
-# In this order (infra/policies.ts RELAY_PARAMETERS, bridge::egress::RELAY_PARAMETERS); `tls` alone is a SecureString.
-PARAMETERS = ["artifact", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access", "tls"]
-LISTS = ["workers", "grants", "token-signers", "agent-key", "agent-revoked", "peers", "access"]
+# In this order; `tls` alone is a SecureString. `binary` has the form of the parameter `artifact`, which the relay before this
+# one reads: whatever that one names, this server never installs.
+PARAMETERS = ["binary", "workers", "grants", "token-signers", "agent-key", "agent-revoked", "access", "tls"]
+LISTS = ["workers", "grants", "token-signers", "agent-key", "agent-revoked", "access"]
 BINARY_RE = re.compile(r"ai-env-relay-([0-9a-f]{16})")
 BINARY_MAX = 64 << 20
 # The label of the TLS pair's key block (PKCS#8). block() writes a marker's dashes as a count: no key block in this file (I-R78).
 KEY_LABEL = "PRIVATE KEY"
-# R-94: a peer's cidr and not_after as R-86 holds them (ASCII digits: json.loads turns \u escapes into any digit), and
-# the kernel's table, replaced whole by each load. Of an IPv6 cidr CIDR6_RE refuses what ipaddress would take beyond R-86
-# (a zone, a prefix length with a leading zero), ipaddress the rest; MAPPED holds IPv4 written as IPv6, which no peer is.
-CIDR_RE = re.compile(r"(?:(?:0|[1-9][0-9]{0,2})\.){3}(?:0|[1-9][0-9]{0,2})/(?:0|[1-9][0-9]?)")
-CIDR6_RE = re.compile(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:0|[1-9][0-9]{0,2})")
-MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
-UTC = "%Y-%m-%dT%H:%M:%SZ"
-UTC_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-NFT = """table inet ai_env_relay_peers
-delete table inet ai_env_relay_peers
-table inet ai_env_relay_peers {
-    set allowed { type ipv4_addr; flags interval;%s }
-    set allowed6 { type ipv6_addr; flags interval;%s }
-    chain input {
-        type filter hook input priority filter; policy accept;
-        tcp dport 443 tcp flags & (syn | ack) == syn ip saddr != @allowed counter drop
-        tcp dport 443 tcp flags & (syn | ack) == syn ip6 saddr != @allowed6 counter drop
-    }
-}
-"""
 
 
 def block(label):
@@ -55,7 +35,7 @@ class Run:
         knob = lambda k, d: env.get(k, d) if test else d
         root = knob("AI_ENV_RELAY_ROOT", "")
         self.aws, self.systemctl = knob("AI_ENV_RELAY_AWS", "aws"), knob("AI_ENV_RELAY_SYSTEMCTL", "systemctl")
-        self.nft, self.swapon = knob("AI_ENV_RELAY_NFT", "/usr/sbin/nft"), knob("AI_ENV_RELAY_SWAPON", "swapon")
+        self.swapon = knob("AI_ENV_RELAY_SWAPON", "swapon")
         wait = knob("AI_ENV_RELAY_WAIT_S", "60")
         self.wait_s = int(wait) if wait.isdigit() else 60
         self.libexec = root + "/usr/local/libexec/ai-env-relay"
@@ -64,7 +44,6 @@ class Run:
         self.previous, self.stage, self.live = self.state + "/previous", self.state + "/stage", self.state + "/live"
         self.trying, self.refused = self.state + "/trying", self.state + "/refused"
         self.log = root + "/var/log/ai-env-relay/reload.log"
-        self.peers_nft = root + "/etc/ai-env-relay/peers.nft"
         self.proc_swaps, self.swapfile, self.sys_block = root + "/proc/swaps", root + "/swapfile", root + "/sys/block"
         self.messenger_keys = root + "/run/ai-env-relay-aws/aws.json"
         self.root = os.geteuid() == 0
@@ -98,8 +77,8 @@ def full(path):
     return s.f_bavail * 10 < s.f_blocks - s.f_bfree + s.f_bavail
 
 
-def call(argv, timeout, fsize=0, keep=""):
-    """(exit code, stdout, the last stderr line holding `keep`); -1 when it did not run."""
+def call(argv, timeout, fsize=0):
+    """(exit code, stdout, the last stderr line); -1 when it did not run."""
     cap = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))) if fsize else None
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, preexec_fn=cap)
@@ -108,14 +87,14 @@ def call(argv, timeout, fsize=0, keep=""):
     except OSError as e:
         return -1, b"", "cannot run %s: %s" % (argv[0], e.strerror)
     lines = r.stderr.decode("utf-8", "replace").split("\n")
-    last = ([l.strip() for l in lines if l.strip() and keep in l] or ["exit %d" % r.returncode])[-1]
+    last = ([l.strip() for l in lines if l.strip()] or ["exit %d" % r.returncode])[-1]
     return r.returncode, r.stdout, re.sub(r"[^ -~]", "?", last)[:200]
 
 
 def fetch(run, prefix, region):
     """name -> value (None: absent), three tries 1 s and 2 s apart; None when all failed."""
     argv = [run.aws, "ssm", "get-parameters", "--names"] + ["%s/%s" % (prefix, p) for p in PARAMETERS] + [
-        "--with-decryption", "--region", region, "--endpoint-url", "https://ssm.%s.amazonaws.com" % region, "--output", "json"]
+        "--with-decryption", "--region", region, "--endpoint-url", "https://ssm.%s.api.aws" % region, "--output", "json"]
     for attempt in range(3):
         time.sleep(attempt)
         code, out, why = call(argv, 60)
@@ -134,7 +113,7 @@ def no_constant(name):
 
 
 # What json.loads raises of a value: 4096 bytes hold a list nested past its limit (RecursionError, no ValueError), which
-# would otherwise end the run with no line, no `fetched` and the kernel's table as it was.
+# would otherwise end the run with no line and no `fetched`.
 NOT_JSON = (ValueError, RecursionError)
 
 
@@ -162,7 +141,7 @@ def invalid(param, value):
         return "over 4096 bytes"
     if re.search(rb"[^\t\n\r -~]", raw):
         return "not printable ASCII"
-    if param == "artifact":
+    if param == "binary":
         return artifact_of(value)[1]
     if param == "tls":
         return None if TLS_RE.fullmatch(value) else "not certificates then one PKCS#8 key block"
@@ -230,58 +209,6 @@ def publish(run, values):
     run.fetched = str(now)
 
 
-def network(cidr):
-    """The network of one cidr, IPv4 or IPv6, its host bits cleared. A ValueError if R-86 refuses it."""
-    if CIDR_RE.fullmatch(cidr):
-        return ipaddress.IPv4Network(cidr, strict=False)
-    if not CIDR6_RE.fullmatch(cidr):
-        raise ValueError("not a network")
-    n = ipaddress.IPv6Network(cidr, strict=False)
-    if n.subnet_of(MAPPED):
-        raise ValueError("IPv4 written as IPv6")
-    return n
-
-
-def networks(value):
-    """R-94: the in-force peers' networks, IPv4 before IPv6, sorted, none inside another; none at all if R-86 refuses a cidr or a not_after."""
-    nets, now = {}, time.strftime(UTC, time.gmtime())
-    try:
-        for p in json.loads(value):
-            cidr, t = p["cidr"], p["not_after"]
-            if not UTC_RE.fullmatch(t) or time.strptime(t, UTC).tm_sec > 59 or t < "1970":
-                return []
-            n = network(cidr)
-            if n in nets:
-                return []
-            nets[n] = t >= now
-    except (TypeError, KeyError) + NOT_JSON:
-        return []
-    live = [n for n in nets if nets[n]]
-    inside = lambda n, m: n != m and n.version == m.version and n.subnet_of(m)
-    return sorted((n for n in live if not any(inside(n, m) for m in live)), key=ipaddress.get_mixed_type_key)
-
-
-def load_set(run):
-    """`nft -f` of peers.nft. After a failure the kernel keeps the table it had, and the relay's own check (R-89) is
-    untouched: the run goes on. Of a failure, nft's last Error line: the lines after it quote the file and point at it."""
-    code, _, why = call([run.nft, "-f", run.peers_nft], 60, keep="Error")
-    if code != 0:
-        run.why.append("peers.nft: " + why)
-
-
-def kernel_set(run, value):
-    """R-94: peers.nft rendered and loaded on every run (a reboot empties the kernel's tables, not the file)."""
-    nets = [] if value is None or invalid("peers", value) else networks(value)
-    of = lambda version: ", ".join(str(n) for n in nets if n.version == version)
-    text = NFT % tuple(" elements = { %s }" % of(v) if of(v) else "" for v in (4, 6))
-    try:
-        write(run, run.peers_nft, text.encode(), 0o644, False)
-    except OSError as e:
-        run.why.append("peers.nft: %s" % e.strerror)
-        return
-    load_set(run)
-
-
 def swap_on(run):
     """LD-R57: whether swap is on (/proc/swaps): the swapfile, or the encrypted swap that messenger-aws.py puts in its
     place on a relay with the messenger. With neither, one swapon of the swapfile, which is not encrypted: the messenger
@@ -332,7 +259,7 @@ def install(run, a, region):
     if target == name and good:
         return False
     if named(run.refused) == name:
-        run.why.append(name[-16:] + " did not come up: not switched to again until the artifact names another binary")
+        run.why.append(name[-16:] + " did not come up: not switched to again until the parameter names another binary")
         return False
     if not good:
         download = run.stage + "/download"
@@ -443,20 +370,16 @@ def main():
                     os.chown(d, 0, grp.getgrnam("ai-env-relay").gr_gid if group else 0)
         values = fetch(run, prefix, region)
         if values is None:
-            # Nothing to render: the file a reboot left is what the kernel held (R-94). An SSM outage is no absent value.
-            if os.path.exists(run.peers_nft):
-                load_set(run)
             run.line()
             return 1
         run.absent = [p for p in PARAMETERS if values[p] is None]
         publish(run, values)
-        kernel_set(run, values["peers"])
         switched = False
-        why = "absent" if values["artifact"] is None else invalid("artifact", values["artifact"])
+        why = "absent" if values["binary"] is None else invalid("binary", values["binary"])
         if why:
-            run.why.append("artifact: %s: nothing installed" % why)
+            run.why.append("binary: %s: nothing installed" % why)
         else:
-            a = artifact_of(values["artifact"])[0]
+            a = artifact_of(values["binary"])[0]
             run.artifact = a["sha256"][:16]
             switched = install(run, a, region)
         lifecycle(run, switched)

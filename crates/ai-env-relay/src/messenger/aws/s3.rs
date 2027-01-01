@@ -1,25 +1,21 @@
-//! The bucket: puts that never replace, reads in pieces, copies inside it, and the links that agents move files with.
+//! The messenger's bucket: puts that never replace, and copies inside it. Files come and go in [`super::stream`].
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aws_sigv4::http_request::SignableBody;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
-use tokio::time::timeout;
 
-use super::{aside, data, refused, sha256, Ask, Fault, Inner, Passing, Reply, Rest, Service, SMALL};
+use super::stream::{Download, GetAsk, PutAsk, Sent, Upload};
+use super::{aside, refused, sha256, Ask, Aws, Fault, Inner, Passing, Reply, Service, SMALL};
 
 /// One try of a copy, which S3 makes before it answers.
 const COPY: Duration = Duration::from_secs(60);
 /// The longest answer that is not an object: S3's XML.
-const ANSWER_MAX: usize = 65_536;
-/// The largest piece of an object.
-const PIECE: usize = 65_536;
+pub(super) const ANSWER_MAX: usize = 65_536;
 /// What an agent's file is, whatever it says itself.
-const NO_TYPE: &str = "application/octet-stream";
+pub(super) const NO_TYPE: &str = "application/octet-stream";
 
 /// The bucket.
 #[derive(Clone)]
@@ -47,59 +43,6 @@ pub struct Head {
     pub sha256: Option<String>,
     /// Its version, which names these bytes for ever.
     pub version: String,
-}
-
-/// An object's bytes, piece by piece. Until the last one, or until it is dropped, it holds one of the few connections.
-pub struct Pieces {
-    inner: Arc<Inner>,
-    /// None after the last byte, and after a fault.
-    rest: Option<Rest>,
-    /// Bytes that are still to come.
-    left: u64,
-    /// Bytes that came and were not given out.
-    held: Bytes,
-}
-
-impl Pieces {
-    /// The next piece, at most 64 KiB; None after the last one. An object that ends early is a fault. After a fault, and
-    /// after a call of this that was dropped, there is nothing but faults.
-    pub async fn next(&mut self) -> Result<Option<Bytes>, Fault> {
-        if self.held.is_empty() {
-            if self.left == 0 {
-                return Ok(None);
-            }
-            let mut rest = self.rest.take().ok_or(Fault::Unavailable)?;
-            let came = timeout(SMALL, data(&mut rest.body)).await.map_err(|_| Fault::Unavailable)??.ok_or(Fault::Unavailable)?;
-            self.left = self.left.checked_sub(came.len() as u64).ok_or(Fault::Malformed)?;
-            self.held = came;
-            self.keep(rest);
-        }
-        Ok(Some(self.held.split_to(self.held.len().min(PIECE))))
-    }
-
-    /// Keeps the body for the next piece, or after the last byte the connection for the next call.
-    fn keep(&mut self, rest: Rest) {
-        if self.left > 0 {
-            self.rest = Some(rest);
-        } else {
-            self.inner.keep(Service::S3, rest.conn);
-        }
-    }
-}
-
-/// A link: a key for one object, for a few minutes. It belongs in no log and no error text.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Link {
-    /// Where to.
-    pub url: String,
-    /// The headers that the signature holds.
-    pub headers: BTreeMap<String, String>,
-}
-
-impl std::fmt::Debug for Link {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Link")
-    }
 }
 
 impl Bucket {
@@ -139,33 +82,6 @@ impl Bucket {
         }
     }
 
-    /// The bytes of one version: all, or the first `most`. Before the first piece the call repeats as any other, after it
-    /// it does not.
-    pub async fn read(&self, key: &str, version: &str, most: Option<u64>) -> Result<Pieces, Fault> {
-        let mut pieces = Pieces { inner: Arc::clone(&self.inner), rest: None, left: 0, held: Bytes::new() };
-        let mut ask = ask(Method::GET, format!("{}?versionId={}", path(key), encode(version)));
-        ask.pieces = true;
-        match most {
-            Some(0) => return Ok(pieces),
-            Some(most) => ask.headers = vec![("range", format!("bytes=0-{}", most - 1))],
-            None => {}
-        }
-        let mut reply = self.inner.call(&ask).await?;
-        if let Some(rest) = reply.rest.take() {
-            pieces.left = header(&reply.headers, "content-length").and_then(|n| n.parse().ok()).ok_or(Fault::Malformed)?;
-            if most.is_some_and(|most| pieces.left > most) {
-                return Err(Fault::Malformed);
-            }
-            pieces.keep(rest);
-            return Ok(pieces);
-        }
-        match reply.status {
-            // The first bytes of an object that has none.
-            StatusCode::RANGE_NOT_SATISFIABLE if most.is_some() => Ok(pieces),
-            _ => Err(refusal(&reply)),
-        }
-    }
-
     /// Copies one version of `from` to `to`, inside S3. `sha256` is what it has; the answer holds the copy's version.
     pub async fn copy(&self, from: &str, version: &str, to: &str, sha256: &str) -> Result<(Put, String), Fault> {
         let mut ask = ask(Method::PUT, path(to));
@@ -192,38 +108,28 @@ impl Bucket {
         }
     }
 
-    /// A link that takes exactly these bytes, once, for `seconds`.
-    pub fn upload_link(&self, key: &str, size: u64, sha256: &str, seconds: u64) -> Result<Link, Fault> {
-        let hash = hex::decode(sha256).ok().filter(|hash| hash.len() == 32).ok_or_else(|| refused("NotAHash"))?;
-        let headers = [("content-length", size.to_string()), ("if-none-match", "*".into()), ("x-amz-checksum-sha256", BASE64_STANDARD.encode(hash))];
-        self.link("PUT", key, &[], headers.map(|(name, value)| (name.to_string(), value)).into(), seconds)
+    /// Begins to write a file of `size` bytes with this SHA-256 (hex) under a key that has nothing yet.
+    pub async fn upload(&self, key: &str, size: u64, sha256: &str) -> Result<Upload, Fault> {
+        let headers = vec![("content-type", NO_TYPE.into())];
+        let put = PutAsk { bucket: &self.inner.place.bucket, key, condition: Some(("if-none-match", "*")), headers, size, sha256 };
+        Aws { inner: Arc::clone(&self.inner) }.upload(put).await
     }
 
-    /// A link that gives this version as a download without a type, for `seconds`.
-    pub fn download_link(&self, key: &str, version: &str, seconds: u64) -> Result<Link, Fault> {
-        let query = [("versionId", version), ("response-content-disposition", "attachment"), ("response-content-type", NO_TYPE)];
-        self.link("GET", key, &query, BTreeMap::new(), seconds)
+    /// Whether `key` has the file now, after the last piece or after an early answer. It can have it from an earlier try, whose
+    /// answer was lost.
+    pub async fn uploaded(&self, upload: Upload, key: &str, sha256: &str) -> Result<bool, Fault> {
+        match upload.end().await? {
+            Sent::There(stored) => stored.version.map(|_| true).ok_or(Fault::Malformed),
+            Sent::Unmet => Ok(self.present(key, sha256).await?.0 != Put::Other),
+            Sent::Other => Ok(false),
+        }
     }
 
-    fn link(&self, method: &str, key: &str, query: &[(&str, &str)], headers: BTreeMap<String, String>, seconds: u64) -> Result<Link, Fault> {
-        let access = self.inner.access()?;
-        let mut url = format!("https://{}{}", self.inner.s3.name, path(key));
-        let mut next = '?';
-        let mut add = |url: &mut String, name: &str, value: &str| {
-            url.push(next);
-            url.push_str(&format!("{}={}", encode(name), encode(value)));
-            next = '&';
-        };
-        for (name, value) in query {
-            add(&mut url, name, value);
-        }
-        let signed: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-        let life = Some(Duration::from_secs(seconds));
-        let signature = self.inner.sign(Service::S3, method, &url, &signed, SignableBody::UnsignedPayload, &access, life)?;
-        for (name, value) in signature.params() {
-            add(&mut url, name, value);
-        }
-        Ok(Link { url, headers })
+    /// Begins to read one version of a file, which must have `size` bytes.
+    pub async fn download(&self, key: &str, version: &str, size: u64) -> Result<Download, Fault> {
+        let get = GetAsk { bucket: &self.inner.place.bucket, key, version: Some(version), condition: None, headers: Vec::new() };
+        let download = Aws { inner: Arc::clone(&self.inner) }.download(get).await?;
+        if download.size == size { Ok(download) } else { Err(Fault::Malformed) }
     }
 
     /// What is under a key that was not free: the same bytes or others, and its version.
@@ -235,13 +141,13 @@ impl Bucket {
 }
 
 /// A request without headers and body, with the limits of most.
-fn ask(method: Method, target: String) -> Ask {
+pub(super) fn ask(method: Method, target: String) -> Ask {
     let hash = hex::encode(sha256(&[]));
-    Ask { service: Service::S3, method, target, headers: Vec::new(), body: Bytes::new(), hash, within: SMALL, most: ANSWER_MAX, pieces: false, passing }
+    Ask { service: Service::S3, method, target, headers: Vec::new(), body: Bytes::new(), hash, within: SMALL, most: ANSWER_MAX, passing }
 }
 
 /// Whether an answer tells of something that can pass.
-fn passing(reply: &Reply) -> Option<Passing> {
+pub(super) fn passing(reply: &Reply) -> Option<Passing> {
     if reply.status.is_server_error() {
         return Some(Passing::Doubtful);
     }
@@ -254,7 +160,7 @@ fn passing(reply: &Reply) -> Option<Passing> {
 }
 
 /// The refusal in an answer. One to HEAD has no body, so there its status gives the name.
-fn refusal(reply: &Reply) -> Fault {
+pub(super) fn refusal(reply: &Reply) -> Fault {
     match element(reply, "Code") {
         Some(code) => refused(code),
         None => refused(&reply.status.canonical_reason().unwrap_or_default().replace(' ', "")),
@@ -262,18 +168,18 @@ fn refusal(reply: &Reply) -> Fault {
 }
 
 /// The text of the first element of this name in an answer's XML.
-fn element<'a>(reply: &'a Reply, name: &str) -> Option<&'a str> {
+pub(super) fn element<'a>(reply: &'a Reply, name: &str) -> Option<&'a str> {
     let xml = std::str::from_utf8(&reply.body).ok()?;
     let (_, after) = xml.split_once(&format!("<{name}>"))?;
     Some(after.split_once("</")?.0)
 }
 
-fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
 /// The version in an answer. A bucket that keeps versions always names one.
-fn version(reply: &Reply) -> Result<String, Fault> {
+pub(super) fn version(reply: &Reply) -> Result<String, Fault> {
     header(&reply.headers, "x-amz-version-id").map(str::to_string).ok_or(Fault::Malformed)
 }
 
@@ -283,12 +189,12 @@ fn hex_of(base64: &str) -> Option<String> {
 }
 
 /// A key as a path.
-fn path(key: &str) -> String {
+pub(super) fn path(key: &str) -> String {
     key.split('/').map(|part| format!("/{}", encode(part))).collect()
 }
 
 /// `text` with all but S3's unreserved characters as `%XX`.
-fn encode(text: &str) -> String {
+pub(super) fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -302,9 +208,8 @@ fn encode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::script::{check_link, lent, pass, s3_error, say, settle, until, Say, Script, BUCKET, NOW, S3_HOST};
+    use super::super::script::{s3_error, say, Say, Script, BUCKET, S3_HOST};
     use super::*;
-    use std::sync::atomic::Ordering;
 
     fn hex_hash(bytes: &[u8]) -> String {
         hex::encode(sha256(bytes))
@@ -324,15 +229,6 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LastModified>2026-12-28T05:00:00.000Z</LastModified><ETag>&quot;0&quot;</ETag><ChecksumSHA256>{hash}</ChecksumSHA256><ChecksumType>FULL_OBJECT</ChecksumType></CopyObjectResult>"
         );
         Say::Answer(200, vec![("x-amz-version-id", "v3".into()), ("x-amz-copy-source-version-id", "v1".into())], xml.into())
-    }
-
-    async fn all(pieces: &mut Pieces) -> Result<Vec<u8>, Fault> {
-        let mut bytes = Vec::new();
-        while let Some(piece) = pieces.next().await? {
-            assert!((1..=65_536).contains(&piece.len()));
-            bytes.extend_from_slice(&piece);
-        }
-        Ok(bytes)
     }
 
     #[tokio::test]
@@ -400,75 +296,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_object_comes_in_small_pieces_and_only_its_first_bytes_if_that_is_asked() {
-        let object: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
-        let sent = object.clone();
-        let script = Script::new(move |_, heard| match heard.headers.get("range").map(String::as_str) {
-            None => say(200, sent.clone()),
-            Some("bytes=0-99") => say(206, &sent[..100]),
-            Some("bytes=0-0") => s3_error(416, "InvalidRange"),
-            other => panic!("{other:?}"),
-        })
-        .await;
-        let bucket = script.aws.bucket();
-        let mut pieces = bucket.read("upload/a/1", "v+1", None).await.unwrap();
-        assert_eq!(script.aws.inner.turns.available_permits(), 3, "it holds a turn");
-        assert!(all(&mut pieces).await.unwrap() == object);
-        assert_eq!(pieces.next().await, Ok(None));
-        assert_eq!(script.aws.inner.turns.available_permits(), 4);
-        assert_eq!(all(&mut bucket.read("upload/a/1", "v+1", Some(100)).await.unwrap()).await.unwrap(), &object[..100]);
-        assert_eq!(all(&mut bucket.read("upload/a/1", "v+1", Some(1)).await.unwrap()).await, Ok(vec![]), "an empty object has no first byte");
-        assert_eq!(all(&mut bucket.read("upload/a/1", "v+1", Some(0)).await.unwrap()).await, Ok(vec![]));
-        let heard = script.heard();
-        assert_eq!((heard.len(), heard[0].method.as_str(), heard[0].target.as_str()), (3, "GET", "/upload/a/1?versionId=v%2B1"));
-        assert_eq!(script.conns(), 1, "after its last piece the connection serves the next call");
-    }
-
-    #[tokio::test]
-    async fn an_object_that_ends_early_or_is_not_there_is_a_fault() {
-        for (what, answer, expected) in [
-            ("it ends early", Say::Raw(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n12345678".to_vec()), Fault::Unavailable),
-            ("no length", Say::Raw(b"HTTP/1.1 200 OK\r\n\r\n12345678".to_vec()), Fault::Malformed),
-            ("no such version", s3_error(404, "NoSuchVersion"), Fault::Refused("NoSuchVersion".into())),
-            ("more than asked for", say(200, vec![0; 11]), Fault::Malformed),
-        ] {
-            let answer = std::sync::Mutex::new(Some(answer));
-            let script = Script::new(move |_, _| answer.lock().unwrap().take().unwrap()).await;
-            let read = script.aws.bucket().read("k", "v", Some(10)).await;
-            let got = match read {
-                Ok(mut pieces) => {
-                    let got = all(&mut pieces).await;
-                    assert_eq!(pieces.next().await, Err(Fault::Unavailable), "a fault is no end");
-                    got
-                }
-                Err(fault) => Err(fault),
-            };
-            assert_eq!(got, Err(expected), "{what}");
-            assert_eq!((script.heard().len(), script.aws.inner.turns.available_permits()), (1, 4), "{what}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_piece_has_10_seconds_and_dropping_the_pieces_closes_the_connection() {
-        let script = Script::new(|_, _| Say::Stuck(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n123".to_vec())).await;
-        let bucket = script.aws.bucket();
-        let mut pieces = bucket.read("k", "v", None).await.unwrap();
-        assert_eq!(pieces.next().await.unwrap().unwrap(), &b"123"[..]);
-        let next = tokio::spawn(async move { (pieces.next().await, pieces.next().await) });
-        settle().await;
-        pass(Duration::from_secs(9)).await;
-        assert!(!next.is_finished());
-        pass(Duration::from_secs(1)).await;
-        until("the end of the wait", || next.is_finished()).await;
-        assert_eq!(next.await.unwrap(), (Err(Fault::Unavailable), Err(Fault::Unavailable)));
-        let pieces = bucket.read("k", "v", None).await.unwrap();
-        until("the first one's end", || script.open() == 1).await;
-        drop(pieces);
-        until("the end of the connection", || script.open() == 0).await;
-        assert_eq!(script.aws.inner.turns.available_permits(), 4);
-    }
-
-    #[tokio::test]
     async fn a_copy_names_the_version_and_takes_nothing_over_but_the_bytes() {
         let script = Script::new(|_, _| copied(&base64_hash(b"file"))).await;
         let copy = script.aws.bucket().copy("upload/a/1", "v=1", "record/b/file-1", &hex_hash(b"file")).await;
@@ -522,44 +349,5 @@ mod tests {
             .await;
             assert_eq!(script.aws.bucket().put("k", Bytes::new(), "text/plain").await, Err(expected));
         }
-    }
-
-    #[tokio::test]
-    async fn an_upload_link_takes_these_bytes_only_and_only_once() {
-        let script = Script::new(|_, _| panic!("a link needs no call")).await;
-        let link = script.aws.bucket().upload_link("upload/a/1", 5, &hex_hash(b"hello"), 600).unwrap();
-        assert_eq!(check_link(&link, "PUT", &lent(1), NOW + 599), Ok(("/upload/a/1".into(), vec![])));
-        let headers = [("content-length", "5".to_string()), ("if-none-match", "*".into()), ("x-amz-checksum-sha256", base64_hash(b"hello"))];
-        assert_eq!(link.headers, headers.map(|(name, value)| (name.to_string(), value)).into());
-        assert!(check_link(&link, "PUT", &lent(1), NOW + 600).is_err(), "too late");
-        assert!(check_link(&link, "GET", &lent(1), NOW).is_err(), "another method");
-        for name in ["content-length", "if-none-match", "x-amz-checksum-sha256"] {
-            let mut other = link.clone();
-            other.headers.insert(name.into(), "6".into());
-            assert!(check_link(&other, "PUT", &lent(1), NOW).is_err(), "another {name}");
-            other.headers.remove(name);
-            assert!(check_link(&other, "PUT", &lent(1), NOW).is_err(), "no {name}");
-        }
-        for hash in ["", "0a", &base64_hash(b"hello"), &hex_hash(b"hello")[2..]] {
-            assert_eq!(script.aws.bucket().upload_link("k", 5, hash, 600), Err(Fault::Refused("NotAHash".into())));
-        }
-        assert_eq!(format!("{link:?}"), "Link");
-    }
-
-    #[tokio::test]
-    async fn a_download_link_names_the_version_and_tells_a_browser_to_save_it() {
-        let script = Script::new(|_, _| panic!("a link needs no call")).await;
-        let link = script.aws.bucket().download_link("record/b/file-1", "v+/=1", 300).unwrap();
-        assert!(link.headers.is_empty());
-        let query = [("versionId", "v+/=1"), ("response-content-disposition", "attachment"), ("response-content-type", "application/octet-stream")];
-        let expected = ("/record/b/file-1".to_string(), query.map(|(name, value)| (name.to_string(), value.to_string())).to_vec());
-        assert_eq!(check_link(&link, "GET", &lent(1), NOW + 299), Ok(expected));
-        for (from, to) in [("versionId=v", "versionId=w"), ("attachment", "inline"), ("file-1", "file-2")] {
-            let other = Link { url: link.url.replace(from, to), headers: BTreeMap::new() };
-            assert_ne!(other.url, link.url);
-            assert_eq!(check_link(&other, "GET", &lent(1), NOW), Err("the signature".into()), "{to}");
-        }
-        script.clock.0.store(NOW + 3_540, Ordering::SeqCst);
-        assert_eq!(script.aws.bucket().download_link("k", "v", 300), Err(Fault::NoKeys));
     }
 }

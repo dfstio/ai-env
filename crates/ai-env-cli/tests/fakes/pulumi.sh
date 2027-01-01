@@ -23,6 +23,8 @@
 #                               with --json), a number or boolean as written;
 #                               read with sed, so compact and pretty files both
 #                               work. No such key: pulumi's error, exit 255
+#   pulumi stack export ...     prints the file FAKE_PULUMI_STATE (unset: a state without
+#                               a resource); FAKE_PULUMI_EXPORT_RC: fails with it
 #   pulumi stack ls --json      [{"name": FAKE_PULUMI_STACK (default dev)}]
 #   pulumi whoami -v            a fake backend URL
 #   pulumi plugin ls --json     the two pinned resource plugins (aws 7.10.0,
@@ -118,6 +120,9 @@ case "${1:-} ${2:-}" in
       =v*) printf '%s\n' "${v#=v}" ;;
       *) echo "error: current stack does not have output property '$name'" >&2; exit 255 ;;
     esac ;;
+  "stack export")
+    test "${FAKE_PULUMI_EXPORT_RC:-0}" = 0 || { echo "error: no stack named dev" >&2; exit "$FAKE_PULUMI_EXPORT_RC"; }
+    if [ -n "${FAKE_PULUMI_STATE:-}" ]; then cat "$FAKE_PULUMI_STATE"; else printf '{"version": 3, "deployment": {}}\n'; fi ;;
   "stack ls")
     printf '[\n    {\n        "name": "%s",\n        "current": false\n    }\n]\n' "${FAKE_PULUMI_STACK:-dev}" ;;
   "whoami -v")

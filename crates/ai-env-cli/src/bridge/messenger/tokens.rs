@@ -16,21 +16,24 @@ use super::client::{Client, Failure, NoClock, Relay, TokenFile, TokenSource as _
 use super::paths::Folder;
 use super::{agent_name, listed, stack};
 use crate::bridge::audit::event::MESSENGER_TOKEN;
-use crate::bridge::config::Paths;
+use crate::bridge::config::{BridgeConfig, Paths};
+use crate::bridge::infra::InfraState;
 use crate::bridge::registry::{read_regular_file, remove_if_present};
-use crate::bridge::relay::cli::{audit, runtime, say, RelayCtx, HINT};
+use crate::bridge::relay::cli::{audit, runtime, say, HINT};
 use crate::bridge::relay::signer::{Helper, Signed as Answered, BATCH_MAX, REASON_MAX};
 use crate::bridge::relay::token::{signing_key, Record};
 use crate::bridge::relay::token_key::{usable, AgentKeys};
+use crate::bridge::relay::way;
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
 use crate::wire::time::{rfc3339_utc, unix_now};
-use ai_env_messenger::limits::{CLOCK_SKEW_S, PORT, TOKEN_TTL_S};
+use ai_env_messenger::limits::{CLOCK_SKEW_S, TOKEN_TTL_S};
 use ai_env_messenger::token::{self, Claims};
 use ai_env_messenger::wire::Code;
 use ai_env_worker::agent_jwt::{Revoked, RingKey};
 use ai_env_worker::agent_lists::ACTIVE;
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 const WHAT: &str = "messenger tokens";
@@ -115,14 +118,20 @@ pub(super) fn settle(folder: &Folder) -> Result<State> {
     Ok(state)
 }
 
-/// Where the relay is and how it is known, all of it on this Mac: its address from `state/infra.toml`, its id from
-/// `[relay].relay_id`, its authority from `state/relay-ca.der`, which `ai-env relay tls init` wrote.
-fn relay_of(ctx: &RelayCtx) -> Result<Relay> {
-    ctx.cfg.validate_relay()?;
-    let address = ctx.state.relay_public_ip.as_deref().and_then(|ip| ip.trim().parse().ok());
-    let address = address.ok_or_else(|| CliError::Msg(format!("{WHAT}: {} has no address of the relay (relay_public_ip): {HINT}", ctx.paths.infra_state().display())))?;
-    let authority = crate::bridge::relay::tls::ca_pem(&ctx.paths)?;
-    Ok(Relay { address, port: PORT, relay_id: ctx.cfg.relay.relay_id.clone(), authority })
+/// How this Mac reaches the relay and knows it, all of it on this Mac: through its own tunnel ([`way`]), its id from
+/// `[relay].relay_id`, its authority from `state/relay-ca.der`, which `ai-env relay tls init` wrote. The messenger's port is
+/// at the relay without a public address alone, which `state/infra.toml` tells.
+fn relay_of(paths: &Paths, cfg: &BridgeConfig, state: &InfraState) -> Result<Relay> {
+    cfg.validate_relay()?;
+    let (file, entrances) = (paths.infra_state(), state.relay_entrances.as_deref().unwrap_or("public"));
+    if !way::is_private(entrances) {
+        return Err(CliError::Msg(format!("{WHAT}: the messenger needs the new relay, the one without a public address, and {} says relay_entrances = {entrances:?}. Once it runs: {HINT}", file.display())));
+    }
+    if state.bastion_ipv4.is_none() {
+        return Err(CliError::Msg(format!("{WHAT}: {} has no bastion_ipv4, and without a bastion only MicroVMs reach the relay. If the stack has one: {HINT}", file.display())));
+    }
+    let authority = crate::bridge::relay::tls::ca_pem(paths)?;
+    Ok(Relay { address: Ipv4Addr::LOCALHOST.into(), port: way::PORT, relay_id: cfg.relay.relay_id.clone(), authority })
 }
 
 /// `ai-env messenger tokens`.
@@ -130,7 +139,7 @@ pub(super) fn cmd_tokens(store: &Keystore, only: &[String], yes: bool) -> Result
     let (ctx, _) = stack(WHAT)?;
     let folder = Folder::of(store);
     let agents = Agents::load(&folder.agents())?;
-    let relay = relay_of(&ctx)?;
+    let relay = relay_of(&ctx.paths, &ctx.cfg, &ctx.state)?;
     let keys = AgentKeys::load(store.root())?;
     let (key, published) = signing_key(WHAT, &keys, &Record::load(&ctx.paths)?)?;
     let helper = Helper::find().map_err(|e| e.into_cli(WHAT))?;
@@ -599,6 +608,30 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// The way is this Mac's own tunnel, whatever the state has of public addresses; before the new relay there is none.
+    #[test]
+    fn the_messenger_goes_through_the_tunnel_once_the_new_relay_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root_and_env(dir.path().join("bridge"), None);
+        let mut cfg = BridgeConfig::default();
+        cfg.relay.relay_id = "this-relay".to_string();
+        let state = |entrances: Option<&str>, bastion: Option<&str>| InfraState { relay_public_ip: Some("192.0.2.10".to_string()), relay_entrances: entrances.map(str::to_string), bastion_ipv4: bastion.map(str::to_string), ..InfraState::default() };
+        let refused = |state: InfraState| relay_of(&paths, &cfg, &state).unwrap_err().to_string();
+        for before in [None, Some("public")] {
+            let why = refused(state(before, Some("192.0.2.1")));
+            assert!(why.contains("the messenger needs the new relay") && why.contains("make infra-status WRITE=1"), "{why}");
+        }
+        assert!(refused(state(Some("done"), None)).contains("only MicroVMs reach the relay"));
+        // Its authority is asked for only then.
+        assert!(refused(state(Some("both"), Some("192.0.2.1"))).contains("ai-env relay tls init"));
+        std::fs::create_dir_all(dir.path().join("bridge/state")).unwrap();
+        std::fs::write(dir.path().join("bridge/state/relay-ca.der"), [0x30, 1, 2]).unwrap();
+        for entrances in ["both", "moved", "private", "done"] {
+            let relay = relay_of(&paths, &cfg, &state(Some(entrances), Some("192.0.2.1"))).unwrap();
+            assert_eq!(relay, Relay { address: Ipv4Addr::LOCALHOST.into(), port: way::PORT, relay_id: "this-relay".to_string(), authority: pem("CERTIFICATE", &[0x30, 1, 2]) });
+        }
     }
 
     #[tokio::test]

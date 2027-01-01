@@ -1,12 +1,12 @@
 //! `ai-env msg` through the real binary, against the stand-in of the relay that the unit tests of `bridge::messenger` use:
-//! exit codes, what goes to which output, `wait` and the tool server. Files over S3 are not here: the binary trusts Amazon's
-//! own authorities alone, so the unit tests of the tools show them.
+//! exit codes, what goes to which output, files both ways, `wait` and the tool server.
 use super::common::*;
-use super::stand_in::server::{json as answer, refusal, relays_own, token, Answer, Asked, Server};
+use super::stand_in::server::{file, json as answer, refusal, relays_own, takes_files, token, Answer, Asked, Server};
 use ai_env_cli::wire::time::unix_now;
 use ai_env_messenger::limits::TOKEN_TTL_S;
 use ai_env_messenger::wire::{Code, Event};
 use serde_json::{json, Value};
+use sha2::Digest as _;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::PathBuf;
@@ -129,6 +129,37 @@ fn each_command_prints_one_json_object_and_nothing_else() {
     assert_eq!((code, out.as_str()), (0, "{\"name\":\"lead\",\"may_write_to\":[\"vm-1\"],\"token_ends\":\"1970-01-02T00:00:00Z\",\"waiting\":2}\n"));
     let (code, out, err) = done(w.msg(&["get", "9", "1"]));
     assert!(code == 1 && out.contains("no message or file of this number") && err.is_empty(), "{out} {err}");
+}
+
+/// The binary's own client brings a file to the relay and fetches one from it.
+#[test]
+fn a_file_goes_out_and_comes_in() {
+    let bytes: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    let info = json!({"index": 1, "name": "CLAUDE.md", "size": bytes.len(), "sha256": hex::encode(sha2::Sha256::digest(&bytes))});
+    let w = World::new({
+        let bytes = bytes.clone();
+        move |_, asked| match asked.line.as_str() {
+            "POST /v1/messages" => answer(200, &json!({"number": 17, "stored_at": 1, "expires_at": 2})),
+            "GET /v1/messages/3" => {
+                let mut message = message(3, "");
+                message["files"] = json!([info]);
+                answer(200, &message)
+            }
+            "GET /v1/messages/3/files/1" => file(&info, &bytes),
+            _ => takes_files(asked).unwrap_or_else(|| answer(200, &json!({"state": "handed"}))),
+        }
+    });
+    fs::write(w.project().join("data.bin"), &bytes).unwrap();
+    let (code, out, err) = done(w.msg(&["send", "--to", "vm-1", "--file", "../data.bin"]));
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "{\"stored\":true,\"number\":17,\"to\":[\"vm-1\"]}\n", ""));
+    let asked = w.relay.asked();
+    let brought = asked.iter().find(|a| a.line.starts_with("PUT /v1/files/")).unwrap();
+    assert!(brought.body == bytes);
+    assert_eq!(asked.last().unwrap().json()["files"], json!([brought.line.strip_prefix("PUT /v1/files/").unwrap()]));
+    let (code, out, err) = done(w.msg(&["get", "3", "1"]));
+    let saved = w.tmp.path().canonicalize().unwrap().join(".ai-env-messages/lead/3/file-1.md");
+    assert_eq!((code, serde_json::from_str::<Value>(&out).unwrap(), err.as_str()), (0, json!({"number": 3, "files": [{"file": 1, "name": "CLAUDE.md", "saved_as": saved}]}), ""));
+    assert!(fs::read(saved).unwrap() == bytes);
 }
 
 #[test]

@@ -1,0 +1,18 @@
+#!/usr/sbin/nft -f
+# ai-env relay: who may open a connection to its ports. The bastion, for the workers and the Mac: 443 and 8443. The
+# MicroVMs' subnet: @RELAY_PORT@ and 8443. Everybody else's are dropped. The relay checks the same by itself, and the security
+# group before both. Written once from the stack: no list, no command and no date changes it. Stateless: only a packet that
+# opens a connection is judged. Idempotent: the table is replaced whole.
+table inet ai_env_relay_peers
+delete table inet ai_env_relay_peers
+table inet ai_env_relay_peers {
+    set bastion { type ipv6_addr;@BASTION@ }
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iif "lo" accept
+        tcp flags & (syn | ack) != syn accept
+        tcp dport { 443, 8443 } ip6 saddr @bastion accept
+        tcp dport { @RELAY_PORT@, 8443 } @VM_NETWORK@ accept
+        tcp dport { 443, @RELAY_PORT@, 8443 } counter drop
+    }
+}

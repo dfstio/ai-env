@@ -11,7 +11,6 @@ use serde_json::{json, Value as Json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::s3::Link;
 use super::{Aws, Place};
 use crate::serve::Clock;
 use crate::test_certs::Ca;
@@ -21,6 +20,9 @@ pub const REGION: &str = "eu-test-1";
 pub const BUCKET: &str = "alpha-bucket";
 pub const TABLE: &str = "alpha-table";
 pub const S3_HOST: &str = "alpha-bucket.s3.eu-test-1.amazonaws.com";
+/// Another bucket than the messenger's.
+pub const OTHER_BUCKET: &str = "beta-bucket";
+pub const OTHER_HOST: &str = "beta-bucket.s3.eu-test-1.amazonaws.com";
 pub const TABLE_HOST: &str = "dynamodb.eu-test-1.amazonaws.com";
 /// 2026-12-28 05:00:00 UTC.
 pub const NOW: u64 = 1_798_434_000;
@@ -44,7 +46,7 @@ pub struct Lent {
 
 pub fn lent(n: u8) -> Lent {
     let text = |part: u8| sha256_hex(&key_seed(100 + 3 * n + part));
-    // With the characters that a query has to write as %XX.
+    // With the characters that a query would have to write as %XX.
     Lent { id: text(0)[..20].to_uppercase(), secret: format!("{}/+", text(1)), token: format!("{}+/=", text(2)) }
 }
 
@@ -355,7 +357,7 @@ fn parts(target: &str) -> (String, Vec<(String, String)>) {
 /// What AWS checks of a request before anything else: the host, the keys, the hash of the body, the signature.
 fn check(request: &Heard, keys: &Lent) -> Result<(), String> {
     let service = match request.headers.get("host").map(String::as_str) {
-        Some(S3_HOST) => "s3",
+        Some(S3_HOST | OTHER_HOST) => "s3",
         Some(TABLE_HOST) => "dynamodb",
         other => return Err(format!("the host {other:?}")),
     };
@@ -370,45 +372,11 @@ fn check(request: &Heard, keys: &Lent) -> Result<(), String> {
     let given = request.headers.get("authorization").ok_or("no signature")?;
     let begin = format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders=", keys.id, scope(time, service));
     let (signed, given) = given.strip_prefix(&begin).and_then(|rest| rest.split_once(", Signature=")).ok_or("the form of the signature")?;
-    let must = |name: &str| name == "host" || name == "content-type" || name.starts_with("x-amz-") || name == "if-none-match" || name == "range";
+    let must = |name: &str| name == "host" || name == "content-type" || name.starts_with("x-amz-") || name.starts_with("if-") || name == "range";
     if let Some(name) = request.headers.keys().find(|name| must(name) && !signed.split(';').any(|s| s == name.as_str())) {
         return Err(format!("{name} is not signed"));
     }
     let (path, query) = parts(&request.target);
     let own = signature(&keys.secret, time, service, &canonical(&request.method, &path, query, &request.headers, signed, &payload)?);
     if own == given { Ok(()) } else { Err("the signature".into()) }
-}
-
-/// What S3 checks of a link that was used at `now` with the link's own headers. The answer is the path and the query without
-/// what belongs to the signature.
-pub fn check_link(link: &Link, method: &str, keys: &Lent, now: u64) -> Result<(String, Vec<(String, String)>), String> {
-    let target = link.url.strip_prefix(&format!("https://{S3_HOST}")).ok_or("another host")?;
-    let (path, query) = parts(target);
-    let one = |name: &str| -> Result<String, String> {
-        let found: Vec<&String> = query.iter().filter(|(n, _)| n == name).map(|(_, value)| value).collect();
-        if let [value] = found[..] { Ok(value.clone()) } else { Err(format!("{name}: {} times", found.len())) }
-    };
-    let time = one("X-Amz-Date")?;
-    if time != "20261228T050000Z" || now < NOW || now >= NOW + one("X-Amz-Expires")?.parse::<u64>().unwrap() {
-        return Err("its time is over".into());
-    }
-    if one("X-Amz-Algorithm")? != "AWS4-HMAC-SHA256" || one("X-Amz-Security-Token")? != keys.token {
-        return Err("another algorithm or session token".into());
-    }
-    if one("X-Amz-Credential")? != format!("{}/{}", keys.id, scope(&time, "s3")) {
-        return Err("other keys".into());
-    }
-    let signed = one("X-Amz-SignedHeaders")?;
-    let mut headers = link.headers.clone();
-    headers.insert("host".into(), S3_HOST.into());
-    if signed.split(';').ne(headers.keys().map(String::as_str)) {
-        return Err(format!("it signs {signed}"));
-    }
-    let given = one("X-Amz-Signature")?;
-    let rest: Vec<(String, String)> = query.into_iter().filter(|(name, _)| name != "X-Amz-Signature").collect();
-    let own = signature(&keys.secret, &time, "s3", &canonical(method, &path, rest.clone(), &headers, &signed, "UNSIGNED-PAYLOAD")?);
-    if own != given {
-        return Err("the signature".into());
-    }
-    Ok((path, rest.into_iter().filter(|(name, _)| !name.starts_with("X-Amz-")).collect()))
 }

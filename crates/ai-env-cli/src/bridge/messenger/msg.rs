@@ -276,7 +276,6 @@ mod tests {
     use super::super::tools::rig::{bench, stored, Bench};
     use super::*;
     use crate::temp_values::random_uuid;
-    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -297,7 +296,7 @@ mod tests {
     async fn a_send_of_unknown_fate_is_kept_until_again_has_an_answer() {
         let dir = tempfile::tempdir().unwrap();
         let silent = Arc::new(AtomicBool::new(true));
-        let bench = bench(How::Asked, BTreeMap::new(), {
+        let bench = bench(How::Asked, {
             let silent = silent.clone();
             move |_, _| if silent.load(Ordering::SeqCst) { Answer::Silent } else { stored(9) }
         })
@@ -329,7 +328,7 @@ mod tests {
     #[tokio::test]
     async fn a_kept_message_goes_out_only_for_the_agent_that_wrote_it_and_its_id_is_no_path() {
         let dir = tempfile::tempdir().unwrap();
-        let (agent, bench) = agent(bench(How::Asked, BTreeMap::new(), |_, asked| panic!("{}", asked.line)).await, dir.path());
+        let (agent, bench) = agent(bench(How::Asked, |_, asked| panic!("{}", asked.line)).await, dir.path());
         let id = random_uuid();
         let message = NewMessage { id: id.clone(), to: vec!["vm-1".into()], kind: ai_env_messenger::wire::Kind::Text, text: "x".into(), reply_to: None, files: vec![] };
         agent.keep(message).unwrap();
@@ -351,7 +350,7 @@ mod tests {
     /// A relay that starts anew, a network that is gone, a messenger that is off: for hours, if need be.
     #[tokio::test(start_paused = true)]
     async fn a_report_is_made_until_it_goes_through() {
-        let bench = bench(How::Asked, BTreeMap::new(), |_, asked| panic!("{}", asked.line)).await;
+        let bench = bench(How::Asked, |_, asked| panic!("{}", asked.line)).await;
         let (start, tries) = (Instant::now(), AtomicUsize::new(0));
         let end = patiently(&bench.desk.client, || {
             let at = tries.fetch_add(1, Ordering::SeqCst);
@@ -374,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn nothing_waits_for_a_token_that_is_not_there() {
-        let bench = bench(How::Asked, BTreeMap::new(), |_, _| answer(200, &json!({"state": "confirmed"}))).await;
+        let bench = bench(How::Asked, |_, _| answer(200, &json!({"state": "confirmed"}))).await;
         struct Nothing;
         impl super::super::client::TokenSource for Nothing {
             fn token(&self) -> std::result::Result<crate::wire::redact::Secret<String>, Failure> {
@@ -415,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_send_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let (agent, bench) = agent(bench(How::Asked, BTreeMap::new(), |_, _| refusal(Code::InboxFull, "full")).await, dir.path());
+        let (agent, bench) = agent(bench(How::Asked, |_, _| refusal(Code::InboxFull, "full")).await, dir.path());
         assert_eq!(code(agent.send(json!({"to": ["vm-1"], "text": "x"})).await), 1);
         assert!(bench.sent().len() == 1 && !agent.unsent.exists());
     }

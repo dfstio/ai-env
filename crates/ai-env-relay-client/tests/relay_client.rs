@@ -118,6 +118,29 @@ async fn the_catalog_and_a_call_carry_the_session_header() {
     assert!(eventually(LIMIT, both).await, "{}", r.client.log());
 }
 
+/// The private relay as a session names it: an IPv6 address and the name `ai-env-relay`, which the certificate carries. The
+/// catalog comes over it; under another name nothing does.
+#[tokio::test]
+async fn a_relay_at_an_ipv6_address_is_dialled_by_its_name() {
+    // A container may have no IPv6 at all: then there is nothing to dial, and the unit tests of the address stand alone.
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        eprintln!("not run: this computer has no IPv6 loopback");
+        return;
+    };
+    let pki = Pki::new("DNS:ai-env-relay");
+    let token = token();
+    let relay = FakeRelay::on(listener, &pki, &token, echo_sources());
+    assert!(relay.addr.is_ipv6(), "{}", relay.addr);
+    let client = Client::ready(&session_json(&token, &relay.addr.to_string(), "ai-env-relay", &pki.ca_b64()), &[]).await;
+    let mut m = Mcp::start(&["--socket-dir", client.socket.parent().unwrap().to_str().unwrap()]).await;
+    let (text, is_error) = tool_data(&mut m, 1, "relay_catalog", json!({})).await;
+    assert!(!is_error && relay.requests() == 1 && relay.seen.header_ok.load(Ordering::SeqCst) == 1, "{text}");
+    let (_client, mut m, _) = rig_for(&relay.addr.to_string(), "another-relay", &pki.ca_b64()).await;
+    let (text, is_error) = tool_data(&mut m, 1, "relay_catalog", json!({})).await;
+    assert!(is_error && text["error"]["message"].as_str().unwrap().starts_with("tls: "), "{text}");
+    assert_eq!(relay.requests(), 1);
+}
+
 /// The fake's certificate from a second CA: `unavailable`, the message starting `tls: `; the fake counted no
 /// request. Control (the pin itself; a verifier that skips it needs `dangerous`, which clippy refuses).
 #[tokio::test]

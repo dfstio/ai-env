@@ -19,12 +19,6 @@
                     "GatewayId": "local",
                     "Origin": "CreateRouteTable",
                     "State": "active"
-                },
-                {
-                    "DestinationIpv6CidrBlock": "2001:db8:1234:1a00::/56",
-                    "GatewayId": "local",
-                    "Origin": "CreateRouteTable",
-                    "State": "active"
                 }
             ],
             "Tags": [],
@@ -57,18 +51,6 @@
                     "GatewayId": "igw-0123456789abcdef0",
                     "Origin": "CreateRoute",
                     "State": "active"
-                },
-                {
-                    "DestinationIpv6CidrBlock": "2001:db8:1234:1a00::/56",
-                    "GatewayId": "local",
-                    "Origin": "CreateRouteTable",
-                    "State": "active"
-                },
-                {
-                    "DestinationIpv6CidrBlock": "::/0",
-                    "GatewayId": "igw-0123456789abcdef0",
-                    "Origin": "CreateRoute",
-                    "State": "active"
                 }
             ],
             "Tags": [
@@ -97,12 +79,6 @@
             "Routes": [
                 {
                     "DestinationCidrBlock": "10.42.0.0/16",
-                    "GatewayId": "local",
-                    "Origin": "CreateRouteTable",
-                    "State": "active"
-                },
-                {
-                    "DestinationIpv6CidrBlock": "2001:db8:1234:1a00::/56",
                     "GatewayId": "local",
                     "Origin": "CreateRouteTable",
                     "State": "active"

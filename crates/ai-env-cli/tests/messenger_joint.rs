@@ -68,7 +68,7 @@ impl Joint {
         std::fs::create_dir_all(joint.folder().join("tokens")).expect("the messenger's folder");
         std::fs::create_dir_all(root.join("project/.git")).expect("a project");
         let authority = certs::ca_pem(&certs::Ca::new("test relay CA", keys::key_seed(11)));
-        let relay = json!({"address": "127.0.0.1", "port": joint.world.addr.port(), "relay_id": RELAY_ID, "authority": authority});
+        let relay = json!({"address": joint.world.addr.ip().to_string(), "port": joint.world.addr.port(), "relay_id": RELAY_ID, "authority": authority});
         std::fs::write(joint.folder().join("relay.json"), relay.to_string()).expect("relay.json");
         joint.start();
         joint

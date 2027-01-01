@@ -6,7 +6,9 @@
 //! program it calls. Nothing reaches AWS or the network; every key is random and made when a test asks for it.
 use super::common::*;
 use super::relay::*;
+use super::relay_ipv6::{Stack, BASTION, BLOCK, PROGRAM};
 use super::temp_values::{aws_secret, echoes, random_alnum, sts_key_id};
+use ai_env_cli::bridge::infra::Entrances;
 use ai_env_relay::messenger::settings::Wanted;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +19,8 @@ const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const TABLE: &str = "arn:aws:dynamodb:eu-central-1:123456789012:table/ai-env-messenger";
 const FILES: &str = "arn:aws:s3:::ai-env-messenger-123456789012";
 const ROLE: &str = "arn:aws:iam::123456789012:role/ai-env-relay-messenger";
+/// The S3 endpoint that print-policies names.
+const VPC_ENDPOINT: &str = "vpce-0123456789abcdef0";
 const GROUP: &str = "arn:aws:logs:eu-central-1:123456789012:log-group:/ai-env/messenger";
 
 /// The printed document `name` of a stack with the messenger.
@@ -50,7 +54,8 @@ fn one_line_of_the_settings_turns_the_messenger_on() {
 }
 
 /// The messenger's role: taken by the relay's role alone; its table and the two folders of its bucket, and no delete, list
-/// or scan. The bucket's policy: nothing without TLS, no writer but that role, no upload over an upload. The DynamoDB
+/// or scan. The bucket's policy: nothing without TLS, no writer but that role, that role nowhere but at our S3
+/// endpoint, no upload over an upload. The DynamoDB
 /// endpoint: that role on that table. The S3 endpoint and the relay's role gain what the messenger needs, and lose nothing.
 #[test]
 fn the_messengers_documents_grant_its_table_and_its_two_folders_alone() {
@@ -74,6 +79,8 @@ fn the_messengers_documents_grant_its_table_and_its_two_folders_alone() {
         json!([
             {"Sid": "DenyWithoutTls", "Effect": "Deny", "Principal": "*", "Action": ["s3:*"], "Resource": [FILES, format!("{FILES}/*")], "Condition": {"Bool": {"aws:SecureTransport": "false"}}},
             {"Sid": "DenyOtherWriters", "Effect": "Deny", "Principal": "*", "Action": ["s3:PutObject"], "Resource": [format!("{FILES}/*")], "Condition": {"ArnNotEquals": {"aws:PrincipalArn": ROLE}}},
+            {"Sid": "DenyTheMessengerElsewhere", "Effect": "Deny", "Principal": "*", "Action": file_rights, "Resource": [format!("{FILES}/*")],
+                "Condition": {"ArnEquals": {"aws:PrincipalArn": ROLE}, "StringNotEquals": {"aws:SourceVpce": VPC_ENDPOINT}}},
             {"Sid": "DenyUploadsOverUploads", "Effect": "Deny", "Principal": "*", "Action": ["s3:PutObject"], "Resource": [format!("{FILES}/upload/*")], "Condition": {"Null": {"s3:if-none-match": "true"}}},
         ])
     );
@@ -149,32 +156,45 @@ fn ops_controls_the_messenger_and_the_deployer_reads_the_files() {
     }
 }
 
-/// The messenger opens one port, 8443 of the relay from anywhere over IPv4 and IPv6, and changes nothing of the VMs' network.
-/// With it the stack holds 14 resources more, in every mode; without it none of them.
+/// The messenger opens port 8443 of the private relay to the bastion and to the VMs, and to nobody else; the VMs get the one
+/// rule out to it. Nothing else of the network changes but their network ACL's entry for it. With it the stack holds 15
+/// resources more, in every mode and at every step; 14 where no bastion is named; without it none of them.
 #[test]
-fn the_messenger_adds_one_port_and_fourteen_resources() {
+fn the_messenger_adds_its_parts_and_three_rules() {
     let r = node(
         r#"const image = JSON.parse(fs.readFileSync(path.join(infra, 'image-config.json'), 'utf-8'));
 const names = { imageName: String(image.imageName), logGroup: String(image.logGroup) };
 const allow = spec.readAllowText(path.join(infra, 'proxy'));
+const way = { entrances: 'done', bastion: JSON.parse(process.env.RT_BASTION) };
 const flat = (inv) => [...inv].flatMap(([t, ns]) => ns.map((n) => `${t} ${n}`));
-const more = (c) => { const off = flat(spec.stackInventory(c, names)), on = flat(spec.stackInventory(c, names, { workers: [] }, true)); return { off: off.length + 1, lost: off.filter((x) => !on.includes(x)), more: on.filter((x) => !off.includes(x)).sort() }; };
-const off = spec.egressSpec(cfg), on = spec.egressSpec(cfg, true);
+const more = (c, w) => {
+  const off = flat(spec.stackInventory(c, names, { workers: [] }, false, w)), on = flat(spec.stackInventory(c, names, { workers: [] }, true, w));
+  return { off: off.length + 1, lost: off.filter((x) => !on.includes(x)), more: on.filter((x) => !off.includes(x)).sort() };
+};
+const off = spec.egressSpec(cfg, false, way), on = spec.egressSpec(cfg, true, way);
 const refused = (s) => { try { spec.assertEgressSpec(s, allow); return ''; } catch (e) { return e.message; } };
-const relayRules = (s) => s.securityGroups.relay.rules;
-const rest = (s) => { const { messenger, securityGroups: { relay, ...groups }, ...more } = s; return { ...more, groups }; };
+const added = (a, b) => b.filter((x) => !a.some((y) => JSON.stringify(x) === JSON.stringify(y)));
+const rules = Object.fromEntries(Object.keys(on.securityGroups).map((k) => [k, added(off.securityGroups[k].rules, on.securityGroups[k].rules)]));
+const entries = { ingress: added(off.nacl.ingress, on.nacl.ingress), egress: added(off.nacl.egress, on.nacl.egress) };
+// The spec without what the messenger added to it.
+const rest = (s) => {
+  const { messenger, ...more } = JSON.parse(JSON.stringify(s));
+  for (const k of Object.keys(rules)) more.securityGroups[k].rules = more.securityGroups[k].rules.filter((x) => x.port !== spec.MESSENGER_PORT);
+  more.nacl.egress = more.nacl.egress.filter((x) => x.fromPort !== spec.MESSENGER_PORT);
+  return JSON.stringify(more);
+};
+const rule = (direction, peer) => ({ direction, protocol: 'tcp', port: 8443, peer, description: 'x' });
 console.log(JSON.stringify({
-  none: more(cfg), firewall: more({ ...cfg, dnsMode: 'firewall' }),
-  rules: relayRules(on).filter((x) => !relayRules(off).some((y) => JSON.stringify(x) === JSON.stringify(y))),
-  ipv6: relayRules(off).filter((x) => x.peer.cidr === '::/0').length,
-  same: JSON.stringify(rest(on)) === JSON.stringify(rest(off)),
-  on: refused(on), off: refused(off),
-  port: refused(spec.egressSpec({ ...cfg, relayPort: 8443 }, true)),
-  undeclared: spec.checkRule(cfg, 'relay', relayRules(on).find((x) => x.port === 8443)),
-  narrow: spec.checkRule(cfg, 'vm', { direction: 'egress', protocol: 'tcp', port: 8443, peer: { cidr: cfg.relayIp + '/32' }, description: 'x' }, true),
+  finished: more(cfg, way), firewall: more({ ...cfg, dnsMode: 'firewall' }, way), both: more(cfg, { ...way, entrances: 'both' }), alone: more(cfg, { entrances: 'done' }),
+  rules, entries, same: rest(on) === rest(off), on: refused(on), off: refused(off),
+  port: refused(spec.egressSpec({ ...cfg, relayPort: 8443 }, true, way)),
+  undeclared: spec.checkRule(cfg, 'private', rules.private[0], false, way),
+  anyone: ['0.0.0.0/0', '::/0'].map((cidr) => spec.checkRule(cfg, 'private', rule('ingress', { cidr }), true, way) ?? ''),
+  old: spec.checkRule(cfg, 'vm', rule('egress', { cidr: cfg.relayIp + '/32' }), true, way),
 }));"#,
-        &[],
+        &[("RT_BASTION", BASTION)],
     );
+    let from_the_bastion = "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-private-relay-from-bastion-tcp-8443";
     let want = [
         "aws:cloudwatch/logGroup:LogGroup messenger-log-group",
         "aws:dynamodb/table:Table ai-env-messenger",
@@ -188,25 +208,35 @@ console.log(JSON.stringify({
         "aws:s3/bucketPublicAccessBlock:BucketPublicAccessBlock ai-env-messenger",
         "aws:s3/bucketServerSideEncryptionConfiguration:BucketServerSideEncryptionConfiguration ai-env-messenger",
         "aws:s3/bucketVersioning:BucketVersioning ai-env-messenger",
-        "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-relay-from-0.0.0.0-0-tcp-8443",
-        "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-relay-from-ipv6-any-tcp-8443",
+        "aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-relay-ipv6-tcp-8443",
+        "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-private-relay-from-ai-env-vm-egress-tcp-8443",
+        from_the_bastion,
     ];
-    assert_eq!(r["none"], json!({"off": 96, "lost": [], "more": want}));
-    assert_eq!(r["firewall"], json!({"off": 101, "lost": [], "more": want}));
-    // The version that brought the messenger gave the relay IPv6 too, so its first preview has more than these.
-    let first = want.len() as u64 + r["ipv6"].as_u64().unwrap();
-    let readme = text(&Path::new(REPO).join("README.md"));
-    assert!(readme.contains(&format!("one paste) {first} more resources, and the relay replaced")), "the README's first preview: {first}");
-    let rules = &r["rules"];
-    assert_eq!(rules.as_array().unwrap().len(), 2, "{rules}");
-    for (n, anyone) in ["0.0.0.0/0", "::/0"].into_iter().enumerate() {
-        let rule = &rules[n];
-        assert_eq!((&rule["direction"], &rule["protocol"], &rule["port"], &rule["peer"]), (&json!("ingress"), &json!("tcp"), &json!(8443), &json!({"cidr": anyone})));
+    assert_eq!(want.len(), 15);
+    for (step, off) in [("finished", 100), ("firewall", 105), ("both", 115)] {
+        assert_eq!(r[step], json!({"off": off, "lost": [], "more": want}), "{step}");
     }
-    assert_eq!((&r["same"], &r["on"], &r["off"]), (&json!(true), &json!(""), &json!("")), "nothing but the relay group's rules");
-    assert!(r["port"].as_str().unwrap().contains("relayPort 8443 is the messenger's port, which is open to anyone"), "{}", r["port"]);
-    assert!(r["undeclared"].as_str().unwrap().contains("the relay security group allows only TCP 443 from 0.0.0.0/0 and ::/0, TCP 7443"), "the port without the messenger: {}", r["undeclared"]);
-    assert!(r["narrow"].as_str().unwrap().contains("the VM security group allows exactly two rules"), "no way from the VMs to the port: {}", r["narrow"]);
+    assert_eq!(r["alone"], json!({"off": 98, "lost": [], "more": want.iter().filter(|w| **w != from_the_bastion).collect::<Vec<_>>()}), "a stack without a bastion");
+
+    let bastion: Value = serde_json::from_str(BASTION).unwrap();
+    let peers = |group: &str| -> Vec<Value> {
+        let rules = r["rules"][group].as_array().unwrap();
+        assert!(rules.iter().all(|x| (&x["protocol"], &x["port"]) == (&json!("tcp"), &json!(8443))), "{rules:?}");
+        rules.iter().map(|x| json!([x["direction"], x["peer"]])).collect()
+    };
+    let only_the_bastion = json!(["ingress", {"cidr": format!("{}/128", bastion["ipv6"].as_str().unwrap())}]);
+    assert_eq!(peers("private"), [only_the_bastion, json!(["ingress", {"sg": "vm"}])]);
+    assert_eq!(peers("vm"), [json!(["egress", {"cidr": "relay-ipv6/128"}])]);
+    assert_eq!(peers("proxy"), Vec::<Value>::new());
+    let out = &r["entries"]["egress"];
+    assert_eq!((&r["entries"]["ingress"], out.as_array().unwrap().len(), &out[0]["fromPort"], &out[0]["toPort"], &out[0]["cidr"]), (&json!([]), 1, &json!(8443), &json!(8443), &json!("relay-ipv6/128")));
+    assert_eq!((&r["same"], &r["on"], &r["off"]), (&json!(true), &json!(""), &json!("")), "nothing but these");
+    assert!(r["port"].as_str().unwrap().contains("relayPort 8443 is the messenger's port: the relay's port for the VMs must be another"), "{}", r["port"]);
+    assert!(r["undeclared"].as_str().unwrap().contains("the private relay security group allows exactly 9 rules"), "the port without the messenger: {}", r["undeclared"]);
+    for refusal in r["anyone"].as_array().unwrap() {
+        assert!(refusal.as_str().unwrap().contains("the private relay"), "from anywhere: {refusal}");
+    }
+    assert!(r["old"].as_str().unwrap().contains("the VM security group allows exactly 3 rules"), "no way from the VMs to the port of another: {}", r["old"]);
 }
 
 // ---- the relay's boot text ----
@@ -214,8 +244,8 @@ console.log(JSON.stringify({
 /// The boot files as relay.ts renders them, without the messenger and with it.
 fn boot_files() -> (Value, Value) {
     let r = node(
-        "const dir = path.join(infra, 'relay');\n\
-         console.log(JSON.stringify([undefined, '123456789012'].map((a) => rs.renderRelayFiles(cfg, 'eu-central-1', dir, undefined, a))));",
+        "const net = { address6: '2001:db8:1234:1a02::20', bastion6: '2001:db8:77::10', vmNetwork: 'DualStack', vmCidr: '2001:db8:1234:1a01::/64' };\n\
+         console.log(JSON.stringify([undefined, '123456789012'].map((a) => rs.renderRelayFiles(cfg, 'eu-central-1', net, path.join(infra, 'relay'), undefined, a))));",
         &[("AI_ENV_REPO_ROOT", REPO)],
     );
     (r[0].clone(), r[1].clone())
@@ -238,7 +268,7 @@ fn the_boot_script_adds_the_messenger_after_the_relay_is_up() {
 
     // The settings, on the one line that writes relay.env.
     let settings = [
-        "AI_ENV_RELAY_MESSENGER_ADDR=[::]:8443",
+        "AI_ENV_RELAY_MESSENGER_ADDR=[2001:db8:1234:1a02::20]:8443",
         "AI_ENV_RELAY_MESSENGER_REGION=eu-central-1",
         "AI_ENV_RELAY_MESSENGER_TABLE=ai-env-messenger",
         "AI_ENV_RELAY_MESSENGER_BUCKET=ai-env-messenger-123456789012",
@@ -247,7 +277,7 @@ fn the_boot_script_adds_the_messenger_after_the_relay_is_up() {
         "AI_ENV_RELAY_MESSENGER_LOG=/run/ai-env-relay/messenger.log",
     ];
     let lines: String = settings.iter().map(|s| format!(" \\\n  '{s}'")).collect();
-    let env_line = "'AI_ENV_RELAY_REQUEST_LOG=/var/log/ai-env-relay/requests/requests.log'";
+    let env_line = "'AI_ENV_RELAY_REQUEST_LOG=/var/log/ai-env-relay/requests/requests.log' \\\n  'AI_ENV_RELAY_BASTION=2001:db8:77::10'";
     let (off_cw, on_cw) = (off["cwAgent"].as_str().unwrap(), on["cwAgent"].as_str().unwrap());
     let same = off_boot.replacen(&format!("{env_line} >"), &format!("{env_line}{lines} >"), 1).replacen(off_cw, on_cw, 1);
     assert!(on_boot.starts_with(&same), "the relay's own steps are the same, in the same order");
@@ -494,7 +524,7 @@ fn the_root_unit_gives_the_relay_its_keys_only_with_encrypted_swap() {
     let open = calls.iter().find(|c| c.starts_with("cryptsetup open")).unwrap();
     assert!(open.contains(" --type plain ") && open.contains(" --key-file /dev/urandom ") && open.ends_with(" /dev/loop0 ai-env-swap"), "a random key that no one holds: {open}");
     let assume = calls.iter().find(|c| c.starts_with("aws sts")).unwrap();
-    assert!(assume.contains(&format!("--role-arn {ROLE} --role-session-name relay --duration-seconds 3600 ")) && assume.contains("--endpoint-url https://sts.eu-central-1.amazonaws.com"), "{assume}");
+    assert!(assume.contains(&format!("--role-arn {ROLE} --role-session-name relay --duration-seconds 3600 ")) && assume.contains("--endpoint-url https://sts.eu-central-1.api.aws"), "{assume}");
     let guard = s.guard();
     assert!(guard.contains("elements = { 8.8.0.0/16, 1.1.0.0/16, 9.9.0.0/16 }") || guard.contains("elements = { 1.1.0.0/16, 8.8.0.0/16, 9.9.0.0/16 }"), "{guard}");
 
@@ -664,50 +694,16 @@ fn the_open_guard_is_the_closed_one_with_one_rule_changed() {
 
 // ---- the resources, as relay.ts makes them ----
 
-/// After [`MOCKS`]: the relay with the messenger, and the budget, in a preview. Prints every resource registered: its type, name, inputs
-/// (each id a mock gave turned into the preview's unknown), the resources each input is built from, and its dependencies.
-const PROGRAM: &str = r#"
-net.vpc = new aws.ec2.Vpc(spec.NET.vpc, {}, opts);
-net.proxyRouteTable = new aws.ec2.RouteTable(spec.NET.proxy, { vpcId: 'v' }, opts);
-const deployDnsPolicy = new aws.iam.Policy('ai-env-deploy-dns', { policy: '{}' }, opts);
-const accountId = pulumi.output('123456789012');
-require(path.join(out, 'relay.js')).createRelay(spec.egressSpec(cfg, true), { track: () => {} }, names, net, artifacts, relayJson, { Project: 'ai-env' }, { aws: provider }, { accountId, deployDnsPolicy });
-require(path.join(out, 'budget.js')).createBudget({ email: 'you@example.com', limitUsd: '40' }, 'eu-central-1', { Project: 'ai-env' }, provider, true);
-const settled = () => new Promise((resolve) => setTimeout(resolve, 300));
-(async () => {
-  for (let n = -1; n !== seen.size; await settled()) n = seen.size;
-  const plain = (v) => JSON.parse(JSON.stringify(v), (k, x) => (typeof x === 'string' && x.endsWith('-id') ? process.env.RT_UNKNOWN : x));
-  const list = [...requests].map(([key, r]) => { const [type, name] = [key.slice(0, key.lastIndexOf('::')), key.slice(key.lastIndexOf('::') + 2)]; return { type, name, inputs: plain(seen.get(key) ?? {}), ...r }; });
-  console.log(JSON.stringify(list));
-  process.exit(0);
-})();
-"#;
-
-/// The resources of the relay with the messenger, and the budget, from the program itself.
+/// The resources of a finished stack with the messenger and a bastion, and the budget, from the program itself in a preview:
+/// each one's type, name and inputs (every id a mock gave is the preview's unknown), the resources each input is built from,
+/// and its dependencies.
 fn program() -> Vec<Value> {
-    let (mocks, _) = RELAY_TS_UNDER_MOCKS.split_once("const relay = require(").unwrap();
-    let mocks = mocks.replace("'ai-env', 'dev', false);", "'ai-env', 'dev', true);");
-    let mocks = mocks.replace(
-        "const aws = require(",
-        "const requests = new Map(), next = monitor.registerResource;\n\
-         monitor.registerResource = (req, cb) => {\n\
-           const deps = {}; req.getPropertydependenciesMap().forEach((v, k) => { if (v.getUrnsList().length) deps[k] = v.getUrnsList(); });\n\
-           requests.set(req.getType() + '::' + req.getName(), { deps, dependencies: req.getDependenciesList() });\n\
-           return next(req, cb); };\n\
-         const aws = require(",
+    let with_the_budget = PROGRAM.replace(
+        "const settled = ",
+        "load('budget.js').createBudget({ email: 'you@example.com', limitUsd: '40' }, 'eu-central-1', tags, providers.aws, true);\nconst settled = ",
     );
-    let mut cmd = Command::new("node");
-    cmd.arg("-e")
-        .arg(format!("{mocks}{PROGRAM}"))
-        .env("NODE_PATH", infra().join("node_modules"))
-        .env("RT_OUT", compiled_guard())
-        .env("RT_INFRA", infra())
-        .env("RT_BUCKET", BUCKET)
-        .env("RT_UNKNOWN", UNKNOWN)
-        .env("AI_ENV_REPO_ROOT", REPO)
-        .stdin(Stdio::null());
-    let o = bounded(&mut cmd, "relay.ts with the messenger under mocks");
-    serde_json::from_str(stdout(&o).lines().next().unwrap_or_default()).unwrap_or_else(|e| panic!("no JSON ({e}): {}", all(&o)))
+    assert_ne!(with_the_budget, PROGRAM);
+    Stack::of(&with_the_budget, Entrances::Done, "DualStack").resources
 }
 
 /// Whether `r` is one of the messenger's parts.
@@ -722,10 +718,12 @@ const DYNAMO: &str = "aws:dynamodb/table:Table";
 const LOG_GROUP: &str = "aws:cloudwatch/logGroup:LogGroup";
 const BUDGET: &str = "aws:budgets/budget:Budget";
 const LIFECYCLE: &str = "aws:s3/bucketLifecycleConfiguration:BucketLifecycleConfiguration";
-const PORT: (&str, &str) = ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-0.0.0.0-0-tcp-8443");
-const PORT6: (&str, &str) = ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-relay-from-ipv6-any-tcp-8443");
+/// The private relay's server, in which the messenger runs.
+const RELAY: &str = "ai-env-private-relay";
+const FROM_THE_BASTION: (&str, &str) = ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-private-relay-from-bastion-tcp-8443");
+const FROM_THE_VMS: (&str, &str) = ("aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule", "ai-env-private-relay-from-ai-env-vm-egress-tcp-8443");
 
-/// What relay.ts makes with the messenger: the twelve parts beside the port's two rules, the boot object with the messenger's
+/// What relay.ts makes with the messenger: the twelve parts beside the port's rules, the boot object with the messenger's
 /// text, and a relay instance that waits for every part. So a part that cannot be made leaves the running relay alone.
 #[test]
 fn the_relay_instance_waits_for_every_part_of_the_messenger() {
@@ -733,13 +731,13 @@ fn the_relay_instance_waits_for_every_part_of_the_messenger() {
     let parts: Vec<&Value> = made.iter().filter(|r| of_the_messenger(r)).collect();
     assert_eq!(parts.len(), 12, "{parts:#?}");
     let find = |ty: &str, name: &str| made.iter().find(|r| r["type"] == ty && r["name"] == name).unwrap_or_else(|| panic!("no {ty} {name}"));
-    let relay = find(INSTANCE, "ai-env-relay");
+    let relay = find(INSTANCE, RELAY);
     for p in &parts {
         let u = urn(p["type"].as_str().unwrap(), p["name"].as_str().unwrap());
         assert!(list(&relay["dependencies"]).contains(&u), "the relay does not wait for {u}");
     }
     let (_, with) = boot_files();
-    assert_eq!(find("aws:s3/bucketObjectv2:BucketObjectv2", "relay-boot")["inputs"]["content"], with["boot"]);
+    assert_eq!(find("aws:s3/bucketObjectv2:BucketObjectv2", "private-relay-boot")["inputs"]["content"], with["boot"]);
     let rights = urn("aws:iam/policy:Policy", "ai-env-deploy-dns");
     for (ty, name) in [(DYNAMO, "ai-env-messenger"), ("aws:s3/bucket:Bucket", "ai-env-messenger"), (LOG_GROUP, "messenger-log-group")] {
         assert!(list(&find(ty, name)["dependencies"]).contains(&rights), "{ty}: after the deployer's rights to it");
@@ -769,7 +767,9 @@ fn the_guard_holds_the_messengers_parts() {
         cmd.arg("-e")
             .arg(format!(
                 "{on}guard.track('account', pulumi.output('123456789012')); guard.track('messenger', pulumi.output('known-id'));\n\
-                 for (const k of ['vpc', 'rt:proxy']) guard.track(k, pulumi.output('known-id'));\n\
+                 guard.track('rt:proxy', pulumi.output('rtb-proxy'));\n\
+                 for (const k of ['vpc', 'rt:relay']) guard.track(k, pulumi.output('known-id'));\n\
+                 guard.track('s3-endpoint', pulumi.output('VpcEndpoint/' + spec.NET.s3Endpoint + '/id'));\n\
                  const parts = JSON.parse(process.env.RT_PARTS), part = (type) => parts.find((p) => p.type === type).inputs, edit = (type, f) => {{ const i = JSON.parse(JSON.stringify(part(type))); f(i); return i; }};\n\
                  {cases}"
             ))
@@ -806,7 +806,8 @@ run([
   ['policy without TLS', BP, M, edit(BP, (i) => { i.policy = without(i.policy, 'DenyWithoutTls'); })],
   ['policy with any writer', BP, M, edit(BP, (i) => { i.policy = without(i.policy, 'DenyOtherWriters'); })],
   ['endpoint of S3', EP, M, edit(EP, (i) => { i.serviceName = 'com.amazonaws.eu-central-1.s3'; })],
-  ['endpoint on another table', EP, M, edit(EP, (i) => { i.routeTableIds = ['rtb-vms']; })],
+  ['endpoint on another table', EP, M, edit(EP, (i) => { i.routeTableIds = ['rtb-proxy']; })],
+  ['policy for the role anywhere', BP, M, edit(BP, (i) => { i.policy = without(i.policy, 'DenyTheMessengerElsewhere'); })],
   ['endpoint for anyone', EP, M, edit(EP, (i) => { i.policy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: '*', Action: ['*'], Resource: ['*'] }] }); })],
   ['records for a year', LC, M, edit(LC, (i) => { i.rules[3].expiration.days = 365; })],
   ['the relay log group again', LG, 'messenger-log-group', edit(LG, (i) => { i.name = '/ai-env/relay'; })],
@@ -819,6 +820,7 @@ run([
         ("bucket of another account", "bucket must be ai-env-messenger-123456789012"),
         ("policy without TLS", "policy"),
         ("policy with any writer", "policy"),
+        ("policy for the role anywhere", "policy"),
         ("endpoint of S3", "serviceName must be \"com.amazonaws.eu-central-1.dynamodb\""),
         ("endpoint on another table", "routeTableIds"),
         ("endpoint for anyone", "policy"),
@@ -838,13 +840,19 @@ fn the_plan_check_holds_the_messengers_parts() {
     let config = t.path().join("infra/config");
     std::fs::create_dir_all(&config).unwrap();
     let (on, off, wrong) = (config.join("on.env"), config.join("off.env"), config.join("wrong.env"));
-    std::fs::write(&on, "BUDGET_EMAIL=you@example.com\nMESSENGER=on\n").unwrap();
-    std::fs::write(&off, "BUDGET_EMAIL=you@example.com\n").unwrap();
-    std::fs::write(&wrong, "BUDGET_EMAIL=you@example.com\nMESSENGER=yes\n").unwrap();
+    let bastion: Value = serde_json::from_str(BASTION).unwrap();
+    let of = |k: &str| bastion[k].to_string().trim_matches('"').to_string();
+    let settings = format!(
+        "BUDGET_EMAIL=you@example.com\nBASTION_PEERING={}\nBASTION_IPV6={}\nBASTION_IPV4={}\nBASTION_USER={}\nBASTION_PORT={}\n",
+        of("peering"), of("ipv6"), of("ipv4"), of("user"), of("port")
+    );
+    std::fs::write(&on, format!("{settings}MESSENGER=on\n")).unwrap();
+    std::fs::write(&off, &settings).unwrap();
+    std::fs::write(&wrong, format!("{settings}MESSENGER=yes\n")).unwrap();
     let inventory = node(
         "const image = JSON.parse(fs.readFileSync(path.join(infra, 'image-config.json'), 'utf-8'));\n\
-         console.log(JSON.stringify([...spec.stackInventory(cfg, { imageName: String(image.imageName), logGroup: String(image.logGroup) }, { workers: [] }, true)]));",
-        &[],
+         console.log(JSON.stringify([...spec.stackInventory(cfg, { imageName: String(image.imageName), logGroup: String(image.logGroup) }, { workers: [] }, true, { entrances: 'done', bastion: JSON.parse(process.env.RT_BASTION) })]));",
+        &[("RT_BASTION", BASTION)],
     );
     let mut base: Vec<Value> = vec![];
     for entry in inventory.as_array().unwrap() {
@@ -863,18 +871,20 @@ fn the_plan_check_holds_the_messengers_parts() {
             _ => v.clone(),
         }
     }
-    for r in program().iter().filter(|r| of_the_messenger(r) || r["type"] == INSTANCE || r["type"] == BUDGET) {
+    for r in program().iter().filter(|r| r["type"] != "aws:iam/policy:Policy" && !r["type"].as_str().unwrap().starts_with("pulumi:")) {
         let (ty, name) = (r["type"].as_str().unwrap(), r["name"].as_str().unwrap());
         set_state(&mut base, ty, name, checked(&r["inputs"]), r["deps"].clone());
         step(&mut base, ty, name)["dependencies"] = r["dependencies"].clone();
     }
+    // Two parts are there already, so that the plan knows what the program's texts hold of them: the VPC's block and the S3
+    // endpoint's id.
+    for (ty, name, old) in [("aws:ec2/vpc:Vpc", "ai-env-egress", json!({"outputs": {"ipv6CidrBlock": BLOCK}})), (ENDPOINT, "ai-env-s3", json!({"id": "VpcEndpoint/ai-env-s3/id"}))] {
+        let u = urn(ty, name);
+        let s = base.iter_mut().find(|s| s["urn"] == u.as_str()).unwrap();
+        (s["op"], s["oldState"]) = (json!("same"), old);
+    }
     let table = &mut step(&mut base, DYNAMO, "ai-env-messenger")["inputs"];
     (table["tableClass"], table["__defaults"]) = (json!("STANDARD"), json!(["tableClass"]));
-    // The port's two rules, which createEgress makes.
-    let group = json!({"securityGroupId": [urn("aws:ec2/securityGroup:SecurityGroup", "ai-env-relay")]});
-    for (port, key, anyone) in [(PORT, "cidrIpv4", "0.0.0.0/0"), (PORT6, "cidrIpv6", "::/0")] {
-        set_state(&mut base, port.0, port.1, json!({"securityGroupId": UNKNOWN, "ipProtocol": "tcp", "fromPort": 8443, "toPort": 8443, key: anyone}), group.clone());
-    }
 
     type Edit = Box<dyn Fn(&mut Vec<Value>)>;
     let m = "ai-env-messenger";
@@ -885,8 +895,9 @@ fn the_plan_check_holds_the_messengers_parts() {
         *policy = json!(d.to_string());
     }
     let cases: Vec<(&str, Edit)> = vec![
-        ("the relay security group allows only", input(PORT.0, PORT.1, |i| (i["fromPort"], i["toPort"]) = (json!(8444), json!(8444)))),
-        ("ai-env-relay-from-ipv6-any-tcp-8443: cidrIpv6 takes ::/0 alone and cidrIpv4 no IPv6, got \"2001:db8::/32\"", input(PORT6.0, PORT6.1, |i| i["cidrIpv6"] = json!("2001:db8::/32"))),
+        ("the private relay security group allows exactly 11 rules", input(FROM_THE_BASTION.0, FROM_THE_BASTION.1, |i| (i["fromPort"], i["toPort"]) = (json!(8444), json!(8444)))),
+        ("the private relay takes nothing from anywhere but ICMPv6", input(FROM_THE_BASTION.0, FROM_THE_BASTION.1, |i| i["cidrIpv6"] = json!("::/0"))),
+        ("ai-env-private-relay-from-ai-env-vm-egress-tcp-8443", input(FROM_THE_VMS.0, FROM_THE_VMS.1, |i| (i["fromPort"], i["toPort"]) = (json!(1), json!(65535)))),
         ("aws:dynamodb/table:Table ai-env-messenger: input deletionProtectionEnabled must be unset", input(DYNAMO, m, |i| i["deletionProtectionEnabled"] = json!(true))),
         ("messenger table: [\"ai-env-messenger\",\"PROVISIONED\",\"pk\",\"sk\"]", input(DYNAMO, m, |i| i["billingMode"] = json!("PROVISIONED"))),
         ("messenger table class: \"STANDARD_INFREQUENT_ACCESS\", expected \"STANDARD\"", input(DYNAMO, m, |i| i["tableClass"] = json!("STANDARD_INFREQUENT_ACCESS"))),
@@ -901,12 +912,12 @@ fn the_plan_check_holds_the_messengers_parts() {
         ("aws:iam/role:Role ai-env-relay-messenger: assumeRolePolicy is not policies.ts messengerTrustPolicy()", input("aws:iam/role:Role", "ai-env-relay-messenger", |i| i["assumeRolePolicy"] = json!(i["assumeRolePolicy"].as_str().unwrap().replace("role/ai-env-relay", "root")))),
         ("aws:iam/rolePolicy:RolePolicy ai-env-relay-messenger: policy is not policies.ts messengerRolePolicy()", input("aws:iam/rolePolicy:RolePolicy", "ai-env-relay-messenger", |i| i["policy"] = json!(i["policy"].as_str().unwrap().replace("dynamodb:Query", "dynamodb:DeleteItem")))),
         (
-            "aws:ec2/vpcEndpoint:VpcEndpoint ai-env-messenger: routeTableIds depends on aws:ec2/routeTable:RouteTable::ai-env-egress-vms, expected aws:ec2/routeTable:RouteTable::ai-env-egress-proxy",
+            "aws:ec2/vpcEndpoint:VpcEndpoint ai-env-messenger: routeTableIds depends on aws:ec2/routeTable:RouteTable::ai-env-egress-vms, expected aws:ec2/routeTable:RouteTable::ai-env-egress-relay",
             Box::new(move |s| step(s, ENDPOINT, m)["propertyDependencies"]["routeTableIds"] = json!([urn("aws:ec2/routeTable:RouteTable", "ai-env-egress-vms")])),
         ),
         (
-            "aws:ec2/instance:Instance ai-env-relay: does not depend on aws:dynamodb/table:Table::ai-env-messenger (without a part of the messenger the relay must stay as it is)",
-            Box::new(move |s| step(s, INSTANCE, "ai-env-relay")["dependencies"].as_array_mut().unwrap().retain(|u| *u != urn(DYNAMO, m).as_str())),
+            "aws:ec2/instance:Instance ai-env-private-relay: does not depend on aws:dynamodb/table:Table::ai-env-messenger (without a part of the messenger the relay must stay as it is)",
+            Box::new(move |s| step(s, INSTANCE, RELAY)["dependencies"].as_array_mut().unwrap().retain(|u| *u != urn(DYNAMO, m).as_str())),
         ),
         (
             "aws:dynamodb/table:Table ai-env-messenger: a create step that does not depend on aws:iam/policy:Policy::ai-env-deploy-dns (the deployer's rights to it)",
@@ -934,7 +945,7 @@ fn the_plan_check_holds_the_messengers_parts() {
         assert!(o.status.code() == Some(1) && stderr(&o).contains(want), "want {want}: {}", lines(&o).join("\n"));
     }
     let o = worker_plan_again(&base, Some(&off), &compile);
-    for want in ["aws:dynamodb/table:Table: not in the stack inventory: ai-env-messenger", "not in the stack inventory: ai-env-relay-from-0.0.0.0-0-tcp-8443, ai-env-relay-from-ipv6-any-tcp-8443"] {
+    for want in ["aws:dynamodb/table:Table: not in the stack inventory: ai-env-messenger", "not in the stack inventory: ai-env-private-relay-from-ai-env-vm-egress-tcp-8443, ai-env-private-relay-from-bastion-tcp-8443"] {
         assert!(stderr(&o).contains(want), "want {want}: {}", lines(&o).join("\n"));
     }
     let o = worker_plan_again(&base, Some(&wrong), &compile);

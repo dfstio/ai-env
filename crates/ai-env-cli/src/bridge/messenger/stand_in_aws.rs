@@ -124,7 +124,7 @@ impl Copies {
         self.line(since, "step", json!({"id": id, "name": name, "number": n, "state": word, "since": since}));
     }
 
-    /// `name` got a link for file `k`: only the record and the log know it.
+    /// `name` was given file `k`: only the record and the log know it.
     pub(crate) fn fetched(&mut self, id: &str, name: &str, n: u64, k: u32, at: u64) {
         self.record(at, record::fetched(name, &Copies::entry(id, n, State::Handed, at), k, at));
         self.line(at + 1, "fetched", json!({"id": id, "name": name, "number": n, "file": k}));

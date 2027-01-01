@@ -709,14 +709,14 @@ fn wrapper_stand_in() {
 /// A copy of this test binary named `ai-env-claude`, running
 /// [`wrapper_stand_in`]: a live process the registry takes for a chat's
 /// wrapper; killed when dropped.
-struct LiveWrapper(std::process::Child);
+struct LiveWrapper(std::process::Child, PathBuf);
 
 impl LiveWrapper {
     fn start(dir: &Path) -> LiveWrapper {
         let exe = dir.join("ai-env-claude");
         fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         let child = Command::new(&exe).args(["accounts::wrapper_stand_in", "--exact", "--ignored", "--test-threads=1"]).env(STAND_IN, "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        LiveWrapper(child)
+        LiveWrapper(child, exe)
     }
 }
 
@@ -724,6 +724,8 @@ impl Drop for LiveWrapper {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        // A copy of this test program, tens of MB: the search for secrets in the folder would take a minute longer.
+        let _ = fs::remove_file(&self.1);
     }
 }
 

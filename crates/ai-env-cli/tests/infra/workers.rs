@@ -914,6 +914,32 @@ fn server_config_prints_the_servers_settings_or_names_what_is_missing() {
     assert!(stderr(&o).contains("infra.toml not found: make infra-status WRITE=1"), "{}", stderr(&o));
 }
 
+/// These settings are the old relay's: as long as workers dial it they stay as they were, and once nothing does no line is
+/// printed that a server could still use.
+#[test]
+fn server_config_ends_with_the_old_relay() {
+    let w = World::new();
+    let infra = w.bridge().join("state").join("infra.toml");
+    let written = fs::read_to_string(&infra).unwrap();
+    let today = stdout(&w.run(&["server-config", "worker-a"], Who::Nobody));
+    assert!(today.starts_with("AI_ENV_RELAY=203.0.113.10:443\n"), "{today}");
+    for (stage, says) in [
+        ("public", None),
+        ("both", None),
+        ("moved", None),
+        ("private", Some("worker server-config: this worker needs the tunnel of section Servers in README")),
+        ("done", Some("worker server-config: this worker needs the tunnel of section Servers in README")),
+        ("sealed", Some("worker server-config: state/infra.toml's relay_entrances \"sealed\" is none of ")),
+    ] {
+        fs::write(&infra, format!("relay_entrances = \"{stage}\"\n{written}")).unwrap();
+        let o = w.run(&["server-config", "worker-a"], Who::Nobody);
+        match says {
+            None => assert_eq!((code(&o), stdout(&o)), (0, today.clone()), "{stage}: {}", stderr(&o)),
+            Some(says) => assert!(code(&o) == 1 && stdout(&o).is_empty() && stderr(&o).contains(says), "{stage}: {}{}", stdout(&o), stderr(&o)),
+        }
+    }
+}
+
 /// A map line whose FILE is `-` reads standard input, a dotenv text piped in (comments, an `export` prefix, quotes,
 /// variables no line names), with `--only`, `--update` and `--push` as for a file: the renewal of a token that only a
 /// server holds (`ssh SERVER "grep …" | ai-env worker import worker-a --map renew.map --only T --update --push`). It

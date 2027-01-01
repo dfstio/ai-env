@@ -1,9 +1,8 @@
-//! Token buckets, per-IP slots and bans, the private face's accept bucket, and sessions (R-2, R-57, R-58, R-98 to
-//! R-104, R-112, R-136). Synchronous only (R-75, a `make lint` guard): nothing in this file awaits; every map is a private
-//! field here, and every method returns owned values.
+//! Token buckets, connection slots with their limits and bans by certificate, the private face's accept bucket, and sessions
+//! (R-2, R-57, R-58, R-98 to R-104, R-112, R-136). Synchronous only (R-75, a `make lint` guard): nothing in this file awaits;
+//! every map is a private field here, and every method returns owned values.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,17 +10,18 @@ use std::time::Duration;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Limits;
-use crate::net::counted_as;
 use crate::tls::Face;
 
 /// One token, in the bucket's unit: a token a minute refills one unit a nanosecond, so every refill is exact.
 const TOKEN: u128 = 60_000_000_000;
 /// A session idle this long, with nothing in flight, is dropped (R-58).
 const SESSION_IDLE: Duration = Duration::from_secs(600);
-/// R-100: the public face's per-IP map holds at most this many peers.
-pub const PER_IP_MAX: usize = 8192;
+/// R-100: the public face remembers at most this many certificates. The relay's CA signs each of them, so nobody can make
+/// new ones up.
+pub const CERTS_MAX: usize = 1024;
 /// R-112: a session's charged evictions are counted in a fixed window this long from the first of them.
 const EVICTION_WINDOW: Duration = Duration::from_secs(600);
 
@@ -87,7 +87,7 @@ pub enum Refusal {
     TooManyInFlight,
     /// Over the sessions.
     TooManySessions,
-    /// The public peer is banned (R-98, R-99).
+    /// The certificate is banned (R-98, R-99).
     Banned,
 }
 
@@ -103,24 +103,28 @@ impl Refusal {
     }
 }
 
-/// One public peer (R-2, R-98), which is an IPv4 address or an IPv6 /64 ([`counted_as`]): its accept bucket, its live connections, its faults and ban, its tunnels.
-struct PerIp {
+/// A client certificate, by its SHA-256.
+type Cert = [u8; 32];
+
+/// One client certificate of the public face (R-2, R-98): its accept bucket, its live connections, its faults and ban, its
+/// tunnels.
+struct PerCert {
     bucket: TokenBucket,
     live: u32,
     /// Faults counted in the window that opened at `window_from` (R-98).
     faults: u32,
     window_from: Instant,
     banned_until: Option<Instant>,
-    /// Its last admission or fault: the oldest idle peer is the one a full map forgets (R-100).
+    /// Its last connection, fault or end of a tunnel: a full map forgets the certificate that it did not see the longest (R-100).
     last_seen: Instant,
     /// Its live tunnels (`authenticated` less `tunnel_ended`) and its last tunnel's end: its faults then count nothing.
     tunnels: u32,
     last_tunnel_end: Option<Instant>,
 }
 
-impl PerIp {
-    fn new(burst: u32, per_min: u32, now: Instant) -> PerIp {
-        PerIp {
+impl PerCert {
+    fn new(burst: u32, per_min: u32, now: Instant) -> PerCert {
+        PerCert {
             bucket: TokenBucket::new(burst, per_min, now),
             live: 0,
             faults: 0,
@@ -153,114 +157,178 @@ impl PerIp {
 
 #[derive(Default)]
 struct SlotState {
-    /// By [`counted_as`], which every method applies to the address it is given.
-    per_ip: HashMap<IpAddr, PerIp>,
-    public_live: u32,
+    per_cert: HashMap<Cert, PerCert>,
+    /// The public face's connections whose TLS handshake is not done, the oldest first by their number, each with what
+    /// tells it that its place is gone.
+    unproven: BTreeMap<u64, CancellationToken>,
+    next: u64,
+    /// Those whose handshake is done.
+    proven: u32,
+    /// The public face's one accept bucket (every worker comes through the bastion), made at the face's first admission.
+    public_bucket: Option<TokenBucket>,
+    /// The connections that a limit ended before their handshake was done.
+    refused_unproven: u64,
     private_live: u32,
     /// R-104: the private face's one accept bucket (every VM shares one address), made at the face's first admission.
     private_bucket: Option<TokenBucket>,
 }
 
+/// What a slot stands for.
+enum Place {
+    /// A public connection before its handshake is done: its number, and what tells it that its place is gone.
+    Unproven(u64, CancellationToken),
+    /// One of this certificate.
+    Proven(Cert),
+    /// A private one.
+    Private,
+}
+
 /// A connection's slot, released on drop.
 pub struct ConnSlot {
     state: Arc<Mutex<SlotState>>,
-    face: Face,
-    /// As [`counted_as`] has it.
-    ip: IpAddr,
+    limits: PublicLimits,
+    place: Place,
+}
+
+impl ConnSlot {
+    /// Cancelled when a newer connection takes the place of this one, which has not finished its handshake.
+    pub(crate) fn displaced(&self) -> CancellationToken {
+        match &self.place {
+            Place::Unproven(_, displaced) => displaced.clone(),
+            Place::Proven(_) | Place::Private => CancellationToken::new(),
+        }
+    }
+
+    /// The handshake is done, and `cert` is the client's: from now on the slot is one of that certificate's, or it is
+    /// refused (R-2, R-99): a ban in force first (one that passed is cleared here), then the certificate's bucket and its live
+    /// count. The private face asks for no certificate and has no limit here.
+    pub fn proven(&mut self, cert: Option<[u8; 32]>, now: tokio::time::Instant) -> Result<(), Refusal> {
+        let Place::Unproven(number, _) = &self.place else { return Ok(()) };
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Too late if its place went to another one in the meantime, and nobody gets here without a certificate.
+        let (Some(_), Some(cert)) = (st.unproven.remove(number), cert) else { return Err(Refusal::TooManyConnections) };
+        let l = self.limits;
+        let Some(c) = l.of(&mut st, cert, now) else { return Err(Refusal::TooManyConnections) };
+        c.last_seen = now;
+        if c.banned(now) {
+            return Err(Refusal::Banned);
+        }
+        c.banned_until = None;
+        if !c.bucket.take(now) {
+            return Err(Refusal::RateLimited);
+        }
+        if c.live >= l.per_cert {
+            return Err(Refusal::TooManyConnections);
+        }
+        c.live += 1;
+        st.proven += 1;
+        drop(st);
+        self.place = Place::Proven(cert);
+        Ok(())
+    }
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.face {
-            Face::Public => {
-                st.public_live = st.public_live.saturating_sub(1);
-                if let Some(p) = st.per_ip.get_mut(&self.ip) {
-                    p.live = p.live.saturating_sub(1);
+        match &self.place {
+            // Nothing to give back when its place went to another one.
+            Place::Unproven(number, _) => drop(st.unproven.remove(number)),
+            Place::Proven(cert) => {
+                st.proven = st.proven.saturating_sub(1);
+                if let Some(c) = st.per_cert.get_mut(cert) {
+                    c.live = c.live.saturating_sub(1);
                 }
             }
-            Face::Private => st.private_live = st.private_live.saturating_sub(1),
+            Place::Private => st.private_live = st.private_live.saturating_sub(1),
         }
     }
 }
 
-/// The per-IP connection slots, buckets and bans of the public face, and the private face's cap and bucket.
-pub struct IpSlots {
-    state: Arc<Mutex<SlotState>>,
-    public_max: u32,
-    per_ip: u32,
+/// The public face's limits (R-2, R-98).
+#[derive(Clone, Copy)]
+struct PublicLimits {
+    max: u32,
+    unproven: u32,
     burst: u32,
     per_min: u32,
-    private_max: u32,
-    private_burst: u32,
-    private_per_min: u32,
+    per_cert: u32,
+    cert_burst: u32,
+    cert_per_min: u32,
     ban_faults: u32,
     ban_window: Duration,
     ban_for: Duration,
 }
 
-impl IpSlots {
+impl PublicLimits {
+    /// `cert`'s entry, made when absent. A full map first forgets the certificate that it did not see the longest, of those
+    /// without a connection; None when there is no such one (R-100).
+    fn of<'a>(&self, st: &'a mut SlotState, cert: Cert, now: Instant) -> Option<&'a mut PerCert> {
+        if !st.per_cert.contains_key(&cert) {
+            if st.per_cert.len() >= CERTS_MAX {
+                let unseen = st.per_cert.iter().filter(|(_, c)| c.live == 0 && c.tunnels == 0).min_by_key(|(_, c)| c.last_seen).map(|(k, _)| *k)?;
+                st.per_cert.remove(&unseen);
+            }
+            st.per_cert.insert(cert, PerCert::new(self.cert_burst, self.cert_per_min, now));
+        }
+        st.per_cert.get_mut(&cert)
+    }
+}
+
+/// The public face's slots, buckets and bans, and the private face's cap and bucket. All workers have the bastion's
+/// address, so nothing is counted by address, and what one of them does is counted against its certificate alone.
+pub struct Slots {
+    state: Arc<Mutex<SlotState>>,
+    public: PublicLimits,
+    private_max: u32,
+    private_burst: u32,
+    private_per_min: u32,
+}
+
+impl Slots {
     /// The slots of R-2's, R-98's and R-104's limits.
-    pub(crate) fn new(l: &Limits) -> IpSlots {
-        IpSlots {
-            state: Arc::default(),
-            public_max: l.public_conns_max,
-            per_ip: l.public_conns_per_ip,
+    pub(crate) fn new(l: &Limits) -> Slots {
+        let public = PublicLimits {
+            max: l.public_conns_max,
+            unproven: l.public_unproven_max,
             burst: l.public_accepts_burst,
             per_min: l.public_accepts_per_min,
-            private_max: l.private_conns_max,
-            private_burst: l.private_accepts_burst,
-            private_per_min: l.private_accepts_per_min,
+            per_cert: l.cert_conns_max,
+            cert_burst: l.cert_accepts_burst,
+            cert_per_min: l.cert_accepts_per_min,
             ban_faults: l.ban_faults,
             ban_window: Duration::from_secs(u64::from(l.ban_window_s)),
             ban_for: Duration::from_secs(u64::from(l.ban_s)),
-        }
+        };
+        Slots { state: Arc::default(), public, private_max: l.private_conns_max, private_burst: l.private_accepts_burst, private_per_min: l.private_accepts_per_min }
     }
 
-    /// `ip`'s entry, made as `admit` makes one when absent. A full map first forgets the peer with the oldest
-    /// `last_seen` among those with no live connection and no ban in force; None when every entry is live or banned
-    /// (R-100).
-    fn peer<'a>(&self, st: &'a mut SlotState, ip: IpAddr, now: Instant) -> Option<&'a mut PerIp> {
-        if !st.per_ip.contains_key(&ip) {
-            if st.per_ip.len() >= PER_IP_MAX {
-                let oldest = st.per_ip.iter().filter(|(_, p)| p.live == 0 && !p.banned(now)).min_by_key(|(_, p)| p.last_seen).map(|(k, _)| *k)?;
-                st.per_ip.remove(&oldest);
-            }
-            st.per_ip.insert(ip, PerIp::new(self.burst, self.per_min, now));
-        }
-        st.per_ip.get_mut(&ip)
-    }
-
-    /// A slot for a connection from `ip` on `face`, or the refusal (R-2, R-99, R-104). Public: a ban in force first
-    /// (a ban that passed is cleared here), then the face's cap, the peer's bucket and its live count. Private: the
-    /// face's cap, then the face's one bucket.
-    pub fn admit(&self, face: Face, ip: std::net::IpAddr, now: tokio::time::Instant) -> Result<ConnSlot, Refusal> {
-        let ip = counted_as(ip);
+    /// A slot for a new connection on `face`, before its first TLS byte, or the refusal (R-2, R-104). Each face: its cap,
+    /// then its one bucket. On the public face the cap refuses only when every place is one of a finished handshake:
+    /// otherwise the new connection takes the place of the oldest that has not finished its own, as it does when there are
+    /// `public_unproven_max` of these. So whoever knocks and says nothing keeps nobody out.
+    pub fn admit(&self, face: Face, now: tokio::time::Instant) -> Result<ConnSlot, Refusal> {
+        let mut oldest = None;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match face {
+        let l = self.public;
+        let place = match face {
             Face::Public => {
-                if let Some(p) = st.per_ip.get_mut(&ip) {
-                    match p.banned_until {
-                        Some(until) if now < until => return Err(Refusal::Banned),
-                        Some(_) => p.banned_until = None,
-                        None => {}
-                    }
-                }
-                if st.public_live >= self.public_max {
+                if st.proven >= l.max {
+                    st.refused_unproven += 1;
                     return Err(Refusal::TooManyConnections);
                 }
-                let Some(peer) = self.peer(&mut st, ip, now) else {
-                    return Err(Refusal::TooManyConnections);
-                };
-                peer.last_seen = now;
-                if !peer.bucket.take(now) {
+                if !st.public_bucket.get_or_insert_with(|| TokenBucket::new(l.burst, l.per_min, now)).take(now) {
+                    st.refused_unproven += 1;
                     return Err(Refusal::RateLimited);
                 }
-                if peer.live >= self.per_ip {
-                    return Err(Refusal::TooManyConnections);
+                if st.unproven.len() >= l.unproven.min(l.max - st.proven) as usize {
+                    oldest = st.unproven.pop_first();
+                    st.refused_unproven += 1;
                 }
-                peer.live += 1;
-                st.public_live += 1;
+                let (number, displaced) = (st.next, CancellationToken::new());
+                st.next += 1;
+                st.unproven.insert(number, displaced.clone());
+                Place::Unproven(number, displaced)
             }
             Face::Private => {
                 if st.private_live >= self.private_max {
@@ -271,69 +339,81 @@ impl IpSlots {
                     return Err(Refusal::RateLimited);
                 }
                 st.private_live += 1;
+                Place::Private
             }
+        };
+        drop(st);
+        if let Some((_, displaced)) = oldest {
+            displaced.cancel();
         }
-        Ok(ConnSlot { state: Arc::clone(&self.state), face, ip })
+        Ok(ConnSlot { state: Arc::clone(&self.state), limits: l, place })
     }
 
-    /// One fault of the public peer `ip` (R-98, R-102); true when it started a ban. A peer holding a live tunnel, or
-    /// whose last tunnel ended less than `ban_window_s` ago, counts nothing; a banned one gains nothing; else the
-    /// fault is counted in its window (a window past `ban_window_s` restarts), and `ban_faults` of them ban it for
-    /// `ban_s`. A full map of live or banned peers drops the fault (R-100).
-    pub fn fault(&self, ip: std::net::IpAddr, now: tokio::time::Instant) -> bool {
+    /// One fault of `cert`'s holder (R-98, R-102); true when it started a ban. A certificate with a live tunnel, or whose
+    /// last tunnel ended less than `ban_window_s` ago, counts nothing; a banned one gains nothing; else the fault is counted
+    /// in its window (a window past `ban_window_s` restarts), and `ban_faults` of them ban it for `ban_s`.
+    pub fn fault(&self, cert: [u8; 32], now: tokio::time::Instant) -> bool {
+        let l = self.public;
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(p) = self.peer(&mut st, counted_as(ip), now) else { return false };
-        p.last_seen = now;
-        if p.exempt(now, self.ban_window) || p.banned(now) {
+        let Some(c) = l.of(&mut st, cert, now) else { return false };
+        c.last_seen = now;
+        if c.exempt(now, l.ban_window) || c.banned(now) {
             return false;
         }
-        if p.faults == 0 || now >= p.window_from + self.ban_window {
-            p.window_from = now;
-            p.faults = 0;
+        if c.faults == 0 || now >= c.window_from + l.ban_window {
+            c.window_from = now;
+            c.faults = 0;
         }
-        p.faults += 1;
-        if p.faults >= self.ban_faults {
-            p.banned_until = Some(now + self.ban_for);
-            p.faults = 0;
+        c.faults += 1;
+        if c.faults >= l.ban_faults {
+            c.banned_until = Some(now + l.ban_for);
+            c.faults = 0;
             return true;
         }
         false
     }
 
-    /// R-98: a tunnel of `ip` authenticated (`AuthOk`).
-    pub fn authenticated(&self, ip: std::net::IpAddr, now: tokio::time::Instant) {
+    /// R-98: a tunnel of `cert` authenticated (`AuthOk`).
+    pub fn authenticated(&self, cert: [u8; 32], now: tokio::time::Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = self.peer(&mut st, counted_as(ip), now) {
-            p.tunnels += 1;
+        if let Some(c) = self.public.of(&mut st, cert, now) {
+            c.tunnels += 1;
         }
     }
 
-    /// R-98: a tunnel of `ip` ended: one tunnel fewer, and the end stamped.
-    pub fn tunnel_ended(&self, ip: std::net::IpAddr, now: tokio::time::Instant) {
+    /// R-98: a tunnel of `cert` ended: one tunnel fewer, and the end stamped.
+    pub fn tunnel_ended(&self, cert: [u8; 32], now: tokio::time::Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = self.peer(&mut st, counted_as(ip), now) {
-            p.tunnels = p.tunnels.saturating_sub(1);
-            p.last_tunnel_end = Some(now);
+        if let Some(c) = self.public.of(&mut st, cert, now) {
+            c.tunnels = c.tunnels.saturating_sub(1);
+            c.last_tunnel_end = Some(now);
+            c.last_seen = now;
         }
     }
 
-    /// R-100: forgets every peer with no live connection, a full bucket, no ban in force, no open window, no live
+    /// The public connections that a limit ended before their handshake was done, since the start: a flood through the
+    /// bastion shows here, and nowhere else by its number.
+    pub(crate) fn refused_unproven(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).refused_unproven
+    }
+
+    /// R-100: forgets every certificate with no live connection, a full bucket, no ban in force, no open window, no live
     /// tunnel and no tunnel end within `ban_window_s`.
     pub(crate) fn sweep(&self, now: Instant) {
-        let window = self.ban_window;
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_ip.retain(|_, p| p.kept(now, window));
+        let window = self.public.ban_window;
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_cert.retain(|_, c| c.kept(now, window));
     }
 
-    /// Whether the per-IP map holds `ip` (the unit tests).
+    /// Whether `cert` is remembered (the unit tests).
     #[cfg(test)]
-    fn holds(&self, ip: IpAddr) -> bool {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_ip.contains_key(&counted_as(ip))
+    fn holds(&self, cert: Cert) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_cert.contains_key(&cert)
     }
 
-    /// The per-IP map's size (the unit tests).
+    /// How many certificates are (the unit tests).
     #[cfg(test)]
-    fn peers(&self) -> usize {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_ip.len()
+    fn certs(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).per_cert.len()
     }
 }
 
@@ -540,205 +620,243 @@ mod tests {
         assert!(b.take_n(1000, hour));
     }
 
-    /// Unit 22 (R-99 amended: the ban comes before the cap and the bucket; the cap before a new peer's entry and bucket).
-    #[test]
-    fn ip_slots_count_and_release() {
-        let l = Limits { private_conns_max: 2, ..Limits::default() };
-        let slots = IpSlots::new(&l);
-        let now = Instant::now();
-        let a: IpAddr = "198.51.100.7".parse().unwrap();
-        let b: IpAddr = "203.0.113.9".parse().unwrap();
-        let mut held: Vec<ConnSlot> = (0..8).map(|_| slots.admit(Face::Public, a, now).expect("eight from one IP")).collect();
-        assert_eq!(slots.admit(Face::Public, a, now).err(), Some(Refusal::TooManyConnections), "the ninth");
-        held.pop();
-        assert!(slots.admit(Face::Public, a, now).is_ok(), "one released, the next admitted");
-        assert!(slots.admit(Face::Public, b, now).is_ok(), "another IP unaffected");
-        let p1 = slots.admit(Face::Private, a, now).unwrap();
-        let _p2 = slots.admit(Face::Private, b, now).unwrap();
-        assert_eq!(slots.admit(Face::Private, "10.42.1.9".parse().unwrap(), now).err(), Some(Refusal::TooManyConnections), "private_conns_max only");
-        drop(p1);
-        assert!(slots.admit(Face::Private, a, now).is_ok());
+    /// A certificate of its own for each number.
+    fn cert(n: usize) -> Cert {
+        let mut cert = [0xa5; 32];
+        cert[..8].copy_from_slice(&n.to_be_bytes());
+        cert
+    }
 
-        // An address with its eight live connections and its bucket empty, then a ban in force: refused `Banned`,
-        // not `TooManyConnections` nor `RateLimited`.
-        let c: IpAddr = "198.51.100.9".parse().unwrap();
-        let _live: Vec<ConnSlot> = (0..8).map(|_| slots.admit(Face::Public, c, now).expect("eight from one IP")).collect();
+    /// A connection of `cert` from its accept to the end of its handshake.
+    fn connect(slots: &Slots, cert: Cert, now: Instant) -> Result<ConnSlot, Refusal> {
+        let mut slot = slots.admit(Face::Public, now)?;
+        slot.proven(Some(cert), now)?;
+        Ok(slot)
+    }
+
+    /// Limits under which the face's own bucket refuses nothing.
+    fn wide() -> Limits {
+        Limits { public_accepts_burst: 1000, public_accepts_per_min: 6000, ..Limits::default() }
+    }
+
+    /// Unit 22 (R-99 amended): one certificate's connections: the ban comes before its bucket, and that before its live
+    /// count. Another certificate behind the same bastion is not touched by any of it, nor by how many workers there are.
+    #[test]
+    fn a_certificates_connections_are_its_own() {
+        let l = Limits::default();
+        assert_eq!((l.cert_conns_max, l.cert_accepts_burst, l.cert_accepts_per_min), (4, 20, 20));
+        let slots = Slots::new(&wide());
+        let now = Instant::now();
+        let refused = |c: usize, now: Instant| connect(&slots, cert(c), now).err();
+        let mut held: Vec<ConnSlot> = (0..4).map(|_| connect(&slots, cert(1), now).expect("four of one certificate")).collect();
+        assert_eq!(refused(1, now), Some(Refusal::TooManyConnections), "the fifth");
+        held.pop();
+        held.push(connect(&slots, cert(1), now).expect("one released, the next admitted"));
+        // The ninth worker and more, all from the bastion's one address.
+        let others: Vec<ConnSlot> = (2..=20).map(|c| connect(&slots, cert(c), now).expect("another worker")).collect();
+        for _ in 0..14 {
+            assert_eq!(refused(1, now), Some(Refusal::TooManyConnections), "the live count, a token each");
+        }
+        assert_eq!(refused(1, now), Some(Refusal::RateLimited), "its bucket is empty");
+        assert_eq!(refused(2, now), None, "another one's is not");
+        assert_eq!(refused(1, now + Duration::from_secs(3)), Some(Refusal::TooManyConnections), "20 a minute: one token back after 3 s");
+        assert!(!(0..19).any(|_| slots.fault(cert(1), now)));
+        assert!(slots.fault(cert(1), now), "the 20th fault bans");
+        assert_eq!(refused(1, now), Some(Refusal::Banned), "the ban before the bucket and the live count");
+        assert_eq!(refused(2, now), None, "a good one beside it");
+        assert_eq!(slots.refused_unproven(), 0, "all of these proved their certificate");
+        drop((held, others));
+        // A place without a certificate on the public face is refused, on the private one that is as it should be.
+        assert_eq!(slots.admit(Face::Public, now).expect("a place").proven(None, now), Err(Refusal::TooManyConnections));
+        assert_eq!(slots.admit(Face::Private, now).expect("a place").proven(None, now), Ok(()));
+        let st = slots.state.lock().unwrap();
+        assert_eq!((st.proven, st.unproven.len(), st.private_live), (0, 0, 0), "every place was given back");
+    }
+
+    /// The public face's places before the handshake: the 13th connection takes the place of the oldest, which hears of it,
+    /// and an honest one that finishes keeps its own, whatever comes after it.
+    #[test]
+    fn a_new_connection_takes_the_place_of_the_oldest_unproven_one() {
+        assert_eq!((Limits::default().public_conns_max, Limits::default().public_unproven_max), (56, 12));
+        let slots = Slots::new(&wide());
+        let now = Instant::now();
+        let mut slow: Vec<ConnSlot> = (0..12).map(|_| slots.admit(Face::Public, now).expect("twelve say nothing")).collect();
+        let mut honest = slots.admit(Face::Public, now).expect("the 13th");
+        assert!(slow[0].displaced().is_cancelled() && !slow[1].displaced().is_cancelled() && !honest.displaced().is_cancelled(), "the oldest alone");
+        assert_eq!(slow[0].proven(Some(cert(1)), now), Err(Refusal::TooManyConnections), "too late");
+        assert_eq!(slots.refused_unproven(), 1);
+        honest.proven(Some(cert(2)), now).expect("in time");
         for _ in 0..12 {
-            assert_eq!(slots.admit(Face::Public, c, now).err(), Some(Refusal::TooManyConnections), "the live count, a token each");
+            slow.push(slots.admit(Face::Public, now).expect("a place"));
         }
-        assert_eq!(slots.admit(Face::Public, c, now).err(), Some(Refusal::RateLimited), "the bucket is empty");
-        assert!(!(0..19).any(|_| slots.fault(c, now)));
-        assert!(slots.fault(c, now), "the 20th fault bans");
-        assert_eq!(slots.admit(Face::Public, c, now).err(), Some(Refusal::Banned), "the ban before the bucket and the live count");
-        // The face's cap reached: the ban still comes first.
-        let capped = IpSlots::new(&Limits { public_conns_max: 1, ..Limits::default() });
-        let _only = capped.admit(Face::Public, a, now).unwrap();
-        assert!(!(0..19).any(|_| capped.fault(b, now)));
-        assert!(capped.fault(b, now));
-        assert_eq!(capped.admit(Face::Public, b, now).err(), Some(Refusal::Banned), "before the face's cap");
-        // R-99's order: with the face's cap reached, a new peer is refused before its bucket and its entry. A released
-        // slot opens the cap again, and the new peer's refusals cost none of its burst.
-        for _ in 0..3 {
-            assert_eq!(capped.admit(Face::Public, c, now).err(), Some(Refusal::TooManyConnections), "the face's cap");
+        assert!(slow[1..12].iter().all(|s| s.displaced().is_cancelled()) && slow[12..].iter().all(|s| !s.displaced().is_cancelled()), "one after the other, the oldest first");
+        assert!(!honest.displaced().is_cancelled(), "its handshake is done");
+        assert_eq!(slots.refused_unproven(), 12);
+        // A displaced one that goes gives nothing back: its place is another's.
+        slow.drain(..12);
+        let counts = |slots: &Slots| {
+            let st = slots.state.lock().unwrap();
+            (st.unproven.len(), st.proven)
+        };
+        assert_eq!(counts(&slots), (12, 1));
+        drop(slow);
+        drop(honest);
+        assert_eq!(counts(&slots), (0, 0));
+    }
+
+    /// The public face's cap: 56 with a finished handshake close it, before its bucket. Fewer leave room for new ones: who
+    /// has not finished never keeps a place that a new one needs.
+    #[test]
+    fn only_finished_handshakes_fill_the_public_face() {
+        let slots = Slots::new(&Limits { public_conns_max: 6, public_unproven_max: 4, public_accepts_burst: 13, ..Limits::default() });
+        let now = Instant::now();
+        let silent: Vec<ConnSlot> = (0..4).map(|_| slots.admit(Face::Public, now).expect("a place")).collect();
+        let mut proven: Vec<ConnSlot> = (0..5).map(|c| connect(&slots, cert(c), now).expect("a place")).collect();
+        assert_eq!(silent.iter().map(|s| s.displaced().is_cancelled()).collect::<Vec<_>>(), [true, true, true, false], "five of six places: one is left for the unproven");
+        let last = slots.admit(Face::Public, now).expect("the sixth place");
+        assert!(silent[3].displaced().is_cancelled() && !last.displaced().is_cancelled());
+        proven.push(connect(&slots, cert(5), now).expect("it goes to the newest"));
+        assert!(last.displaced().is_cancelled());
+        let before = slots.refused_unproven();
+        for _ in 0..5 {
+            assert_eq!(slots.admit(Face::Public, now).err(), Some(Refusal::TooManyConnections), "six of six");
         }
-        assert!(!capped.holds(c), "refused before any per-IP state");
-        drop(_only);
-        drop(capped.admit(Face::Public, a, now).expect("the slot released: the cap is open again"));
-        for i in 0..20 {
-            drop(capped.admit(Face::Public, c, now).unwrap_or_else(|r| panic!("{i} of the new peer's whole burst: {r:?}")));
+        assert_eq!(slots.refused_unproven(), before + 5);
+        proven.pop();
+        for _ in 0..2 {
+            drop(slots.admit(Face::Public, now).expect("the refused ones took nothing of the bucket"));
         }
-        assert_eq!(capped.admit(Face::Public, c, now).err(), Some(Refusal::RateLimited), "its burst of 20, whole");
+        assert_eq!(slots.admit(Face::Public, now).err(), Some(Refusal::RateLimited), "a burst of 13");
+        assert_eq!(slots.refused_unproven(), before + 6);
+    }
+
+    /// The public face's one bucket: a burst of 40, then 20 a second, whoever they are. One more is refused, and what runs
+    /// is not touched.
+    #[test]
+    fn the_public_accept_bucket_is_one_for_the_face() {
+        let l = Limits::default();
+        assert_eq!((l.public_accepts_burst, l.public_accepts_per_min), (40, 1200));
+        let slots = Slots::new(&l);
+        let t0 = Instant::now();
+        let runs = connect(&slots, cert(1), t0).expect("a worker");
+        for _ in 0..39 {
+            drop(slots.admit(Face::Public, t0).expect("the burst"));
+        }
+        for s in 1..=10u64 {
+            let at = t0 + Duration::from_secs(s);
+            for n in 0..20 {
+                drop(slots.admit(Face::Public, at).unwrap_or_else(|r| panic!("{n} of second {s}: {r:?}")));
+            }
+            assert_eq!(slots.admit(Face::Public, at).err(), Some(Refusal::RateLimited), "the 21st of second {s}");
+        }
+        assert_eq!(slots.refused_unproven(), 10);
+        assert!(!runs.displaced().is_cancelled());
+        let st = slots.state.lock().unwrap();
+        assert_eq!((st.proven, st.per_cert[&cert(1)].live), (1, 1), "the worker's connection stands");
     }
 
     /// Unit 39 (R-98, R-99, R-100; explicit instants).
     #[test]
-    fn a_peer_is_banned_at_its_threshold_and_freed_after_its_ban() {
-        let l = Limits { public_accepts_burst: 1000, public_accepts_per_min: 6000, ..Limits::default() };
+    fn a_certificate_is_banned_at_its_threshold_and_freed_after_its_ban() {
+        let l = Limits { cert_accepts_burst: 1000, cert_accepts_per_min: 6000, ..wide() };
         let (window, ban) = (Duration::from_secs(u64::from(l.ban_window_s)), Duration::from_secs(u64::from(l.ban_s)));
         assert_eq!((l.ban_faults, window, ban), (20, Duration::from_secs(600), Duration::from_secs(900)));
-        let slots = IpSlots::new(&l);
+        let slots = Slots::new(&l);
         let t0 = Instant::now();
-        let a: IpAddr = "198.51.100.7".parse().unwrap();
-        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        let (a, other) = (cert(1), cert(2));
         for i in 0..19 {
             assert!(!slots.fault(a, t0 + Duration::from_secs(i)), "fault {i}");
         }
-        drop(slots.admit(Face::Public, a, t0 + Duration::from_secs(19)).expect("19 faults: admitted"));
+        drop(connect(&slots, a, t0 + Duration::from_secs(19)).expect("19 faults: admitted"));
         let banned_at = t0 + Duration::from_secs(20);
         assert!(slots.fault(a, banned_at), "the 20th starts the ban");
-        assert_eq!(slots.admit(Face::Public, a, banned_at).err(), Some(Refusal::Banned));
-        assert!(!slots.fault(a, banned_at + Duration::from_secs(1)), "a banned peer gains nothing");
-        assert!(slots.admit(Face::Public, other, banned_at).is_ok(), "another address unaffected");
-        assert_eq!(slots.admit(Face::Public, a, banned_at + ban - Duration::from_millis(1)).err(), Some(Refusal::Banned), "until ban_s");
+        assert_eq!(connect(&slots, a, banned_at).err(), Some(Refusal::Banned));
+        assert!(!slots.fault(a, banned_at + Duration::from_secs(1)), "a banned one gains nothing");
+        assert!(connect(&slots, other, banned_at).is_ok(), "another certificate unaffected");
+        assert_eq!(connect(&slots, a, banned_at + ban - Duration::from_millis(1)).err(), Some(Refusal::Banned), "until ban_s");
         let freed = banned_at + ban;
-        drop(slots.admit(Face::Public, a, freed).expect("ban_s later: admitted"));
+        drop(connect(&slots, a, freed).expect("ban_s later: admitted"));
         // The window is new: 19 faults do not ban, the 20th does.
         assert!(!(0..19).any(|i| slots.fault(a, freed + Duration::from_millis(i))));
         assert!(slots.fault(a, freed + Duration::from_millis(19)));
+        // Nothing of it outlives the relay: what it knows is in this process alone.
+        assert!(connect(&Slots::new(&l), a, freed + Duration::from_millis(19)).is_ok(), "a restarted relay bans nobody");
 
         // Faults spread over more than ban_window_s never ban: each window restarts at its first fault.
-        let spread: IpAddr = "198.51.100.8".parse().unwrap();
+        let spread = cert(3);
         let mut t = t0;
         for i in 0..60 {
             assert!(!slots.fault(spread, t), "fault {i}");
             // 19 in each window, the next one 600 s after the window's first.
             t += if i % 19 == 18 { window - Duration::from_secs(18) } else { Duration::from_secs(1) };
         }
-        assert!(slots.admit(Face::Public, spread, t).is_ok());
+        assert!(connect(&slots, spread, t).is_ok());
 
         // The sweep keeps a banned entry and an open window, and drops an idle full one.
-        let s = IpSlots::new(&l);
-        let (banned, open, idle) = ("198.51.100.20".parse().unwrap(), "198.51.100.21".parse().unwrap(), "198.51.100.22".parse().unwrap());
+        let s = Slots::new(&l);
+        let (banned, open, idle) = (cert(20), cert(21), cert(22));
         for _ in 0..20 {
             s.fault(banned, t0);
         }
         s.fault(open, t0);
-        drop(s.admit(Face::Public, idle, t0).unwrap());
+        drop(connect(&s, idle, t0).unwrap());
         let later = t0 + Duration::from_secs(300);
         s.sweep(later);
         assert!(s.holds(banned) && s.holds(open), "a ban in force and an open window are kept");
-        assert!(!s.holds(idle), "an idle peer whose bucket refilled is forgotten");
+        assert!(!s.holds(idle), "an idle one whose bucket refilled is forgotten");
         s.sweep(t0 + ban + Duration::from_secs(1));
         assert!(!s.holds(banned) && !s.holds(open), "ban and window over: forgotten");
 
-        // R-98's exemption: a live tunnel's address, and one whose tunnel ended 599 s before, fault 25 times
+        // R-98's exemption: a certificate with a live tunnel, and one whose tunnel ended 599 s before, fault 25 times
         // unbanned; 601 s after the end, 20 faults ban it.
-        let s = IpSlots::new(&l);
-        let (live, ended): (IpAddr, IpAddr) = ("198.51.100.30".parse().unwrap(), "198.51.100.31".parse().unwrap());
+        let s = Slots::new(&l);
+        let (live, ended) = (cert(30), cert(31));
         s.authenticated(live, t0);
         s.authenticated(ended, t0);
         s.tunnel_ended(ended, t0);
-        assert!(!(0..25).any(|_| s.fault(live, t0 + Duration::from_secs(10))), "a live tunnel's address is never banned");
+        assert!(!(0..25).any(|_| s.fault(live, t0 + Duration::from_secs(10))), "a certificate with a live tunnel is never banned");
         assert!(!(0..25).any(|_| s.fault(ended, t0 + Duration::from_secs(599))), "599 s after its tunnel's end");
-        assert!(s.admit(Face::Public, live, t0 + Duration::from_secs(10)).is_ok() && s.admit(Face::Public, ended, t0 + Duration::from_secs(599)).is_ok());
+        assert!(connect(&s, live, t0 + Duration::from_secs(10)).is_ok() && connect(&s, ended, t0 + Duration::from_secs(599)).is_ok());
         let after = t0 + Duration::from_secs(601);
         assert!(!(0..19).any(|_| s.fault(ended, after)));
         assert!(s.fault(ended, after), "601 s after the end: the 20th fault bans");
-        assert_eq!(s.admit(Face::Public, ended, after).err(), Some(Refusal::Banned));
+        assert_eq!(connect(&s, ended, after).err(), Some(Refusal::Banned));
         s.sweep(t0 + Duration::from_secs(400));
         assert!(s.holds(live), "a live tunnel's entry is kept");
     }
 
-    /// IPv6: whatever address of its /64 a host takes next, it is the same peer to its bucket, its live connections, its
-    /// faults and ban, and its tunnels; the /64 beside it is another one.
+    /// Unit 40 (R-100): a full map forgets the certificate that it did not see the longest, banned or not, and never one
+    /// with a connection or a tunnel.
     #[test]
-    fn an_ipv6_slash_64_is_one_peer() {
-        let l = Limits { public_accepts_burst: 6, public_conns_per_ip: 3, ban_faults: 4, ..Limits::default() };
+    fn the_remembered_certificates_are_capped_and_the_longest_unseen_goes() {
+        let slots = Slots::new(&Limits { public_accepts_burst: 1000, public_accepts_per_min: 6000, ..Limits::default() });
         let t0 = Instant::now();
-        let ip = |net: u16, host: u16| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, net, host, 0, 0, host));
-        let refused = |slots: &IpSlots, net: u16, host: u16| slots.admit(Face::Public, ip(net, host), t0).err();
-
-        let slots = IpSlots::new(&l);
-        let live: Vec<ConnSlot> = (1..=3).map(|host| slots.admit(Face::Public, ip(1, host), t0).expect("within the live count")).collect();
-        assert_eq!(refused(&slots, 1, 4), Some(Refusal::TooManyConnections), "a fourth address of the /64");
-        assert_eq!(refused(&slots, 2, 4), None, "another /64");
-        drop(live);
-        assert_eq!((refused(&slots, 1, 5), refused(&slots, 1, 6)), (None, None), "their places are free again");
-        assert_eq!(refused(&slots, 1, 7), Some(Refusal::RateLimited), "six tokens for the /64");
-        assert_eq!(slots.peers(), 2);
-
-        let faults = |slots: &IpSlots, net: u16| (1..=4).map(|host| slots.fault(ip(net, host), t0)).collect::<Vec<_>>();
-        assert_eq!(faults(&slots, 3), [false, false, false, true], "four faults, each from another address");
-        assert_eq!((refused(&slots, 3, 9), refused(&slots, 4, 9)), (Some(Refusal::Banned), None));
-        slots.authenticated(ip(5, 1), t0);
-        assert_eq!(faults(&slots, 5), [false; 4], "a tunnel from the /64 stands");
-        slots.tunnel_ended(ip(5, 2), t0);
-        let later = t0 + Duration::from_secs(u64::from(l.ban_window_s));
-        assert_eq!((1..=4).map(|host| slots.fault(ip(5, host), later)).collect::<Vec<_>>(), [false, false, false, true], "its end was the /64's too");
-    }
-
-    /// Unit 40 (R-100).
-    #[test]
-    fn the_per_ip_map_is_capped_and_evicts_the_oldest_idle_peer() {
-        let l = Limits { public_conns_max: 10_000, ..Limits::default() };
-        let slots = IpSlots::new(&l);
-        let t0 = Instant::now();
-        // 8193 peers, each a /64 of the IPv6 documentation prefix (2001:db8::/32), since the IPv4 ranges hold 768 addresses.
-        let ip = |i: usize| IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, i as u16, 0, 0, 0, 1));
-        // 8192 peers: the first idle (seen at t0), every other one live, seen later.
-        drop(slots.admit(Face::Public, ip(0), t0).unwrap());
-        let mut held = Vec::new();
-        for i in 1..PER_IP_MAX {
-            held.push(slots.admit(Face::Public, ip(i), t0 + Duration::from_secs(1)).unwrap());
-        }
-        assert_eq!(slots.peers(), PER_IP_MAX);
-        let t1 = t0 + Duration::from_secs(2);
-        assert!(slots.admit(Face::Public, ip(PER_IP_MAX), t1).is_ok(), "a new peer");
-        assert_eq!(slots.peers(), PER_IP_MAX, "the map stays at 8192");
-        assert!(!slots.holds(ip(0)) && slots.holds(ip(PER_IP_MAX)), "the oldest idle peer was forgotten");
-
-        // Of two idle peers the older goes; a banned one never.
-        let s = IpSlots::new(&l);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let connected = connect(&slots, cert(0), at(0)).expect("a connection");
+        slots.authenticated(cert(1), at(0));
         for _ in 0..20 {
-            s.fault(ip(0), t0);
+            slots.fault(cert(2), at(1));
         }
-        drop(s.admit(Face::Public, ip(1), t0 + Duration::from_secs(1)).unwrap());
-        drop(s.admit(Face::Public, ip(2), t0 + Duration::from_secs(2)).unwrap());
-        let mut live = Vec::new();
-        for i in 3..PER_IP_MAX {
-            live.push(s.admit(Face::Public, ip(i), t0 + Duration::from_secs(3)).unwrap());
+        for c in 3..CERTS_MAX {
+            slots.fault(cert(c), at(c as u64));
         }
-        s.fault(ip(PER_IP_MAX), t0 + Duration::from_secs(4));
-        assert!(s.holds(ip(0)), "the banned peer, the oldest, stays");
-        assert!(!s.holds(ip(1)) && s.holds(ip(2)), "the oldest idle unbanned one went");
-
-        // A map of live or banned entries refuses the new peer and drops its fault.
-        let full = IpSlots::new(&l);
-        let mut live = Vec::new();
-        for i in 0..PER_IP_MAX / 2 {
-            live.push(full.admit(Face::Public, ip(i), t0).unwrap());
-        }
-        for i in PER_IP_MAX / 2..PER_IP_MAX {
-            for _ in 0..20 {
-                full.fault(ip(i), t0);
-            }
-        }
-        assert_eq!(full.peers(), PER_IP_MAX);
-        let newcomer = ip(PER_IP_MAX);
-        assert_eq!(full.admit(Face::Public, newcomer, t0).err(), Some(Refusal::TooManyConnections));
-        assert!(!full.fault(newcomer, t0), "its fault is dropped");
-        assert!(!full.holds(newcomer) && full.peers() == PER_IP_MAX);
-        drop(live);
+        slots.fault(cert(3), at(5_000));
+        assert_eq!(slots.certs(), CERTS_MAX);
+        drop(connect(&slots, cert(CERTS_MAX), at(5_001)).expect("a new one"));
+        assert_eq!(slots.certs(), CERTS_MAX, "the map stays at 1024");
+        let held = |c: usize| slots.holds(cert(c));
+        assert!(held(CERTS_MAX) && !held(2), "the oldest without a connection went");
+        assert!(held(0) && held(1), "a connection's and a tunnel's stay, however old");
+        slots.fault(cert(CERTS_MAX + 1), at(5_002));
+        assert!(held(3) && !held(4), "the one seen again stays, the next oldest went");
+        assert_eq!(connect(&slots, cert(0), at(5_003)).err(), None);
+        drop(connected);
+        // The oldest connection of all, whose tunnel ended last: it was seen last, so it stays, and with it what spares its
+        // faults after a tunnel.
+        slots.tunnel_ended(cert(1), at(6_000));
+        slots.fault(cert(CERTS_MAX + 2), at(6_001));
+        assert!(held(1) && !held(5), "the next oldest went");
+        assert!(!(0..25).any(|_| slots.fault(cert(1), at(6_002))), "2 s after its tunnel's end");
     }
 
     /// Unit 41 (R-104: one bucket for the face, behind its cap).
@@ -746,31 +864,29 @@ mod tests {
     fn the_private_accept_bucket_is_one_for_the_face() {
         let l = Limits::default();
         assert_eq!((l.private_accepts_burst, l.private_accepts_per_min), (64, 120));
-        let slots = IpSlots::new(&l);
+        let slots = Slots::new(&l);
         let t0 = Instant::now();
-        let (a, b): (IpAddr, IpAddr) = ("10.42.1.10".parse().unwrap(), "10.42.1.11".parse().unwrap());
-        for i in 0..64 {
-            drop(slots.admit(Face::Private, if i % 2 == 0 { a } else { b }, t0).expect("the face's burst"));
+        for _ in 0..64 {
+            drop(slots.admit(Face::Private, t0).expect("the face's burst"));
         }
-        assert_eq!(slots.admit(Face::Private, a, t0).err(), Some(Refusal::RateLimited), "the 65th, whichever address");
-        assert_eq!(slots.admit(Face::Private, b, t0).err(), Some(Refusal::RateLimited));
+        assert_eq!(slots.admit(Face::Private, t0).err(), Some(Refusal::RateLimited), "the 65th");
         let half = t0 + Duration::from_millis(500);
-        drop(slots.admit(Face::Private, b, half).expect("120 a minute: one token back 0.5 s later"));
-        assert_eq!(slots.admit(Face::Private, a, half).err(), Some(Refusal::RateLimited));
-        // The public face's buckets are untouched (and the private face makes no per-IP entry).
-        assert!(!slots.holds(a) && !slots.holds(b));
-        for _ in 0..20 {
-            drop(slots.admit(Face::Public, "198.51.100.7".parse().unwrap(), t0).expect("the public burst"));
+        drop(slots.admit(Face::Private, half).expect("120 a minute: one token back 0.5 s later"));
+        assert_eq!(slots.admit(Face::Private, half).err(), Some(Refusal::RateLimited));
+        // The public face's bucket is untouched, and its count of a flood too.
+        for _ in 0..40 {
+            drop(slots.admit(Face::Public, t0).expect("the public burst"));
         }
+        assert_eq!((slots.certs(), slots.refused_unproven()), (0, 0));
 
         // R-104's order: the face's cap before its bucket, so connections refused at the cap burn none of its tokens.
-        let capped = IpSlots::new(&Limits { private_conns_max: 1, private_accepts_burst: 2, ..Limits::default() });
-        let only = capped.admit(Face::Private, a, t0).expect("the face's one slot");
+        let capped = Slots::new(&Limits { private_conns_max: 1, private_accepts_burst: 2, ..Limits::default() });
+        let only = capped.admit(Face::Private, t0).expect("the face's one slot");
         for _ in 0..2 {
-            assert_eq!(capped.admit(Face::Private, b, t0).err(), Some(Refusal::TooManyConnections), "the cap, not the bucket");
+            assert_eq!(capped.admit(Face::Private, t0).err(), Some(Refusal::TooManyConnections), "the cap, not the bucket");
         }
         drop(only);
-        assert!(capped.admit(Face::Private, b, t0).is_ok(), "the slot released, the burst's second token still there");
+        assert!(capped.admit(Face::Private, t0).is_ok(), "the slot released, the burst's second token still there");
     }
 
     /// Unit 42 (R-112).

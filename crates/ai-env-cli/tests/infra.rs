@@ -46,6 +46,8 @@ mod relay_mac;
 mod relay_agent;
 #[path = "infra/relay_joint.rs"]
 mod relay_joint;
+#[path = "infra/way.rs"]
+mod way;
 #[path = "infra/workers.rs"]
 mod workers;
 #[path = "infra/messenger.rs"]

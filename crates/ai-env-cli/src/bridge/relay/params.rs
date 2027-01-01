@@ -37,9 +37,9 @@
 //!   by label. A prefix under 16, or under 48 of an IPv6 network, needs `--wide`: a typo such as `/0` must not lift the
 //!   allowlist (Q-R22). `--mine` asks checkip.amazonaws.com for this Mac's address, always an IPv4 one, and writes it as the
 //!   `/32` of the label `mac`.
-//! - IPv6 in the peers list: a relay from before IPv6 refuses a list that names such a network whole, and then admits no
-//!   worker. So `allow-ip` writes one only when the relay's instance has an IPv6 address, which is deployed together with a
-//!   relay that reads it ([`relay_has_ipv6`], exit 5 otherwise). Reading and removing ask nothing.
+//! - The peers list is the old relay's alone, and that relay refuses a list with one IPv6 network in it as a whole and then
+//!   admits no worker. So `allow-ip` refuses every IPv6 network (exit 2), whatever the serving relay has; `revoke-ip` takes
+//!   one, to get it out of a list written by hand. Once nothing dials that relay both commands are [`retired`].
 //! - One chat's access (§RS.13, R-150): `access` names no marker of its own, so no gate: IAM decides, and of the relay's
 //!   lists ops writes this one alone (`WriteParameters`). A Touch ID approves a chat the row of a session on this Mac names, for
 //!   a grant `[relay].offer` names and `/ai-env/relay/grants` holds; every write prunes the lapsed entries. `state/relay-access.json`
@@ -60,6 +60,7 @@ use crate::bridge::awscli::{aws_cmd_as, CALL_TIMEOUT};
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
 use crate::bridge::doctor::run_capture_cmd;
 use crate::bridge::egress::ops;
+use crate::bridge::infra::read_infra_state;
 use crate::bridge::identity::{self, Operator, Role};
 use crate::bridge::registry::{self, ensure_private_dir, SessionRow};
 use crate::bridge::vm::lock::lock_exclusive;
@@ -1188,10 +1189,25 @@ fn checkip() -> Result<Ipv4Addr> {
     body.as_deref().and_then(checkip_address).ok_or_else(|| CliError::Msg(format!("relay allow-ip --mine: {CHECKIP_HOST} answered no IPv4 address")))
 }
 
+/// Refuse `what` (exit 2) once the relay is reached only through the bastion, which has its own list of networks. First of
+/// all, so that nobody touches a sensor for a command that has no effect any more. Without a stack record the command goes
+/// on, to its own refusal.
+fn retired(what: &str) -> Result<()> {
+    let Some(state) = read_infra_state(&Paths::resolve()?)? else { return Ok(()) };
+    if !state.entrances().map_err(|e| CliError::Msg(format!("relay {what}: {e}")))?.closed() {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "relay {what}: retired: the relay is reached only through the bastion. A server: its key and network go into the bastion's configuration. This Mac: ai-env relay way start; a worker here then dials 127.0.0.1:{}",
+        super::way::WORKER_PORT
+    )))
+}
+
 /// `ai-env relay allow-ip <CIDR> --label <id> [--not-after <YYYY-MM-DD>] [--wide]`, `ai-env relay allow-ip --mine
-/// [--hours <N>]` (§RS.4.2): the arguments (exit 2), the gate (exit 9), the context, the address, the operator, then
+/// [--hours <N>]` (§RS.4.2): whether the relay has such a list still ([`retired`]) and the arguments (exit 2), the gate (exit 9), the context, the address, the operator, then
 /// WM-R42's read-modify-write of `/ai-env/relay/peers`, one audit row (never the address) and the lines.
 pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
+    retired("allow-ip")?;
     let usage = |why: String| CliError::Usage(format!("relay allow-ip: {why}"));
     let wanted = if args.mine {
         let hours = args.hours.unwrap_or(MINE_HOURS_DEFAULT);
@@ -1204,6 +1220,9 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
             return Err(usage("a network and --label, or --mine".to_string()));
         };
         let network = network_of(given).ok_or_else(|| usage(not_a_network(given)))?;
+        if network.0.is_ipv6() {
+            return Err(usage(format!("{} is an IPv6 network: the relay refuses a list with one in it as a whole and then admits no worker. Give the IPv4 network", network_text(network))));
+        }
         if network.1 < widest(network) && !args.wide {
             return Err(usage(format!("{} is wider than /{}, which admits much of the internet: pass --wide if that is meant", network_text(network), widest(network))));
         }
@@ -1238,7 +1257,7 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
     };
     let op = ctx.operator("relay allow-ip")?;
     let network = network_text(entry.network());
-    let (is_ipv6, prefix) = (entry.network().0.is_ipv6(), entry.network().1);
+    let prefix = entry.network().1;
     let (label, until) = (entry.label.clone(), entry.not_after.clone());
     locked(&ctx, || {
         let held = read("allow-ip", &[PEERS])?.remove(0);
@@ -1264,9 +1283,6 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
             return Ok(());
         }
         let value = rendered("allow-ip", held.name, &list, policy::render_peers)?;
-        if is_ipv6 {
-            relay_has_ipv6(&ctx)?;
-        }
         let version = write(&ctx, &op, "allow-ip", &held, &value)?;
         pairs.push(("version", version.to_string()));
         audit(&ctx.paths, RELAY_ALLOW_IP, &pairs);
@@ -1281,16 +1297,6 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
     })
 }
 
-/// Whether the relay reads a list that names an IPv6 network (see the module's text): exit 5 when its instance has no IPv6
-/// address, exit 7 when AWS does not say.
-fn relay_has_ipv6(ctx: &RelayCtx) -> Result<()> {
-    let relay = ops::instance(&ctx.instance()?).map_err(|e| CliError::Aws(format!("relay allow-ip: {e}; nothing was written")))?;
-    if ops::ipv6_of(&relay).is_empty() {
-        return Err(CliError::AuthUnavailable("relay allow-ip: the relay has no IPv6 address yet: deploy it first; nothing was written".to_string()));
-    }
-    Ok(())
-}
-
 /// A note for each entry of `list` in force now that still admits all of `network` (`given`, as the line names it): a
 /// `/32` may sit inside another label's `/24` (LD-R40), and whoever cuts an address off must hear it still passes.
 fn note_admitted(list: &[PeerEntry], network: (IpAddr, u8), given: &str) {
@@ -1301,8 +1307,9 @@ fn note_admitted(list: &[PeerEntry], network: (IpAddr, u8), given: &str) {
 }
 
 /// `ai-env relay revoke-ip <CIDR>`, `ai-env relay revoke-ip --label <id>` (§RS.4.2): the entry removed; one not listed
-/// (a missing list too) writes nothing and exits 0.
+/// (a missing list too) writes nothing and exits 0. [`retired`] as `allow-ip`.
 pub fn cmd_revoke_ip(cidr: Option<&str>, label: Option<&str>) -> Result<()> {
+    retired("revoke-ip")?;
     let usage = |why: String| CliError::Usage(format!("relay revoke-ip: {why}"));
     let (named, given, args) = match (cidr, label) {
         (Some(given), None) => {

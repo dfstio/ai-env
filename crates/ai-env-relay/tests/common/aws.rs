@@ -18,6 +18,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use aws_lc_rs::digest;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -84,6 +85,12 @@ pub enum Trouble {
     Throttle,
     /// The work is done, and the connection ends in the middle of the answer's body.
     Cut,
+    /// The same, and the connection stays: nothing more comes of the answer.
+    Stall,
+    /// This status and error name as soon as the request's head is there: its body stays unread. It meets S3 only.
+    Early(u16, &'static str),
+    /// Nothing of the body is read and no answer comes. It meets S3 only.
+    Deaf,
     /// Another transaction is at the item. Nothing is done. It meets writes of the table only.
     Conflict,
     /// The page ends after so many items, though there are more. It meets queries only.
@@ -113,9 +120,40 @@ pub struct Answer {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: Bytes,
+    /// Not 0: so many zero bytes instead of `body`.
+    made: u64,
 }
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
+
+/// A body with more bytes than this is hashed and not kept.
+const KEPT_MAX: u64 = 100_000_000;
+
+/// A body that came.
+struct Came {
+    /// Empty if it was too large.
+    bytes: Bytes,
+    size: u64,
+    sum: [u8; 32],
+}
+
+impl Came {
+    async fn whole(mut body: Incoming) -> io::Result<Came> {
+        let keeps = hyper::body::Body::size_hint(&body).exact().is_none_or(|size| size <= KEPT_MAX);
+        let (mut kept, mut size, mut hash) = (Vec::new(), 0, digest::Context::new(&digest::SHA256));
+        while let Some(frame) = body.frame().await {
+            let Ok(data) = frame.map_err(io::Error::other)?.into_data() else { continue };
+            size += data.len() as u64;
+            hash.update(&data);
+            if keeps {
+                kept.extend_from_slice(&data);
+            }
+        }
+        let mut sum = [0; 32];
+        sum.copy_from_slice(hash.finish().as_ref());
+        Ok(Came { bytes: kept.into(), size, sum })
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -324,6 +362,16 @@ impl Cloud {
         lock(&self.state).bucket.keys(prefix)
     }
 
+    /// Lays an object there, with its checksum. It is no call and needs no key.
+    pub fn lay(&self, key: &str, bytes: &[u8]) {
+        lock(&self.state).bucket.lay(key, bytes);
+    }
+
+    /// Lays an object of so many zero bytes there, which take no memory, and gives its version. It is no call and needs no key.
+    pub fn make(&self, key: &str, size: u64) -> String {
+        lock(&self.state).bucket.make(key, size)
+    }
+
     /// Changes a bit of the newest version of an object behind S3's back: its checksum stays as it was.
     pub fn damage(&self, key: &str) {
         lock(&self.state).bucket.damage(key);
@@ -446,12 +494,20 @@ fn huge() -> Body {
     StreamBody::new(tokio_stream::iter((0..1024).map(|_| Ok(Frame::data(Bytes::from_static(&SPACES)))).chain(end))).boxed_unsync()
 }
 
-/// The first half of `bytes`, then the end of the connection.
-fn cut(bytes: Bytes) -> Body {
+/// So many zero bytes, made on their way.
+fn zeros(size: u64) -> Body {
+    static ZEROS: [u8; 65_536] = [0; 65_536];
+    let pieces = (0..size).step_by(ZEROS.len()).map(move |at| Ok(Frame::data(Bytes::from_static(&ZEROS[..(size - at).min(65_536) as usize]))));
+    StreamBody::new(tokio_stream::iter(pieces)).boxed_unsync()
+}
+
+/// The first half of `bytes`, then the end of the connection, or nothing more.
+fn cut(bytes: Bytes, stalls: bool) -> Body {
     let half = bytes.slice(..bytes.len() / 2);
-    let parts = tokio_stream::iter([Some(half), None]).then(|part| async move {
+    let parts = tokio_stream::iter([Some(half), None]).then(move |part| async move {
         match part {
             Some(half) => Ok(Frame::data(half)),
+            None if stalls => std::future::pending().await,
             None => {
                 // So that the first half has left before the end.
                 pause().await;
@@ -464,9 +520,23 @@ fn cut(bytes: Bytes) -> Body {
 
 async fn handle(state: Arc<Mutex<State>>, service: Service, request: Request<Incoming>) -> Result<Response<Body>, io::Error> {
     let (head, body) = request.into_parts();
+    // S3 can say no, or stop, before a file is there. What a call to the table is stands in its body.
+    let met = (service == Service::S3).then(|| lock(&state).arrives(service, &head, b""));
+    match met {
+        Some((_, Some(Trouble::Deaf))) => {
+            let _unread = body;
+            return std::future::pending().await;
+        }
+        Some((name, Some(Trouble::Early(status, code)))) => {
+            let refusal = Refusal::new(status, code, "asked for by the test");
+            lock(&state).refused.push(format!("{name}: {status} {code}"));
+            return Response::builder().status(status).body(full(bucket::error_body(&refusal))).map_err(io::Error::other);
+        }
+        _ => {}
+    }
     // A body that does not come whole does nothing, as at the real ones.
-    let body = body.collect().await.map_err(io::Error::other)?.to_bytes();
-    let (name, trouble) = lock(&state).arrives(service, &head, &body);
+    let came = Came::whole(body).await?;
+    let (name, trouble) = met.unwrap_or_else(|| lock(&state).arrives(service, &head, &came.bytes));
     let done = match &trouble {
         Some(Trouble::HangUp) => return Err(hang_up()),
         Some(Trouble::Garbage) => return Ok(Response::new(full("this is not what was asked for"))),
@@ -474,12 +544,12 @@ async fn handle(state: Arc<Mutex<State>>, service: Service, request: Request<Inc
         Some(Trouble::Status(status, code)) => Err(Refusal::new(*status, code, "asked for by the test")),
         Some(Trouble::Throttle) if service == Service::S3 => Err(Refusal::new(503, "SlowDown", "Please reduce your request rate.")),
         Some(Trouble::Throttle) => Err(Refusal::new(400, "ThrottlingException", "Throughput exceeds the current capacity of your table or index.")),
-        Some(Trouble::Conflict) => Err(conflict(&name, &body)),
+        Some(Trouble::Conflict) => Err(conflict(&name, &came.bytes)),
         other => {
             let short = if let Some(Trouble::ShortPage(items)) = other { Some(*items) } else { None };
             let mut state = lock(&state);
             state.table.halves = matches!(other, Some(Trouble::Halves(_)));
-            state.serve(service, &head, &body, short)
+            state.serve(service, &head, &came, short)
         }
     };
     let answer = done.unwrap_or_else(|refusal| {
@@ -489,7 +559,7 @@ async fn handle(state: Arc<Mutex<State>>, service: Service, request: Request<Inc
             Service::Table => ("application/x-amz-json-1.0", table::error_body(&refusal)),
         };
         // A HEAD has no body, so nobody learns more than the status.
-        Answer { status: refusal.status, headers: vec![("content-type", kind.to_owned())], body: if head.method == "HEAD" { Bytes::new() } else { body.into() } }
+        Answer { status: refusal.status, headers: vec![("content-type", kind.to_owned())], body: if head.method == "HEAD" { Bytes::new() } else { body.into() }, made: 0 }
     });
     let mut response = Response::builder().status(answer.status);
     for (name, value) in &answer.headers {
@@ -497,11 +567,11 @@ async fn handle(state: Arc<Mutex<State>>, service: Service, request: Request<Inc
     }
     let body = match trouble {
         Some(Trouble::Lost) => return Err(hang_up()),
-        Some(Trouble::Cut) => {
+        Some(Trouble::Cut | Trouble::Stall) => {
             if !answer.headers.iter().any(|(n, _)| *n == "content-length") {
                 response = response.header("content-length", answer.body.len());
             }
-            cut(answer.body)
+            cut(answer.body, trouble == Some(Trouble::Stall))
         }
         Some(Trouble::Late(by)) => {
             tokio::time::sleep(by).await;
@@ -516,6 +586,7 @@ async fn handle(state: Arc<Mutex<State>>, service: Service, request: Request<Inc
             whole.await.map_err(io::Error::other)?;
             full(answer.body)
         }
+        _ if answer.made > 0 => zeros(answer.made),
         _ => full(answer.body),
     };
     response.body(body).map_err(io::Error::other)
@@ -569,6 +640,7 @@ impl State {
                 Trouble::Conflict => name.starts_with("Table") && !name.starts_with("Table GetItem") && !name.starts_with("Table Query"),
                 Trouble::ShortPage(_) => name.starts_with("Table Query"),
                 Trouble::Halves(_) => name.contains("TransactWriteItems"),
+                Trouble::Early(..) | Trouble::Deaf => name.starts_with("S3"),
                 _ => true,
             };
             *s == service && *times > 0 && can && name.contains(what.as_str())
@@ -580,9 +652,9 @@ impl State {
         (name, trouble)
     }
 
-    fn serve(&mut self, service: Service, head: &request::Parts, body: &[u8], short: Option<usize>) -> Result<Answer, Refusal> {
+    fn serve(&mut self, service: Service, head: &request::Parts, came: &Came, short: Option<usize>) -> Result<Answer, Refusal> {
         let now = self.now();
-        let asked = sign::Asked { method: head.method.as_str(), path: head.uri.path(), query: head.uri.query().unwrap_or_default(), headers: &head.headers, body };
+        let asked = sign::Asked { method: head.method.as_str(), path: head.uri.path(), query: head.uri.query().unwrap_or_default(), headers: &head.headers, body: &came.bytes, size: came.size, sum: came.sum };
         // One connection, one service: a request for the other one under its name does not belong here.
         if service_of(host(head)) != Some(service) {
             return Err(Refusal::new(400, "InvalidRequest", "the Host is not the name of the connection"));
@@ -597,8 +669,8 @@ impl State {
                 let json = head.headers.get("content-type").is_some_and(|t| t == "application/x-amz-json-1.0");
                 let operation = operation(head).filter(|_| json && head.method == "POST" && asked.path == "/");
                 let operation = operation.ok_or_else(|| Refusal::new(400, "UnknownOperationException", ""))?;
-                let answer = self.table.call(operation, body, now, short)?;
-                Ok(Answer { status: 200, headers: vec![("content-type", "application/x-amz-json-1.0".to_owned())], body: answer.to_string().into() })
+                let answer = self.table.call(operation, &came.bytes, now, short)?;
+                Ok(Answer { status: 200, headers: vec![("content-type", "application/x-amz-json-1.0".to_owned())], body: answer.to_string().into(), made: 0 })
             }
         }
     }

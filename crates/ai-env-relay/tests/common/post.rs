@@ -1,26 +1,27 @@
 //! A relay with a messenger as production runs it (`RelayApp::run`), its stand-ins for S3 and DynamoDB, and agents that
-//! speak to it over real TLS. What the relay's process loses at its end goes with [`World::stop`] or [`World::crash`]; what
-//! a server keeps, or AWS, stays in the [`World`] for the next [`World::start`].
+//! speak to it over real TLS, all of them from the bastion's side: `::1` is the bastion here and `127.0.0.1` a MicroVM. What
+//! the relay's process loses at its end goes with [`World::stop`] or [`World::crash`]; what a server keeps, or AWS, stays in
+//! the [`World`] for the next [`World::start`].
 //!
 //! Every token is made here, with the rig's agent key.
 //!
 //! In a paused test the clocks of the relay, of the stand-ins and of tokio are one, and it goes on by itself while nothing
 //! else happens: slowly, so that work on another thread is not late, and fast in [`World::pass`].
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ai_env_messenger::limits::{TOKEN_TTL_S, VERSION, VERSION_HEADER};
+use ai_env_messenger::limits::{FILE_HEADER, TOKEN_TTL_S, VERSION, VERSION_HEADER};
 use ai_env_messenger::token::{assemble, audience, signing_input, Claims};
-use ai_env_messenger::wire::{Code, Delivery, Download, ErrorBody, ErrorInfo, Event, Kind, NewMessage, Presented, Reported, State, Status, Stored, Upload, Uploads, Waiting};
+use ai_env_messenger::wire::{Code, Delivery, ErrorBody, ErrorInfo, Event, FileInfo, Kind, NewMessage, Presented, Reported, State, Status, Stored, Upload, Uploaded, Uploads, Waiting};
 use ai_env_relay::config::Limits;
 use ai_env_relay::messenger::settings::{Settings, Wanted};
+use ai_env_relay::net::Callers;
 use ai_env_relay::reqlog::StatusLine;
 use ai_env_relay::RelayError;
 use ai_env_worker::mldsa::MlDsa65Key;
@@ -33,7 +34,7 @@ use hyper_util::rt::TokioIo;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls_pki_types::ServerName;
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
@@ -138,7 +139,7 @@ fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     loop {
         let port = 20_000 + ((std::process::id() as u16).wrapping_mul(37).wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst))) % 12_000;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if ["127.0.0.1", "::1"].iter().all(|host| std::net::TcpListener::bind((*host, port)).is_ok()) {
             return port;
         }
     }
@@ -191,7 +192,7 @@ impl World {
             relay: Mutex::default(),
         });
         time.renew();
-        let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, free_port()));
         World { cloud, dir, addr, rig: None, apart: None, run: None, time }
     }
 
@@ -210,6 +211,7 @@ impl World {
     pub fn settings(&self) -> Settings {
         Settings {
             addr: self.addr,
+            callers: Callers::read(|name| Some(if name.ends_with("BASTION") { "::1" } else { "127.0.0.1/32" }.into())).expect("both sides"),
             region: REGION.into(),
             table: TABLE.into(),
             bucket: BUCKET.into(),
@@ -450,6 +452,11 @@ impl Agent {
         Ok(send)
     }
 
+    /// Whether the connection of its last request is still there.
+    pub fn connected(&self) -> bool {
+        self.conn.lock().unwrap().as_ref().is_some_and(|conn| !conn.is_closed())
+    }
+
     fn request(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> Request<Full<Bytes>> {
         let ask = Request::builder().method(method).uri(path).header("host", "ai-env-relay").header(VERSION_HEADER, VERSION);
         let ask = ask.header("authorization", format!("Bearer {}", self.token));
@@ -479,7 +486,11 @@ impl Agent {
     }
 
     pub async fn get(&self, path: &str) -> Answer {
-        self.ask(self.request("GET", path, None)).await.expect("an answer")
+        self.try_get(path).await.expect("an answer")
+    }
+
+    pub async fn try_get(&self, path: &str) -> io::Result<Answer> {
+        self.ask(self.request("GET", path, None)).await
     }
 
     pub async fn post(&self, path: &str, body: &impl serde::Serialize) -> Answer {
@@ -519,23 +530,46 @@ impl Agent {
         self.post(&format!("/v1/messages/{number}/state"), &json!({"state": state})).await.value()
     }
 
-    /// A link to the k-th file of a message.
-    pub async fn link(&self, number: u64, k: u32) -> Result<Download, ErrorInfo> {
-        self.ask(self.request("POST", &format!("/v1/messages/{number}/files/{k}"), None)).await.expect("an answer").value()
+    /// The k-th file of a message: what it is, and its bytes. An error: the connection ended before the last one.
+    pub async fn try_fetch(&self, number: u64, k: u32) -> io::Result<Result<(FileInfo, Bytes), ErrorInfo>> {
+        let answer = self.ask(self.request("GET", &format!("/v1/messages/{number}/files/{k}"), None)).await?;
+        if answer.status != 200 {
+            return Ok(Err(answer.error()));
+        }
+        assert_eq!(answer.headers["content-type"], "application/octet-stream");
+        let what = answer.headers[FILE_HEADER].to_str().ok().and_then(FileInfo::from_header).expect("what it is");
+        Ok(Ok((what, answer.body)))
     }
 
-    /// Links for these files.
-    pub async fn files(&self, files: &[(&str, &[u8])]) -> Result<Vec<Upload>, ErrorInfo> {
-        let files: Vec<Value> = files.iter().map(|(name, bytes)| json!({"name": name, "size": bytes.len(), "sha256": sha256(bytes)})).collect();
-        self.post("/v1/files", &json!({"files": files})).await.value::<Uploads>().map(|up| up.uploads)
+    pub async fn fetch(&self, number: u64, k: u32) -> Result<(FileInfo, Bytes), ErrorInfo> {
+        self.try_fetch(number, k).await.expect("a whole answer")
     }
 
-    /// Uploads a file as an agent does; the upload's id.
-    pub async fn upload(&self, cloud: &Cloud, name: &str, bytes: &[u8]) -> String {
-        let up = self.files(&[(name, bytes)]).await.expect("a link").remove(0);
-        let (status, _, body) = cloud.follow("PUT", &up.url, &up.headers, bytes).await;
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-        up.upload
+    /// Announces a file, once.
+    pub async fn announce(&self, name: &str, bytes: &[u8]) -> Result<Upload, ErrorInfo> {
+        let file = json!({"name": name, "size": bytes.len(), "sha256": sha256(bytes)});
+        self.post("/v1/files", &json!({"files": [file]})).await.value::<Uploads>().map(|mut up| up.uploads.remove(0))
+    }
+
+    /// Brings the bytes of an upload, once.
+    pub async fn bring(&self, upload: &str, bytes: &[u8]) -> Result<(), ErrorInfo> {
+        let brought = self.ask(self.request("PUT", &format!("/v1/files/{upload}"), Some(bytes.to_vec()))).await.expect("an answer").value::<Uploaded>()?;
+        assert_eq!(brought.upload, upload);
+        Ok(())
+    }
+
+    /// Uploads a file as an agent does, who comes again while all places are taken; the upload's id.
+    pub async fn upload(&self, name: &str, bytes: &[u8]) -> String {
+        loop {
+            match self.announce(name, bytes).await {
+                Ok(up) => {
+                    self.bring(&up.upload, bytes).await.expect("it is there");
+                    return up.upload;
+                }
+                Err(refused) => assert_eq!(refused.code, Code::Busy, "{refused:?}"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// Listens, on a connection of its own.
@@ -581,11 +615,6 @@ pub async fn at_once<T: Send + 'static>(work: impl IntoIterator<Item = impl Futu
 /// SHA-256 in hex.
 pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
-}
-
-/// No headers but these.
-pub fn none() -> BTreeMap<String, String> {
-    BTreeMap::new()
 }
 
 /// A listening agent's lines.

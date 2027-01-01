@@ -1,5 +1,5 @@
 [Unit]
-Description=ai-env relay: the worker tunnel (443) and the VMs' private face (@RELAY_IP@:@RELAY_PORT@)
+Description=ai-env relay: the worker tunnel (443, from the bastion) and the VMs' private face (@PRIVATE_ADDR@)
 Wants=network-online.target
 After=network-online.target ai-env-relay-guard.service
 Requires=ai-env-relay-guard.service
@@ -55,7 +55,7 @@ RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 StandardOutput=append:/var/log/ai-env-relay/relay.log
 StandardError=append:/var/log/ai-env-relay/relay.log
-MemoryMax=320M
+MemoryMax=512M
 MemorySwapMax=256M
 TasksMax=256
 LimitNOFILE=8192

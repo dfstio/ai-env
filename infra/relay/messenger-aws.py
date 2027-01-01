@@ -89,8 +89,8 @@ def call(what, argv, timeout):
 
 
 def aws(run, what, service, *args):
-    """The JSON answer of one call to AWS."""
-    out = call(what, ["aws", service, *args, "--region", run.region, "--endpoint-url", "https://%s.%s.amazonaws.com" % (service, run.region), "--output", "json"], 60)
+    """The JSON answer of one call to AWS. Under the services' names with IPv6: this server has no way to the others."""
+    out = call(what, ["aws", service, *args, "--region", run.region, "--endpoint-url", "https://%s.%s.api.aws" % (service, run.region), "--output", "json"], 60)
     try:
         return json.loads(out)
     except ValueError:

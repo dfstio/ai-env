@@ -43,10 +43,10 @@ const ALLOWED_SOURCE_TYPES: [&str; 16] = [
 const GENERIC_NAMES: [&str; 5] = ["echo", "scripted", "http-json", "example", "test"];
 /// The hosts a URL may name besides the reserved and placeholder forms (P-R88 (b)).
 /// `ai-env-relay` is the relay certificate's own DNS name (X-3), the name a worker verifies: ai-env's, not a host's.
-/// Of Amazon's names: where its root certificates are published, the name of S3's XML, and two services in no region.
-const ALLOWED_HOSTS: [&str; 13] = [
+/// Of Amazon's names: where its root certificates are published, the name of S3's XML, and three services in no region.
+const ALLOWED_HOSTS: [&str; 14] = [
     "github.com", "crates.io", "docs.rs", "json-schema.org", "claude.ai", "downloads.claude.ai", "code.claude.com", "age-encryption.org", "ai-env-relay",
-    "www.amazontrust.com", "s3.amazonaws.com", "s3.{region}.amazonaws.com", "dynamodb.{region}.amazonaws.com",
+    "www.amazontrust.com", "s3.amazonaws.com", "s3.{region}.amazonaws.com", "dynamodb.{region}.amazonaws.com", "ssm.{region}.api.aws",
 ];
 /// The directories whose paths name a user's home (P-R88 (c)).
 const HOME_DIRS: [&str; 3] = ["Users", "home", "root"];

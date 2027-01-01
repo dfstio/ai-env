@@ -3,7 +3,7 @@
 // VPC, CloudWatch for its logs) and Route 53 (DNS Firewall queries in dnsMode firewall, driven by the VMs) in the
 // pinned region. Why both filters: Lambda functions of other projects exist in
 // two other regions and must not eat this budget. The budget is an alarm with a lag, not a stop. With the messenger it
-// also counts what the messenger adds: its table, its bucket and the files that leave through signed links.
+// also counts what the messenger adds: its table, its bucket and the traffic of its files.
 //
 // The email and the limit come from config/<stack>.env (not committed; only config/dev.env.example is), so the
 // public repo never carries an address.

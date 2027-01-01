@@ -42,10 +42,20 @@ pub const T0: u64 = 1_800_000_000;
 pub const NOT_AFTER: &str = "2027-06-01T00:00:00Z";
 /// The rig's relay id.
 pub const RELAY_ID: &str = "relay-test";
-/// The workers' address on the public face (a documentation range).
-pub const WORKER_IP: &str = "198.51.100.10";
+/// The bastion's address, from which every worker reaches the public face (a documentation range).
+pub const WORKER_IP: &str = "2001:db8:0:9::17";
 /// The VMs' address on the private face.
 pub const VM_IP: &str = "10.42.1.10";
+
+/// The relay's two sides with this bastion and these networks of the MicroVMs, as its settings name them.
+pub fn callers(bastion: &str, inside: &str) -> ai_env_relay::net::Callers {
+    ai_env_relay::net::Callers::read(|name| match name {
+        ai_env_relay::config::PRIVATE_PEERS => Some(inside.into()),
+        ai_env_relay::config::BASTION => Some(bastion.into()),
+        other => panic!("{other} is none of theirs"),
+    })
+    .expect("the two sides")
+}
 /// The VM id in every token.
 pub const VM_ID: &str = "microvm-0199a1b2-0000-7000-8000-000000000001";
 
@@ -100,21 +110,8 @@ pub fn default_grants() -> Vec<Grant> {
     ]
 }
 
-/// The networks of the rig's peers file (R-89): loopback and the two documentation ranges every test dials from
-/// (`WORKER_IP` among them).
-pub const PEER_NETS: [&str; 3] = ["127.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"];
-/// The rig's peers' `not_after`: after `NOT_AFTER`, so a test that lets the workers lapse meets their verdict alone.
-pub const PEERS_NOT_AFTER: &str = "2028-01-01T00:00:00Z";
-
-/// One peers entry in force through `PEERS_NOT_AFTER`.
-pub fn peer_entry(cidr: &str, label: &str) -> ai_env_worker::policy::PeerEntry {
-    ai_env_worker::policy::PeerEntry { cidr: cidr.into(), label: label.into(), not_after: PEERS_NOT_AFTER.into() }
-}
-
-/// `PEER_NETS`, labelled `loopback`, `test-net-2` and `test-net-3`.
-pub fn default_peers() -> Vec<ai_env_worker::policy::PeerEntry> {
-    PEER_NETS.iter().zip(["loopback", "test-net-2", "test-net-3"]).map(|(cidr, label)| peer_entry(cidr, label)).collect()
-}
+/// The agent key's `not_after`: after `NOT_AFTER`, so a test that lets the workers lapse meets their verdict alone.
+pub const KEY_NOT_AFTER: &str = "2028-01-01T00:00:00Z";
 
 /// A chat's access id (R-148), the `chat_id` of `Rig::chat_token`.
 pub const CHAT: &str = "0199a1b2-0000-7000-8000-0000000012a3";
@@ -132,7 +129,7 @@ pub const AGENT_KEY_N: u8 = 20;
 /// That key's entry at the relay: its tokens are held to `allow`, and `restricted` needs the chat's approval too.
 pub fn agent_entry(allow: &[&str], restricted: &[&str]) -> AgentKeyEntry {
     let rules = |list: &[&str]| Some(list.iter().map(|r| r.to_string()).collect());
-    AgentKeyEntry { allow: rules(allow), restricted: rules(restricted), ..agent_lists::key_entry("mac", test_mldsa_key(AGENT_KEY_N).public_key(), PEERS_NOT_AFTER, agent_lists::ACTIVE) }
+    AgentKeyEntry { allow: rules(allow), restricted: rules(restricted), ..agent_lists::key_entry("mac", test_mldsa_key(AGENT_KEY_N).public_key(), KEY_NOT_AFTER, agent_lists::ACTIVE) }
 }
 
 /// A fresh token id.
@@ -365,7 +362,7 @@ impl Rig {
             relay_id: RELAY_ID.into(),
             public_addr: "127.0.0.1:0".parse().unwrap(),
             private_addr: "127.0.0.1:0".parse().unwrap(),
-            private_peers: vec!["10.42.1.0/24".parse().unwrap()],
+            callers: callers(WORKER_IP, "10.42.1.0/24"),
             live_dir: dir.path().to_path_buf(),
             request_log: dir.path().join("requests.log"),
             messenger,
@@ -397,9 +394,6 @@ impl Rig {
             let ca = certs::Ca::new("test relay CA", key_seed(11));
             let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], key_seed(12));
             rig.write(TLS_FILE, certs::tls_pem(&leaf, &ca).as_bytes());
-        }
-        if !skip.contains(&ai_env_relay::lists::PEERS_FILE) {
-            rig.write_peers(&default_peers());
         }
         if !skip.contains(&AGENT_KEY_FILE) {
             rig.write_agent_key(&[agent_entry(&["*/*"], &[])]);
@@ -441,10 +435,6 @@ impl Rig {
         self.write(GRANTS_FILE, policy::render_grants(list).unwrap().as_bytes());
     }
 
-    pub fn write_peers(&self, list: &[ai_env_worker::policy::PeerEntry]) {
-        self.write(ai_env_relay::lists::PEERS_FILE, policy::render_peers(list).unwrap().as_bytes());
-    }
-
     pub fn write_access(&self, list: &[ai_env_worker::policy::AccessEntry]) {
         self.write(ai_env_relay::lists::ACCESS_FILE, policy::render_access(list).unwrap().as_bytes());
     }
@@ -467,7 +457,7 @@ impl Rig {
     }
 
     /// `poll_files()`.
-    pub fn poll(&self) -> [(&'static str, ai_env_relay::files::Poll); 8] {
+    pub fn poll(&self) -> [(&'static str, ai_env_relay::files::Poll); 7] {
         self.app.poll_files()
     }
 
@@ -489,17 +479,6 @@ impl Rig {
     /// A worker's connection with these endpoint options and pipe size, presenting key 1's certificate.
     pub async fn public_channel_with(&self, endpoint: Endpoint, pipe: usize) -> (Channel, Link) {
         connect_with(&self.public, WORKER_IP.parse().unwrap(), Some(client_fp(1)), endpoint, pipe).await
-    }
-
-    /// A worker's connection to the public face from `ip` (every other channel dials from `WORKER_IP`), presenting key
-    /// 1's certificate (R-129).
-    pub async fn public_channel_from(&self, ip: IpAddr) -> (Channel, Link) {
-        self.public_channel_from_as(ip, 1).await
-    }
-
-    /// A worker's connection to the public face from `ip`, presenting this seed's certificate: relay 37's second address.
-    pub async fn public_channel_from_as(&self, ip: IpAddr, seed: u8) -> (Channel, Link) {
-        connect_with(&self.public, ip, Some(client_fp(seed)), Endpoint::from_static("http://ai-env-relay"), 1 << 20).await
     }
 
     /// A VM's connection to the private face.
