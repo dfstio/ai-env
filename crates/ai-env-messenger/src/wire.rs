@@ -23,7 +23,7 @@
 //! before one of them moves.
 //!
 //! The last one is no request of an agent: the owner's panel reads a data source with it, and its token is an agent token
-//! (`ai_env_worker::agent_jwt`) of the name [`CALL_NAME`](crate::limits::CALL_NAME).
+//! (`ai_env_worker::agent_jwt`) of the name [`CALL_NAME`](crate::limits::CALL_NAME), for this one source alone.
 //!
 //! Any refusal is an [`ErrorBody`] under its [`Code::status`].
 

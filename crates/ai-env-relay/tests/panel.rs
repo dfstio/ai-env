@@ -90,8 +90,8 @@ async fn only_the_panels_token_reads() {
     }
     // A messenger's token of the same name, and the panel's at the messenger's own requests.
     assert_eq!(refused(&world.agent_of(claims(CALL_NAME, &["x"], world.now()))).await, Code::TokenRefused);
-    assert_eq!(with(&world, &panel(&["*/*"])).present().await.expect_err("no messenger token").code, Code::TokenRefused);
-    let good = panel(&["*/*"]);
+    assert_eq!(with(&world, &panel(&["example.alpha/*"])).present().await.expect_err("no messenger token").code, Code::TokenRefused);
+    let good = panel(&["example.alpha/*"]);
     assert_eq!(refused(&holder(&world, sign_agent(&test_mldsa_key(AGENT_KEY_N + 1), &good))).await, Code::TokenRefused, "another key");
     assert_eq!(refused(&with(&world, &AgentClaims { aud: "another".into(), ..good.clone() })).await, Code::TokenRefused, "another relay");
     assert_eq!(refused(&with(&world, &AgentClaims { iat: T0 - 7_200, exp: T0 - 3_600, ttl: 3_600, ..good.clone() })).await, Code::TokenEnded);
@@ -111,9 +111,9 @@ async fn only_the_panels_token_reads() {
 async fn the_scope_and_the_ceiling_hold() {
     let world = World::new().await;
     let _worker = TestWorker::connect(world.rig(), "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
-    let who = with(&world, &panel(&["example.alpha/get", "example.nobody/get"]));
-    for (source, op) in [("example.alpha", "list"), ("example.alpha.logs", "get"), ("example.nobody", "get")] {
-        let refused = call(&who, source, op).await.expect_err("refused");
+    let (who, nobody) = (with(&world, &panel(&["example.alpha/get"])), with(&world, &panel(&["example.nobody/get"])));
+    for (who, source, op) in [(&who, "example.alpha", "list"), (&who, "example.alpha.logs", "get"), (&nobody, "example.nobody", "get")] {
+        let refused = call(who, source, op).await.expect_err("refused");
         assert_eq!((refused.code, refused.text.as_str()), (Code::NotAllowed, "not granted"), "{source}/{op}: an unknown source looks like a forbidden one");
     }
     for (allow, restricted, may) in [(&["example.alpha.logs/*"][..], &[][..], false), (&["*/*"], &["example.alpha/*"], false), (&["*/*"], &["example.alpha.logs/*"], true)] {
@@ -123,12 +123,31 @@ async fn the_scope_and_the_ceiling_hold() {
     }
 }
 
+/// The worker that answers sees the token. So a token that would open a second source is refused before any worker hears
+/// of it, whatever it is asked with: a worker that somebody took over has nothing to ask another one with.
+#[tokio::test(start_paused = true)]
+async fn a_token_opens_one_source() {
+    let world = World::new().await;
+    let worker = TestWorker::connect(world.rig(), "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
+    for rules in [&["example.alpha/get", "example.alpha.logs/get"][..], &["example.alpha/*", "example.nobody/get"], &["example.alpha/*", "*/get"], &["example.*/get"], &["example.alpha*/get"], &["*/*"]] {
+        let refused = call(&with(&world, &panel(rules)), "example.alpha", "get").await.expect_err("refused");
+        assert_eq!((refused.code, refused.text.as_str()), (Code::NotAllowed, "a token for this call names one source in full, and no other"), "{rules:?}");
+    }
+    assert!(worker.invokes().is_empty() && world.rig().lines("call").iter().all(|line| line["outcome"] == "denied"));
+    call(&with(&world, &panel(&["example.alpha/get", "example.alpha/list"])), "example.alpha", "get").await.expect("one source, two rules");
+
+    // What the worker got opens nothing else.
+    let seen = holder(&world, worker.invokes()[0].agent_token.clone());
+    assert_eq!(code(call(&seen, "example.alpha.logs", "get").await), Code::NotAllowed);
+    assert_eq!(worker.invokes().len(), 1);
+}
+
 /// The request has one form.
 #[tokio::test(start_paused = true)]
 async fn a_call_has_one_form() {
     let world = World::new().await;
     let _worker = TestWorker::connect(world.rig(), "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
-    let who = with(&world, &panel(&["*/*"]));
+    let who = with(&world, &panel(&["example.alpha/*"]));
     let bad = [
         json!({"source": "example.alpha"}),
         json!({"source": "example.alpha", "op": "get", "more": 1}),
@@ -166,26 +185,26 @@ async fn a_source_in_trouble_gets_an_answer_in_time() {
             }
         });
     }));
-    let who = with(&world, &panel(&["*/*"]));
-    let error = call(&who, "example.alpha.error", "get").await.expect_err("an error");
+    let of = |name: &str| with(&world, &panel(&[&format!("example.alpha.{name}/get")]));
+    let error = call(&of("error"), "example.alpha.error", "get").await.expect_err("an error");
     assert_eq!(error.code, Code::SourceFault);
     assert!(error.text.starts_with("it is off!!") && error.text.len() == 300, "{}", error.text);
-    assert_eq!(code(call(&who, "example.alpha.long", "get").await), Code::TooLarge);
-    let whole = who.post("/v1/call", &json!({"source": "example.alpha.pieces", "op": "get"})).await;
+    assert_eq!(code(call(&of("long"), "example.alpha.long", "get").await), Code::TooLarge);
+    let whole = of("pieces").post("/v1/call", &json!({"source": "example.alpha.pieces", "op": "get"})).await;
     assert_eq!((whole.status, whole.body.len()), (200, CALL_ANSWER_MAX), "the longest one");
     let began = tokio::time::Instant::now();
-    let late = call(&who, "example.alpha.silent", "get").await.expect_err("no answer");
+    let late = call(&of("silent"), "example.alpha.silent", "get").await.expect_err("no answer");
     assert_eq!((late.code, late.text.as_str()), (Code::SourceFault, "the call's deadline passed"));
     assert!(began.elapsed() < Duration::from_secs(CALL_S + 3), "{:?}", began.elapsed());
     worker.until("the call is called off", |w| !w.cancels.is_empty()).await;
     let gone = tokio::spawn({
-        let who = with(&world, &panel(&["*/*"]));
+        let who = of("leaves");
         async move { call(&who, "example.alpha.leaves", "get").await }
     });
     worker.until("the call is there", |w| w.invokes.iter().any(|i| i.source == "example.alpha.leaves")).await;
     worker.link.as_ref().expect("its line").cut();
     assert_eq!(code(gone.await.expect("no panic")), Code::SourceFault);
-    let offline = call(&who, "example.alpha.pieces", "get").await.expect_err("nobody is there");
+    let offline = call(&of("pieces"), "example.alpha.pieces", "get").await.expect_err("nobody is there");
     assert_eq!((offline.code, offline.text.as_str()), (Code::SourceFault, "source offline"));
 }
 
@@ -194,7 +213,7 @@ async fn a_source_in_trouble_gets_an_answer_in_time() {
 async fn newcomers_do_not_push_the_panel_out() {
     let world = World::new().await;
     let _worker = TestWorker::connect(world.rig(), "worker-a", 1, catalog_a()).await.serve(Script::echo("worker-a"));
-    let who = with(&world, &panel(&["*/*"]));
+    let who = with(&world, &panel(&["example.alpha/*"]));
     call(&who, "example.alpha", "get").await.expect("an answer");
     let mut strangers = Vec::new();
     // The relay has room for twelve of them.
@@ -210,7 +229,7 @@ async fn newcomers_do_not_push_the_panel_out() {
 async fn many_calls_at_once_leave_the_messenger_alone() {
     let world = World::new().await;
     let worker = TestWorker::connect(world.rig(), "worker-a", 1, catalog_a()).await.serve(Script::silent());
-    let claims = panel(&["*/*"]);
+    let claims = panel(&["example.alpha/*"]);
     let (lead, vm) = (world.agent("lead", &["vm-1"]), world.agent("vm-1", &["lead"]));
     let mut ears = vm.listen().await;
     let mut running = Vec::new();

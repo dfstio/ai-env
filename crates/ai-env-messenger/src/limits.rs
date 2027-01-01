@@ -65,8 +65,8 @@ pub const CALL_BODY_MAX: usize = 8_192;
 pub const CALL_ANSWER_MAX: usize = 262_144;
 /// The source's time for one.
 pub const CALL_S: u64 = 10;
-/// The `sub` of the agent token that may make one: `ai-env relay token mint SCOPE --agent panel`. Every other name's token
-/// opens a source only with a chat's session token beside it.
+/// The `sub` of the agent token that may make one: `ai-env relay token mint SCOPE --agent panel`, where the scope names one
+/// source in full. Every other name's token opens a source only with a chat's session token beside it.
 pub const CALL_NAME: &str = "panel";
 /// How far two clocks may differ.
 pub const CLOCK_SKEW_S: u64 = 60;

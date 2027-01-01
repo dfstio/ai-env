@@ -2372,24 +2372,27 @@ a page of its own its versions, its containers and what fills its disk. The page
 this Mac's tunnel, and refreshes every 30 seconds; a server is asked at most every 10 seconds, however many windows are
 open. A server that does not answer holds up no other one: the page says why, and shows its last values with their time.
 It needs the messenger to be on, whose port it uses (`relay.json`, which `ai-env messenger tokens` writes), servers with
-`enable_admin_source = true`, and an agent token for the name `panel`:
+`enable_admin_source = true`, and for each server an agent token of the name `panel`:
 
 ```toml
-[agent_scope.docker-admin]
-url = [
-  { source = "docker-1-docker-admin", ops = ["admin_overview", "admin_jobs_list", "admin_containers_list", "admin_storage_stats"] },
-  { source = "docker-2-docker-admin", ops = ["admin_overview", "admin_jobs_list", "admin_containers_list", "admin_storage_stats"] },
-]
+[agent_scope.docker-1-admin]
+url = [{ source = "docker-1-docker-admin", ops = ["admin_overview", "admin_jobs_list", "admin_containers_list", "admin_storage_stats"] }]
+[agent_scope.docker-2-admin]
+url = [{ source = "docker-2-docker-admin", ops = ["admin_overview", "admin_jobs_list", "admin_containers_list", "admin_storage_stats"] }]
 ```
 
-Once the table is new or wider, `ai-env as deployer -- ai-env relay token-key publish` tells the relay (one paste). Then
-`ai-env relay token mint docker-admin --agent panel --ttl 7d --out-dir ~/.config/ai-env/panel` makes the token, with one
-Touch ID, every 7 days. The token says which servers the page shows, so the table names each one in full, without a `*`.
+Once a table is new or wider, `ai-env as deployer -- ai-env relay token-key publish` tells the relay (one paste). Then
+`ai-env relay token mint docker-1-admin docker-2-admin --agent panel --ttl 7d --out-dir ~/.config/ai-env/panel` makes the
+tokens, all with one Touch ID, every 7 days. The tokens say which servers the page shows.
 
-It is the only token that opens a data source without a chat's session token, and the relay holds it to ops that only
+Each token names one server in full, without a `*`, and nothing else; the relay refuses any other one here. The reason: the
+server that answers sees the token of the request. Were it a token for all servers, a server that somebody took over could
+read the others with it. With its own token it can ask nobody but itself.
+
+These are the only tokens that open a data source without a chat's session token, and the relay holds them to ops that only
 read, to sources that need no approval of a chat, and to answers of at most 256 KiB, four at once. An agent's token opens
 nothing that way, whatever it names: so give the name `panel` to nobody else. Each request has its line in the relay's
-request.log, as every call, and ends with the token: `ai-env relay token revoke --agent panel`.
+request.log, as every call, and ends with its token: `ai-env relay token revoke --agent panel`.
 
 **The audit.** `audit.jsonl` is at schema v2: every row's `detail.actor` says who wrote it (`cli`,
 `wrapper` or `panel`; the wrapper's detached `vm warm` says `wrapper`, `claude admit --auto` `cli`), and
@@ -3617,8 +3620,8 @@ When one of these ends, every listening agent gets a last line and the port clos
 messenger's own program ends the messenger alone, until the relay starts again. The data sources go on in every case.
 
 **One request on this port is not the messenger's:** `POST /v1/call`, with which the panel of this Mac reads a data source
-("The panel's Docker page", above). It takes an agent token of the name `panel` and none of the messenger's, has its own
-memory, and is there only while the port is open.
+("The panel's Docker page", above). It takes an agent token of the name `panel` that names this one source, and none of the
+messenger's. It has its own memory, and is there only while the port is open.
 
 **What it calls.** The relay itself calls nobody. The messenger calls two services of AWS and nothing else: the bucket and
 the table, over at most four connections, and one more for each file that is on its way, with the short-lived keys of a role

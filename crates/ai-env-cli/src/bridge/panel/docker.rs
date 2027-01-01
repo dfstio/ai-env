@@ -3,7 +3,9 @@
 //!
 //! - Which servers there are, and the right to read them, is one thing: the agent tokens of the name
 //!   [`CALL_NAME`](ai_env_messenger::limits::CALL_NAME) in `panel/panel.env` beside the keys, where `ai-env relay token mint
-//!   SCOPE --agent panel --out-dir DIR` writes them. A server is a source `SERVER-docker-admin` that a token names in full.
+//!   SCOPE… --agent panel --out-dir DIR` writes them. A server is a source `SERVER-docker-admin`, and has a token of its own
+//!   that names this source in full and no other. The server sees the token when it answers, and could ask any other one that
+//!   the token named; the relay takes no such token here.
 //! - All servers are asked at the same time, [`AT_ONCE`] of them, each for at most [`LIMIT`]. Of one server there is one
 //!   request at a time, and what it said counts for [`REUSE`]: a second window or a quick reload asks nothing.
 //! - A server that does not answer keeps what it said last, with the time of that, and says why there is nothing newer.
@@ -305,8 +307,8 @@ struct Found {
 /// The servers that the tokens in `dir` name.
 fn find(dir: &Path, now: u64) -> Found {
     let file = dir.join(format!("{CALL_NAME}.env"));
-    let renew = format!("ai-env relay token mint SCOPE --agent {CALL_NAME} --ttl 7d --out-dir {}", dir.display());
-    let problem = |why: &str| Found { problem: Some(format!("{}: {why}. The owner makes a token for this page with: {renew}", file.display())), ..Found::default() };
+    let renew = format!("ai-env relay token mint SCOPE... --agent {CALL_NAME} --ttl 7d --out-dir {}", dir.display());
+    let problem = |why: &str| Found { problem: Some(format!("{}: {why}. The owner makes the tokens of this page, one for each server, with: {renew}", file.display())), ..Found::default() };
     let text = match read_regular_file(&file) {
         Ok(Some(text)) => Secret::new(text),
         Ok(None) => return problem("there is no such file"),
@@ -320,20 +322,22 @@ fn find(dir: &Path, now: u64) -> Found {
     if lines.is_empty() {
         return problem(&format!("its tokens are another agent's, and the relay takes only those of `{CALL_NAME}` here"));
     }
-    let sources = || lines.iter().flat_map(|l| &l.claims.scope.url).map(|entry| entry.source.as_str());
-    let mut names: Vec<&str> = sources().filter(|s| !s.contains('*')).filter_map(|s| s.strip_suffix(SOURCE_END)).collect();
+    let all = lines.len();
+    lines.retain(|l| l.claims.scope.one_source().is_some());
+    let wide = all - lines.len();
+    let mut names: Vec<&str> = lines.iter().filter_map(|l| l.claims.scope.one_source()?.strip_suffix(SOURCE_END)).collect();
     names.sort_unstable_by_key(|name| (name.len(), *name));
     names.dedup();
     if names.is_empty() {
-        return problem(&format!("its tokens name no server. A scope for this page names each one in full, as the source SERVER{SOURCE_END}"));
+        return problem(&format!("none of its tokens is for one server. Each server has a scope of its own, which names the source SERVER{SOURCE_END} in full and no other"));
     }
     let token = |name: &str| match agent_env::pick(&lines, &format!("{name}{SOURCE_END}"), OVERVIEW, now) {
         Pick::Token(AgentLine { token, .. }) => Ok(Secret::new(token.clone())),
-        Pick::Expired(_) => Err(format!("the token of this page has ended. The owner makes a new one with: {renew}")),
-        Pick::None => Err(format!("no token of this page names {OVERVIEW} of this server")),
+        Pick::Expired(_) => Err(format!("the token of this server has ended. The owner makes a new one with: {renew}")),
+        Pick::None => Err(format!("the token of this server does not name {OVERVIEW}")),
     };
     let servers = names.iter().map(|name| ((*name).to_string(), token(name))).collect();
-    let problem = sources().any(|s| s.contains('*')).then(|| format!("A scope for this page names each server in full: one with a `*` shows none (SERVER{SOURCE_END})."));
+    let problem = (wide > 0).then(|| format!("{}: {wide} of its tokens not used: a token of this page names one source in full (SERVER{SOURCE_END}), and no other.", file.display()));
     Found { servers, problem, until: lines.iter().map(|l| l.claims.exp).min() }
 }
 
@@ -372,25 +376,31 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("panel");
         let says = |found: Found| (found.servers.len(), found.problem.unwrap_or_default());
-        assert!(says(find(&dir, NOW)).1.contains("panel.env: there is no such file. The owner makes a token for this page with: ai-env relay token mint SCOPE --agent panel --ttl 7d --out-dir /"));
+        assert!(says(find(&dir, NOW)).1.contains("panel.env: there is no such file. The owner makes the tokens of this page, one for each server, with: ai-env relay token mint SCOPE... --agent panel --ttl 7d --out-dir /"));
         let good = NOW + 60;
         for (tokens, why) in [
             (vec!["none".to_string()], "there is no agent token in it"),
             (vec![token("research", &["docker-1-docker-admin"], good)], "another agent's, and the relay takes only those of `panel` here"),
-            (vec![token("panel", &["docker-1-docker"], good)], "name no server"),
-            (vec![token("panel", &["*-docker-admin"], good)], "name no server"),
+            (vec![token("panel", &["docker-1-docker"], good)], "none of its tokens is for one server"),
+            (vec![token("panel", &["*-docker-admin"], good)], "none of its tokens is for one server"),
+            (vec![token("panel", &["docker-1-docker-admin", "docker-2-docker-admin"], good)], "none of its tokens is for one server"),
         ] {
             write(&dir, &tokens);
             let (servers, problem) = says(find(&dir, NOW));
             assert!(servers == 0 && problem.contains(why), "{why}: {problem}");
         }
-        let (long, short) = (token("panel", &["docker-10-docker-admin", "docker-2-docker-admin", "other-*"], good + 60), token("panel", &["docker-1-docker-admin", "docker-2-docker-admin"], NOW));
-        write(&dir, &[long.clone(), short]);
+        // Each server is asked with its own token. One that has ended, and one for several servers, asks nobody.
+        let of = |server: &str, exp| token("panel", &[&format!("{server}-docker-admin")], exp);
+        let (ten, two, ended) = (of("docker-10", good + 60), of("docker-2", good), of("docker-1", NOW));
+        let wide = token("panel", &["docker-1-docker-admin", "docker-3-docker-admin"], good);
+        write(&dir, &[ten.clone(), ended.clone(), wide, two.clone()]);
         let found = find(&dir, NOW);
         assert_eq!(found.servers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["docker-1", "docker-2", "docker-10"]);
-        assert!(found.servers[0].1.as_ref().unwrap_err().starts_with("the token of this page has ended"));
-        assert!(found.servers[1..].iter().all(|(_, token)| token.as_ref().unwrap().expose() == &long));
-        assert_eq!((found.until, found.problem.is_some_and(|p| p.contains("with a `*` shows none"))), (Some(NOW), true));
+        assert!(found.servers[0].1.as_ref().unwrap_err().starts_with("the token of this server has ended"));
+        assert_eq!(found.servers[1..].iter().map(|(_, token)| token.as_ref().unwrap().expose()).collect::<Vec<_>>(), [&two, &ten]);
+        assert_eq!((found.until, found.problem.is_some_and(|p| p.contains("panel.env: 1 of its tokens not used: a token of this page names one source"))), (Some(NOW), true));
+        write(&dir, &[ten, ended, two]);
+        assert_eq!(find(&dir, NOW).problem, None);
     }
 
     /// The answers of a server, with a field that the panel does not know, and names that want to be more than text.
@@ -411,8 +421,8 @@ mod tests {
         }
     }
 
-    /// A relay with `answer` for each op of each source, `relay.json` for it and the panel's token for `servers`.
-    async fn world(servers: &[&str], answer: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> (tempfile::TempDir, StandIn, Arc<Watch>, String) {
+    /// A relay with `answer` for each op of each source, `relay.json` for it and the panel's token for each of `servers`.
+    async fn world(servers: &[&str], answer: impl Fn(&str, &str) -> Answer + Send + Sync + 'static) -> (tempfile::TempDir, StandIn, Arc<Watch>, Vec<String>) {
         let relay = StandIn::start(relays_own(), relay_provider(), move |_, asked: &Asked| {
             assert_eq!(asked.line, "POST /v1/call");
             let asked = asked.json();
@@ -423,17 +433,16 @@ mod tests {
         let (folder, tokens) = (Folder::at(t.path()), t.path().join("panel"));
         let known = Relay { address: relay.address.ip(), port: relay.address.port(), relay_id: "ai-env-relay".to_string(), authority: pem("CERTIFICATE", &relay.authority) };
         std::fs::write(folder.relay(), serde_json::to_string(&known).unwrap()).unwrap();
-        let sources: Vec<String> = servers.iter().map(|s| format!("{s}{SOURCE_END}")).collect();
-        let token = token("panel", &sources.iter().map(String::as_str).collect::<Vec<_>>(), unix_now() + 3_600);
-        write(&tokens, std::slice::from_ref(&token));
-        (t, relay, Arc::new(Watch::at(folder, tokens)), token)
+        let each: Vec<String> = servers.iter().map(|s| token("panel", &[&format!("{s}{SOURCE_END}")], unix_now() + 3_600)).collect();
+        write(&tokens, &each);
+        (t, relay, Arc::new(Watch::at(folder, tokens)), each)
     }
 
-    /// Each server is asked for its four answers with the panel's token, and the pages show them as text. A reload a moment
-    /// later asks nothing.
+    /// Each server is asked for its four answers with the token for this server alone, and the pages show them as text. A
+    /// reload a moment later asks nothing.
     #[tokio::test]
     async fn the_pages_show_what_the_servers_say() {
-        let (_t, relay, watch, token) = world(&["docker-1", "docker-2"], |_, op| json(200, &says(op))).await;
+        let (_t, relay, watch, tokens) = world(&["docker-1", "docker-2"], |_, op| json(200, &says(op))).await;
         let d = watch.page(None, unix_now()).await.unwrap();
         assert_eq!((d.servers.len(), d.problem.as_deref(), d.servers[0].trouble.as_deref()), (2, None, None));
         let asked = relay.asked();
@@ -442,7 +451,10 @@ mod tests {
         assert_eq!(first.remove(1), json!({"source": "docker-1-docker-admin", "op": "admin_jobs_list", "params": {"include_terminal": true}}));
         assert_eq!(first.iter().map(|a| a["op"].as_str().unwrap()).collect::<Vec<_>>(), ["admin_overview", "admin_containers_list", "admin_storage_stats"]);
         assert!(first.iter().all(|a| a["params"] == json!({})), "{first:?}");
-        assert!(asked.iter().all(|a| a.header("authorization") == Some(format!("Bearer {token}").as_str())));
+        for (server, token) in ["docker-1-docker-admin", "docker-2-docker-admin"].iter().zip(&tokens) {
+            let of: Vec<&Asked> = asked.iter().filter(|a| a.json()["source"] == *server).collect();
+            assert!(of.len() == 4 && of.iter().all(|a| a.header("authorization") == Some(format!("Bearer {token}").as_str())), "{server}");
+        }
 
         let page = html::docker(&d);
         let in_order = |page: &str, parts: &[&str]| {
@@ -460,7 +472,7 @@ mod tests {
         assert!(!page.contains("<script>alert") && !page.contains("<img") && !page.contains('\u{202e}') && !page.contains("style="), "{page}");
         assert!(watch.page(Some("docker-3".into()), unix_now()).await.unwrap().servers.is_empty());
         assert_eq!((relay.asked().len(), relay.connected() <= 2), (8, true), "nothing new was asked");
-        assert!(!serde_json::to_string(&d).unwrap().contains(&token) && !html::docker(&d).contains(&token));
+        assert!(tokens.iter().all(|token| !serde_json::to_string(&d).unwrap().contains(token) && !html::docker(&d).contains(token)));
     }
 
     /// A server that is away holds up no other one. It keeps what it said, with its time, until it is there again.

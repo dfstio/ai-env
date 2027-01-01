@@ -466,6 +466,9 @@ impl RelayState {
     /// `POST /v1/call` of the messenger's port, whose [`face`] checked the token: one call for the owner's panel, of an op
     /// that only reads, and its answer whole. It is a session of its token's, with the limits of one, and has its line in
     /// request.log. A source that needs the approval of a chat is none for it: there is no chat.
+    ///
+    /// The worker that answers gets the token too, and no session token stands beside it here. So the token must name this
+    /// one source and no other: a worker that somebody took over can ask with it nobody but itself.
     pub(crate) async fn look_at(&self, agent: VerifiedAgent, token: String, asked: SourceCall) -> Result<Vec<u8>, face::Refused> {
         let started = Instant::now();
         let (caller_id, session_id) = (agent.claims.sub.clone(), agent.claims.jti.clone());
@@ -479,6 +482,9 @@ impl RelayState {
             let params_json = serde_json::to_vec(&asked.params).unwrap_or_default();
             (fields.params_hmac, fields.params_bytes) = (self.log.digest(&params_json), params_json.len() as u64);
             let pass = self.sessions.enter(&session_id, &agent.kid, true, Instant::now()).map_err(session_refusal)?;
+            if agent.claims.scope.one_source().is_none() {
+                return Err(Refused::new(tonic::Code::PermissionDenied, "a token for this call names one source in full, and no other", "denied"));
+            }
             if !agent.names(&asked.source, &asked.op) || agent.needs_approval(&asked.source, &asked.op) {
                 return Err(not_granted());
             }

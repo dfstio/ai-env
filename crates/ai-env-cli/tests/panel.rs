@@ -938,8 +938,8 @@ fn pages_render_escaped() {
     assert_eq!(p.stop().0, Some(0));
 }
 
-/// The Docker page before its owner made a token for it: it opens, asks nobody, and says with which command the token
-/// is made and where it belongs. The page's other states are tested beside its code, with a relay that answers.
+/// The Docker page before its owner made tokens for it: it opens, asks nobody, and says with which command they are
+/// made and where they belong. The page's other states are tested beside its code, with a relay that answers.
 #[test]
 fn the_docker_page_says_how_to_get_its_token() {
     let w = World::new();
@@ -947,7 +947,7 @@ fn the_docker_page_says_how_to_get_its_token() {
     let page = p.get("docker");
     assert_eq!((page.status, page.header("content-type")), (200, Some("text/html; charset=utf-8")), "{}", page.text());
     let text = page.text();
-    for part in ["<h1>Docker</h1>", "panel.env: there is no such file", "ai-env relay token mint SCOPE --agent panel --ttl 7d --out-dir ", "no server", "<a href=\"./docker\">Docker</a>"] {
+    for part in ["<h1>Docker</h1>", "panel.env: there is no such file", "ai-env relay token mint SCOPE... --agent panel --ttl 7d --out-dir ", "no server", "<a href=\"./docker\">Docker</a>"] {
         assert!(text.contains(part), "no {part}:\n{text}");
     }
     let model = p.get("docker?json=1").json();
