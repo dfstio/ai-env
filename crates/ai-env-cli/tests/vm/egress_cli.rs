@@ -20,7 +20,7 @@ use crate::common::CONNECTOR;
 use crate::temp_values::random_uuid;
 use ai_env_cli::bridge::awscli::endpoint;
 use ai_env_cli::bridge::config::Paths;
-use ai_env_cli::bridge::egress::{param_name, value_sha256, EXTRAS_HEADER, PARAMS, SUSPENDED_HEADER};
+use ai_env_cli::bridge::egress::{param_name, value_sha256, EXTRAS_HEADER, PARAMS, SUSPENDED_HEADER, VMS_HAVE_IPV6};
 use ai_env_cli::bridge::infra::InfraState;
 use ai_env_cli::bridge::vm::registry::{self, RowStatus, VmRow};
 use serde_json::{json, Value};
@@ -391,6 +391,25 @@ impl Eg {
         self.answer("s3api.get-bucket-policy.json", &json!({"Policy": BUCKET_POLICY}));
     }
 
+    /// The answers of tests/fixtures/egress/private for VMs with IPv4 alone: their rules and network ACL name the relay's IPv4
+    /// address, and neither the connector nor an interface of it has IPv6.
+    fn vms_with_ipv4(&self) {
+        edit_answer(self, "lambda-core.get-network-connector.json", |d| d["Configuration"]["VpcEgressConfiguration"]["NetworkProtocol"] = json!("IPv4"));
+        edit_answer(self, "ec2.describe-network-interfaces.json", |d| d["NetworkInterfaces"].as_array_mut().unwrap().iter_mut().for_each(|i| i["Ipv6Addresses"] = json!([])));
+        edit_answer(self, "ec2.describe-security-groups.json", |d| {
+            for rule in d["SecurityGroups"][0]["IpPermissionsEgress"].as_array_mut().unwrap().iter_mut().filter(|r| r["Ipv6Ranges"] != json!([])) {
+                rule["Ipv6Ranges"] = json!([]);
+                rule["IpRanges"] = json!([{"CidrIp": "10.42.2.20/32"}]);
+            }
+        });
+        edit_answer(self, "ec2.describe-network-acls.json", |d| {
+            for entry in d["NetworkAcls"][0]["Entries"].as_array_mut().unwrap().iter_mut().filter(|e| e["RuleAction"] == "allow" && !e["Ipv6CidrBlock"].is_null()) {
+                entry.as_object_mut().unwrap().remove("Ipv6CidrBlock");
+                entry["CidrBlock"] = json!("10.42.2.20/32");
+            }
+        });
+    }
+
     /// The stack of [`Eg::s9`] with both relays, the messenger on the private one and the VMs moved there
     /// (`RELAY_ENTRANCES=moved`): the answers of tests/fixtures/egress/private and what the stack records of them.
     fn moved(&self) {
@@ -398,6 +417,9 @@ impl Eg {
         self.s9();
         for e in fs::read_dir(fixtures().join("private")).unwrap().flatten() {
             fs::copy(e.path(), self.answers.join(e.file_name())).unwrap();
+        }
+        if !VMS_HAVE_IPV6 {
+            self.vms_with_ipv4();
         }
         edit_answer(self, "ec2.describe-vpc-endpoints.json", |d| {
             d["VpcEndpoints"][0]["RouteTableIds"] = json!([PROXY_RTB, PRIVATE_RTB]);
@@ -413,7 +435,7 @@ impl Eg {
             s.vpc_id = Some(VPC.into());
             s.vpc_ipv6_block = Some("2001:db8:1234:1a00::/56".into());
             s.relay_address = Some(PRIVATE_IPV6.into());
-            s.relay_vm_address = Some(format!("[{PRIVATE_IPV6}]:7443"));
+            s.relay_vm_address = Some(if VMS_HAVE_IPV6 { format!("[{PRIVATE_IPV6}]:7443") } else { "10.42.2.20:7443".into() });
             s.bastion_ipv6 = Some(BASTION_IPV6.into());
             s.relay_instance_id = Some(PRIVATE_INSTANCE.into());
             s.relay_security_group_id = Some(PRIVATE_SG.into());
@@ -702,6 +724,8 @@ fn status_flags_any_ipv6_before_the_private_relays_network() {
 /// by name; the record of another stage judges the same answers by that stage's rules.
 #[test]
 fn status_judges_the_private_relay_beside_the_old_one() {
+    // The VMs' network that this ai-env expects, and the other one.
+    let (protocols, to_relay) = if VMS_HAVE_IPV6 { (["DualStack", "IPv4"], format!("{PRIVATE_IPV6}/128")) } else { (["IPv4", "DualStack"], "10.42.2.20/32".to_string()) };
     let t = Eg::new();
     t.moved();
     t.status_answer(" applied=yes");
@@ -713,9 +737,9 @@ fn status_judges_the_private_relay_beside_the_old_one() {
     }
     assert_eq!(rows(&o).iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(), want);
     for (check, says) in [
-        ("connector", "DualStack, [MicroVm]".to_string()),
+        ("connector", format!("{}, [MicroVm]", protocols[0])),
         ("relay-routes", format!("{PRIVATE_RTB}: ::/0 → eigw-0123456789abcdef0, {BASTION_IPV6}/128 → pcx-0123456789abcdef0")),
-        ("vm-sg", format!("tcp 7443 → 10.42.0.20/32 and tcp 7443 → {PRIVATE_IPV6}/128 and tcp 8443 → {PRIVATE_IPV6}/128 only")),
+        ("vm-sg", format!("tcp 7443 → 10.42.0.20/32 and tcp 7443 → {to_relay} and tcp 8443 → {to_relay} only")),
         ("relay-sg", format!("{PRIVATE_SG}: ingress tcp 443 from {BASTION_IPV6}/128, tcp 7443 from {VM_SG}")),
         ("old-relay-sg", format!("{RELAY_SG}: ingress tcp 443 from 0.0.0.0/0, tcp 7443 from {VM_SG}")),
         ("vpc-peering", "pcx-0123456789abcdef0: active, the bastion's".to_string()),
@@ -735,7 +759,7 @@ fn status_judges_the_private_relay_beside_the_old_one() {
         assert_eq!(bad, want.iter().map(|r| format!("DRIFT {r}")).collect::<Vec<_>>(), "{name}: {text}");
         fs::write(t.answers.join(&file), green).unwrap();
     };
-    drift("lambda-core.get-network-connector", &|d| d["Configuration"]["VpcEgressConfiguration"]["NetworkProtocol"] = json!("IPv4"), &["connector"]);
+    drift("lambda-core.get-network-connector", &|d| d["Configuration"]["VpcEgressConfiguration"]["NetworkProtocol"] = json!(protocols[1]), &["connector"]);
     drift("route-tables", &|d| d["RouteTables"][3]["Routes"].as_array_mut().unwrap().push(json!({"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-0123456789abcdef0"})), &["relay-routes"]);
     drift("route-tables", &|d| d["RouteTables"][1]["Routes"].as_array_mut().unwrap().push(json!({"DestinationIpv6CidrBlock": "::/0", "GatewayId": "igw-0123456789abcdef0"})), &["proxy-routes", "ipv6-routes"]);
     drift("network-interfaces.2", &|d| d["NetworkInterfaces"][0]["Association"] = json!({"PublicIp": "198.51.100.9"}), &["relay-endpoint"]);
@@ -1842,15 +1866,18 @@ fn status_with_the_messenger_expects_its_port_and_its_endpoint() {
     let recorded = ai_env_cli::bridge::infra::read_infra_state(&t.paths()).unwrap().unwrap();
     t.edit_state(|s| (s.messenger_table, s.dynamodb_endpoint_id, s.dynamodb_endpoint_policy_sha256) = (None, None, None));
     let (bad, text) = t.not_ok();
-    assert_eq!(bad, ["DRIFT relay-routes", "DRIFT vm-nacl", "DRIFT vm-sg", "DRIFT relay-sg", "DRIFT ipv6-sgs", "DRIFT vpc-endpoints"], "the record does not know the messenger yet: {text}");
+    // The VMs' rule for its port has an IPv6 range only where the VMs have IPv6.
+    let ipv6: &[&str] = if VMS_HAVE_IPV6 { &["DRIFT ipv6-sgs"] } else { &[] };
+    assert_eq!(bad, [&["DRIFT relay-routes", "DRIFT vm-nacl", "DRIFT vm-sg", "DRIFT relay-sg"], ipv6, &["DRIFT vpc-endpoints"]].concat(), "the record does not know the messenger yet: {text}");
     t.edit_state(|s| *s = recorded);
     let (bad, text) = t.not_ok();
     assert_eq!(bad, Vec::<String>::new(), "{text}");
     assert!(text.contains(&format!("tcp 8443 from {BASTION_IPV6}/128, tcp 8443 from {VM_SG}")) && text.contains(&format!("{DYNAMODB_VPCE}: the one DynamoDB gateway endpoint, on {PRIVATE_RTB} only")), "{text}");
     let endpoints = fs::read(t.answers.join("ec2.describe-vpc-endpoints.json")).unwrap();
+    let groups = fs::read(t.answers.join("ec2.describe-security-groups.json")).unwrap();
     edit_answer(&t, "ec2.describe-security-groups.json", |d| d["SecurityGroups"][4]["IpPermissions"].as_array_mut().unwrap().retain(|r| r["FromPort"] != 8443));
     assert_eq!(t.not_ok().0, ["DRIFT relay-sg"], "the port is gone");
-    fs::copy(fixtures().join("private/ec2.describe-security-groups.json"), t.answers.join("ec2.describe-security-groups.json")).unwrap();
+    fs::write(t.answers.join("ec2.describe-security-groups.json"), groups).unwrap();
     edit_answer(&t, "ec2.describe-vpc-endpoints.json", |d| drop(d["VpcEndpoints"].as_array_mut().unwrap().pop()));
     assert_eq!(t.not_ok().0, ["DRIFT vpc-endpoints"], "the endpoint is gone");
     fs::write(t.answers.join("ec2.describe-vpc-endpoints.json"), endpoints).unwrap();

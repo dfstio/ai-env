@@ -390,6 +390,13 @@ const NETWORK_PARTS = [
 const SERVER_PARTS = [PRIVATE_INSTANCE, BOOT, BINARY, BINARY_PARAMETER];
 /** The VMs' rules to the private relay, by the name that its address has in them. */
 const vmRules = (peer: string) => [7443, 8443].map((port) => `${T_EGRESS}::ai-env-vm-egress-to-${peer}-tcp-${port}`);
+const nameOf = (key: string) => key.slice(key.lastIndexOf("::") + 2);
+/** What follows from `vmNetwork`: how the VMs' rules name the relay, whether their connector changes with its server, and the address that they get. */
+const vmsBy = (network: EgressConfig["vmNetwork"]) => network === "DualStack"
+    ? { network, rules: vmRules("relay-ipv6"), connector: [CONNECTOR], endpoint: "[2001:db8:1234:5602::20]:7443", other: "IPv4" as const }
+    : { network, rules: vmRules("10.42.2.20-32"), connector: [], endpoint: "10.42.2.20:7443", other: "DualStack" as const };
+/** As this checkout's egress-config.json has it: the walk, its way back and the wrong things go by it. The other one is walked up to the VMs' move. */
+const VMS = vmsBy(loadEgressConfig(path.join(__dirname, "..", "egress-config.json")).vmNetwork), SIX = VMS.network === "DualStack";
 const M = "ai-env-messenger";
 /** The messenger's parts beside the VMs' rule: the ones of the role are called as the role. */
 const MESSENGER_PARTS = [
@@ -459,7 +466,7 @@ const [IGW_ID, EIGW_ID, VM_TABLE_ID, PROXY_TABLE_ID] = ["InternetGateway-ai-env-
 const [ANYWHERE_GUARD, ANYWHERE_PLAN] = ["the private relay takes nothing from anywhere", "the private relay takes nothing from anywhere"];
 const ONE_ADDRESS = "a rule of the VM security group names one address";
 const VMS_64 = "2001:db8:1234:5601::/64", RELAY_64 = "2001:db8:1234:5602::/64";
-const VM_RULE = vmRules("relay-ipv6")[0];
+const VM_RULE = VMS.rules[0];
 const rows = (v: unknown) => v as Props[];
 const WRONG: Wrong[] = [
     { what: "a rule from 0.0.0.0/0 into the private relay's group", key: HTTPS_IN, change: () => ({ cidrIpv6: null, cidrIpv4: "0.0.0.0/0" }), guard: ANYWHERE_GUARD, plan: ANYWHERE_PLAN },
@@ -488,18 +495,20 @@ const WRONG: Wrong[] = [
     { what: "an IPv6 route in the VMs' table", key: `${T_RT}::ai-env-egress-vms`, change: () => ({ routes: [{ ipv6CidrBlock: "::/0", egressOnlyGatewayId: EIGW_ID }] }), guard: "the VM route table must have no route", plan: "the VM route table must have no route" },
     { what: "IPv6 for the proxy's table", key: `${T_RT}::ai-env-egress-proxy`, change: (i) => ({ routes: [...rows(i.routes), { ipv6CidrBlock: "::/0", gatewayId: IGW_ID }] }), guard: "the proxy route table must have exactly", plan: "the proxy route table must have exactly" },
     { what: "the VMs' rule to port 443 of the private relay", key: VM_RULE, change: () => ({ fromPort: 443, toPort: 443 }), guard: "VM security group allows exactly", plan: "VM security group allows exactly" },
-    { what: "the VMs' rule to the private relay's network", key: VM_RULE, change: () => ({ cidrIpv6: RELAY_64 }), guard: "one address (/128)", plan: "one address (/128)" },
+    { what: "the VMs' rule to the private relay's network", key: VM_RULE, change: () => ({ cidrIpv4: null, cidrIpv6: RELAY_64 }), guard: "one address (/128)", plan: "one address (/128)" },
     { what: "the VMs' rule to its IPv4 network", key: VM_RULE, change: () => ({ cidrIpv6: null, cidrIpv4: "10.42.2.0/24" }), guard: ONE_ADDRESS, plan: ONE_ADDRESS },
-    { what: "the VMs' rule to another address of the relay's network", key: VM_RULE, change: () => ({ cidrIpv6: "2001:db8:1234:5602::21/128" }), guard: "is not the egress ipv6:address/128", plan: "is not 2001:db8:1234:5602::20/128" },
+    SIX
+        ? { what: "the VMs' rule to another address of the relay's network", key: VM_RULE, change: () => ({ cidrIpv6: "2001:db8:1234:5602::21/128" }), guard: "is not the egress ipv6:address/128", plan: "is not 2001:db8:1234:5602::20/128" }
+        : { what: "the VMs' rule to another address of the relay's network", key: VM_RULE, change: () => ({ cidrIpv4: "10.42.2.21/32" }), guard: "VM security group allows exactly", plan: "VM security group allows exactly" },
     { what: "the peering connection of another id", key: ACCEPTER, change: () => ({ vpcPeeringConnectionId: "pcx-0fedcba9876543210" }), guard: "vpcPeeringConnectionId must be", plan: "the bastion's connection vpcPeeringConnectionId" },
     { what: "another setting of the peering connection", key: ACCEPTER, change: () => ({ accepter: { allowRemoteVpcDnsResolution: true } }), guard: "input accepter is outside", plan: "input accepter must be unset" },
     { what: "IPv6 for the proxy's subnet", key: `${T_SUBNET}::ai-env-egress-proxy`, change: () => ({ ipv6CidrBlock: "2001:db8:1234:5600::/64" }), guard: "input ipv6CidrBlock is outside", plan: "input ipv6CidrBlock must be unset" },
     { what: "the relay's network for the VMs' subnet", key: VM_SUBNET, change: () => ({ ipv6CidrBlock: RELAY_64 }), guard: "is not the egress ipv6:vms", plan: `is not ${VMS_64}` },
     { what: "public addresses in the relay's subnet", key: `${T_SUBNET}::ai-env-egress-relay`, change: () => ({ mapPublicIpOnLaunch: true }), guard: "mapPublicIpOnLaunch must be false", plan: "subnet ai-env-egress-relay mapPublicIpOnLaunch" },
     { what: "IPv6 for whatever is made in the VMs' subnet", key: VM_SUBNET, change: () => ({ assignIpv6AddressOnCreation: true }), guard: "input assignIpv6AddressOnCreation is outside", plan: "input assignIpv6AddressOnCreation must be unset" },
-    { what: "the VMs' network ACL open for the relay's network", key: VM_NACL, change: (i) => ({ egress: rows(i.egress).map((r) => (r.ipv6CidrBlock === undefined ? r : { ...r, ipv6CidrBlock: RELAY_64 })) }), guard: "network ACL must allow exactly", plan: "network ACL must allow exactly" },
+    { what: "the VMs' network ACL open for the relay's network", key: VM_NACL, change: (i) => ({ egress: rows(i.egress).map((r) => (r.ruleNo !== 120 ? r : SIX ? { ...r, ipv6CidrBlock: RELAY_64 } : { ...r, cidrBlock: "10.42.2.0/24" })) }), guard: "network ACL must allow exactly", plan: "network ACL must allow exactly" },
     { what: "the VMs' network ACL open for the relay's port 443", key: VM_NACL, change: (i) => ({ egress: rows(i.egress).map((r) => (r.ruleNo === 120 ? { ...r, fromPort: 443, toPort: 443 } : r)) }), guard: "network ACL must allow exactly", plan: "network ACL must allow exactly" },
-    { what: "the connector with IPv4 alone", key: CONNECTOR, change: (i) => ({ configuration: { vpcEgressConfiguration: { ...((i.configuration as Props).vpcEgressConfiguration as Props), networkProtocol: "IPv4" } } }), guard: "networkProtocol must be DualStack", plan: "connector networkProtocol" },
+    { what: `the connector with ${VMS.other}`, key: CONNECTOR, change: (i) => ({ configuration: { vpcEgressConfiguration: { ...((i.configuration as Props).vpcEgressConfiguration as Props), networkProtocol: VMS.other } } }), guard: `networkProtocol must be ${VMS.network}`, plan: "connector networkProtocol" },
     { what: "the S3 endpoint on the VMs' table too", key: S3, change: (i) => ({ routeTableIds: [...(i.routeTableIds as string[]), VM_TABLE_ID] }), guard: "routeTableIds must be exactly", plan: "S3 endpoint routeTableIds count" },
     { what: "the S3 endpoint on the VMs' table in place of the relay's", key: S3, change: (i) => ({ routeTableIds: [(i.routeTableIds as string[])[0], VM_TABLE_ID] }), guard: "is not the egress rt:relay", plan: `routeTableIds ${VM_TABLE_ID} is no route table of` },
     { what: "the messenger's endpoint on the proxy's table", key: `${T_ENDPOINT}::${M}`, change: () => ({ routeTableIds: [PROXY_TABLE_ID] }), guard: "is not the egress rt:relay", plan: `routeTableIds ${PROXY_TABLE_ID} is not` },
@@ -530,7 +539,7 @@ function guardCases(t: Test, at: Checkout, both: Word, network: Word, wanted: (w
     cases.push({ what: "the private relay frozen", key: PRIVATE_INSTANCE, change: {}, ignoreChanges: ["ami", "userData"], says: "ignoreChanges must be exactly [ami]" });
     cases.push({ what: "the private relay's binary frozen", key: BINARY_PARAMETER, change: {}, ignoreChanges: ["insecureValue"], says: "ignoreChanges must be exactly []" });
     // What a stack does not have at a step: there the inventory refuses it.
-    const early: GuardCase[] = [...SERVER_PARTS, ...vmRules("relay-ipv6"), ACCEPTER, HTTPS_IN, ...MESSENGER_PARTS].map((key) => ({ what: `before its step: ${key}`, key, change: now(both.state, key), ignoreChanges: [], says: "not in the stack inventory" }));
+    const early: GuardCase[] = [...SERVER_PARTS, ...VMS.rules, ACCEPTER, HTTPS_IN, ...MESSENGER_PARTS].map((key) => ({ what: `before its step: ${key}`, key, change: now(both.state, key), ignoreChanges: [], says: "not in the stack inventory" }));
     for (const [where, word, all] of [["both relays", both, cases], ["the network alone", network, early]] as const) {
         const chosen = all.filter((c) => wanted(c.what));
         if (chosen.length === 0) continue;
@@ -583,10 +592,10 @@ function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering"
     add("the proxy deleted", w.clean, "a delete step, which is none of a stack without", (p) => { stepOf(p, `${T_INSTANCE}::ai-env-egress-proxy`).op = "delete"; });
     add("the messenger turned off on a finished stack", w.clean, "a delete step, which is none of a stack without", (p) => p.steps.push(gone(`aws:dynamodb/table:Table::${M}`, w.clean)));
     add("a resource that the stack must not have", w.vms, "not in the stack inventory: ai-env-other", (p) => {
-        const s = stepOf(p, VM_RULE), urn = s.urn.replace("ai-env-vm-egress-to-relay-ipv6-tcp-7443", "ai-env-other");
+        const s = stepOf(p, VM_RULE), urn = s.urn.replace(nameOf(VM_RULE), "ai-env-other");
         p.steps.push({ op: "create", urn, newState: { ...s.newState!, urn } });
     });
-    add("a rule missing from the plan", w.vms, "missing from the plan: ai-env-vm-egress-to-relay-ipv6-tcp-7443", (p) => { p.steps.splice(p.steps.indexOf(stepOf(p, VM_RULE)), 1); });
+    add("a rule missing from the plan", w.vms, `missing from the plan: ${nameOf(VM_RULE)}`, (p) => { p.steps.splice(p.steps.indexOf(stepOf(p, VM_RULE)), 1); });
     add("another role than a worker's deleted", w.vms, "aws:iam/role:Role ai-env-other: a delete step", (p) => p.steps.push(gone("aws:iam/role:Role::ai-env-other", w.vms)));
     for (const key of [
         "aws:ec2/vpc:Vpc::ai-env-egress", VM_SUBNET, `${T_SUBNET}::ai-env-egress-relay`, RELAY_ROUTES, `${T_RT}::ai-env-egress-vms`, `${T_SG}::${OWN}`, HTTPS_IN, VM_RULE, VM_NACL, CONNECTOR, `${T_EIGW}::ai-env-egress`,
@@ -742,10 +751,10 @@ function test(out: string, repo: string, only: string[]): void {
     }, old);
     const peering = word(t, "peering", today, network.state, { entrances: "public", bastion }, { create: [ACCEPTER, HTTPS_IN], update: [RELAY_ROUTES], total: 110 }, old);
     // The VMs' subnet is not among them, forward or back: it keeps its /64, which AWS takes from no subnet in use.
-    const bothUpdates = [VM_NACL, CONNECTOR, S3, BUDGET, RELAY_ROLE_POLICY, OPS];
+    const bothUpdates = [VM_NACL, ...VMS.connector, S3, BUDGET, RELAY_ROLE_POLICY, OPS];
     // ai-env-ops names the private relay's instance, so its new text is not known before that one is there.
     const relay = word(t, "relay", today, peering.state, { entrances: "both", ...on }, {
-        create: [...SERVER_PARTS, ...vmRules("relay-ipv6"), ...MESSENGER_PARTS], update: bothUpdates, total: 130,
+        create: [...SERVER_PARTS, ...VMS.rules, ...MESSENGER_PARTS], update: bothUpdates, total: 130,
     }, old, { names: POLICIES.filter((p) => p !== "ai-env-ops"), update: [] });
     const vms = word(t, "vms", today, relay.state, { entrances: "moved", ...on }, { total: 130 }, old);
     const close = word(t, "close", today, vms.state, { entrances: "private", ...on }, { delete: [OLD_DOOR], total: 129 }, OLD_PARTS);
@@ -759,8 +768,8 @@ function test(out: string, repo: string, only: string[]): void {
     equal("network: outputs", pick(network.state, ...spoken), ["public", address, null, oldId, "10.42.0.20", null, publicIp, null, null]);
     equal("peering: outputs", pick(peering.state, ...spoken), ["public", address, null, oldId, "10.42.0.20", null, publicIp, ...door6]);
     equal("relay: outputs", pick(relay.state, ...spoken), ["both", address, "10.42.0.20:7443", newId, "10.42.2.20", oldId, publicIp, ...door6]);
-    equal("vms: outputs", pick(vms.state, ...spoken), ["moved", address, `[${address}]:7443`, newId, "10.42.2.20", oldId, publicIp, ...door6]);
-    equal("clean: outputs", pick(clean.state, ...spoken), ["done", address, `[${address}]:7443`, newId, "10.42.2.20", null, null, ...door6]);
+    equal("vms: outputs", pick(vms.state, ...spoken), ["moved", address, VMS.endpoint, newId, "10.42.2.20", oldId, publicIp, ...door6]);
+    equal("clean: outputs", pick(clean.state, ...spoken), ["done", address, VMS.endpoint, newId, "10.42.2.20", null, null, ...door6]);
     equal("network: the VPC's outputs", pick(network.state, "vpcId", "vpcIpv6Block"), ["vpc-1", BLOCK]);
     // The old relay's hash and version are the ones of the binary it runs, whatever this checkout has.
     equal("network: the hash of the old relay's binary", pick(network.state, "relayArtifactSha256"), [sha256("relay live")]);
@@ -773,7 +782,7 @@ function test(out: string, repo: string, only: string[]): void {
     const back2 = word(t, "back, from moved to both", today, back.state, { entrances: "both", ...on }, { total: 130 }, old);
     equal("back, from moved to both: only two outputs change", changedOutputs(back.state, back2.state), ["relayEntrances", "relayVmAddress"]);
     word(t, "back, from both to public", today, back2.state, { entrances: "public", bastion }, {
-        delete: [...SERVER_PARTS, ...vmRules("relay-ipv6"), ...MESSENGER_PARTS], update: bothUpdates, total: 110,
+        delete: [...SERVER_PARTS, ...VMS.rules, ...MESSENGER_PARTS], update: bothUpdates, total: 110,
     }, old);
 
     console.log("a finished stack:");
@@ -792,15 +801,16 @@ function test(out: string, repo: string, only: string[]): void {
     }, []);
     const everything = t.run("a new stack: preview", today, [], { entrances: "done" }).plan;
     const news = word(t, "a new stack, without bastion and messenger", today, [], { entrances: "done" }, { create: ops(everything, "create"), total: 98 }, []);
-    equal("a new stack: outputs", pick(news.state, ...spoken), ["done", address, `[${address}]:7443`, newId, "10.42.2.20", null, null, null, null]);
+    equal("a new stack: outputs", pick(news.state, ...spoken), ["done", address, VMS.endpoint, newId, "10.42.2.20", null, null, null, null]);
 
-    console.log("the VMs with IPv4 alone (vmNetwork IPv4):");
-    const fallback: Checkout = { dir: t.copy("fallback", { vmNetwork: "IPv4" }), root: today.root };
-    const four = word(t, "relay", fallback, peering.state, { entrances: "both", ...on }, {
-        create: [...SERVER_PARTS, ...vmRules("10.42.2.20-32"), ...MESSENGER_PARTS], update: bothUpdates.filter((k) => k !== CONNECTOR), total: 130,
+    const two = vmsBy(VMS.other);
+    console.log(`the VMs with the other network (vmNetwork ${two.network}):`);
+    const other: Checkout = { dir: t.copy("other", { vmNetwork: two.network }), root: today.root };
+    const both2 = word(t, "relay", other, peering.state, { entrances: "both", ...on }, {
+        create: [...SERVER_PARTS, ...two.rules, ...MESSENGER_PARTS], update: [...bothUpdates.filter((k) => k !== CONNECTOR), ...two.connector], total: 130,
     }, old);
-    const four2 = word(t, "vms", fallback, four.state, { entrances: "moved", ...on }, { total: 130 }, old);
-    equal("vms with IPv4 alone: outputs", pick(four2.state, "relayVmAddress", "relayAddress"), ["10.42.2.20:7443", address]);
+    const vms2 = word(t, "vms", other, both2.state, { entrances: "moved", ...on }, { total: 130 }, old);
+    equal("vms with the other network: outputs", pick(vms2.state, "relayVmAddress", "relayAddress"), [two.endpoint, address]);
 
     guardCases(t, today, relay, network, wanted);
     planCases(t, { start: start.state, network, peering, relay, vms, close, clean, fresh }, wanted);

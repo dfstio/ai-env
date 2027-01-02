@@ -31,7 +31,7 @@
   "relaySubnetCidr": "10.42.2.0/24",
   "relayPrivateIp": "10.42.2.20",
   "relayResolvers6": ["2606:4700:4700::1111", "2620:fe::fe"],
-  "vmNetwork": "DualStack",
+  "vmNetwork": "IPv4",
   "privateRelayInstanceType": "t4g.micro",
   "privateRelaySecurityGroupName": "ai-env-private-relay"
 }

@@ -15,7 +15,7 @@
 use super::common::*;
 use ai_env_cli::bridge::config::{BridgeConfig, Paths};
 use ai_env_cli::bridge::doctor::{row_egress, row_infra_state};
-use ai_env_cli::bridge::egress::{internet_egress_arn, ConnectorAlias};
+use ai_env_cli::bridge::egress::{internet_egress_arn, ConnectorAlias, VMS_HAVE_IPV6};
 use ai_env_cli::bridge::infra::read_infra_state;
 use ai_env_cli::bridge::wrapper::ProbeRow;
 use ai_env_cli::commands::{DoctorLine, Tag};
@@ -703,6 +703,7 @@ fn status_records_the_private_relay_and_refuses_the_outputs_of_two_stages() {
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let mut v = outputs("eu-central-1");
+    let for_vms = if VMS_HAVE_IPV6 { "[2001:db8:1234:1a02::20]:7443" } else { "10.42.2.20:7443" };
     for (k, value) in [
         ("relayInstanceId", serde_json::json!("i-0123456789abcdef2")),
         ("relayPrivateIp", serde_json::json!("10.42.2.20")),
@@ -714,7 +715,7 @@ fn status_records_the_private_relay_and_refuses_the_outputs_of_two_stages() {
         ("vpcId", serde_json::json!("vpc-0123456789abcdef0")),
         ("vpcIpv6Block", serde_json::json!("2001:db8:1234:1a00::/56")),
         ("relayAddress", serde_json::json!("2001:db8:1234:1a02::20")),
-        ("relayVmAddress", serde_json::json!("[2001:db8:1234:1a02::20]:7443")),
+        ("relayVmAddress", serde_json::json!(for_vms)),
         ("bastionIpv6", serde_json::json!("2001:db8:77::10")),
         ("bastionIpv4", serde_json::json!("198.51.100.7")),
         ("bastionUser", serde_json::json!("jump-relay")),
@@ -734,7 +735,7 @@ fn status_records_the_private_relay_and_refuses_the_outputs_of_two_stages() {
         ("vpc_id", "vpc-0123456789abcdef0"),
         ("vpc_ipv6_block", "2001:db8:1234:1a00::/56"),
         ("relay_address", "2001:db8:1234:1a02::20"),
-        ("relay_vm_address", "[2001:db8:1234:1a02::20]:7443"),
+        ("relay_vm_address", for_vms),
         ("bastion_ipv6", "2001:db8:77::10"),
         ("bastion_ipv4", "198.51.100.7"),
         ("bastion_user", "jump-relay"),
@@ -749,7 +750,7 @@ fn status_records_the_private_relay_and_refuses_the_outputs_of_two_stages() {
     for (k, value, said) in [
         ("relayEntrances", "public", "stack output relayPrivateIp \"10.42.2.20\" is not 10.42.0.20, "),
         ("relayEntrances", "half", "stack output relayEntrances \"half\" is not one of public, both, moved, private, done: update ai-env"),
-        ("relayVmAddress", "10.42.0.20:7443", "stack output relayVmAddress \"10.42.0.20:7443\" is not [2001:db8:1234:1a02::20]:7443, "),
+        ("relayVmAddress", "10.42.0.20:7443", &format!("stack output relayVmAddress \"10.42.0.20:7443\" is not {for_vms}, ")),
         ("relayAddress", "2001:db8:1234:1a03::20", "stack output relayAddress \"2001:db8:1234:1a03::20\" is not 2001:db8:1234:1a02::20, "),
     ] {
         let mut bad = v.clone();

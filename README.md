@@ -663,10 +663,10 @@ literals, names that resolve to private, loopback or link-local addresses, clien
 subnet. The second (S13) is the relay's port for VMs, 7443, which answers only the relay's catalog and
 calls, behind TLS 1.3 and a session token the Mac minted (stage S13, below); a vpc spawn's `no_proxy`
 holds the relay's two private IPv4 addresses, the old relay's and the new one's, and its name, so it never
-goes through squid. VMs reach the relay over IPv6: each has an address of the VPC's own block, no route
-leads out of the VPC, and the one rule for IPv6 names the relay's address alone (`vmNetwork` in
-`infra/egress-config.json`: `DualStack`, or `IPv4`, which reaches it at 10.42.2.20 and gives the VMs no
-IPv6). The VPC has no Amazon DNS
+goes through squid. VMs reach the private relay at 10.42.2.20, its address inside the VPC, and have no IPv6
+(`vmNetwork` in `infra/egress-config.json`: `IPv4`; with `DualStack` each has an address of the VPC's own IPv6
+block, and the one rule for IPv6 names the relay's address alone). No route leads out of the VPC either way.
+The VPC has no Amazon DNS
 (`enableDnsSupport` off; DHCP hands out public resolvers that only the proxy may reach), so a VM
 resolves nothing itself; its tools go through the proxy
 (`ai-env egress env` prints `https_proxy` and friends). The only DNS a VM reaches is the platform's
@@ -3136,10 +3136,12 @@ same size takes the swapfile's place soon after each start (below), and counts a
 
 **Egress.** The VM security group and the VM subnet's network ACL let TCP 7443 (with the messenger also 8443) out to the
 relay's one address, and the replies in, and nothing else of it. A way out of a VM over IPv6 would go around the web proxy,
-so IPv6 is only where the relay needs it: the VPC has one block of Amazon's; the relay's subnet has its third /64 and the
-VMs' subnet its second one, for the way to the relay alone (the subnet keeps it also while no VM has an address of it: AWS
+so IPv6 is only where the relay needs it: the VPC has one block of Amazon's, and the relay's subnet its third /64. The VMs'
+subnet has the second one, which no VM gets an address of with `vmNetwork` `IPv4` (the subnet keeps it all the same: AWS
 takes none from a subnet in use). The VMs' route table has no route at all, the proxy's only
-`0.0.0.0/0`, the proxy's subnet no IPv6, and `::/0` goes to the egress-only gateway from the relay's subnet alone. Choose
+`0.0.0.0/0`, the proxy's subnet no IPv6, and `::/0` goes to the egress-only gateway from the relay's subnet alone.
+MicroVMs have `IPv4`: in a test with a `DualStack` connector on 1 January 2027, three of three ended within seconds of their
+start, with "Run lifecycle hook timed out", while the same image starts with an `IPv4` connector. Choose
 `vmNetwork` before `RELAY_ENTRANCES=both`: it is in the names of rules, so a later change would replace them, which the plan
 check refuses.
 
@@ -3151,9 +3153,9 @@ stack may have, and any other address, route, rule or network ACL entry is drift
 |---|---|
 | `vpc` | one IPv6 block, Amazon's, the recorded one |
 | `ipv6-routes` | one `::/0`, in the relay's route table, to the egress-only gateway, which lets nobody in |
-| `ipv6-sgs` | IPv6 ranges in no group but the relay's, and in the VMs' the relay's address alone |
+| `ipv6-sgs` | IPv6 ranges in no group but the relay's; with `DualStack` also in the VMs', the relay's address alone |
 | `peering` | none, or the bastion's alone, active; one that nobody accepted carries nothing and is only named |
-| `connector`, `enis` | the network protocol of `vmNetwork`, and at most one IPv6 address on each interface |
+| `connector`, `enis` | the network protocol of `vmNetwork`; no IPv6 address on an interface, with `DualStack` at most one |
 | `endpoints` | S3's on the proxy's and the relay's route tables, with the messenger DynamoDB's on the relay's |
 | `relay-sg` | 443 and 8443 from the bastion's address, 7443 and 8443 from the VMs |
 | `relay-endpoint` | the relay at its private address, with its one IPv6 address and no public one |

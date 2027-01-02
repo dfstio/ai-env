@@ -8,6 +8,7 @@ use super::common::*;
 use super::relay::*;
 use super::relay_ipv6::{Stack, BASTION, BLOCK, PROGRAM};
 use super::temp_values::{aws_secret, echoes, random_alnum, sts_key_id};
+use ai_env_cli::bridge::egress::{VMS_HAVE_IPV6, VM_NETWORK};
 use ai_env_cli::bridge::infra::Entrances;
 use ai_env_relay::messenger::settings::Wanted;
 use serde_json::{json, Value};
@@ -195,6 +196,7 @@ console.log(JSON.stringify({
         &[("RT_BASTION", BASTION)],
     );
     let from_the_bastion = "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-private-relay-from-bastion-tcp-8443";
+    let for_the_vms = format!("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-{}-tcp-8443", RELAY_FOR_VMS.trim_end_matches("/128").replace('/', "-"));
     let want = [
         "aws:cloudwatch/logGroup:LogGroup messenger-log-group",
         "aws:dynamodb/table:Table ai-env-messenger",
@@ -208,7 +210,7 @@ console.log(JSON.stringify({
         "aws:s3/bucketPublicAccessBlock:BucketPublicAccessBlock ai-env-messenger",
         "aws:s3/bucketServerSideEncryptionConfiguration:BucketServerSideEncryptionConfiguration ai-env-messenger",
         "aws:s3/bucketVersioning:BucketVersioning ai-env-messenger",
-        "aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-relay-ipv6-tcp-8443",
+        for_the_vms.as_str(),
         "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-private-relay-from-ai-env-vm-egress-tcp-8443",
         from_the_bastion,
     ];
@@ -226,10 +228,10 @@ console.log(JSON.stringify({
     };
     let only_the_bastion = json!(["ingress", {"cidr": format!("{}/128", bastion["ipv6"].as_str().unwrap())}]);
     assert_eq!(peers("private"), [only_the_bastion, json!(["ingress", {"sg": "vm"}])]);
-    assert_eq!(peers("vm"), [json!(["egress", {"cidr": "relay-ipv6/128"}])]);
+    assert_eq!(peers("vm"), [json!(["egress", {"cidr": RELAY_FOR_VMS}])]);
     assert_eq!(peers("proxy"), Vec::<Value>::new());
     let out = &r["entries"]["egress"];
-    assert_eq!((&r["entries"]["ingress"], out.as_array().unwrap().len(), &out[0]["fromPort"], &out[0]["toPort"], &out[0]["cidr"]), (&json!([]), 1, &json!(8443), &json!(8443), &json!("relay-ipv6/128")));
+    assert_eq!((&r["entries"]["ingress"], out.as_array().unwrap().len(), &out[0]["fromPort"], &out[0]["toPort"], &out[0]["cidr"]), (&json!([]), 1, &json!(8443), &json!(8443), &json!(RELAY_FOR_VMS)));
     assert_eq!((&r["same"], &r["on"], &r["off"]), (&json!(true), &json!(""), &json!("")), "nothing but these");
     assert!(r["port"].as_str().unwrap().contains("relayPort 8443 is the messenger's port: the relay's port for the VMs must be another"), "{}", r["port"]);
     assert!(r["undeclared"].as_str().unwrap().contains("the private relay security group allows exactly 9 rules"), "the port without the messenger: {}", r["undeclared"]);
@@ -241,10 +243,11 @@ console.log(JSON.stringify({
 
 // ---- the relay's boot text ----
 
-/// The boot files as relay.ts renders them, without the messenger and with it.
+/// The boot files as private-relay.ts renders them for the checkout's `vmNetwork`, without the messenger and with it.
 fn boot_files() -> (Value, Value) {
     let r = node(
-        "const net = { address6: '2001:db8:1234:1a02::20', bastion6: '2001:db8:77::10', vmNetwork: 'DualStack', vmCidr: '2001:db8:1234:1a01::/64' };\n\
+        "const vmCidr = cfg.vmNetwork === 'IPv4' ? cfg.vmSubnetCidr : '2001:db8:1234:1a01::/64';\n\
+         const net = { address6: '2001:db8:1234:1a02::20', bastion6: '2001:db8:77::10', vmNetwork: cfg.vmNetwork, vmCidr };\n\
          console.log(JSON.stringify([undefined, '123456789012'].map((a) => rs.renderRelayFiles(cfg, 'eu-central-1', net, path.join(infra, 'relay'), undefined, a))));",
         &[("AI_ENV_REPO_ROOT", REPO)],
     );
@@ -266,9 +269,10 @@ fn the_boot_script_adds_the_messenger_after_the_relay_is_up() {
         assert_eq!(off[file], on[file], "{body}: the same with the messenger");
     }
 
-    // The settings, on the one line that writes relay.env.
+    // The settings, on the one line that writes relay.env. With IPv4 for the VMs its one socket takes both families, since the
+    // bastion comes over IPv6.
     let settings = [
-        "AI_ENV_RELAY_MESSENGER_ADDR=[2001:db8:1234:1a02::20]:8443",
+        if VMS_HAVE_IPV6 { "AI_ENV_RELAY_MESSENGER_ADDR=[2001:db8:1234:1a02::20]:8443" } else { "AI_ENV_RELAY_MESSENGER_ADDR=[::]:8443" },
         "AI_ENV_RELAY_MESSENGER_REGION=eu-central-1",
         "AI_ENV_RELAY_MESSENGER_TABLE=ai-env-messenger",
         "AI_ENV_RELAY_MESSENGER_BUCKET=ai-env-messenger-123456789012",
@@ -703,7 +707,7 @@ fn program() -> Vec<Value> {
         "load('budget.js').createBudget({ email: 'you@example.com', limitUsd: '40' }, 'eu-central-1', tags, providers.aws, true);\nconst settled = ",
     );
     assert_ne!(with_the_budget, PROGRAM);
-    Stack::of(&with_the_budget, Entrances::Done, "DualStack").resources
+    Stack::of(&with_the_budget, Entrances::Done, VM_NETWORK).resources
 }
 
 /// Whether `r` is one of the messenger's parts.

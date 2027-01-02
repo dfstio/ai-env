@@ -10,6 +10,7 @@
 //! documents are I-R77's placeholders; every TLS pair is random bytes in PEM blocks, made when a test asks for it
 //! (I-R78). Nothing reaches AWS or the network, and every child runs under common's deadline.
 use super::common::*;
+use ai_env_cli::bridge::egress::VMS_HAVE_IPV6;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -248,14 +249,14 @@ console.log(JSON.stringify({
 }));"#,
         &[],
     );
-    let ingress = "the VM subnet's network ACL must allow exactly 3 ingress rules, TCP 1024-65535 10.42.0.10/32 (100), TCP 1024-65535 10.42.0.20/32 (110), TCP 1024-65535 relay-ipv6/128 (120), got ";
-    let egress = "the VM subnet's network ACL must allow exactly 3 egress rules, TCP 3128 10.42.0.10/32 (100), TCP 7443 10.42.0.20/32 (110), TCP 7443 relay-ipv6/128 (120), got ";
+    let ingress = format!("the VM subnet's network ACL must allow exactly 3 ingress rules, TCP 1024-65535 10.42.0.10/32 (100), TCP 1024-65535 10.42.0.20/32 (110), TCP 1024-65535 {RELAY_FOR_VMS} (120), got ");
+    let egress = format!("the VM subnet's network ACL must allow exactly 3 egress rules, TCP 3128 10.42.0.10/32 (100), TCP 7443 10.42.0.20/32 (110), TCP 7443 {RELAY_FOR_VMS} (120), got ");
     for k in ["ordered", "reversedIn", "reversedOut", "reversedBoth"] {
         assert_eq!(r[k], "", "{k}: the same entries in another order pass");
     }
-    for (k, want) in [("thirdIn", ingress), ("missingIn", ingress), ("renumberedIn", ingress), ("narrowIn", ingress), ("thirdOut", egress), ("missingOut", egress), ("renumberedOut", egress)] {
+    for (k, want) in [("thirdIn", &ingress), ("missingIn", &ingress), ("renumberedIn", &ingress), ("narrowIn", &ingress), ("thirdOut", &egress), ("missingOut", &egress), ("renumberedOut", &egress)] {
         let got = r[k].as_str().unwrap();
-        assert!(got.starts_with(want), "{k}: {got}");
+        assert!(got.starts_with(want.as_str()), "{k}: {got}");
     }
 }
 
@@ -397,6 +398,9 @@ console.log(JSON.stringify({ none: inv(cfg), firewall: inv({ ...cfg, dnsMode: 'f
     )
 }
 
+/// The private relay in the VMs' rules, by the checkout's `vmNetwork`: the spec writes its IPv6 address as `relay-ipv6`.
+pub(super) const RELAY_FOR_VMS: &str = if VMS_HAVE_IPV6 { "relay-ipv6/128" } else { "10.42.2.20/32" };
+
 /// What the private relay adds to a finished stack in every mode, without a bastion: its part of the network, its server, and
 /// what both relays share (role, profile, log group).
 const RELAY_INVENTORY: [(&str, &str); 24] = [
@@ -420,7 +424,7 @@ const RELAY_INVENTORY: [(&str, &str); 24] = [
     ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", "ai-env-private-relay-to-2606-4700-4700--1111-128-tcp-53"),
     ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", "ai-env-private-relay-to-2620-fe--fe-128-udp-53"),
     ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", "ai-env-private-relay-to-2620-fe--fe-128-tcp-53"),
-    ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", "ai-env-vm-egress-to-relay-ipv6-tcp-7443"),
+    ("aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule", if VMS_HAVE_IPV6 { "ai-env-vm-egress-to-relay-ipv6-tcp-7443" } else { "ai-env-vm-egress-to-10.42.2.20-32-tcp-7443" }),
     ("aws:ec2/instance:Instance", "ai-env-private-relay"),
     ("aws:ssm/parameter:Parameter", "ai-env-relay-binary"),
     ("aws:ec2/subnet:Subnet", "ai-env-egress-vms"),

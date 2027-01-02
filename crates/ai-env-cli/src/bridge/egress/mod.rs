@@ -141,7 +141,7 @@ pub const RELAY_RESOLVERS6: [&str; 2] = ["2606:4700:4700::1111", "2620:fe::fe"];
 /// The private relay's host part in its subnet's IPv6 network, as in its IPv4 address (infra/egress-spec.ts `ipv6Plan`).
 pub const RELAY_IPV6_HOST: u16 = 0x20;
 /// How a VM reaches the private relay: `DualStack`, by its IPv6 address, or `IPv4`, by [`PRIVATE_RELAY_IP`].
-pub const VM_NETWORK: &str = "DualStack";
+pub const VM_NETWORK: &str = "IPv4";
 /// [`VM_NETWORK`] as the judges take it, so that a test asks them both ways.
 pub const VMS_HAVE_IPV6: bool = matches!(VM_NETWORK.as_bytes(), b"DualStack");
 /// S13: the relay's private port: the VM security group's second egress rule.
