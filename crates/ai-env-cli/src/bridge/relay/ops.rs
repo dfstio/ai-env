@@ -4,12 +4,17 @@
 //! `status` answer within a second, with its time left and, for one `--detach` started, its log; go-live W1: and the
 //! egress check recorded for the image version a new VM runs, from this Mac's files); `--local` stops there. Then,
 //! as the operator (the `ai-env as` key, else
-//! `credentials/ops.env` and its one Touch ID): the instance (state, addresses), SSM's ping and a plain TCP
-//! connect to `<public ip>:443` when it runs (informational, LD-WM15: no TLS dial, and no byte sent, so no fault,
-//! R-102), the newest `ev:"status"` line of the relay's request log in CloudWatch (B-12), what the relay refused in
-//! the last hour and a root volume near full (§RS.3.2 row 4, never the exit code), the three lists in one
-//! `get-parameters`, the peers list and the access list in one each of their own, and the two lists of agent tokens in
-//! another (until a deploy the ops policy cannot read them, and IAM refuses a whole call for one such name).
+//! `credentials/ops.env` and its one Touch ID): the instance (state, addresses), SSM's ping, the newest `ev:"status"` line
+//! of the relay's request log in CloudWatch (B-12), what the relay refused in the last hour and a root volume near full
+//! (§RS.3.2 row 4, never the exit code), the three lists in one `get-parameters`, the peers list and the access list in
+//! one each of their own, and the two lists of agent tokens in another (until a deploy the ops policy cannot read them, and
+//! IAM refuses a whole call for one such name).
+//!
+//! Which relay, says `relay_entrances` of `state/infra.toml`. The old one has a public address: a plain TCP connect to
+//! `<public ip>:443` tells whether it takes this Mac (informational, LD-WM15: no TLS dial, and no byte sent, so no fault,
+//! R-102). The private one has none and may have none: this Mac's way there is the tunnel, whose rows stand below its own,
+//! and with it a flood of connections that prove nothing warns. While there are both, the private one is the one that
+//! `start`, `stop` and `instance` mean, and the old one has rows of its own (`old_instance`) and the peers list.
 //! Findings are `[NO ]` and exit 1: this Mac's session key is not an in-force token signer under
 //! `[relay].worker_id`, a list does not parse, the instance is not running, the peers list is absent or holds no
 //! entry in force, a worker in force has no client certificate under a relay that requires one, this Mac's token signer
@@ -23,15 +28,18 @@
 //! scaled by the lab knob; a relay that stops answers VM relay tools `unavailable`, and workers keep dialing until it
 //! starts again.
 use super::agent::{runs_detached, time_left, RENEW_BELOW_S};
-use super::cli::{audit, note, runtime, say, shell_word, RelayCtx};
+use super::cli::{audit, is_instance_id, note, runtime, say, shell_word, RelayCtx, HINT};
 use super::keys::{read_notes, MacKeyNotes};
-use super::params::{access_day, fp16, overlaps, restricted_in, restricted_mark, restricted_reached, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX, WIDE_BELOW};
+use super::params::{access_day, fp16, overlaps, restricted_in, restricted_mark, restricted_reached, widest, write_access_cache, MAC_LABEL, RESTRICTED_DAYS_MAX};
+use super::way;
 use crate::bridge::audit::event::{RELAY_START, RELAY_STOP};
 use crate::bridge::awscli::aws_json;
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
 use crate::bridge::egress::ops::{self, arr, text, Wait};
-use crate::bridge::egress::{local_pass, EgressVerified, LocalPass, RELAY_LOG_GROUP};
-use crate::bridge::infra::read_infra_state;
+use crate::bridge::egress::{local_pass, EgressVerified, LocalPass, PRIVATE_RELAY_IP, RELAY_LOG_GROUP};
+use crate::bridge::infra::{read_infra_state, Entrances};
+use crate::bridge::messenger::status::messenger_row;
+use crate::commands::{DoctorLine, Tag};
 use crate::errors::{CliError, Result};
 use crate::store::Keystore;
 use crate::wire::time::{rfc3339_utc, unix_now, unix_now_ms};
@@ -70,6 +78,9 @@ const TLS_FAILED_REASON: &str = "tls_failed";
 /// How many of them in the hour warn (§RS.3.2 row 4): such a worker writes about one a minute and, alone on its address,
 /// never reaches a ban (R-101), while each `relay status` probe writes one with no fault (R-102).
 const TLS_FAILED_WARN: u64 = 10;
+/// A growth of more than this in the hour of either port's connections that a limit ended before they proved anything: a
+/// worker that starts again and again makes a few, somebody who floods makes thousands.
+const FLOOD_WARN: u64 = 100;
 /// What the agent has to answer `status` in (WM-R47).
 const AGENT_WAIT: Duration = Duration::from_secs(1);
 /// go-live W1: with this much left or less, the egress record's row warns; `make start`'s `egress check --if-due 24`
@@ -81,7 +92,7 @@ const AGENT_KEY_DUE_S: u64 = 30 * 86_400;
 
 /// What a row says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
+pub(crate) enum Mark {
     Ok,
     /// A finding: exit 1.
     No,
@@ -116,19 +127,29 @@ impl Mark {
 
 /// The rows of one `status` run, and its JSON (WM-R47, §RS.3.2, R-146): always the eight keys `instance`, `workers`,
 /// `token_signers`, `grants`, `peers`, `access`, `status` and `mac`, `null` for what was not read (`--local`, a failed
-/// read, a list that does not parse). `status` is the verdict and the rows; the relay's newest status line (B-12) rides in
-/// `instance.status_line`, the refused hour in `instance.refused`, the disk in `instance.disk_full`.
+/// read, a list that does not parse, the peers list once no relay has one). `status` is the verdict and the rows; the relay's
+/// newest status line (B-12) rides in `instance.status_line`, the refused hour in `instance.refused`, the disk in
+/// `instance.disk_full`. A ninth, `old_instance`, is there while the old relay runs beside the private one. `ai-env messenger
+/// status` has rows, marks and exits of the same kind, and keys of its own.
 #[derive(Default)]
-struct Report {
-    rows: Vec<(Mark, String)>,
-    doc: serde_json::Map<String, Value>,
+pub(crate) struct Report {
+    /// The command, for its error.
+    what: &'static str,
+    /// The keys that `--json`'s object always has.
+    keys: &'static [&'static str],
+    pub(crate) rows: Vec<(Mark, String)>,
+    pub(crate) doc: serde_json::Map<String, Value>,
 }
 
 /// The keys of `--json`'s object.
 const JSON_KEYS: [&str; 8] = ["instance", "workers", "token_signers", "grants", "peers", "access", "status", "mac"];
 
 impl Report {
-    fn row(&mut self, mark: Mark, line: impl Into<String>) {
+    pub(crate) fn of(what: &'static str, keys: &'static [&'static str]) -> Report {
+        Report { what, keys, ..Report::default() }
+    }
+
+    pub(crate) fn row(&mut self, mark: Mark, line: impl Into<String>) {
         self.rows.push((mark, line.into()));
     }
 
@@ -148,27 +169,27 @@ impl Report {
     }
 
     /// The rows, one per line.
-    fn print_rows(&self) {
+    pub(crate) fn print_rows(&self) {
         for (mark, line) in &self.rows {
             say(&format!("{} {line}", mark.bracket()));
         }
     }
 
     /// The rows (or the JSON), then the exit: 1 for a finding, else 7 for a failed read, else 0.
-    fn finish(mut self, json: bool) -> Result<()> {
+    pub(crate) fn finish(mut self, json: bool) -> Result<()> {
         let verdict = self.verdict();
         if json {
             self.doc.insert("status".into(), json!({"verdict": verdict, "rows": self.rows.iter().map(|(m, l)| json!({"mark": m.word(), "text": l})).collect::<Vec<_>>()}));
-            for key in JSON_KEYS {
-                self.doc.entry(key).or_insert(Value::Null);
+            for key in self.keys {
+                self.doc.entry(*key).or_insert(Value::Null);
             }
             say(&serde_json::to_string_pretty(&Value::Object(std::mem::take(&mut self.doc))).unwrap_or_default());
         } else {
             self.print_rows();
         }
         match verdict {
-            "findings" => Err(CliError::Msg("relay status: see the [NO ] rows".into())),
-            "unknown" => Err(CliError::Aws("relay status: some reads failed (the [?? ] rows)".into())),
+            "findings" => Err(CliError::Msg(format!("{}: see the [NO ] rows", self.what))),
+            "unknown" => Err(CliError::Aws(format!("{}: some reads failed (the [?? ] rows)", self.what))),
             _ => Ok(()),
         }
     }
@@ -273,7 +294,7 @@ pub(crate) fn agent_status(paths: &Paths) -> Option<AgentStatus> {
 pub fn cmd_status(store: &Keystore, json: bool, local: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     let cfg = BridgeConfig::load(&paths)?.unwrap_or_default();
-    let mut report = Report::default();
+    let mut report = Report::of("relay status", &JSON_KEYS);
     let notes = mac_rows(&paths, &mut report);
     if local {
         return report.finish(json);
@@ -282,10 +303,11 @@ pub fn cmd_status(store: &Keystore, json: bool, local: bool) -> Result<()> {
     // error says why. `--json` prints no partial object; its exit and stderr say why, and `--local` shows them.
     let remote = RelayCtx::load().and_then(|ctx| {
         let instance = ctx.instance()?;
+        let entrances = ctx.state.entrances().map_err(|e| CliError::Msg(format!("relay status: {e}")))?;
         ctx.operator("relay status")?;
-        Ok((ctx, instance))
+        Ok((ctx, instance, entrances))
     });
-    let (ctx, instance) = match remote {
+    let (ctx, instance, entrances) = match remote {
         Ok(found) => found,
         Err(e) => {
             if !json {
@@ -294,12 +316,76 @@ pub fn cmd_status(store: &Keystore, json: bool, local: bool) -> Result<()> {
             return Err(e);
         }
     };
-    let stance = instance_rows(&ctx, &instance, &mut report);
+    let old = Door::Public { recorded: ctx.state.relay_public_ip.as_deref(), beside: entrances.has_private() };
+    let serving = if entrances.has_private() { Door::Bastion { address: ctx.state.relay_address.as_deref() } } else { old };
+    let stance = instance_rows(&instance, serving, &mut report);
+    if entrances.has_private() {
+        way_rows(way::rows(), &mut report);
+        if !entrances.closed() {
+            old_relay_rows(ctx.state.relay_old_instance_id.as_deref(), old, &mut report);
+        }
+    }
     let grants = list_rows(&cfg, notes.as_ref(), stance, &mut report);
-    peer_rows(&mut report);
+    match entrances {
+        Entrances::Public => peer_rows("the relay", &mut report),
+        Entrances::Both | Entrances::Moved => peer_rows("the old relay", &mut report),
+        // No relay reads the list any more.
+        Entrances::Private | Entrances::Done => {}
+    }
     access_rows(&paths, &cfg.relay, &mut report);
     agent_rows(store, &paths, &cfg, grants.as_deref(), &mut report);
     report.finish(json)
+}
+
+/// How workers reach a relay, by which its rows differ.
+#[derive(Debug, Clone, Copy)]
+enum Door<'a> {
+    /// The old relay: a public address (`recorded`: `state/infra.toml`'s, shown when AWS names none) and a list of networks.
+    /// `beside`: it is the private relay that `relay_instance_id` names, and `start` starts.
+    Public { recorded: Option<&'a str>, beside: bool },
+    /// The private relay: through the bastion alone, to its IPv6 address (`address`, the recorded one).
+    Bastion { address: Option<&'a str> },
+}
+
+impl Door<'_> {
+    fn is_bastion(self) -> bool {
+        matches!(self, Door::Bastion { .. })
+    }
+}
+
+/// The tunnel's rows, as the doctor has them.
+fn way_rows(lines: Vec<DoctorLine>, report: &mut Report) {
+    for line in lines {
+        match line {
+            DoctorLine::Row { tag, text } => report.row(
+                match tag {
+                    Tag::Ok => Mark::Ok,
+                    Tag::No => Mark::No,
+                    Tag::Warn => Mark::Warn,
+                    Tag::Skip => Mark::Note,
+                },
+                text,
+            ),
+            DoctorLine::Plain(text) => report.row(Mark::Note, text),
+        }
+    }
+}
+
+/// The old relay's rows beside the private one's, each named as its own, and `old_instance`.
+fn old_relay_rows(instance: Option<&str>, door: Door<'_>, report: &mut Report) {
+    let Some(instance) = instance.filter(|id| is_instance_id(id)) else {
+        report.row(Mark::No, format!("old relay: state/infra.toml has no relay_old_instance_id: run {HINT}"));
+        return;
+    };
+    let mut its = Report::default();
+    instance_rows(instance, door, &mut its);
+    if let Some(line) = its.doc.get("instance").and_then(|i| i.get("status_line")).filter(|l| l.is_object()).cloned() {
+        agent_line_rows(&line, &mut its);
+    }
+    for (mark, text) in its.rows {
+        report.row(mark, format!("old relay: {text}"));
+    }
+    report.doc.insert("old_instance".into(), its.doc.remove("instance").unwrap_or(Value::Null));
 }
 
 /// What the newest status line says of the workers' client certificates (R-132, RO-3).
@@ -307,7 +393,7 @@ pub fn cmd_status(store: &Keystore, json: bool, local: bool) -> Result<()> {
 enum CertStance {
     /// `client_certs: true`: the relay refuses a worker without one.
     Required,
-    /// No `peers_version`: a relay from before the relay security plan, which refuses a list with `tls_fp` and unloads
+    /// No `peers_version` in the old relay's line: a relay from before the relay security plan, which refuses a list with `tls_fp` and unloads
     /// its whole whitelist, so no certificate may be issued yet (RO-3).
     TooEarly,
     /// A `peers_version` and no `client_certs` key: a relay that asks for no client certificate, so part D's is not
@@ -319,19 +405,20 @@ enum CertStance {
 }
 
 impl CertStance {
-    fn of(line: Option<&Value>) -> CertStance {
+    fn of(line: Option<&Value>, door: Door<'_>) -> CertStance {
         match line {
             Some(l) if l.get("client_certs").and_then(Value::as_bool) == Some(true) => CertStance::Required,
-            Some(l) if l.get("peers_version").is_none() => CertStance::TooEarly,
+            // The private relay has no peers list, whatever its age.
+            Some(l) if !door.is_bastion() && l.get("peers_version").is_none() => CertStance::TooEarly,
             Some(l) if l.get("client_certs").is_none() => CertStance::Unasked,
             _ => CertStance::Later,
         }
     }
 }
 
-/// The instance, and when it runs, SSM's ping, the TCP probe, the status line, the refused hour and the disk: what
-/// the newest status line says of the workers' certificates.
-fn instance_rows(ctx: &RelayCtx, instance: &str, report: &mut Report) -> CertStance {
+/// The instance, and when it runs, SSM's ping, the TCP probe of a public address, the status line, the refused hour and the
+/// disk: what the newest status line says of the workers' certificates.
+fn instance_rows(instance: &str, door: Door<'_>, report: &mut Report) -> CertStance {
     let doc = match ops::instance(instance) {
         Ok(d) => d,
         Err(e) => {
@@ -342,29 +429,66 @@ fn instance_rows(ctx: &RelayCtx, instance: &str, report: &mut Report) -> CertSta
     };
     let state = doc.get("State").map(|s| text(s, "Name").to_string()).unwrap_or_default();
     let private_ip = text(&doc, "PrivateIpAddress").to_string();
-    let public_ip = Some(text(&doc, "PublicIpAddress")).filter(|ip| !ip.is_empty()).map(str::to_string).or_else(|| ctx.state.relay_public_ip.clone()).unwrap_or_default();
     let shown = |ip: &str| if ip.is_empty() { "-".to_string() } else { ip.to_string() };
-    let mut inst = json!({"id": instance, "state": state, "private_ip": private_ip, "public_ip": public_ip, "refused": null, "disk_full": null});
+    let public_ip = text(&doc, "PublicIpAddress").to_string();
+    let mut inst = json!({"id": instance, "state": state, "private_ip": private_ip, "refused": null, "disk_full": null});
+    let (addresses, wrong) = match door {
+        Door::Public { recorded, .. } => {
+            let public_ip = if public_ip.is_empty() { recorded.unwrap_or_default().to_string() } else { public_ip };
+            let addresses = format!("private {}, public {}", shown(&private_ip), shown(&public_ip));
+            inst["public_ip"] = json!(public_ip);
+            (addresses, None)
+        }
+        Door::Bastion { address } => {
+            let ipv6 = ops::ipv6_of(&doc);
+            let said = if public_ip.is_empty() { "no public address".to_string() } else { format!("public {public_ip}") };
+            inst["public_ip"] = json!(Some(&public_ip).filter(|ip| !ip.is_empty()));
+            inst["ipv6"] = json!(ipv6.first());
+            (format!("private {}, IPv6 {}, {said}", shown(&private_ip), shown(&ipv6.join(" and "))), not_private(&private_ip, &ipv6, &public_ip, address))
+        }
+    };
     if state != "running" {
-        report.row(Mark::No, format!("instance {instance}: {state} (private {}, public {}): {}", shown(&private_ip), shown(&public_ip), not_running_cure(&state)));
+        report.row(Mark::No, format!("instance {instance}: {state} ({addresses}): {}", not_running_cure(&state, door)));
         report.doc.insert("instance".into(), inst);
         return CertStance::Later;
     }
-    report.row(Mark::Ok, format!("instance {instance}: running (private {}, public {})", shown(&private_ip), shown(&public_ip)));
+    match wrong {
+        None => report.row(Mark::Ok, format!("instance {instance}: running ({addresses})")),
+        Some(why) => report.row(Mark::No, format!("instance {instance}: running ({addresses}): {why}")),
+    }
     match ops::ssm_ping(instance) {
         Ok(Some(ping)) if ping == "Online" => report.row(Mark::Ok, "ssm: Online".to_string()),
         Ok(Some(ping)) => report.row(Mark::Warn, format!("ssm: {ping}")),
         Ok(None) => report.row(Mark::Warn, "ssm: the instance is not registered with SSM".to_string()),
         Err(e) => report.row(Mark::Unknown, format!("ssm: {e}")),
     }
-    inst["probe"] = json!(probe(&public_ip, report));
-    let line = status_line(instance, report);
-    let stance = CertStance::of(line.as_ref());
+    if !door.is_bastion() {
+        inst["probe"] = json!(probe(inst["public_ip"].as_str().unwrap_or_default(), report));
+    }
+    let line = status_line(instance, door, report);
+    let stance = CertStance::of(line.as_ref(), door);
     inst["status_line"] = line.unwrap_or(Value::Null);
-    inst["refused"] = refused_hour(instance, report).unwrap_or(Value::Null);
+    inst["refused"] = refused_hour(instance, door, report).unwrap_or(Value::Null);
     inst["disk_full"] = disk_full(instance, report);
     report.doc.insert("instance".into(), inst);
     stance
+}
+
+/// What is wrong with the addresses of the private relay: any public one, and an IPv6 address other than the recorded one,
+/// which the bastion, the VMs' rules and this Mac's tunnel name.
+fn not_private(private_ip: &str, ipv6: &[&str], public_ip: &str, address: Option<&str>) -> Option<String> {
+    if !public_ip.is_empty() {
+        return Some("this relay must have no public address: ai-env egress status, then redeploy the stack".to_string());
+    }
+    if private_ip != PRIVATE_RELAY_IP {
+        return Some(format!("the stack's relay is at {PRIVATE_RELAY_IP}: {HINT}"));
+    }
+    let same = |a: &str| a.parse::<std::net::Ipv6Addr>().ok();
+    match (ipv6, address.and_then(same)) {
+        (_, None) => Some(format!("state/infra.toml has no relay_address: {HINT}")),
+        ([one], Some(want)) if same(one) == Some(want) => None,
+        (_, Some(want)) => Some(format!("the bastion and the VMs reach it at {want} alone: {HINT}, or redeploy the stack")),
+    }
 }
 
 /// A plain TCP probe of `<public ip>:443` (LD-WM15, §RS.3.2 row 2): informational, never the exit code.
@@ -405,10 +529,12 @@ fn probe_failed(at: std::net::SocketAddr, e: &std::io::Error, report: &mut Repor
 }
 
 /// What a state other than `running` asks for: a terminated instance cannot start, and state/infra.toml names the old
-/// one after a deploy replaced it (LD-R66).
-fn not_running_cure(state: &str) -> &'static str {
+/// one after a deploy replaced it (LD-R66); `ai-env relay start` starts one relay alone.
+fn not_running_cure(state: &str, door: Door<'_>) -> &'static str {
     if matches!(state, "terminated" | "shutting-down") {
         "state/infra.toml names an instance a deploy replaced: make infra-status WRITE=1"
+    } else if matches!(door, Door::Public { beside: true, .. }) {
+        "ai-env relay start is for the private relay: start this one in the EC2 console while workers still dial it"
     } else {
         "ai-env relay start"
     }
@@ -436,29 +562,37 @@ fn closed_within(stream: &std::net::TcpStream, wait: Duration) -> bool {
 }
 
 /// The newest `ev:"status"` line of the relay's request log in the last 10 minutes (B-12, R-67): its row, and
-/// the line itself for `--json` (ids, versions, counts and ages only).
-fn status_line(instance: &str, report: &mut Report) -> Option<Value> {
-    let doc = match log_events(instance, "requests", STATUS_WINDOW_MS, r#"{ $.ev = "status" }"#) {
+/// the line itself for `--json` (ids, versions, counts and ages only). Of the private relay the lines of the last hour are
+/// read, for what they say of a flood ([`flood_row`]).
+fn status_line(instance: &str, door: Door<'_>, report: &mut Report) -> Option<Value> {
+    let window = if door.is_bastion() { REFUSED_WINDOW_MS } else { STATUS_WINDOW_MS };
+    let now_ms = unix_now_ms();
+    let doc = match log_events(instance, "requests", window, r#"{ $.ev = "status" }"#) {
         Ok(d) => d,
         Err(e) => {
             report.row(Mark::Unknown, format!("relay: the status line could not be read ({e})"));
             return None;
         }
     };
-    let newest = arr(&doc, "events")
+    let mut lines: Vec<(u64, Value)> = arr(&doc, "events")
         .iter()
         .filter_map(|e| Some((e.get("timestamp").and_then(Value::as_u64).unwrap_or(0), serde_json::from_str::<Value>(e.get("message")?.as_str()?).ok()?)))
         .filter(|(_, line)| line.get("ev").and_then(Value::as_str) == Some("status"))
-        .max_by_key(|(at, _)| *at);
-    let Some((_, line)) = newest else {
+        .collect();
+    lines.sort_by_key(|(at, _)| *at);
+    if door.is_bastion() {
+        flood_row(&lines, now_ms.saturating_sub(REFUSED_WINDOW_MS), report);
+    }
+    let Some((_, line)) = lines.pop().filter(|(at, _)| !door.is_bastion() || now_ms.saturating_sub(*at) <= STATUS_WINDOW_MS) else {
         report.row(Mark::Warn, "relay: no status line in 10 min".to_string());
         return None;
     };
     let field = |k: &str| line.get(k).map_or_else(|| "-".to_string(), |v| v.as_str().map_or_else(|| v.to_string(), str::to_string));
     // An older relay's line has no `peers_version`; one with no peers file loaded holds it empty (§RS.3.1).
     let peers = match line.get("peers_version").and_then(Value::as_str) {
-        Some(version) if !version.is_empty() => format!("{version} ({} s old)", field("peers_age_s")),
-        _ => "-".to_string(),
+        _ if door.is_bastion() => String::new(),
+        Some(version) if !version.is_empty() => format!(", peers {version} ({} s old)", field("peers_age_s")),
+        _ => ", peers -".to_string(),
     };
     // R-132: the row that tells part D's relay from the first deploy's, whose `relay_version` can be the same.
     let required = if line.get("client_certs").and_then(Value::as_bool) == Some(true) { "; client certificates required" } else { "" };
@@ -471,7 +605,7 @@ fn status_line(instance: &str, report: &mut Report) -> Option<Value> {
     report.row(
         Mark::Ok,
         format!(
-            "relay {}: {} tunnel(s), {} source(s) live; workers {} ({} s old), token-signers {} ({} s old), grants {} ({} s old), peers {peers}{required}{key_exchange}",
+            "relay {}: {} tunnel(s), {} source(s) live; workers {} ({} s old), token-signers {} ({} s old), grants {} ({} s old){peers}{required}{key_exchange}",
             field("relay_version"),
             field("tunnels"),
             field("sources_live"),
@@ -493,7 +627,45 @@ fn status_line(instance: &str, report: &mut Report) -> Option<Value> {
     if line.get("tls_loaded").and_then(Value::as_bool) == Some(false) {
         report.row(Mark::Warn, "relay: it holds no TLS config: it serves nobody (make relay-logs: a live file was refused, or relay=waiting-for-tls)".to_string());
     }
+    if let Some((mark, text)) = messenger_row(&line, unix_now()) {
+        report.row(mark, text);
+    }
     Some(line)
+}
+
+/// How far `key`, a count since the relay's start, grew in the hour that began at `from_ms`, from the status lines of that
+/// hour, oldest first. A relay that started meanwhile counts from 0 again: its age, not its count, says so, which may have
+/// passed the old one already.
+fn grown(lines: &[(u64, Value)], from_ms: u64, key: &str) -> u64 {
+    let of = |line: &Value, key: &str| line.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (mut sum, mut before): (u64, Option<(u64, u64)>) = (0, None);
+    for (at, line) in lines {
+        let (count, age) = (of(line, key), of(line, "uptime_s"));
+        sum += match before {
+            Some((was, old)) if age >= old => count.saturating_sub(was),
+            Some(_) => count,
+            // The first line of the hour: all of it is new when the relay is.
+            None if at.saturating_sub(age.saturating_mul(1000)) >= from_ms => count,
+            None => 0,
+        };
+        before = Some((count, age));
+    }
+    sum
+}
+
+/// A flood through the bastion, never the exit code: the connections that a limit of the relay ended before they proved
+/// anything, on the workers' port or the messenger's, over [`FLOOD_WARN`] in the hour. No address and no certificate tells
+/// who it is, so the cure is at the bastion, which knows its keys.
+fn flood_row(lines: &[(u64, Value)], from_ms: u64, report: &mut Report) {
+    for (key, port) in [("refused_unproven", "workers"), ("messenger_refused_unproven", "the messenger")] {
+        let count = grown(lines, from_ms, key);
+        if count > FLOOD_WARN {
+            report.row(
+                Mark::Warn,
+                format!("relay: {count} connections to its port for {port} proved nothing in the last hour: somebody with a key of the bastion's group floods the relay: take out that server's key and network in the bastion's configuration"),
+            );
+        }
+    }
 }
 
 /// One `filter-log-events` of the relay's log group: `<instance>/<stream>`, the last `window_ms`, `pattern`.
@@ -503,16 +675,19 @@ fn log_events(instance: &str, stream: &str, window_ms: u64, pattern: &str) -> st
     aws_json("logs", &["filter-log-events", "--log-group-name", RELAY_LOG_GROUP, "--log-stream-names", stream.as_str(), "--start-time", start.as_str(), "--filter-pattern", pattern])
 }
 
-/// What the relay refused or cut in the last hour (§RS.3.2 row 4, R-139).
+/// What the relay refused or cut in the last hour (§RS.3.2 row 4, R-139). The private relay sees one address for every
+/// worker, the bastion's, so there the client certificates tell them apart.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Refused {
+    /// The private relay's lines: `M` and `B` count certificates.
+    by_cert: bool,
     /// `N`: the refused tunnel lines, plus their `suppressed`.
     handshakes: u64,
-    /// `M`: distinct `peer` values among those tunnel lines.
-    addresses: usize,
+    /// `M`: distinct `peer` (`cert`) values among those tunnel lines.
+    parties: usize,
     /// `P`: the peer lines but the public face's allowlist refusals, plus their `suppressed`.
     connections: u64,
-    /// `B`: distinct `peer` values of the peer lines whose reason is `banned`.
+    /// `B`: distinct `peer` (`cert`) values of the peer lines whose reason is `banned`.
     banned: usize,
     /// `U`: the public face's `no_peers` and `not_in_peers` lines, plus their `suppressed`.
     unlisted: u64,
@@ -524,17 +699,17 @@ struct Refused {
 
 impl Refused {
     /// The counts of request-log lines. Any other line (the filter's to leave out) counts nothing.
-    fn of<'a>(lines: impl Iterator<Item = &'a Value>) -> Refused {
+    fn of<'a>(lines: impl Iterator<Item = &'a Value>, by_cert: bool) -> Refused {
         let word = |line: &'a Value, key: &str| line.get(key).and_then(Value::as_str).unwrap_or("");
-        let (mut out, mut addresses, mut banned) = (Refused::default(), BTreeSet::new(), BTreeSet::new());
+        let (mut out, mut parties, mut banned) = (Refused { by_cert, ..Refused::default() }, BTreeSet::new(), BTreeSet::new());
         let mut reasons: BTreeMap<&str, u64> = BTreeMap::new();
         for line in lines {
             let counted = 1 + line.get("suppressed").and_then(Value::as_u64).unwrap_or(0);
-            let (peer, reason) = (word(line, "peer"), word(line, "reason"));
+            let (party, reason) = (word(line, if by_cert { "cert" } else { "peer" }), word(line, "reason"));
             match word(line, "ev") {
                 "tunnel" if word(line, "outcome") == "refused" => {
                     out.handshakes += counted;
-                    addresses.insert(peer);
+                    parties.insert(party);
                 }
                 "peer" if word(line, "face") == "public" && UNLISTED_REASONS.contains(&reason) => {
                     out.unlisted += counted;
@@ -543,7 +718,7 @@ impl Refused {
                 "peer" => {
                     out.connections += counted;
                     if reason == "banned" {
-                        banned.insert(peer);
+                        banned.insert(party);
                     }
                     if reason == TLS_FAILED_REASON && word(line, "face") == "public" {
                         out.tls_failed += counted;
@@ -553,10 +728,10 @@ impl Refused {
             }
             *reasons.entry(reason).or_default() += 1;
         }
-        addresses.remove("");
+        parties.remove("");
         banned.remove("");
         reasons.remove("");
-        (out.addresses, out.banned) = (addresses.len(), banned.len());
+        (out.parties, out.banned) = (parties.len(), banned.len());
         let mut top: Vec<(&str, u64)> = reasons.into_iter().collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         out.top = top.into_iter().take(3).map(|(reason, count)| (reason.to_string(), count)).collect();
@@ -568,22 +743,32 @@ impl Refused {
     fn row(&self) -> (Mark, String) {
         let top = if self.top.is_empty() { "none".to_string() } else { self.top.iter().map(|(reason, count)| format!("{reason} {count}")).collect::<Vec<_>>().join(", ") };
         let mark = if self.handshakes > 0 || self.banned > 0 || self.tls_failed >= TLS_FAILED_WARN { Mark::Warn } else { Mark::Ok };
-        let text = format!(
-            "refused in the last hour: {} handshake(s) from {} address(es), {} connection(s) refused or cut, {} address(es) banned, {} connection(s) from unlisted addresses; top reasons: {top}",
-            self.handshakes, self.addresses, self.connections, self.banned, self.unlisted
-        );
+        let text = if self.by_cert {
+            format!(
+                "refused in the last hour: {} handshake(s) with {} certificate(s), {} connection(s) refused or cut, {} certificate(s) banned; top reasons: {top}",
+                self.handshakes, self.parties, self.connections, self.banned
+            )
+        } else {
+            format!(
+                "refused in the last hour: {} handshake(s) from {} address(es), {} connection(s) refused or cut, {} address(es) banned, {} connection(s) from unlisted addresses; top reasons: {top}",
+                self.handshakes, self.parties, self.connections, self.banned, self.unlisted
+            )
+        };
         (mark, text)
     }
 
     /// `instance.refused`.
     fn doc(&self) -> Value {
         let top: Vec<Value> = self.top.iter().map(|(reason, count)| json!({"reason": reason, "count": count})).collect();
-        json!({"handshakes": self.handshakes, "addresses": self.addresses, "connections": self.connections, "banned": self.banned, "unlisted": self.unlisted, "tls_failed": self.tls_failed, "top": top})
+        if self.by_cert {
+            return json!({"handshakes": self.handshakes, "certificates": self.parties, "connections": self.connections, "banned": self.banned, "tls_failed": self.tls_failed, "top": top});
+        }
+        json!({"handshakes": self.handshakes, "addresses": self.parties, "connections": self.connections, "banned": self.banned, "unlisted": self.unlisted, "tls_failed": self.tls_failed, "top": top})
     }
 }
 
 /// The refused hour's row, never the exit code, and `instance.refused`; `None` when it could not be read.
-fn refused_hour(instance: &str, report: &mut Report) -> Option<Value> {
+fn refused_hour(instance: &str, door: Door<'_>, report: &mut Report) -> Option<Value> {
     let doc = match log_events(instance, "requests", REFUSED_WINDOW_MS, REFUSED_FILTER) {
         Ok(d) => d,
         Err(e) => {
@@ -592,7 +777,7 @@ fn refused_hour(instance: &str, report: &mut Report) -> Option<Value> {
         }
     };
     let lines: Vec<Value> = arr(&doc, "events").iter().filter_map(|e| serde_json::from_str(e.get("message")?.as_str()?).ok()).collect();
-    let refused = Refused::of(lines.iter());
+    let refused = Refused::of(lines.iter(), door.is_bastion());
     let (mark, text) = refused.row();
     report.row(mark, text);
     Some(refused.doc())
@@ -912,8 +1097,8 @@ fn sole_key_row(cfg: &BridgeConfig, notes: Option<&MacKeyNotes>, in_force: bool,
 
 /// The peers list (§RS.3.2 row 8, R-97), in a `get-parameters` of its own: until RO-1's deploy the ops policy reads
 /// only S13's names, and IAM refuses a whole call for one name it does not allow, so a shared call would turn the other
-/// lists' rows into `[?? ]` too.
-fn peer_rows(report: &mut Report) {
+/// lists' rows into `[?? ]` too. `whose` relay reads it, for the rows.
+fn peer_rows(whose: &str, report: &mut Report) {
     let (got, _) = match ops::get_parameters(&[PEERS.to_string()]) {
         Ok(g) => g,
         Err(e) => {
@@ -922,7 +1107,7 @@ fn peer_rows(report: &mut Report) {
         }
     };
     let Some(param) = got.get(PEERS) else {
-        report.row(Mark::No, format!("{PEERS}: absent: the relay admits no worker (ai-env relay allow-ip creates it)"));
+        report.row(Mark::No, format!("{PEERS}: absent: {whose} admits no worker (ai-env relay allow-ip creates it)"));
         report.doc.insert("peers".into(), json!([]));
         return;
     };
@@ -937,7 +1122,7 @@ fn peer_rows(report: &mut Report) {
     let now = unix_now();
     let in_force = list.iter().filter(|p| now <= p.not_after_unix()).count();
     if in_force == 0 {
-        report.row(Mark::No, format!("{PEERS} v{n}: {} peer(s), none in force: the relay admits no worker", list.len()));
+        report.row(Mark::No, format!("{PEERS} v{n}: {} peer(s), none in force: {whose} admits no worker", list.len()));
     } else {
         report.row(Mark::Ok, format!("{PEERS} v{n}: {} peer(s), {in_force} in force", list.len()));
     }
@@ -947,8 +1132,9 @@ fn peer_rows(report: &mut Report) {
         if lapsed && p.label == MAC_LABEL {
             report.row(Mark::Warn, format!("peer {MAC_LABEL} lapsed at {}: this Mac's worker is refused (ai-env relay allow-ip --mine)", p.not_after));
         }
-        if !lapsed && p.network().1 < WIDE_BELOW {
-            report.row(Mark::Warn, format!("peer {} {} is wider than /16: it admits much of the internet (ai-env relay revoke-ip --label {})", p.label, p.cidr, p.label));
+        let widest = widest(p.network());
+        if !lapsed && p.network().1 < widest {
+            report.row(Mark::Warn, format!("peer {} {} is wider than /{widest}: it admits much of the internet (ai-env relay revoke-ip --label {})", p.label, p.cidr, p.label));
         }
     }
     let docs: Vec<Value> = list.iter().map(|p| json!({"label": p.label, "cidr": p.cidr, "not_after": p.not_after, "expired": now > p.not_after_unix()})).collect();
@@ -1163,7 +1349,8 @@ pub fn cmd_start() -> Result<()> {
     Ok(())
 }
 
-/// `ai-env relay stop` (WM-R49): `stop-instances`, then `stopped` within 300 s. No refusal.
+/// `ai-env relay stop` (WM-R49): `stop-instances`, then `stopped` within 300 s. No refusal. As `start` it means the relay of
+/// `relay_instance_id`: the private one from the moment it exists.
 pub fn cmd_stop() -> Result<()> {
     let ctx = RelayCtx::load()?;
     let instance = ctx.instance()?;
@@ -1178,7 +1365,12 @@ pub fn cmd_stop() -> Result<()> {
     }
     let took = ms();
     audit(&ctx.paths, RELAY_STOP, &[("id", instance.clone()), ("outcome", "stopped".into()), ("ms", took.clone())]);
-    say(&format!("relay {instance} stopped ({took} ms): VM relay tools answer unavailable and workers keep dialing until ai-env relay start"));
+    // Before the VMs move they dial the old relay, which this command leaves alone.
+    if matches!(ctx.state.entrances(), Ok(Entrances::Both)) {
+        say(&format!("relay {instance} stopped ({took} ms): the private relay, and the messenger with it, until ai-env relay start; VMs use the old one, which goes on"));
+    } else {
+        say(&format!("relay {instance} stopped ({took} ms): VM relay tools answer unavailable and workers keep dialing until ai-env relay start"));
+    }
     Ok(())
 }
 
@@ -1239,9 +1431,13 @@ mod tests {
         assert_eq!(mark, Mark::Warn);
         assert!(text.starts_with(&format!("probe: {at} did not accept a TCP connection within 3 s (")) && text.ends_with("); this Mac's network may block it, or its address is not in /ai-env/relay/peers (ai-env relay allow-ip --mine)"), "{text}");
         // A state other than running: a stopped instance starts; a replaced one cannot.
-        assert_eq!(not_running_cure("stopped"), "ai-env relay start");
-        assert_eq!(not_running_cure("terminated"), "state/infra.toml names an instance a deploy replaced: make infra-status WRITE=1");
-        assert_eq!(not_running_cure("shutting-down"), not_running_cure("terminated"));
+        let (old, beside, private) = (Door::Public { recorded: None, beside: false }, Door::Public { recorded: None, beside: true }, Door::Bastion { address: None });
+        assert_eq!((not_running_cure("stopped", old), not_running_cure("stopped", private)), ("ai-env relay start", "ai-env relay start"));
+        assert!(not_running_cure("stopped", beside).starts_with("ai-env relay start is for the private relay: "));
+        for door in [old, beside, private] {
+            assert_eq!(not_running_cure("terminated", door), "state/infra.toml names an instance a deploy replaced: make infra-status WRITE=1");
+            assert_eq!(not_running_cure("shutting-down", door), not_running_cure("terminated", door));
+        }
         // A server that writes first (no relay does) is open, and the wait for it ends the wait.
         let talker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let at: SocketAddr = talker.local_addr().unwrap();
@@ -1277,8 +1473,8 @@ mod tests {
             // A private address outside private_peers is no scanner of the internet: `P`, not `U`.
             line("private", "192.0.2.99", "not_in_peers", 0),
         ];
-        let refused = Refused::of(lines.iter());
-        assert_eq!((refused.handshakes, refused.addresses, refused.connections, refused.banned, refused.unlisted), (5, 2, 8, 1, 43));
+        let refused = Refused::of(lines.iter(), false);
+        assert_eq!((refused.handshakes, refused.parties, refused.connections, refused.banned, refused.unlisted), (5, 2, 8, 1, 43));
         // Ties by name; by line count, whatever each line suppressed; the allowlist's lines never.
         assert_eq!(refused.top, [("bad_signature".to_string(), 2), ("banned".to_string(), 2), ("auth_timeout".to_string(), 1)]);
         let (mark, text) = refused.row();
@@ -1286,23 +1482,23 @@ mod tests {
         assert_eq!(text, "refused in the last hour: 5 handshake(s) from 2 address(es), 8 connection(s) refused or cut, 1 address(es) banned, 43 connection(s) from unlisted addresses; top reasons: bad_signature 2, banned 2, auth_timeout 1");
         assert_eq!(refused.doc(), json!({"handshakes": 5, "addresses": 2, "connections": 8, "banned": 1, "unlisted": 43, "tls_failed": 1, "top": [{"reason": "bad_signature", "count": 2}, {"reason": "banned", "count": 2}, {"reason": "auth_timeout", "count": 1}]}));
         // Nothing: no reason. Scanners alone: `[ok ]`, whatever their number. A cut alone: `[ok ]` too (`N` and `B` warn).
-        let (mark, text) = Refused::of([].iter()).row();
+        let (mark, text) = Refused::of([].iter(), false).row();
         assert!(mark == Mark::Ok && text.ends_with("; top reasons: none"), "{text}");
         let scanners = [line("public", "203.0.113.1", "not_in_peers", 1000)];
-        let (mark, text) = Refused::of(scanners.iter()).row();
+        let (mark, text) = Refused::of(scanners.iter(), false).row();
         assert!(mark == Mark::Ok && text.contains("1001 connection(s) from unlisted addresses; top reasons: none"), "{text}");
         let cut = [line("private", "192.0.2.9", "idle", 0)];
-        assert_eq!(Refused::of(cut.iter()).row().0, Mark::Ok);
+        assert_eq!(Refused::of(cut.iter(), false).row().0, Mark::Ok);
         // One banned line warns; fewer reasons when fewer exist.
         let ban = [line("public", "198.51.100.4", "banned", 0)];
-        let (mark, text) = Refused::of(ban.iter()).row();
+        let (mark, text) = Refused::of(ban.iter(), false).row();
         assert!(mark == Mark::Warn && text.ends_with("; top reasons: banned 1"), "{text}");
         // `T`: from part D a worker refused at TLS writes only the public face's `tls_failed` lines, so ten in the hour warn, a
         // line's `suppressed` counting; nine do not, since each `relay status` probe writes one with no fault. The private
         // face's never, nor another reason's. They stay in `P`.
         let failed = |face: &str, reason: &str, lines: usize, suppressed: u64| (0..lines).map(|_| line(face, "198.51.100.5", reason, suppressed)).collect::<Vec<Value>>();
         let t = |lines: &[Value]| {
-            let refused = Refused::of(lines.iter());
+            let refused = Refused::of(lines.iter(), false);
             (refused.tls_failed, refused.connections, refused.row().0)
         };
         assert_eq!(t(&failed("public", "tls_failed", 9, 0)), (9, 9, Mark::Ok));
@@ -1311,5 +1507,91 @@ mod tests {
         assert_eq!(t(&failed("public", "tls_failed", 1, 9)), (10, 10, Mark::Warn));
         assert_eq!(t(&failed("private", "tls_failed", 50, 0)), (0, 50, Mark::Ok));
         assert_eq!(t(&failed("public", "tls_timeout", 50, 0)), (0, 50, Mark::Ok));
+    }
+
+    /// The private relay's lines: every worker is `bastion`, so the certificates are counted, and a connection without one
+    /// is nobody's.
+    #[test]
+    fn the_private_relays_refused_hour_counts_certificates() {
+        let tunnel = |cert: &str, reason: &str| json!({"ev": "tunnel", "phase": "auth", "outcome": "refused", "peer": "bastion", "cert": cert, "reason": reason, "suppressed": 0});
+        let line = |face: &str, peer: &str, cert: &str, reason: &str, suppressed: u64| json!({"ev": "peer", "face": face, "peer": peer, "cert": cert, "reason": reason, "suppressed": suppressed});
+        let (a, b) = ("0123456789ab", "ba9876543210");
+        let lines = [
+            tunnel(a, "bad_signature"),
+            tunnel(b, "unknown_cert"),
+            tunnel(b, "unknown_cert"),
+            line("public", "bastion", a, "banned", 2),
+            line("public", "bastion", a, "banned", 0),
+            line("public", "bastion", "", "rate_limited", 30),
+            line("private", "inside", "", "auth_timeout", 0),
+        ];
+        let refused = Refused::of(lines.iter(), true);
+        let (mark, text) = refused.row();
+        assert_eq!(mark, Mark::Warn);
+        assert_eq!(text, "refused in the last hour: 3 handshake(s) with 2 certificate(s), 36 connection(s) refused or cut, 1 certificate(s) banned; top reasons: banned 2, unknown_cert 2, auth_timeout 1");
+        assert_eq!(refused.doc(), json!({"handshakes": 3, "certificates": 2, "connections": 36, "banned": 1, "tls_failed": 0, "top": [{"reason": "banned", "count": 2}, {"reason": "unknown_cert", "count": 2}, {"reason": "auth_timeout", "count": 1}]}));
+        // By their addresses they would be one party, and that one banned.
+        assert_eq!((Refused::of(lines.iter(), false).parties, Refused::of(lines[5..].iter(), true).banned), (1, 0));
+    }
+
+    /// A flood through the bastion: what a count since the relay's start grew by within the hour, whatever it was before and
+    /// however often the relay started again.
+    #[test]
+    fn a_flood_is_what_the_counts_grew_by_in_the_hour() {
+        const HOUR: u64 = REFUSED_WINDOW_MS;
+        const FROM: u64 = 1_800_000_000_000;
+        // (minutes into the hour, minutes since the relay's start, the count)
+        let lines = |of: &[(u64, u64, u64)]| of.iter().map(|(at, age, count)| (FROM + at * 60_000, json!({"ev": "status", "uptime_s": age * 60, "refused_unproven": count, "messenger_refused_unproven": 7}))).collect::<Vec<_>>();
+        let grew = |of: &[(u64, u64, u64)]| grown(&lines(of), FROM, "refused_unproven");
+        assert_eq!(grew(&[]), 0);
+        assert_eq!(grew(&[(4, 9000, 5000)]), 0, "what was before the hour");
+        assert_eq!(grew(&[(4, 9000, 5000), (30, 9026, 5040), (59, 9055, 5140)]), 140);
+        assert_eq!(grew(&[(10, 5, 130)]), 130, "a relay that started within the hour: all of it");
+        assert_eq!(grew(&[(5, 9000, 5000), (20, 2, 60), (40, 22, 90)]), 90, "started again: from 0");
+        assert_eq!(grew(&[(5, 100, 50), (20, 2, 60)]), 60, "the new count is past the old one already");
+        let said = |of: &[(u64, u64, u64)]| {
+            let mut report = Report::default();
+            flood_row(&lines(of), FROM, &mut report);
+            report.rows
+        };
+        assert_eq!(said(&[(4, 9000, 0), (59, 9055, FLOOD_WARN)]), [], "a worker that starts again and again");
+        let flood = "relay: 101 connections to its port for workers proved nothing in the last hour: somebody with a key of the bastion's group floods the relay: take out that server's key and network in the bastion's configuration";
+        assert_eq!(said(&[(4, 9000, 0), (59, 9055, FLOOD_WARN + 1)]), [(Mark::Warn, flood.to_string())]);
+        // The messenger's port counts by itself.
+        let quiet = json!({"ev": "status", "uptime_s": 60, "refused_unproven": 100, "messenger_refused_unproven": 101});
+        let mut report = Report::default();
+        flood_row(&[(FROM + HOUR / 2, quiet)], FROM, &mut report);
+        assert_eq!(report.rows, [(Mark::Warn, flood.replace("workers", "the messenger"))]);
+    }
+
+    /// The private relay has one address and nobody outside may dial it: each way in which that is not so has its text.
+    #[test]
+    fn the_private_relays_addresses_are_the_recorded_ones_and_none_is_public() {
+        const IPV6: &str = "2001:db8:1234:1a02::20";
+        let ok = |private: &str, ipv6: &[&str], public: &str, recorded: Option<&str>| not_private(private, ipv6, public, recorded);
+        assert_eq!(ok("10.42.2.20", &[IPV6], "", Some(IPV6)), None);
+        assert_eq!(ok("10.42.2.20", &["2001:DB8:1234:1a02:0::20"], "", Some(IPV6)), None, "the address, not its text");
+        for (private, ipv6, public, recorded, says) in [
+            ("10.42.2.20", &[IPV6][..], "203.0.113.20", Some(IPV6), "this relay must have no public address"),
+            ("10.42.0.20", &[IPV6][..], "", Some(IPV6), "the stack's relay is at 10.42.2.20"),
+            ("", &[IPV6][..], "", Some(IPV6), "the stack's relay is at 10.42.2.20"),
+            ("10.42.2.20", &[][..], "", Some(IPV6), "reach it at 2001:db8:1234:1a02::20 alone"),
+            ("10.42.2.20", &["2001:db8:1234:1a02::21"][..], "", Some(IPV6), "reach it at 2001:db8:1234:1a02::20 alone"),
+            ("10.42.2.20", &[IPV6, "2001:db8:1234:1a02::21"][..], "", Some(IPV6), "reach it at 2001:db8:1234:1a02::20 alone"),
+            ("10.42.2.20", &[IPV6][..], "", None, "state/infra.toml has no relay_address"),
+        ] {
+            assert!(ok(private, ipv6, public, recorded).is_some_and(|why| why.contains(says)), "{private} {ipv6:?} {public:?} {recorded:?}");
+        }
+    }
+
+    /// A status line without `peers_version` is an old relay's from before its lists of networks, and every private relay's.
+    #[test]
+    fn a_private_relay_without_a_peers_list_is_no_old_build() {
+        let (old, private) = (Door::Public { recorded: None, beside: true }, Door::Bastion { address: None });
+        let bare = json!({"ev": "status"});
+        assert_eq!((CertStance::of(Some(&bare), old), CertStance::of(Some(&bare), private)), (CertStance::TooEarly, CertStance::Unasked));
+        let required = json!({"ev": "status", "client_certs": true});
+        assert_eq!((CertStance::of(Some(&required), old), CertStance::of(Some(&required), private)), (CertStance::Required, CertStance::Required));
+        assert_eq!(CertStance::of(None, private), CertStance::Later);
     }
 }

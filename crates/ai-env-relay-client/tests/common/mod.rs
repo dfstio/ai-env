@@ -349,7 +349,7 @@ impl tokio::io::AsyncWrite for Io {
     }
 }
 
-/// The fake relay on 127.0.0.1 (TLS 1.3, ALPN h2, `pki`'s leaf), answering `token` alone.
+/// The fake relay on this computer's loopback (TLS 1.3, ALPN h2, `pki`'s leaf), answering `token` alone.
 pub struct FakeRelay {
     pub addr: std::net::SocketAddr,
     pub seen: Arc<Seen>,
@@ -365,6 +365,10 @@ impl Drop for FakeRelay {
 
 impl FakeRelay {
     pub async fn start(pki: &Pki, token: &str, sources: Vec<SourceStatus>) -> FakeRelay {
+        FakeRelay::on(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), pki, token, sources)
+    }
+
+    pub fn on(listener: tokio::net::TcpListener, pki: &Pki, token: &str, sources: Vec<SourceStatus>) -> FakeRelay {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(pki.leaf_key_der.clone().into());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
@@ -375,7 +379,6 @@ impl FakeRelay {
             .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Seen::default());
         let (release, release_rx) = tokio::sync::watch::channel(false);

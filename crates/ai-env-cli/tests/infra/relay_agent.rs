@@ -31,7 +31,7 @@ const SCOPES: &str = "[agent_scope.app-logs]\nlogs = [{ source = \"app-logs\", o
 
 /// How the fake answers `sign`.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Touch {
+pub(crate) enum Touch {
     #[default]
     Given,
     /// The owner cancels the dialog.
@@ -45,6 +45,8 @@ struct State {
     /// Each key with its blob, in the order they were made.
     keys: Vec<(Vec<u8>, MlDsa65Key)>,
     touch: Touch,
+    /// Done once while the dialog of `sign` is there.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// Every request but `pubkey`, in order.
     asked: Vec<Value>,
 }
@@ -77,6 +79,9 @@ fn answer(state: &mut State, ask: &Value) -> (Value, i32) {
         ("pubkey", _) => (json!({"v": 1, "ok": true, "public_key": STANDARD.encode(key.public_key().raw())}), 0),
         ("sign", Touch::Cancelled) => failed("cancelled", 3),
         ("sign", touch) => {
+            if let Some(meanwhile) = state.meanwhile.take() {
+                meanwhile();
+            }
             let other = MlDsa65Key::generate().unwrap();
             let by = if touch == Touch::Wrong { &other } else { key };
             let signatures: Vec<String> = ask["inputs"].as_array().unwrap().iter().map(|i| STANDARD.encode(by.sign(i.as_str().unwrap().as_bytes()).unwrap())).collect();
@@ -119,12 +124,17 @@ impl Enclave {
         Enclave { state, stop, thread: Some(thread) }
     }
 
-    fn touch(&self, touch: Touch) {
+    pub(crate) fn touch(&self, touch: Touch) {
         self.state.lock().unwrap().touch = touch;
     }
 
+    /// `act` happens at the next `sign`, after everything that is checked before it.
+    fn meanwhile(&self, act: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some(Box::new(act));
+    }
+
     /// The requests of `op` so far.
-    fn asked(&self, op: &str) -> Vec<Value> {
+    pub(crate) fn asked(&self, op: &str) -> Vec<Value> {
         self.state.lock().unwrap().asked.iter().filter(|a| a["op"] == op).cloned().collect()
     }
 
@@ -160,7 +170,7 @@ fn grants(list: &[(&str, &[&str])]) -> String {
 }
 
 /// A world with both keys made and the active one published, `vault` restricted.
-fn published() -> (World, Enclave) {
+pub(crate) fn published() -> (World, Enclave) {
     let w = World::new();
     let enclave = Enclave::of(&w);
     w.config(&config(&["vault"]));
@@ -177,7 +187,7 @@ fn ok(o: &Output) -> String {
 }
 
 /// Exit `want` with `text` on stderr and nothing on stdout.
-fn refused(o: &Output, want: i32, text: &str) {
+pub(crate) fn refused(o: &Output, want: i32, text: &str) {
     assert_eq!((code(o), stdout(o)), (want, String::new()), "{}", stderr(o));
     assert!(stderr(o).contains(text), "{text}\n{}", stderr(o));
 }
@@ -350,6 +360,9 @@ fn mint_prints_verified_tokens_and_keeps_none() {
     assert_eq!((signs.len(), signs[0]["inputs"].as_array().unwrap().len()), (1, 2), "one dialog");
     assert_eq!(signs[0]["reason"], "sign 2 agent tokens for ci-bot, 8 h: app-logs, shop-read");
     assert!(w.aws_calls().is_empty(), "no AWS call");
+    let until = ai_env_cli::wire::time::rfc3339_utc(lines[0].claims.exp);
+    let said = ["app-logs", "shop-read"].iter().zip(&lines).map(|(scope, l)| format!("ai-env: AI_ENV_JWT_{}  {scope}  until {until}  jti {}\n", l.name, l.claims.jti)).collect::<String>();
+    assert_eq!(stderr(&o), format!("ai-env: 2 agent tokens for ci-bot, until {until}:\nai-env:   app-logs: app-logs/tail\nai-env:   shop-read: shop-*/query\n{said}"), "one agent: no file is named");
     for line in &lines {
         let got = judged(&w, &line.token).expect("the relay takes it");
         assert_eq!((got.claims.sub.as_str(), got.claims.iss.as_str(), got.claims.ttl), ("ci-bot", "mac", 28_800));
@@ -413,6 +426,133 @@ fn mint_refuses_before_the_dialog() {
     // The helper gone.
     fs::remove_file(w.root().join("bin").join("ai-env-agent-signer")).unwrap();
     refused(&mint(&["app-logs"]), 5, "make agent-signer install");
+}
+
+/// Several agents and one touch: each has a file of its own, the user's alone, with the lines of its own tokens; stdout holds
+/// nothing, stderr no token, and the record and the audit rows name each agent.
+#[test]
+fn mint_for_several_agents_writes_a_file_for_each() {
+    let (w, enclave) = published();
+    let dir = w.root().join("out").join("tokens");
+    let (path, agents) = (dir.display().to_string(), ["agent-01", "agent-02", "agent-03"]);
+    let args = ["token", "mint", "app-logs", "--agent", agents[0], "shop-read", "--agent", agents[1], "--agent", agents[2], "--ttl", "7d", "--out-dir", &path];
+    let before = ai_env_cli::wire::time::unix_now();
+    let o = w.run(&args, Who::Nobody);
+    assert_eq!(ok(&o), "", "nothing on stdout");
+    let signs = enclave.asked("sign");
+    assert_eq!((signs.len(), signs[0]["inputs"].as_array().unwrap().len()), (1, 6), "one dialog");
+    assert_eq!(signs[0]["reason"], "sign 6 agent tokens for agent-01, agent-02, agent-03, 7 days: app-logs, shop-read");
+    assert!(w.aws_calls().is_empty(), "no AWS call");
+    let mut names: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!((mode(&dir), names), (0o700, agents.map(|a| format!("{a}.env")).to_vec()));
+    let mut all = Vec::new();
+    for agent in agents {
+        let file = dir.join(format!("{agent}.env"));
+        let text = fs::read_to_string(&file).unwrap();
+        let lines = agent_env::read(&text);
+        assert_eq!(text, lines.iter().map(|l| format!("{}\n", agent_env::line(&l.name, &l.token))).collect::<String>(), "the lines alone");
+        assert_eq!((mode(&file), lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>()), (0o600, vec!["APP_LOGS", "SHOP_READ"]));
+        assert!(stderr(&o).contains(&format!("ai-env: {}:\nai-env: AI_ENV_JWT_APP_LOGS  app-logs  until ", file.display())), "{}", stderr(&o));
+        for (line, (source, op)) in lines.iter().zip([("app-logs", "tail"), ("shop-db", "query")]) {
+            let got = judged(&w, &line.token).expect("the relay takes it");
+            assert_eq!((got.claims.sub.as_str(), got.claims.ttl, got.claims.exp - got.claims.iat), (agent, 604_800, 604_800));
+            assert!(got.claims.iat >= before && got.names(source, op) && got.claims.scope.rules().len() == 1);
+            assert!(stderr(&o).contains(&format!("jti {}", line.claims.jti)) && !stderr(&o).contains(&line.token));
+            assert_eq!(w.holding(&line.token), std::slice::from_ref(&file), "in its file alone");
+        }
+        all.extend(lines.iter().map(|l| (l.claims.jti.clone(), agent.to_string())));
+    }
+    let rows = w.audit("agent_token");
+    assert_eq!(rows.iter().map(|r| (detail(r, "jti"), detail(r, "agent"))).collect::<Vec<_>>(), all);
+    assert!(rows.iter().all(|r| (detail(r, "outcome").as_str(), detail(r, "batch").as_str(), detail(r, "ttl").as_str()) == ("minted", "6", "604800")));
+    let doc: Value = serde_json::from_str(&ok(&w.run(&["token", "list", "--json"], Who::Nobody))).unwrap();
+    let mut held: Vec<(String, String)> = doc["tokens"].as_array().unwrap().iter().map(|t| (t["jti"].as_str().unwrap().to_string(), t["agent"].as_str().unwrap().to_string())).collect();
+    held.sort();
+    all.sort();
+    assert_eq!(held, all);
+    assert!(!stderr(&o).contains("token revoke"), "no file was there: {}", stderr(&o));
+
+    // Again for one of them: its file is replaced, the others stay. What it held is named, since it is still good.
+    let old = |agent: &str| fs::read_to_string(dir.join(format!("{agent}.env"))).unwrap();
+    let (first, second) = (old(agents[0]), old(agents[1]));
+    let o = w.run(&["token", "mint", "shop-read", "--agent", agents[1], "--ttl", "1h", "--out-dir", &path], Who::Nobody);
+    assert_eq!(ok(&o), "");
+    let ids = agent_env::read(&second).iter().map(|l| l.claims.jti.clone()).collect::<Vec<_>>().join(" ");
+    assert!(ids.len() == 73 && stderr(&o).contains(&format!("ai-env: a token stays valid when its file is replaced; to end the earlier ones now: ai-env relay token revoke {ids}\n")), "{}", stderr(&o));
+    let anew = agent_env::read(&old(agents[1]));
+    assert!(old(agents[0]) == first && old(agents[1]) != second && anew.len() == 1 && (anew[0].name.as_str(), anew[0].claims.ttl) == ("SHOP_READ", 3_600));
+    assert_eq!(enclave.asked("sign")[1]["reason"], "sign 1 agent token for agent-02, 1 h: shop-read");
+}
+
+/// What `--agent` and `--out-dir` refuse, they refuse before the dialog: nothing is signed, printed, recorded or written.
+#[test]
+fn mint_for_several_agents_refuses_before_the_dialog() {
+    let (w, enclave) = published();
+    let (dir, other) = (w.root().join("tokens"), w.root().join("other"));
+    let mint = |agents: &[&str], more: &[&str]| -> Output {
+        let args: Vec<&str> = ["token", "mint", "app-logs", "--ttl", "7d"].into_iter().chain(agents.iter().flat_map(|a| ["--agent", a])).chain(more.iter().copied()).collect();
+        w.run(&args, Who::Nobody)
+    };
+    let (path, link) = (dir.display().to_string(), w.root().join("link"));
+    let out = ["--out-dir", path.as_str()];
+    refused(&mint(&["a", "b"], &[]), 2, "relay token mint: 2 agents need --out-dir DIR, which gets a file for each: DIR/LABEL.env");
+    refused(&mint(&["a", "b"], &["--chat", CHAT_SID]), 2, "--chat takes the tokens of one --agent, not of 2");
+    refused(&mint(&["a"], &["--chat", CHAT_SID, out[0], out[1]]), 2, "cannot be used with");
+    refused(&mint(&["a", "b", "a"], &out), 2, "--agent a is named twice");
+    refused(&mint(&["a", "B"], &out), 2, "--agent \"B\" is not an id");
+    let many: Vec<String> = (0..33).map(|n| format!("a{n}")).collect();
+    refused(&mint(&many.iter().map(String::as_str).collect::<Vec<_>>(), &out), 2, "33 agents with 1 scope each are 33 tokens: at most 32 at once");
+    assert!(!dir.exists(), "no folder yet");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    refused(&mint(&["a", "b"], &out), 1, &format!("relay token mint --out-dir: {path} has the mode 755, and must be open to you alone: chmod 700 it"));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    refused(&mint(&["a", "b"], &["--out-dir", &format!("{}/", link.display())]), 1, "link is a symlink: name the folder itself");
+    fs::write(&other, "kept").unwrap();
+    refused(&mint(&["a"], &["--out-dir", &other.display().to_string()]), 1, "other is not a folder");
+    std::os::unix::fs::symlink(&other, dir.join("b.env")).unwrap();
+    refused(&mint(&["a", "b"], &out), 1, "b.env is a symlink: remove it");
+    assert_eq!((fs::read_to_string(&other).unwrap().as_str(), fs::read_dir(&dir).unwrap().count()), ("kept", 1), "nothing written");
+    assert!(enclave.asked("sign").is_empty() && listed(&w).is_empty() && w.audit("agent_token").is_empty());
+    // The dialog cancelled: no file.
+    fs::remove_file(dir.join("b.env")).unwrap();
+    enclave.touch(Touch::Cancelled);
+    refused(&mint(&["a", "b"], &out), 3, "the fake says cancelled");
+    assert_eq!((fs::read_dir(&dir).unwrap().count(), listed(&w).len()), (0, 0));
+    assert_eq!(w.audit("agent_token").iter().map(|r| (detail(r, "agent"), detail(r, "outcome"))).collect::<Vec<_>>(), ["a", "b"].map(|a| (a.to_string(), "cancelled".to_string())));
+}
+
+/// A file that cannot be written once all is signed: the command says which were written and how to take every token back, those
+/// of the files it had replaced by then too.
+#[test]
+fn mint_names_the_files_it_could_not_write() {
+    let (w, enclave) = published();
+    let dir = w.root().join("tokens");
+    let file = |agent: &str| dir.join(format!("{agent}.env"));
+    ok(&w.run(&["token", "mint", "app-logs", "--agent", "a", "--agent", "c", "--ttl", "8h", "--out-dir", &dir.display().to_string()], Who::Nobody));
+    let kept = fs::read_to_string(file("c")).unwrap();
+    enclave.meanwhile({
+        let in_the_way = file("b");
+        move || fs::create_dir(in_the_way).unwrap()
+    });
+    let o = w.run(&["token", "mint", "app-logs", "--agent", "a", "--agent", "b", "--agent", "c", "--ttl", "7d", "--out-dir", &dir.display().to_string()], Who::Nobody);
+    refused(&o, 1, &format!("; written: {}; not written: {} {}", file("a").display(), file("b").display(), file("c").display()));
+    let mut earlier = w.audit("agent_token").iter().map(|r| detail(r, "jti")).collect::<Vec<_>>();
+    let ids = earlier.split_off(2);
+    assert!(stderr(&o).contains(&format!("to end the earlier ones now: ai-env relay token revoke {}\n", earlier[0])) && !stderr(&o).contains(&earlier[1]) && fs::read_to_string(file("c")).unwrap() == kept, "{}", stderr(&o));
+    assert!(ids.len() == 3 && stderr(&o).contains(&format!("the tokens are signed and recorded; if they are of no use: ai-env relay token revoke {}\n", ids.join(" "))), "{}", stderr(&o));
+    let lines = agent_env::read(&fs::read_to_string(file("a")).unwrap());
+    assert!(lines.len() == 1 && lines[0].claims.jti == ids[0] && judged(&w, &lines[0].token).is_ok() && !stderr(&o).contains(&lines[0].token));
+    let mut left: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["a.env", "b.env", "c.env"], "no temporary file stays");
+    let mut held: Vec<String> = listed(&w).into_iter().filter(|(_, state)| state == "live").map(|(jti, _)| jti).collect();
+    held.sort();
+    let mut want = [earlier, ids].concat();
+    want.sort();
+    assert_eq!(held, want, "all are recorded");
 }
 
 /// A cancelled dialog is exit 3 and a signature of another key exit 1: no token is printed or recorded, and a row says so.
@@ -559,7 +699,7 @@ fn revoke_stops_tokens_by_id_by_agent_and_by_key() {
     ok(&o);
     assert!(stderr(&o).contains("this Mac did not mint"), "{}", stderr(&o));
     let held = parse_revoked(&w.param(AGENT_REVOKED).unwrap().0).unwrap();
-    assert!(held.len() == 1 && held[0].jti == entry_of(2, 0).jti && held[0].exp.is_some_and(|e| e >= now + 86_400), "{held:?}");
+    assert!(held.len() == 1 && held[0].jti == entry_of(2, 0).jti && held[0].exp.is_some_and(|e| e >= now + 7 * 86_400), "{held:?}");
     // A full list names the key as the way out.
     let full: Vec<RevokedEntry> = (1..=48).map(|n| entry_of(n, now + 9_000)).collect();
     w.set_param(AGENT_REVOKED, &render_revoked(&full).unwrap(), 20);

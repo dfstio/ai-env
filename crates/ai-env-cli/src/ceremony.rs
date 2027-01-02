@@ -654,7 +654,7 @@ impl Also {
     }
 }
 
-fn typed_yes(question: &str) -> Result<bool> {
+pub(crate) fn typed_yes(question: &str) -> Result<bool> {
     let mut answer = read_from_tty(&format!("{question} Type yes: "), true)?;
     trim_in_place(&mut answer);
     Ok(answer.eq_ignore_ascii_case("yes"))
@@ -1232,6 +1232,66 @@ fn tty_only_reads_stdin(debug: bool, knob: Option<&str>, stdin_is_terminal: bool
     debug && knob == Some("1") && !stdin_is_terminal
 }
 
+/// RAII echo restore: runs on normal return AND on unwind, so a panic
+/// mid-read does not leave the user's terminal with echo disabled.
+/// TCSAFLUSH also discards all unread tty input on the way out, so
+/// leftover pasted lines can never reach the shell.
+/// (A default-action SIGINT still bypasses this — shells reset echo on
+/// the next prompt in practice.)
+struct EchoGuard {
+    fd: i32,
+    saved: libc::termios,
+    /// Whether `fd` is a terminal whose settings are known.
+    active: bool,
+}
+
+impl EchoGuard {
+    /// The settings of `fd` kept, then its echo and line editing off when `silent`.
+    fn new(fd: i32, silent: bool) -> EchoGuard {
+        // SAFETY: plain termios calls on a valid fd the caller owns.
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        let active = unsafe { libc::tcgetattr(fd, &mut term) } == 0;
+        let guard = EchoGuard { fd, saved: term, active };
+        if active && silent {
+            term.c_lflag &= !(libc::ECHO | libc::ICANON);
+            term.c_cc[libc::VMIN] = 1;
+            term.c_cc[libc::VTIME] = 0;
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
+        }
+        guard
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: restoring termios state we captured on a valid fd.
+            unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.saved) };
+        }
+    }
+}
+
+/// The terminal's echo kept off across several prompts ([`echo_off`]); its
+/// settings are put back, and unread input dropped, when this is dropped.
+pub struct Silence {
+    // Dropped first: it needs the terminal below.
+    _echo: EchoGuard,
+    _tty: fs::File,
+}
+
+/// Echo off on `/dev/tty` until the [`Silence`] is dropped, for a command that
+/// asks for a secret more than once and works in between (a clear of the
+/// clipboard takes a moment): each prompt alone would have the terminal echo
+/// again there, and show a key pasted before the next prompt. What is typed
+/// meanwhile is the next prompt's answer. `None` without a terminal.
+#[must_use]
+pub fn echo_off() -> Option<Silence> {
+    use std::os::fd::AsRawFd;
+    let tty = fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let echo = EchoGuard::new(tty.as_raw_fd(), true);
+    echo.active.then_some(Silence { _echo: echo, _tty: tty })
+}
+
 /// The prompt on `tty`, then one line read from it with echo off; on the way
 /// out the terminal is restored and every unread byte of input is flushed
 /// (`TCSAFLUSH`), so the rest of a multi-line paste never reaches the shell.
@@ -1245,38 +1305,9 @@ fn read_line(mut tty: fs::File, prompt: &str, shown: bool) -> Result<Zeroizing<S
 
     use std::os::fd::AsRawFd;
     let fd = tty.as_raw_fd();
-
-    /// RAII echo restore: runs on normal return AND on unwind, so a panic
-    /// mid-read does not leave the user's terminal with echo disabled.
-    /// TCSAFLUSH also discards all unread tty input on the way out, so
-    /// leftover pasted lines can never reach the shell.
-    /// (A default-action SIGINT still bypasses this — shells reset echo on
-    /// the next prompt in practice.)
-    struct EchoGuard {
-        fd: i32,
-        saved: libc::termios,
-        active: bool,
-    }
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            if self.active {
-                // SAFETY: restoring termios state we captured on a valid fd.
-                unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.saved) };
-            }
-        }
-    }
-
-    // SAFETY: plain termios calls on a valid fd we own.
-    let mut term: libc::termios = unsafe { std::mem::zeroed() };
-    let have_termios = unsafe { libc::tcgetattr(fd, &mut term) } == 0;
-    let guard = EchoGuard { fd, saved: term, active: have_termios };
+    let guard = EchoGuard::new(fd, !shown);
+    let have_termios = guard.active;
     let silent = have_termios && !shown;
-    if silent {
-        term.c_lflag &= !(libc::ECHO | libc::ICANON);
-        term.c_cc[libc::VMIN] = 1;
-        term.c_cc[libc::VTIME] = 0;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
-    }
     let control = |which: usize| guard.saved.c_cc[which];
     let keys = LineKeys {
         erase: control(libc::VERASE),

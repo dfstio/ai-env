@@ -211,7 +211,7 @@ struct Line {
 
 /// A text of the VM's for a note or an error: the agent runs there and may have written it, so one line, no control
 /// character, none that shows nothing or turns the text around, nothing that looks like a secret, and short.
-fn vm_text(text: &str) -> String {
+pub(crate) fn vm_text(text: &str) -> String {
     let unseen = |c: &char| matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}');
     scrub(text).chars().filter(|c| !unseen(c)).map(|c| if c.is_control() { ' ' } else { c }).take(300).collect()
 }

@@ -1,5 +1,5 @@
 [Unit]
-Description=ai-env relay: its user opens no connection and never reaches IMDS (S13)
+Description=ai-env relay: its user opens no connection and never reaches IMDS, and nobody but its callers opens one to it
 After=nftables.service firewalld.service
 Conflicts=firewalld.service
 Before=ai-env-relay.service
@@ -8,7 +8,9 @@ Before=ai-env-relay.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/ai-env-relay/guard.nft
+ExecStart=/usr/sbin/nft -f /etc/ai-env-relay/peers.nft
 ExecStop=/usr/sbin/nft delete table inet ai_env_relay_guard
+ExecStop=/usr/sbin/nft delete table inet ai_env_relay_peers
 
 [Install]
 RequiredBy=ai-env-relay.service

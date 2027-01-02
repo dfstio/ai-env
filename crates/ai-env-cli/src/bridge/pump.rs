@@ -94,7 +94,7 @@ use crate::bridge::audit::{self, AuditRow};
 use crate::bridge::census::{self, CensusRow};
 use crate::bridge::config::{BridgeConfig, Paths};
 use crate::bridge::creds::{aws_env_state, AwsEnvState};
-use crate::bridge::hoststate::{ChildVerdict, DupCounts, HostState, HostVerdict};
+use crate::bridge::hoststate::{ChildVerdict, DupCounts, HostState, HostVerdict, Swallowed, INTERRUPT_SUBTYPE};
 use crate::bridge::lab::{self, PumpKnobs};
 use crate::bridge::logging::{self, LogOpts};
 use crate::bridge::mirror::{self, MirrorCfg, Writer};
@@ -104,6 +104,8 @@ use crate::bridge::remote::{audit_event, census_part, pipeline, Failure};
 use crate::bridge::remote::link::{LossCause, MoveKind, MoveWhy, RemoteSnapshot};
 use crate::bridge::remote::{note_account, note_continues, note_move_at_next, note_moving, note_restart_at_next, note_restarting};
 use crate::bridge::accounts::usage::{self, Observed, Recorded, Seen, UsageTap};
+use crate::bridge::messenger::chat::state::{heard, Facts, Heard, Input};
+use crate::bridge::messenger::chat::{names, Chat, Ended, Out};
 use crate::bridge::park::QuietState;
 use crate::bridge::relay::vm_env::pasted::{Said, Taken};
 use crate::bridge::relay::vm_env::{variable, EnvFault, StoreFuture, Stored};
@@ -932,7 +934,7 @@ fn send_signal(pid: Option<u32>, sig: Sig) {
 // ---- host I/O tasks ------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum HostIn {
+pub(crate) enum HostIn {
     Line(Bytes),
     TooLong(usize),
     Eof,
@@ -1089,6 +1091,8 @@ enum Wake {
     Host(Option<HostIn>),
     /// A message's agent tokens and credentials were stored, or not ([`Paste::store`]).
     Stored(Stored),
+    /// Something of the messenger's ended ([`Chat::next`]).
+    Messenger(Ended),
 }
 
 /// A host line whose agent tokens and credentials go into the `.env` in the chat's VM first, and what the host sent after it.
@@ -1105,8 +1109,21 @@ struct Paste {
 impl Paste {
     /// Whether another host line may wait behind the message.
     fn has_room(&self) -> bool {
-        let bytes = |item: &HostIn| if let HostIn::Line(line) = item { line.len() } else { 0 };
-        self.held.len() < PENDING_IN_LINES && self.held.iter().map(bytes).sum::<usize>() < PENDING_IN_BYTES
+        has_room(&self.held)
+    }
+}
+
+/// Whether another host line may wait behind `held`.
+fn has_room(held: &VecDeque<HostIn>) -> bool {
+    let bytes = |item: &HostIn| if let HostIn::Line(line) = item { line.len() } else { 0 };
+    held.len() < PENDING_IN_LINES && held.iter().map(bytes).sum::<usize>() < PENDING_IN_BYTES
+}
+
+/// The messenger's next end, never without one (cancel-safe).
+async fn messenger_end(messenger: &mut Option<Chat>) -> Ended {
+    match messenger {
+        Some(chat) => chat.next().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1329,6 +1346,10 @@ struct Pump {
     held_host: VecDeque<Bytes>,
     /// A message whose agent tokens are being stored, with the host lines behind it.
     paste: Option<Paste>,
+    /// All of the messenger's, in a remote chat of a Mac that has one.
+    messenger: Option<Chat>,
+    /// Only messages of other agents were open in the last turn that ended.
+    agents_turn: bool,
     /// A1: what the chat's turns showed of its account's usage, pending for
     /// `state/accounts.toml` (a remote session's: by the live generation's
     /// seal, `RemoteSnapshot::seal`).
@@ -1619,6 +1640,8 @@ impl Pump {
             carried: None,
             held_host: VecDeque::new(),
             paste: None,
+            messenger: None,
+            agents_turn: false,
             usage: UsageTap::new(),
             title: None,
             live_title: None,
@@ -1842,34 +1865,166 @@ impl Pump {
     /// credentials waits until they are in the `.env` in the VM ([`Paste`]), the host's later lines behind it. A token that is
     /// not whole and a credential no line can hold only come out of it, and a request (the chat's title is asked with the
     /// message's text) only loses them.
+    ///
+    /// After that the messenger sees the line ([`Pump::hand_on`]). A message that names the chat waits in the same way, until its
+    /// relay answered.
     fn take_host(&mut self, item: Option<HostIn>) {
-        if let Some(paste) = self.paste.as_mut() {
+        while let Some(held) = self.paste.as_mut().map(|paste| &mut paste.held).or(self.messenger.as_mut().and_then(Chat::behind_mut)) {
             match item {
-                Some(HostIn::Line(line)) if !matches!(claude::classify_host(&line), HostFrame::KeepAlive) => paste.held.push_back(HostIn::Line(line)),
-                Some(HostIn::TooLong(n)) => paste.held.push_back(HostIn::TooLong(n)),
-                Some(line @ HostIn::Line(_)) => self.on_host(Some(line)),
+                Some(HostIn::Line(line)) if !matches!(claude::classify_host(&line), HostFrame::KeepAlive) => return held.push_back(HostIn::Line(line)),
+                Some(HostIn::TooLong(n)) => return held.push_back(HostIn::TooLong(n)),
+                Some(line @ HostIn::Line(_)) => return self.on_host(Some(line)),
                 Some(HostIn::Eof) | None => {
                     // The message still reaches claude before its stdin ends; what it held is gone with the chat.
-                    let unset = paste.taken.puts.unset(&EnvFault::Failed("the chat was closed first".into()));
-                    self.on_stored(unset);
-                    self.take_host(item);
+                    if let Some(paste) = &self.paste {
+                        let unset = paste.taken.puts.unset(&EnvFault::Failed("the chat was closed first".into()));
+                        self.on_stored(unset);
+                    } else if let Some(chat) = self.messenger.as_mut() {
+                        let outs = chat.wait_no_more();
+                        self.on_messenger(outs);
+                    }
                 }
             }
+        }
+        self.take_message(item);
+    }
+
+    /// `line` of the host's, without what must not get to Claude. The messenger adds its tools to it, or reads the chat's name
+    /// in its first line ([`Chat::cursors`]). In this order: a token behind `messenger:`, broken into lines, is whole only as long
+    /// as nobody has taken the first of them.
+    fn hand_on(&mut self, line: Bytes) {
+        match self.messenger.as_mut().filter(|_| self.finish.is_none()).map_or(Ok(line.clone()), |chat| chat.cursors(line)) {
+            Ok(line) => self.on_host(Some(HostIn::Line(line))),
+            Err(outs) => self.on_messenger(outs),
+        }
+    }
+
+    /// What the messenger wants done.
+    fn on_messenger(&mut self, outs: Vec<Out>) {
+        for out in outs {
+            match out {
+                Out::Claude(line) => self.own_input(&line),
+                Out::Note(text) => self.note(&text),
+                Out::Owner { line, behind } => {
+                    self.on_host(Some(HostIn::Line(line)));
+                    for item in behind {
+                        self.take_host(Some(item));
+                    }
+                }
+                Out::Tell(input) => self.tell_messenger(input),
+                Out::Status { id } => {
+                    let line = self.state.own_status(&id);
+                    self.own_input(&line);
+                }
+                Out::Cancel { id, uuid } => {
+                    let line = self.state.own_cancel(&id, &uuid);
+                    self.own_input(&line);
+                }
+                Out::Give { uuid, line, again } => {
+                    self.turn_may_begin();
+                    self.state.own_line(&uuid, again);
+                    self.saw_user_line();
+                    self.own_input(&line);
+                }
+                Out::Retire { uuid } => {
+                    self.state.retire_own(&uuid);
+                    self.tell_quiet(None, false);
+                }
+            }
+        }
+    }
+
+    /// A line of the wrapper's own for the CLI.
+    fn own_input(&mut self, line: &[u8]) {
+        self.in_q.push_back(ChildInput::Line(encode_line(line)));
+        self.tell_quiet(None, false);
+    }
+
+    /// A user line is about to be recorded. With none open it begins a turn: what Claude sent since the last one's result is
+    /// not of it (`Desk::turn_again`).
+    fn turn_may_begin(&self) {
+        if let Some(chat) = self.messenger.as_ref().filter(|_| self.state.outstanding().is_empty()) {
+            chat.turn_ended(false);
+        }
+    }
+
+    /// The end of a turn, after `HostState` and the messenger have heard which lines it was.
+    fn turn_is_over(&self) {
+        if let Some(chat) = &self.messenger {
+            chat.turn_ended(self.state.resent_waits());
+        }
+    }
+
+    fn saw_user_line(&mut self) {
+        if !self.user_line_seen {
+            self.user_line_seen = true;
+            self.maybe_register();
+        }
+    }
+
+    /// Tells the messenger what happened, and does what it answers.
+    fn tell_messenger(&mut self, input: Input) {
+        if self.messenger.is_none() {
             return;
         }
-        let Some(HostIn::Line(line)) = &item else { return self.on_host(item) };
-        if self.kind != LinkKind::Remote || self.finish.is_some() {
-            return self.on_host(item);
+        let account = self.account();
+        let facts = self.facts(account.as_deref());
+        if let Some(chat) = self.messenger.as_mut() {
+            let outs = chat.hears(facts, input);
+            self.on_messenger(outs);
         }
-        let Some(taken) = Taken::from_line(line) else { return self.on_host(item) };
-        if matches!(claude::classify_host(line), HostFrame::ControlRequest { .. }) {
-            return self.on_host(Some(HostIn::Line(taken.line(Said::Hidden).into())));
+    }
+
+    /// Which account the running CLI has, as its seal says; none before it has its VM.
+    fn account(&self) -> Option<String> {
+        self.vms.last().filter(|v| v.gen == self.gen).and_then(|v| v.tag.clone())
+    }
+
+    /// What a frame of the CLI's says of a message; `own`: `HostState` swallowed it as one about a line or a request of the
+    /// wrapper's own.
+    fn tell_heard(&mut self, frame: &ChildFrame<'_>, line: &[u8], own: bool) {
+        if self.messenger.as_ref().is_some_and(Chat::listens) {
+            if let Some(heard) = heard(frame, line).filter(|h| own || !matches!(h, Heard::Answer { .. })) {
+                self.tell_messenger(Input::Heard(heard));
+            }
+        }
+    }
+
+    /// What the messenger has to know of this moment.
+    fn facts<'a>(&self, account: Option<&'a str>) -> Facts<'a> {
+        let running = self.child_input.is_some() && self.child_alive();
+        // A prepared switch waits for a quiet point, and message after message would keep it waiting.
+        let switches = !matches!(self.migration, None | Some(Migration { phase: MigPhase::Preparing, .. }));
+        let held = self.held_miss.is_some() || self.paste.is_some() || !self.held_host.is_empty() || self.messenger.as_ref().is_some_and(|chat| chat.behind().is_some());
+        let ready = running && self.out.init_latency_ms.is_some() && !self.state.replaying() && !self.starting && !self.link_down && !self.move_unconfirmed() && !switches && !held && !self.closing();
+        Facts {
+            running,
+            ready,
+            question: self.state.child_requests().values().any(|subtype| subtype == "can_use_tool"),
+            lost: self.waiting.is_some(),
+            owner_waits: self.state.owner_waits(),
+            closing: self.closing(),
+            account,
+        }
+    }
+
+    fn take_message(&mut self, item: Option<HostIn>) {
+        let line = match item {
+            Some(HostIn::Line(line)) => line,
+            other => return self.on_host(other),
+        };
+        if self.kind != LinkKind::Remote || self.finish.is_some() {
+            return self.hand_on(line);
+        }
+        let Some(taken) = Taken::from_line(&line) else { return self.hand_on(line) };
+        if matches!(claude::classify_host(&line), HostFrame::ControlRequest { .. }) {
+            return self.hand_on(taken.line(Said::Hidden).into());
         }
         if let Some(note) = taken.left_out() {
             self.note(&note);
         }
         if taken.puts.is_empty() {
-            return self.on_host(Some(HostIn::Line(taken.line(Said::NotStored).into())));
+            return self.hand_on(taken.line(Said::NotStored).into());
         }
         tracing::info!(gen = self.gen, tokens = taken.puts.tokens.len(), credentials = taken.puts.credentials.len(), "lines for the .env in a host line: held until they are stored in the chat's VM");
         self.paste = Some(Paste { taken, store: None, held: VecDeque::new() });
@@ -1923,7 +2078,7 @@ impl Pump {
                 Err(e) => format!("ai-env took the {what} out of your message ({}) but could not put it into the .env of this project in the chat's VM: {e}. It tries again after each turn; the message went out without the {short}.", names.join(", ")),
             });
         }
-        self.on_host(Some(HostIn::Line(taken.line(Said::Stored(&stored)).into())));
+        self.hand_on(taken.line(Said::Stored(&stored)).into());
         for item in held {
             self.take_host(Some(item));
         }
@@ -1980,21 +2135,30 @@ impl Pump {
                     // The subtype and id only: request bodies can carry credentials.
                     tracing::debug!(subtype = subtype.as_deref().unwrap_or("-"), id = request_id.as_deref().unwrap_or("-"), "host control_request");
                 }
+                if matches!(frame, HostFrame::User { .. }) {
+                    self.turn_may_begin();
+                }
                 if self.state.on_host_frame(&frame, &line) == HostVerdict::Drop {
                     // S10: the host's answer to a CLI request withdrawn at a move: the re-run asks again.
                     tracing::info!(gen = self.gen, "a host answer to a request withdrawn at a move: dropped");
                     return;
                 }
-                if matches!(frame, HostFrame::User { .. }) && !self.user_line_seen {
-                    self.user_line_seen = true;
-                    self.maybe_register();
+                if matches!(frame, HostFrame::User { .. }) {
+                    self.saw_user_line();
                 }
                 if let HostFrame::ControlRequest { request_id, subtype: Some(sub), .. } = &frame {
                     self.on_host_title_request(request_id.as_deref(), sub, &line);
+                    if sub == INTERRUPT_SUBTYPE {
+                        // What takes a message back goes to the CLI before the interrupt.
+                        self.tell_messenger(if claude::is_send_now(&frame) { Input::SendNow } else { Input::Stop });
+                    }
                 }
-                self.in_q.push_back(ChildInput::Line(encode_line(&line)));
+                self.in_q.push_back(ChildInput::Line(encode_line(self.state.for_child(&frame, &line).as_deref().unwrap_or(&line))));
                 // S10 §D: the live session's park control reads the chat's quiet after each line.
                 self.tell_quiet(Some(host_kind(&frame)), matches!(frame, HostFrame::KeepAlive));
+                if self.messenger.is_some() && matches!(frame, HostFrame::User { .. }) && names::by_owner(&line) {
+                    self.tell_messenger(Input::OwnerWrote);
+                }
             }
             Some(HostIn::TooLong(n)) => {
                 self.out.dropped_lines += 1;
@@ -2367,6 +2531,9 @@ impl Pump {
             }
             _ => {}
         }
+        if self.take_messengers(&frame, &line) {
+            return;
+        }
         // S10 (§2.9): a moved CLI's error result before it showed it resumed (a cut its transcript lacks, a resume it
         // does not find, any other start-up refusal) is never the host's, nor its cut or resume miss before its first
         // init however late (the grace past, its move written done): held until the child exits, then the cut miss's
@@ -2426,8 +2593,12 @@ impl Pump {
             asked_title
         };
         let init_before = self.state.inits_forwarded();
+        // M3: only messages of other agents are open, so it is the end of a turn that no owner asked for. A turn without a line
+        // is one that Claude began by itself, when a task of an earlier turn had ended: it is like the one before it.
+        let agents_turn = if self.state.outstanding().is_empty() { self.agents_turn } else { !self.state.owner_waits() };
         let verdict = self.state.on_child_frame(&frame, &line);
         let forwarded = !matches!(verdict, ChildVerdict::Swallow(_));
+        let own = matches!(verdict, ChildVerdict::Swallow(Swallowed::Own));
         // The session is initialized once a success answer to the host's `initialize` reaches the host, from
         // whichever generation: when generation 1 missed the resume before answering, the seed retry's answer
         // to the replayed request is the one, rewritten to the host's id.
@@ -2512,8 +2683,12 @@ impl Pump {
                 // A remote link's per-result code-out: asked for, never awaited.
                 self.links.on_result();
                 self.touch_registry();
-                // S10 §B: the VM's wall near, a migration's phase A starts.
-                self.maybe_migrate();
+                // S10 §B: the VM's wall near, a migration's phase A starts. It raises a Touch ID, which nobody may be there to
+                // answer when only an agent's message was worked on: the owner's next turn starts it.
+                self.agents_turn = agents_turn;
+                if !agents_turn {
+                    self.maybe_migrate();
+                }
                 // A1: a usage limit (then its note), or an answer after one.
                 self.on_turn_result(&line, *is_error);
             }
@@ -2525,6 +2700,42 @@ impl Pump {
             // S12 (T, §T3 P5): the generated title, forwarded as it came.
             ChildFrame::ControlResponse { .. } if forwarded && asked_title => self.on_title_answer(&line),
             _ => {}
+        }
+        self.tell_heard(&frame, &line, own);
+        if forwarded && matches!(frame, ChildFrame::Result { .. }) {
+            self.turn_is_over();
+        }
+    }
+
+    /// Whether `line` of the CLI's is between it and the messenger: a request to its tool server, one taken back, or an answer
+    /// that the CLI repeats. The host never sees one and nothing records it, in no state of the chat.
+    fn take_messengers(&mut self, frame: &ChildFrame<'_>, line: &[u8]) -> bool {
+        let Some(chat) = self.messenger.as_mut() else { return false };
+        match frame {
+            // A request that is not written as Claude writes it is `Other`.
+            ChildFrame::ControlRequest { .. } | ChildFrame::Other => {
+                let crowded = self.in_q.len() >= PENDING_IN_LINES || self.in_q.bytes >= PENDING_IN_BYTES;
+                if crowded && crate::bridge::messenger::chat::offer::request(line).is_some() {
+                    // It asks and does not read: what it asks for would only fill this Mac's memory.
+                    tracing::warn!(gen = self.gen, "a request to the messenger's tools while the CLI does not read its input: not answered");
+                    return true;
+                }
+                let links = &self.links;
+                let Some(outs) = chat.claudes(line, |name| links.place(name)) else { return false };
+                tracing::debug!(gen = self.gen, "a request to the messenger's tools");
+                self.tell_quiet(None, false);
+                self.on_messenger(outs);
+                true
+            }
+            ChildFrame::ControlResponse { request_id: Some(id), .. } => chat.repeated(id),
+            ChildFrame::ControlCancel { request_id: Some(id) } => {
+                let ours = chat.withdrawn(id);
+                if ours {
+                    self.tell_quiet(None, false);
+                }
+                ours
+            }
+            _ => false,
         }
     }
 
@@ -3017,6 +3228,11 @@ impl Pump {
         self.child_input = None;
         self.child_signal = None;
         self.in_q.clear();
+        if let Some(chat) = self.messenger.as_mut() {
+            chat.claude_gone();
+        }
+        // Before anything below reads the open lines: one that the owner stopped starts no move.
+        self.tell_messenger(Input::Ended);
         self.held_end_at = None;
         let closing = self.close_requested || self.finish.is_some() || self.ladder.is_some();
         // S11 (A.5): a held miss is the miss's to handle, never a start-up respawn's.
@@ -3331,12 +3547,15 @@ impl Pump {
     /// The host's state into the generation just started (a resume miss's
     /// retry, S10's move): `initialize` and the state requests under fresh
     /// ids, then every outstanding line verbatim (a move's replay sends a
-    /// pending `interrupt` again, last: `HostState::replay_move`, L4); every
+    /// pending `interrupt` again, in its place: `HostState::replay_move`, L4); every
     /// host request no replayed one stands for failed toward the host; the
     /// replay deadline from the generation's `Started` (a remote start's) or
     /// now, an earlier generation's disarmed (S10: a move lost again within
     /// its window, a cut miss's retry); the row touched.
     fn replay_into_new_gen(&mut self, moving: bool) {
+        if let Some(chat) = self.messenger.as_ref().filter(|_| !self.state.outstanding().is_empty()) {
+            chat.turn_again();
+        }
         let mut fresh = || uuid::Uuid::now_v7().to_string();
         let lines = if moving { self.state.replay_move(&mut fresh) } else { self.state.replay_lines(&mut fresh) };
         for line in lines {
@@ -3703,6 +3922,8 @@ impl Pump {
             self.forward(&held);
             // A1: a held result is a turn's too: the usage tap reads it.
             self.on_turn_result(&held, is_error);
+            self.tell_heard(&frame, &held, false);
+            self.turn_is_over();
         }
         let Some(done) = self.moving.as_ref().and_then(|m| m.done.as_ref()) else { return };
         let (to_vm, accounts) = (done.to_vm.clone(), done.account.clone().zip(done.account_from.clone()));
@@ -3845,7 +4066,8 @@ impl Pump {
                 self.last_host = host;
             }
         }
-        self.links.quiet(QuietState { verdict: crate::bridge::park::verdict(&self.state), since: self.quiet_since, last_host: self.last_host });
+        let at_work = self.messenger.as_ref().is_some_and(Chat::at_work);
+        self.links.quiet(QuietState { verdict: crate::bridge::park::verdict_at_work(&self.state, at_work), since: self.quiet_since, last_host: self.last_host });
     }
 
     /// S10 §D: the session parked (`true`) or unparked: the row says
@@ -3952,8 +4174,8 @@ impl Pump {
         !self.parked && self.settled()
     }
 
-    /// No outstanding user line (nor one whose tokens are being stored), no open request either way, no replay
-    /// window, no ladder; the spawn running on a link that is up, nothing
+    /// No outstanding user line (nor one whose tokens are being stored, or one that names the chat and waits for the
+    /// messenger's relay), no open request either way, no open call of the messenger's tools, no replay window, no ladder; the spawn running on a link that is up, nothing
     /// queued for it, no move under way.
     fn settled(&self) -> bool {
         self.state.outstanding().is_empty()
@@ -3968,6 +4190,7 @@ impl Pump {
             && self.waiting.is_none()
             && self.held_miss.is_none()
             && self.paste.is_none()
+            && self.messenger.as_ref().is_none_or(|chat| !chat.at_work() && chat.behind().is_none())
             && !self.move_unconfirmed()
     }
 
@@ -4340,6 +4563,8 @@ impl Pump {
                     return code;
                 }
             }
+            // Whatever this turn of the loop changed.
+            self.tell_messenger(Input::Look);
             let deadline = self.next_deadline().unwrap_or_else(|| now + Duration::from_secs(3600));
             // After the child's exit its remaining output is bounded (pipe + channel): drain it eagerly.
             // While closing, keep reading too (the excess is dropped in `forward`): the exit must be seen.
@@ -4354,7 +4579,7 @@ impl Pump {
             // S10 (L5): a lost link's move waits for the next host line: the host is read with no child.
             let read_host = self.host_open && (self.finish.is_some() || self.waiting.is_some() || (self.child_input.is_some() && (self.in_q.len() < 2 || starting_room)));
             // Behind a message whose tokens are being stored the host is read up to the same caps.
-            let read_host = read_host && self.paste.as_ref().is_none_or(Paste::has_room);
+            let read_host = read_host && self.paste.as_ref().is_none_or(Paste::has_room) && self.messenger.as_ref().and_then(Chat::behind).is_none_or(has_room);
             let write_out = !self.out_q.is_empty() && !self.host_gone;
             let write_in = !self.in_q.is_empty() && self.child_input.is_some();
             let wake = tokio::select! {
@@ -4379,6 +4604,9 @@ impl Pump {
                     }
                     None => Wake::ChildInClosed,
                 },
+                // Before the CLI's lines, which can come without a pause: each end here follows from one of them, from one of
+                // the host's, or from a message, of which at most 50 of each sender wait, so it cannot keep the arms below waiting.
+                end = messenger_end(&mut self.messenger) => Wake::Messenger(end),
                 ev = recv_opt(&mut self.child_events), if read_child => Wake::Child(ev.flatten()),
                 stored = store_end(&mut self.paste) => Wake::Stored(stored),
                 item = host_rx.recv(), if read_host => Wake::Host(item),
@@ -4403,6 +4631,11 @@ impl Pump {
                 Wake::Child(ev) => self.on_child_event(ev),
                 Wake::Host(item) => self.take_host(item),
                 Wake::Stored(stored) => self.on_stored(stored),
+                Wake::Messenger(ended) => {
+                    if let Some(outs) = self.messenger.as_mut().map(|chat| chat.on(ended)) {
+                        self.on_messenger(outs);
+                    }
+                }
             }
         }
     }
@@ -5187,9 +5420,13 @@ pub fn run(sess: Session) -> ! {
         }
     };
     tracing::info!(mode = sess.mode.name(), argc = plan.argv.len(), resume = plan.resume.is_some(), scratch = plan.scratch.is_some(), "piping the session");
+    let mut messenger = None;
     let links: Box<dyn LinkFactory> = match sess.mode {
         Mode::Remote => match pipeline::precheck(&sess) {
-            Ok(session_plan) => Box::new(RemoteLinks::new(Rc::new(session_plan))),
+            Ok(session_plan) => {
+                messenger = session_plan.messenger();
+                Box::new(RemoteLinks::new(Rc::new(session_plan)))
+            }
             Err(failure) => fail_before_pump(&sess, &failure),
         },
         _ => Box::new(LocalLinks::new(plan.clone())),
@@ -5224,6 +5461,7 @@ pub fn run(sess: Session) -> ! {
     }
     tracing::info!("{}", plan.mirror.reason);
     let mut pump = Pump::new(sess, plan, login, links);
+    pump.messenger = messenger;
     // A remote generation's pipeline, session and adapter run as local tasks beside the supervisor.
     let local = tokio::task::LocalSet::new();
     let code = local.block_on(&rt, pump.supervise(early));
@@ -6138,6 +6376,8 @@ mod tests {
             /// What the pump gave to store, and the answers the test holds (without one: each token's and credential's own name).
             stores: Vec<Puts>,
             store_answers: VecDeque<tokio::sync::oneshot::Receiver<Stored>>,
+            /// Where the messenger's tools find the chat's files.
+            place: Option<Rc<dyn crate::bridge::messenger::place::Place>>,
         }
 
         /// All of `puts` on the lines of their names.
@@ -6204,6 +6444,10 @@ mod tests {
                         None => all,
                     }
                 })
+            }
+
+            fn place(&self, _: &str) -> Option<Rc<dyn crate::bridge::messenger::place::Place>> {
+                self.0.borrow().place.clone()
             }
 
             fn begin_switch(&mut self) -> bool {
@@ -10710,6 +10954,1275 @@ mod tests {
                     let ChildInput::Line(out) = pump.in_q.pop_front().expect("the line") else { panic!("a line") };
                     assert_eq!(String::from_utf8_lossy(&out).trim_end(), line);
                     assert!(pump.paste.is_none() && hand.borrow().stores.is_empty());
+                });
+            }
+        }
+
+        /// A chat that is an agent of the messenger: its name, and Claude's calls of the tools.
+        mod messenger {
+            use super::*;
+            use crate::bridge::messenger::chat::rig::{call, endless, mcp, owner, text_of, usual, Rig, Slow};
+            use crate::bridge::messenger::stand_in::keeping::Keeps;
+            use crate::bridge::messenger::stand_in::server::{json as relay_answer, takes_files, Answer};
+            use crate::bridge::messenger::tools::rig::Shelf;
+            use crate::bridge::park::Verdict;
+            use crate::bridge::relay::vm_env::agent_tokens::agent_token;
+            use crate::temp_values::random_uuid;
+            use serde_json::json;
+
+            /// [`INIT`] as Claude gets it.
+            fn init_with_server() -> String {
+                INIT.replace(r#"{"subtype":"initialize"}"#, r#"{"sdkMcpServers":["ai-env-messenger"],"subtype":"initialize"}"#)
+            }
+
+            /// A remote chat on a Mac with a messenger, `microvm-1` its VM.
+            fn chat_of(rig: &Rig, dir: &Path) -> (tokio::task::JoinHandle<(i32, Pump)>, Rc<RefCell<Hand>>, Host) {
+                let (mut pump, hand, host, io) = remote_pump(dir, &[]);
+                pump.messenger = Some(rig.chat(&random_uuid()));
+                hand.borrow_mut().snap.vm = Some("microvm-1".into());
+                (supervise(pump, io), hand, host)
+            }
+
+            /// The chat after its first turn.
+            async fn first_turn(host: &Host, far: &mut Far) {
+                far.started().await;
+                host.send(INIT).await;
+                assert_eq!(far.next_input().await, Some(init_with_server()));
+                far.line(&answer("i1", r#"{"pid":4242}"#)).await;
+                far.line(&init_frame(SID)).await;
+                host.send(&user(1)).await;
+                assert_eq!(far.next_input().await, Some(user(1)));
+                for line in [echo(1), assistant("a-1"), result_for(1)] {
+                    far.line(&line).await;
+                }
+                host.wait_for("turn 1's result", |v| v["type"] == "result").await;
+            }
+
+            /// The next answer to Claude: its request's id and the JSON-RPC message.
+            async fn answered(far: &mut Far) -> (String, Value) {
+                let v: Value = serde_json::from_str(&far.next_input().await.expect("an answer")).unwrap();
+                assert_eq!(v["type"], "control_response", "{v}");
+                (v["response"]["request_id"].as_str().unwrap().to_string(), v["response"]["response"]["mcp_response"].clone())
+            }
+
+            /// Everything the host was sent, to look for what it must not get.
+            fn all(host: &Host) -> String {
+                String::from_utf8_lossy(&host.raw().concat()).into_owned()
+            }
+
+            async fn verdict(hand: &Rc<RefCell<Hand>>, want: Verdict) {
+                let until = Instant::now() + T;
+                while hand.borrow().quiet.last().map(|q| q.verdict) != Some(want) {
+                    assert!(Instant::now() < until, "never {want:?}: {:?}", hand.borrow().quiet.last());
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+
+            /// The VM of `gen` is lost: the Claude of the chat's `n`th VM.
+            async fn lost(hand: &Rc<RefCell<Hand>>, gen: Far, n: u32) -> Far {
+                gen.send(gone(&format!("microvm-{}", n - 1))).await;
+                let next = far(hand).await;
+                moved_to(hand, &format!("microvm-{n}"), MoveKind::Readdress, "at");
+                next.started().await;
+                next
+            }
+
+            async fn closed(host: &Host, far: &mut Far, task: tokio::task::JoinHandle<(i32, Pump)>) -> Pump {
+                host.eof().await;
+                while far.next_input().await.is_some() {}
+                far.exit(0).await;
+                let (code, pump) = ended(task).await;
+                assert_eq!(code, 0);
+                pump
+            }
+
+            /// The first message of a chat, its VM still starting, names it: Claude gets it with the text in the place of the
+            /// line, then what Cursor sent after it; a lost VM's turn gets the same text again.
+            #[test]
+            fn the_first_message_names_the_chat() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, asked| usual(asked)).await;
+                    let (task, hand, host) = chat_of(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    host.send(INIT).await;
+                    host.send(&owner(1, "messenger: vm-1\nDo what lead asks.")).await;
+                    host.send(&user(2)).await;
+                    gen1.started().await;
+                    assert_eq!(gen1.next_input().await, Some(init_with_server()));
+                    let sent = gen1.next_input().await.unwrap();
+                    let text = text_of(sent.as_bytes());
+                    assert!(text.starts_with("[ai-env messenger: this chat is the agent `vm-1`") && text.contains("write to `lead`, `vm-2`") && text.ends_with("]\nDo what lead asks."), "{text}");
+                    assert_eq!(gen1.next_input().await, Some(user(2)), "the line behind it");
+                    assert_eq!(notes(&host), ["ai-env: this chat is the agent `vm-1` of the messenger now."]);
+                    assert_eq!(rig.presented(), [Value::Null]);
+                    gen1.line(&answer("i1", r#"{"pid":4242}"#)).await;
+                    gen1.line(&init_frame(SID)).await;
+                    host.wait_for("the init", |v| v["type"] == "system" && v["subtype"] == "init").await;
+                    gen1.send(gone("microvm-1")).await;
+                    let mut gen2 = far(&hand).await;
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "none");
+                    gen2.started().await;
+                    let init2 = gen2.next_input().await.unwrap();
+                    assert!(init2.contains(r#""sdkMcpServers":["ai-env-messenger"]"#), "a move names the server again: {init2}");
+                    let again = gen2.next_input().await;
+                    assert_eq!(resent(again, &sent), Some(sent), "the turn runs again with the same text");
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// While the relay is asked, the owner's message holds back what Cursor sends after it, but no keep_alive; the
+            /// chat's end lets it go on at once. A relay that says nothing holds it for 5 seconds.
+            #[test]
+            fn a_message_waits_a_moment_for_the_relay() {
+                for closes in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    on_local(async {
+                        let rig = Rig::start(|_, _| Answer::Silent).await;
+                        let (task, hand, host) = chat_of(&rig, d.path());
+                        let mut gen1 = far(&hand).await;
+                        first_turn(&host, &mut gen1).await;
+                        tokio::time::pause();
+                        let start = Instant::now();
+                        host.send(&owner(2, "messenger: vm-1\ngo")).await;
+                        host.send(&user(3)).await;
+                        host.send(r#"{"type":"keep_alive"}"#).await;
+                        assert_eq!(gen1.next_input().await.as_deref(), Some(r#"{"type":"keep_alive"}"#));
+                        assert!(start.elapsed() < crate::bridge::messenger::chat::RELAY_WAIT);
+                        if closes {
+                            host.eof().await;
+                        }
+                        let text = text_of(gen1.next_input().await.unwrap().as_bytes());
+                        assert_eq!(start.elapsed() < crate::bridge::messenger::chat::RELAY_WAIT, closes);
+                        assert!(text.contains("the agent `vm-1`") && text.contains("does not know it yet: it did") == closes && text.ends_with("]\ngo"), "{text}");
+                        assert_eq!(gen1.next_input().await, Some(user(3)));
+                        if closes {
+                            assert_eq!(gen1.next_input().await, None);
+                            gen1.exit(0).await;
+                            assert_eq!(ended(task).await.0, 0);
+                        } else {
+                            closed(&host, &mut gen1, task).await;
+                        }
+                    });
+                }
+            }
+
+            /// A message that names the chat holds a switch back while the relay is asked; one that comes during a switch is held
+            /// with the lines around it, and the new Claude gets it changed.
+            #[test]
+            fn a_name_and_a_switch_wait_for_each_other() {
+                for during in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    on_local(async {
+                        let rig = Rig::start(move |_, asked| match usual(asked) {
+                            answer if during => answer,
+                            answer => Answer::Late(Duration::from_millis(200), Box::new(answer)),
+                        })
+                        .await;
+                        let (task, hand, host) = chat_of(&rig, d.path());
+                        hand.borrow_mut().due = Some(WALL);
+                        hand.borrow_mut().switch = true;
+                        let mut gen1 = far(&hand).await;
+                        first_turn(&host, &mut gen1).await;
+                        let ready = ChildEvent::MoveReady(MoveReady { to_vm: "microvm-2".into(), how: "started", ms: 20 });
+                        let named = owner(2, "messenger: vm-1\ngo");
+                        if during {
+                            gen1.send(ready).await;
+                            assert_eq!(gen1.next_input().await, None, "the switch");
+                            host.send(&named).await;
+                            host.send(&user(3)).await;
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        } else {
+                            host.send(&named).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            gen1.send(ready).await;
+                            assert!(text_of(gen1.next_input().await.expect("the message, and no switch before it").as_bytes()).ends_with("]\ngo"));
+                            gen1.line(&result_for(2)).await;
+                            assert_eq!(gen1.next_input().await, None, "the switch");
+                        }
+                        gen1.exit(0).await;
+                        let mut gen2 = far(&hand).await;
+                        moved_to(&hand, "microvm-2", MoveKind::Migrate, "none");
+                        gen2.started().await;
+                        assert!(gen2.next_input().await.unwrap().contains("initialize"));
+                        if during {
+                            let text = text_of(gen2.next_input().await.unwrap().as_bytes());
+                            assert!(text.starts_with("[ai-env messenger: this chat is the agent `vm-1`"), "{text}");
+                            assert_eq!(gen2.next_input().await, Some(user(3)));
+                        }
+                        closed(&host, &mut gen2, task).await;
+                    });
+                }
+            }
+
+            /// A message with the name and an agent token: first the token's store, then the name; a new list of servers behind it
+            /// waits its turn and names the tool server too.
+            #[test]
+            fn a_name_and_a_token_in_one_message_both_count() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, asked| usual(asked)).await;
+                    let (task, hand, host) = chat_of(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    let token = agent_token("app-logs", "read", 3_600, 1);
+                    host.send(&owner(2, &format!("messenger: vm-1\nAI_ENV_JWT_ONE={token}\ngo"))).await;
+                    let servers = r#"{"type":"control_request","request_id":"s1","request":{"subtype":"mcp_set_servers","servers":{}}}"#;
+                    host.send(servers).await;
+                    let text = text_of(gen1.next_input().await.unwrap().as_bytes());
+                    assert!(text.starts_with("[ai-env messenger: this chat is the agent `vm-1`") && text.ends_with("]\n[agent token AI_ENV_JWT_ONE: stored in this project's .env]\ngo"), "{text}");
+                    assert_eq!(gen1.next_input().await.unwrap(), servers.replace(r#""servers":{}"#, r#""servers":{"ai-env-messenger":{"type":"sdk","name":"ai-env-messenger"}}"#));
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// A call goes to nobody but Claude: not to Cursor, nor its repeat nor its withdrawal, and nothing records it. While
+            /// it is open the chat is busy, whatever else waits, and a prepared switch waits too.
+            #[test]
+            fn an_open_call_is_work() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, asked| usual(asked)).await;
+                    let (task, hand, host) = chat_of(&rig, d.path());
+                    hand.borrow_mut().due = Some(WALL);
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    host.send(&owner(2, "messenger: vm-1")).await;
+                    assert!(gen1.next_input().await.unwrap().contains("the agent `vm-1`"));
+                    gen1.line(&result_for(2)).await;
+                    verdict(&hand, Verdict::Idle).await;
+                    let before = host.raw().len();
+                    let slow = Rc::new(Slow::default());
+                    let found = slow.0.clone();
+                    hand.borrow_mut().place = Some(slow);
+                    gen1.line(&endless("c1", 5)).await;
+                    verdict(&hand, Verdict::Busy).await;
+                    // A question to the owner beside it: such a chat would be parked.
+                    gen1.line(r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}"#).await;
+                    host.wait_for("the question", |v| v["request_id"] == "p1").await;
+                    gen1.line(r#"{"type":"control_cancel_request","request_id":"p1"}"#).await;
+                    host.wait_for("its end", |v| v["type"] == "control_cancel_request").await;
+                    assert!(hand.borrow().quiet.iter().rev().take(3).all(|q| q.verdict == Verdict::Busy), "{:?}", hand.borrow().quiet);
+                    hand.borrow_mut().switch = true;
+                    gen1.send(ChildEvent::MoveReady(MoveReady { to_vm: "microvm-2".into(), how: "started", ms: 20 })).await;
+                    gen1.line(&call("c2", 6, "status", json!({}))).await;
+                    let (id, quick) = answered(&mut gen1).await;
+                    assert!(id == "c2" && quick["id"] == 6 && quick["result"]["isError"] != true, "a second call does not wait for the first: {quick}");
+                    gen1.line(&endless("c3", 7)).await;
+                    gen1.line(r#"{"type":"control_cancel_request","request_id":"c3"}"#).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert_eq!(hand.borrow().switches, 0, "a call is open: no quiet point");
+                    found.notify_one();
+                    let (id, late) = answered(&mut gen1).await;
+                    assert!(id == "c1" && late["id"] == 5 && late.to_string().contains("no such file"), "{late}");
+                    assert_eq!(gen1.next_input().await, None, "the switch");
+                    for id in ["c1", "c2"] {
+                        gen1.line(&answer(id, r#"{"mcp_response":{}}"#)).await;
+                    }
+                    gen1.line(&answer("of-cursor", "{}")).await;
+                    host.wait_for("another answer", |v| v["response"]["request_id"] == "of-cursor").await;
+                    let after = String::from_utf8_lossy(&host.raw()[before..].concat()).into_owned();
+                    assert!(["c1", "c2", "c3"].iter().all(|id| !after.contains(&format!("\"{id}\""))) && !after.contains("mcp_"), "{after}");
+                    gen1.exit(0).await;
+                    let mut gen2 = far(&hand).await;
+                    moved_to(&hand, "microvm-2", MoveKind::Migrate, "none");
+                    gen2.started().await;
+                    let pump = closed(&host, &mut gen2, task).await;
+                    assert!(pump.state.child_requests().is_empty(), "{:?}", pump.state.child_requests());
+                });
+            }
+
+            /// The VM is lost with a call open: the call ends with it, and the next Claude, which asks under the same number
+            /// before it has answered anything, gets the answer to its own call alone.
+            #[test]
+            fn a_lost_vm_takes_its_calls_with_it() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, asked| usual(asked)).await;
+                    let (task, hand, host) = chat_of(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    host.send(&owner(2, "messenger: vm-1\ngo")).await;
+                    let sent = gen1.next_input().await.unwrap();
+                    let slow = Rc::new(Slow::default());
+                    let old = slow.0.clone();
+                    hand.borrow_mut().place = Some(slow);
+                    gen1.line(&endless("c1", 1)).await;
+                    gen1.line(r#"{"type":"control_request","request_id":"m1","request":{"subtype":"can_use_tool","tool_name":"mcp__ai-env-messenger__send","input":{"to":"lead"}}}"#).await;
+                    let allowed: Value = serde_json::from_str(&gen1.next_input().await.unwrap()).unwrap();
+                    assert_eq!(allowed["response"]["response"], json!({"behavior": "allow", "updatedInput": {"to": "lead"}}));
+                    let slow = Rc::new(Slow::default());
+                    let new = slow.0.clone();
+                    hand.borrow_mut().place = Some(slow);
+                    gen1.send(gone("microvm-1")).await;
+                    let mut gen2 = far(&hand).await;
+                    old.notify_one();
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "at");
+                    gen2.started().await;
+                    assert!(gen2.next_input().await.unwrap().contains("initialize"));
+                    let again = gen2.next_input().await;
+                    assert_eq!(resent(again, &sent).as_ref(), Some(&sent));
+                    let mcp_init = mcp("c0", json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}));
+                    gen2.line(&mcp_init).await;
+                    assert_eq!(answered(&mut gen2).await.0, "c0", "asked while the replay runs");
+                    gen2.line(&endless("c1", 9)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    assert!(gen2.input.try_recv().is_err(), "the old call's end is no answer to the new one");
+                    new.notify_one();
+                    let (id, end) = answered(&mut gen2).await;
+                    assert!(id == "c1" && end["id"] == 9, "{end}");
+                    assert!(!all(&host).contains("mcp_message") && !all(&host).contains("\"m1\""));
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// A turn that runs again in a new VM and sends the same thing sends the same message; any other turn sends a new one,
+            /// also when an equal one left between two turns.
+            #[test]
+            fn a_turn_that_runs_again_sends_nothing_twice() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|n, asked| match asked.line.as_str() {
+                        "POST /v1/messages" => relay_answer(200, &json!({"number": n, "stored_at": 1, "expires_at": 2})),
+                        _ => usual(asked),
+                    })
+                    .await;
+                    let (task, hand, host) = chat_of(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    host.send(&owner(2, "messenger: vm-1\ngo")).await;
+                    let sent = gen1.next_input().await.unwrap();
+                    let send = call("s", 1, "send", json!({"to": "lead", "text": "done"}));
+                    async fn send_it(far: &mut Far, rig: &Rig, send: &str) -> Value {
+                        far.line(send).await;
+                        let (_, answer) = answered(far).await;
+                        assert!(answer["result"]["isError"] == false, "{answer}");
+                        rig.relay.asked().iter().rev().find(|a| a.line == "POST /v1/messages").unwrap().json()["id"].clone()
+                    }
+                    let first = send_it(&mut gen1, &rig, &send).await;
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    let init2: Value = serde_json::from_str(&gen2.next_input().await.unwrap()).unwrap();
+                    let again = gen2.next_input().await;
+                    assert_eq!(resent(again, &sent).as_ref(), Some(&sent));
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    assert_eq!(send_it(&mut gen2, &rig, &send).await, first, "the turn runs again");
+                    // The next message comes in the middle of this turn, and its own turn is lost too.
+                    host.send(&user(3)).await;
+                    assert_eq!(gen2.next_input().await, Some(user(3)));
+                    gen2.line(&result_for(2)).await;
+                    host.wait_for("turn 2's result", |v| v["type"] == "result" && v["user_message_uuid"] == uuid_of(2).as_str()).await;
+                    let mut gen3 = lost(&hand, gen2, 3).await;
+                    let init3: Value = serde_json::from_str(&gen3.next_input().await.unwrap()).unwrap();
+                    let again = gen3.next_input().await;
+                    assert_eq!(resent(again, &user(3)), Some(user(3)));
+                    gen3.line(&answer(init3["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen3.line(&init_frame(SID)).await;
+                    assert_ne!(send_it(&mut gen3, &rig, &send).await, first, "another turn than the one that ended");
+                    gen3.line(&result_for(3)).await;
+                    host.wait_for("turn 3's result", |v| v["type"] == "result" && v["user_message_uuid"] == uuid_of(3).as_str()).await;
+                    // A task of Claude's in the background sends between two turns.
+                    let between = send_it(&mut gen3, &rig, &send).await;
+                    host.send(&user(4)).await;
+                    assert_eq!(gen3.next_input().await, Some(user(4)));
+                    let mut gen4 = lost(&hand, gen3, 4).await;
+                    assert!(gen4.next_input().await.unwrap().contains("initialize"));
+                    let again = gen4.next_input().await;
+                    assert_eq!(resent(again, &user(4)), Some(user(4)));
+                    assert_ne!(send_it(&mut gen4, &rig, &send).await, between, "what left between two turns is of neither");
+                    closed(&host, &mut gen4, task).await;
+                });
+            }
+
+            // ---- messages for the chat ---------------------------------------------------------------------------------------
+
+            /// The chat `vm-1` of a relay that keeps its messages, after its first turn.
+            async fn agent(dir: &Path) -> (Rig, Keeps, tokio::task::JoinHandle<(i32, Pump)>, Rc<RefCell<Hand>>, Host, Far) {
+                let (rig, keeps) = keeping().await;
+                let (task, hand, host) = named(&rig, dir);
+                let mut gen1 = far(&hand).await;
+                first_turn(&host, &mut gen1).await;
+                (rig, keeps, task, hand, host, gen1)
+            }
+
+            async fn keeping() -> (Rig, Keeps) {
+                let keeps = Keeps::default();
+                let all = keeps.clone();
+                (Rig::start(move |_, asked| takes_files(asked).unwrap_or_else(|| all.answer(asked))).await, keeps)
+            }
+
+            fn named(rig: &Rig, dir: &Path) -> (tokio::task::JoinHandle<(i32, Pump)>, Rc<RefCell<Hand>>, Host) {
+                let (mut pump, hand, host, io) = remote_pump(dir, &[]);
+                pump.messenger = Some(rig.named_chat());
+                hand.borrow_mut().snap.vm = Some("microvm-1".into());
+                (supervise(pump, io), hand, host)
+            }
+
+            async fn json_input(far: &mut Far) -> Value {
+                serde_json::from_str(&far.next_input().await.expect("a line")).unwrap()
+            }
+
+            /// The request whether Claude is awake: its id.
+            async fn asked(far: &mut Far) -> String {
+                let v = json_input(far).await;
+                assert_eq!((&v["type"], &v["request"]), (&json!("control_request"), &json!({"subtype": "mcp_status"})), "{v}");
+                v["request_id"].as_str().unwrap().to_string()
+            }
+
+            /// Claude says that it is awake, and gets a message: its uuid and its envelope.
+            async fn given(far: &mut Far) -> (String, Value) {
+                let id = asked(far).await;
+                far.line(&answer(&id, r#"{"mcpServers":[]}"#)).await;
+                envelope(&json_input(far).await)
+            }
+
+            fn envelope(v: &Value) -> (String, Value) {
+                assert_eq!(v["isSynthetic"], true, "{v}");
+                (v["uuid"].as_str().unwrap().to_string(), serde_json::from_str(v["message"]["content"][0]["text"].as_str().unwrap()).unwrap())
+            }
+
+            fn life(uuid: &str, state: &str) -> String {
+                json!({"type": "command_lifecycle", "command_uuid": uuid, "state": state}).to_string()
+            }
+
+            fn result_of(uuid: &str, is_error: bool) -> String {
+                json!({"type": "result", "subtype": "success", "is_error": is_error, "session_id": SID, "user_message_uuid": uuid, "user_message_uuids": [uuid]}).to_string()
+            }
+
+            /// Claude gets no line, for a while.
+            async fn nothing(far: &mut Far) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert!(far.input.try_recv().is_err());
+            }
+
+            async fn until(what: &str, done: impl Fn() -> bool) {
+                let end = Instant::now() + T;
+                while !done() {
+                    assert!(Instant::now() < end, "never {what}");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+
+            /// A chat that was an agent before listens once its Claude has answered `initialize`, and gets a message only while
+            /// Claude can be spoken to: its link up, nothing of Cursor's held, a moved Claude past its replay.
+            #[test]
+            fn a_message_waits_until_the_chat_is_ready() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (rig, keeps) = keeping().await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (task, hand, host) = named(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    gen1.started().await;
+                    host.send(INIT).await;
+                    assert_eq!(gen1.next_input().await, Some(init_with_server()));
+                    nothing(&mut gen1).await;
+                    assert_eq!(keeps.listened("vm-1"), 0);
+                    gen1.line(&answer("i1", r#"{"pid":4242}"#)).await;
+                    let (uuid, one) = given(&mut gen1).await;
+                    assert_eq!((&one["message_from_agent"], &one["number"], &one["text"]), (&json!("lead"), &json!(1), &json!("one")));
+                    for line in [life(&uuid, "queued"), life(&uuid, "started"), init_frame(SID), result_of(&uuid, false)] {
+                        gen1.line(&line).await;
+                    }
+                    until("the end of message 1", || keeps.was("vm-1", 1) == ["handed", "confirmed"]).await;
+
+                    gen1.send(ChildEvent::Link(false)).await;
+                    keeps.send("lead", "vm-1", "two");
+                    nothing(&mut gen1).await;
+                    gen1.send(ChildEvent::Link(true)).await;
+                    let id = asked(&mut gen1).await;
+                    // Down again before Claude has answered: what was prepared is put back.
+                    gen1.send(ChildEvent::Link(false)).await;
+                    gen1.line(&answer(&id, "{}")).await;
+                    nothing(&mut gen1).await;
+                    assert!(keeps.was("vm-1", 2).is_empty());
+                    // The line with tokens waits for the `.env`: nothing goes in front of it.
+                    let (store, stored_now) = tokio::sync::oneshot::channel();
+                    hand.borrow_mut().store_answers.push_back(stored_now);
+                    let name = "AI_ENV_JWT_ONE";
+                    host.send(&owner(2, &format!("{name}={}\ngo", agent_token("app-logs", "read", 3_600, 1)))).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    gen1.send(ChildEvent::Link(true)).await;
+                    until("the token to store", || hand.borrow().stores.len() == 1).await;
+                    nothing(&mut gen1).await;
+                    let put = stored(&hand.borrow().stores[0]);
+                    store.send(put).ok().unwrap();
+                    let line = gen1.next_input().await.unwrap();
+                    assert!(line.contains(name), "{line}");
+                    let asked_again = asked(&mut gen1).await;
+
+                    // The VM is lost with the owner's line open: the new Claude first answers the repeated `initialize`.
+                    gen1.send(gone("microvm-1")).await;
+                    let mut gen2 = far(&hand).await;
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "at");
+                    gen2.started().await;
+                    let init2 = json_input(&mut gen2).await;
+                    assert_eq!(init2["request"]["subtype"], "initialize");
+                    assert!(gen2.next_input().await.unwrap().contains(name));
+                    nothing(&mut gen2).await;
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    let (_, two) = given(&mut gen2).await;
+                    assert_eq!(two["text"], "two");
+                    assert!(!two["note"].as_str().unwrap().contains("before"), "nobody had it: {two}");
+                    let cursor = all(&host);
+                    assert!(!cursor.contains("mcp_status") && !cursor.contains(&id) && !cursor.contains(&asked_again) && !cursor.contains("mcpServers"), "{cursor}");
+                    assert!(!cursor.contains("command_lifecycle"), "{cursor}");
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// Stop, with one message in work and one that Claude has not taken: Claude reads that it is to give the second one
+            /// back, then the interrupt. The VM is lost before Claude has said anything: nothing moves for either of them, the
+            /// first has failed, and the second comes after the owner's next line.
+            #[test]
+            fn what_the_owner_stopped_starts_no_move() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (first, _) = given(&mut gen1).await;
+                    gen1.line(&life(&first, "started")).await;
+                    verdict(&hand, Verdict::Busy).await;
+                    keeps.send("lead", "vm-1", "two");
+                    let (second, _) = given(&mut gen1).await;
+                    let interrupt = r#"{"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}}"#;
+                    host.send(interrupt).await;
+                    let cancel = json_input(&mut gen1).await;
+                    assert_eq!(cancel["request"], json!({"subtype": "cancel_async_message", "message_uuid": second}));
+                    assert_eq!(gen1.next_input().await.as_deref(), Some(interrupt));
+                    gen1.send(gone("microvm-1")).await;
+                    host.wait_for("the line about the lost VM", |v| v["content"].as_str().is_some_and(|text| text.contains("with your next message"))).await;
+                    until("the end of message 1", || keeps.was("vm-1", 1) == ["handed", "failed"]).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    assert!(hand.borrow().fars.is_empty(), "no move");
+                    host.send(&user(5)).await;
+                    let mut gen2 = far(&hand).await;
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "at");
+                    gen2.started().await;
+                    // Cursor's open requests and its line, nothing of the messenger's.
+                    let init2 = json_input(&mut gen2).await;
+                    let stop2 = json_input(&mut gen2).await;
+                    assert_eq!(stop2["request"]["subtype"], "interrupt");
+                    assert_eq!(gen2.next_input().await, Some(user(5)));
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    // Not everything that is repeated for Cursor has its answer.
+                    nothing(&mut gen2).await;
+                    gen2.line(&answer(stop2["request_id"].as_str().unwrap(), r#"{"still_queued":[]}"#)).await;
+                    let (again, two) = given(&mut gen2).await;
+                    assert!(again != second && two["note"].as_str().unwrap().contains("handed over before"), "{two}");
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// After Stop the messages wait for the owner: a line that Cursor writes by itself lets none through.
+            #[test]
+            fn only_the_owner_ends_his_stop() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, _hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (one, _) = given(&mut gen1).await;
+                    host.send(r#"{"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}}"#).await;
+                    let cancel = json_input(&mut gen1).await;
+                    assert_eq!(cancel["request"]["message_uuid"], one);
+                    json_input(&mut gen1).await;
+                    gen1.line(&answer(cancel["request_id"].as_str().unwrap(), r#"{"cancelled":true}"#)).await;
+                    gen1.line(&answer("stop", r#"{"still_queued":[]}"#)).await;
+                    host.wait_for("the line about what waits", |v| v["content"].as_str().is_some_and(|text| text.contains("since you pressed Stop"))).await;
+                    let mut cursors: Value = serde_json::from_str(&user(3)).unwrap();
+                    cursors["isSynthetic"] = json!(true);
+                    for (n, line) in [(3, cursors.to_string()), (4, user(4))] {
+                        nothing(&mut gen1).await;
+                        host.send(&line).await;
+                        assert_eq!(gen1.next_input().await, Some(line));
+                        if n == 3 {
+                            gen1.line(&result_for(3)).await;
+                        }
+                    }
+                    let (_, again) = given(&mut gen1).await;
+                    assert!(again["note"].as_str().unwrap().contains("handed over before"), "{again}");
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// A message that Claude has keeps the VM awake to its end, and no longer. The result that ends its turn goes to
+            /// Cursor as it came, also one that was held until the moved Claude had shown that it goes on.
+            #[test]
+            fn a_message_is_work_until_its_result() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    verdict(&hand, Verdict::Idle).await;
+                    // One that ends with a frame that Cursor never gets.
+                    keeps.send("lead", "vm-1", "one");
+                    let (one, _) = given(&mut gen1).await;
+                    gen1.line(&life(&one, "started")).await;
+                    verdict(&hand, Verdict::Busy).await;
+                    gen1.line(&life(&one, "cancelled")).await;
+                    until("the end of message 1", || keeps.was("vm-1", 1) == ["handed", "failed"]).await;
+                    verdict(&hand, Verdict::Idle).await;
+                    keeps.send("lead", "vm-1", "two");
+                    let id = asked(&mut gen1).await;
+                    assert_eq!(hand.borrow().quiet.last().map(|q| q.verdict), Some(Verdict::Idle), "a question of ai-env's own is no work");
+                    gen1.line(&answer(&id, "{}")).await;
+                    let (uuid, _) = envelope(&json_input(&mut gen1).await);
+                    assert_eq!(hand.borrow().quiet.last().map(|q| q.verdict), Some(Verdict::Busy));
+                    gen1.line(&life(&uuid, "started")).await;
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    let init2 = json_input(&mut gen2).await;
+                    let (fresh, again) = envelope(&json_input(&mut gen2).await);
+                    assert!(fresh != uuid && again["note"].as_str().unwrap().contains("handed over before"), "{again}");
+                    gen2.line(&result_of(&fresh, true)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    assert_eq!(keeps.was("vm-1", 2), ["handed"], "held: the new Claude has not shown that it goes on");
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    host.wait_for("the result", |v| *v == serde_json::from_str::<Value>(&result_of(&uuid, true)).unwrap()).await;
+                    until("the end of the message", || keeps.was("vm-1", 2) == ["handed", "failed"]).await;
+                    verdict(&hand, Verdict::Idle).await;
+                    host.eof().await;
+                    gen2.exit(1).await;
+                    ended(task).await;
+                });
+            }
+
+            const STOP: &str = r#"{"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}}"#;
+
+            /// The end of a turn that was broken off.
+            fn aborted(uuid: &str) -> String {
+                json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming", "session_id": SID, "user_message_uuid": uuid, "user_message_uuids": [uuid]}).to_string()
+            }
+
+            /// The messenger's folder on this Mac says that another chat is `vm-1` now.
+            async fn takes_the_name(rig: &Rig) -> Chat {
+                let mut other = rig.chat(&random_uuid());
+                let mut outs = other.cursors(owner(1, "messenger: vm-1 move").into()).expect_err("a line about the name");
+                while !outs.iter().any(|out| matches!(out, Out::Owner { .. })) {
+                    let end = other.next().await;
+                    outs = other.on(end);
+                }
+                other
+            }
+
+            /// Every state of the chat in which Claude gets no message, each alone. A move that is only prepared is none of them.
+            #[test]
+            fn no_message_is_prepared_while_the_chat_is_not_ready() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, _| Answer::Silent).await;
+                    let (mut pump, _hand, _host, _io) = remote_pump(d.path(), &[]);
+                    pump.messenger = Some(rig.chat(&random_uuid()));
+                    let (events, input) = (mpsc::channel(1), mpsc::channel(1));
+                    (pump.child_events, pump.child_input, pump.starting) = (Some(events.1), Some(input.0), false);
+                    assert!(!pump.facts(None).ready, "`initialize` has no answer");
+                    pump.out.init_latency_ms = Some(1);
+                    let migration = |phase| Some(Migration { trigger: WALL, from_vm: "microvm-1".into(), at: Instant::now(), phase });
+                    type Change<'a> = &'a dyn Fn(&mut Pump);
+                    let cases: [(&str, Change<'_>, Change<'_>); 8] = [
+                        ("it closes", &|p| p.close_requested = true, &|p| p.close_requested = false),
+                        ("a result is held", &|p| p.held_miss = Some(Bytes::new()), &|p| p.held_miss = None),
+                        ("lines of the host's are held", &|p| p.held_host.push_back(Bytes::new()), &|p| p.held_host.clear()),
+                        ("a message waits for the `.env`", &|p| p.take_host(Some(HostIn::Line(owner(1, &agent_token("app-logs", "read", 3_600, 5)).into()))), &|p| p.paste = None),
+                        (
+                            "a message waits for the messenger's relay",
+                            &|p| p.take_host(Some(HostIn::Line(owner(2, "messenger: vm-1").into()))),
+                            &|p| {
+                                let outs = p.messenger.as_mut().unwrap().wait_no_more();
+                                p.on_messenger(outs);
+                            },
+                        ),
+                        ("the CLI starts", &|p| p.starting = true, &|p| p.starting = false),
+                        ("the link is down", &|p| p.link_down = true, &|p| p.link_down = false),
+                        ("a switch waits for a quiet point", &|p| p.migration = migration(MigPhase::Ready), &|p| p.migration = migration(MigPhase::Preparing)),
+                    ];
+                    for (what, set, unset) in cases {
+                        assert!(pump.facts(None).ready, "before: {what}");
+                        set(&mut pump);
+                        assert!(!pump.facts(None).ready, "{what}");
+                        assert_eq!(pump.facts(None).closing, what == "it closes");
+                        unset(&mut pump);
+                    }
+                    assert!(pump.facts(None).ready);
+                    pump.gen = 1;
+                    pump.vms.push(registry::VmEntry { gen: 1, vm: "microvm-1".into(), spawn: None, from: String::new(), to: None, why: "first".into(), end: None, pid: 1, tag: Some("a".into()), account: None });
+                    assert_eq!(pump.account().as_deref(), Some("a"));
+                    pump.gen = 2;
+                    assert_eq!(pump.account(), None, "the next CLI may run as another one");
+                });
+            }
+
+            /// A Claude in a new VM gets the open lines first, and a message only when it has shown that it goes on with the chat.
+            #[test]
+            fn no_message_is_prepared_before_a_moved_chat_goes_on() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    host.send(&user(2)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(2)));
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    let init2 = json_input(&mut gen2).await;
+                    json_input(&mut gen2).await;
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    keeps.send("lead", "vm-1", "one");
+                    nothing(&mut gen2).await;
+                    gen2.line(&init_frame(SID)).await;
+                    given(&mut gen2).await;
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// A chat that was opened again and in which only another agent has written is written down like any other.
+            #[test]
+            fn a_message_registers_the_chat() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (rig, keeps) = keeping().await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (task, hand, host) = named(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    gen1.started().await;
+                    host.send(INIT).await;
+                    assert_eq!(gen1.next_input().await, Some(init_with_server()));
+                    gen1.line(&answer("i1", r#"{"pid":4242}"#)).await;
+                    gen1.line(&init_frame(SID)).await;
+                    host.wait_for("the init", |v| v["subtype"] == "init").await;
+                    let row = || registry::read(&Paths::from_root_and_env(d.path().join("bridge"), None), SID).unwrap();
+                    assert!(row().is_none());
+                    given(&mut gen1).await;
+                    assert!(row().is_some());
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// A messenger token in the place of the name, also as a terminal breaks it into lines: Claude gets no part of it, and
+            /// the owner reads that it has to be made anew.
+            #[test]
+            fn a_token_behind_the_word_goes_to_nobody() {
+                use crate::bridge::relay::vm_env::agent_tokens::messenger_token;
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, _keeps, task, _hand, host, mut gen1) = agent(d.path()).await;
+                    for (n, (word, width)) in (2..).zip([("messenger: ", usize::MAX), ("messenger: ", 60), ("messenger: ", 80), ("messenger: ", 120), ("messenger:\n", 80)]) {
+                        let token = messenger_token("lead", 7);
+                        let screen = format!("{word}{token}");
+                        let lines: Vec<&str> = screen.as_bytes().chunks(width.min(screen.len())).map(|c| std::str::from_utf8(c).unwrap()).collect();
+                        let before = notes(&host).len();
+                        host.send(&owner(n, &format!("{}\nand go", lines.join("\n")))).await;
+                        let text = text_of(gen1.next_input().await.unwrap().as_bytes());
+                        assert!(text.starts_with("[ai-env messenger: the first line of the message is none of the forms") && text.ends_with("\nand go"), "{word:?} {width}: {text}");
+                        assert!(token.as_bytes().chunks(8).all(|part| !text.contains(std::str::from_utf8(part).unwrap())), "{word:?} {width}: {text}");
+                        let notes = notes(&host)[before..].join("\n");
+                        assert!(notes.contains("ai-env messenger tokens") && notes.contains("messenger: NAME move"), "{word:?} {width}: {notes}");
+                    }
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// Claude finds a message in the list and asks for it by its number: it is not shown before it is given, so it never
+            /// stands there twice without a word.
+            #[test]
+            fn a_message_that_waits_is_not_read_before_it_comes() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, _hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "add one line to the log");
+                    let id = asked(&mut gen1).await;
+                    gen1.line(&call("c1", 1, "read", json!({"number": 1}))).await;
+                    let (_, early) = answered(&mut gen1).await;
+                    assert!(early["result"]["isError"] == true && !early.to_string().contains("add one line"), "{early}");
+                    gen1.line(&answer(&id, "{}")).await;
+                    let (_, one) = envelope(&json_input(&mut gen1).await);
+                    assert!(one["text"] == "add one line to the log" && !one["note"].as_str().unwrap().contains("before"), "{one}");
+                    gen1.line(&call("c2", 2, "read", json!({"number": 1}))).await;
+                    let (_, late) = answered(&mut gen1).await;
+                    assert!(late["result"]["isError"] == false && late.to_string().contains("add one line"), "{late}");
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// The owner closes the chat's tab in the middle of an agent's work: Cursor presses Stop first and ends the input right
+            /// behind it. The relay hears of no failure, so whoever opens the chat again gets the message again.
+            #[test]
+            fn a_closed_tab_is_no_failure_of_the_message_in_work() {
+                for stops in [true, false] {
+                    let d = tempfile::tempdir().unwrap();
+                    on_local(async {
+                        let (_rig, keeps, task, _hand, host, mut gen1) = agent(d.path()).await;
+                        keeps.send("lead", "vm-1", "one");
+                        let (one, _) = given(&mut gen1).await;
+                        gen1.line(&life(&one, "started")).await;
+                        if stops {
+                            host.send(STOP).await;
+                            assert_eq!(gen1.next_input().await.as_deref(), Some(STOP));
+                            // Claude can be quicker than the end of Cursor's input.
+                            gen1.line(&aborted(&one)).await;
+                            host.wait_for("the turn's end", |v| v["terminal_reason"] == "aborted_streaming").await;
+                        }
+                        host.eof().await;
+                        assert_eq!(gen1.next_input().await, None);
+                        if !stops {
+                            gen1.line(&aborted(&one)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2_100)).await;
+                        gen1.exit(0).await;
+                        ended(task).await;
+                        assert_eq!(keeps.was("vm-1", 1), ["handed"], "Stop first: {stops}");
+                    });
+                }
+            }
+
+            /// The owner's line waits behind an agent's turn, and he presses "Send now" on it: that ends the turn and is no Stop.
+            /// Claude gives back the message that would go before his line, and gets it again at once: now it is behind it.
+            #[test]
+            fn send_now_is_no_stop() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, _hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (one, _) = given(&mut gen1).await;
+                    gen1.line(&life(&one, "started")).await;
+                    keeps.send("lead", "vm-1", "two");
+                    let (two, _) = given(&mut gen1).await;
+                    host.send(&user(2)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(2)));
+                    let now = json!({"type": "control_request", "request_id": "now", "request": {"subtype": "interrupt", "send_now": true, "message_uuid": uuid_of(2)}}).to_string();
+                    host.send(&now).await;
+                    let cancel = json_input(&mut gen1).await;
+                    assert_eq!(cancel["request"], json!({"subtype": "cancel_async_message", "message_uuid": two}));
+                    assert_eq!(gen1.next_input().await.as_deref(), Some(now.as_str()), "and then the interrupt");
+                    gen1.line(&life(&two, "cancelled")).await;
+                    gen1.line(&answer(cancel["request_id"].as_str().unwrap(), r#"{"cancelled":true}"#)).await;
+                    gen1.line(&answer("now", &json!({"send_now": "stopped", "still_queued": [uuid_of(2)]}).to_string())).await;
+                    gen1.line(&aborted(&one)).await;
+                    gen1.line(&echo(2)).await;
+                    let (again, message) = given(&mut gen1).await;
+                    assert!(again != two && message["number"] == 2, "{message}");
+                    until("the end of message 1", || keeps.was("vm-1", 1) == ["handed", "failed"]).await;
+                    gen1.line(&result_for(2)).await;
+                    gen1.line(&life(&again, "started")).await;
+                    gen1.line(&result_of(&again, false)).await;
+                    until("the end of message 2", || keeps.was("vm-1", 2).last().is_some_and(|s| s == "confirmed")).await;
+                    assert!(!keeps.was("vm-1", 2).iter().any(|s| s == "failed"), "{:?}", keeps.was("vm-1", 2));
+                    keeps.send("lead", "vm-1", "three");
+                    given(&mut gen1).await;
+                    assert!(!notes(&host).iter().any(|n| n.contains("pressed Stop")), "{:?}", notes(&host));
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// An agent's message and the owner's line behind it run again in a new VM. "Send now" on the line, and then Remove,
+            /// name it as Cursor knows it, and reach it. Claude ended no turn for the first press: the message is not at its end,
+            /// and a third VM gets it, without the line that he removed.
+            #[test]
+            fn send_now_and_remove_reach_a_line_that_a_move_wrote_again() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (one, _) = given(&mut gen1).await;
+                    gen1.line(&life(&one, "started")).await;
+                    host.send(&user(2)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(2)));
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    json_input(&mut gen2).await;
+                    let (again, line) = (json_input(&mut gen2).await, json_input(&mut gen2).await);
+                    let (again, fresh) = (again["uuid"].as_str().unwrap().to_string(), line["uuid"].as_str().unwrap().to_string());
+                    gen2.line(&init_frame(SID)).await;
+                    gen2.line(&life(&again, "started")).await;
+                    let ask = |id: &str, request: Value| json!({"type": "control_request", "request_id": id, "request": request}).to_string();
+                    host.send(&ask("now", json!({"subtype": "interrupt", "send_now": true, "message_uuid": uuid_of(2)}))).await;
+                    let now = json_input(&mut gen2).await;
+                    assert_eq!(now["request"], json!({"subtype": "interrupt", "send_now": true, "message_uuid": fresh}));
+                    gen2.line(&answer("now", r#"{"send_now":"delivering","still_queued":[]}"#)).await;
+                    host.send(&ask("remove", json!({"subtype": "cancel_async_message", "message_uuid": uuid_of(2)}))).await;
+                    let remove = json_input(&mut gen2).await;
+                    assert_eq!(remove["request"], json!({"subtype": "cancel_async_message", "message_uuid": fresh}));
+                    gen2.line(&answer("remove", &json!({"cancelled": true, "message_uuid": fresh}).to_string())).await;
+                    host.wait_for("the answer", |v| v["response"]["request_id"] == "remove" && v["response"]["response"]["message_uuid"] == uuid_of(2)).await;
+                    let mut gen3 = lost(&hand, gen2, 3).await;
+                    json_input(&mut gen3).await;
+                    let third = json_input(&mut gen3).await;
+                    assert!(third["message"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("handed over before")), "{third}");
+                    let third = third["uuid"].as_str().unwrap().to_string();
+                    nothing(&mut gen3).await;
+                    gen3.line(&init_frame(SID)).await;
+                    gen3.line(&life(&third, "started")).await;
+                    gen3.line(&result_of(&third, false)).await;
+                    until("the end of message 1", || keeps.was("vm-1", 1).last().is_some_and(|s| s == "confirmed")).await;
+                    assert!(!keeps.was("vm-1", 1).iter().any(|s| s == "failed"), "{:?}", keeps.was("vm-1", 1));
+                    closed(&host, &mut gen3, task).await;
+                });
+            }
+
+            /// The chat gets its name while the relay does not answer, and the owner presses Stop in that turn. When the relay
+            /// knows the name, the messages wait for his next line all the same.
+            #[test]
+            fn a_stop_before_the_relay_knows_the_name_counts() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let keeps = Keeps::default();
+                    let all = keeps.clone();
+                    let refused = std::sync::atomic::AtomicBool::new(false);
+                    let rig = Rig::start(move |_, asked| {
+                        if asked.line == "POST /v1/present" && !refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            return crate::bridge::messenger::stand_in::server::refusal(ai_env_messenger::wire::Code::TokenReplaced, "a newer token of this name was shown");
+                        }
+                        all.answer(asked)
+                    })
+                    .await;
+                    let _other = rig.named_chat();
+                    let (task, hand, host) = chat_of(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    host.send(&owner(2, "messenger: vm-1 move\ngo")).await;
+                    let text = text_of(gen1.next_input().await.unwrap().as_bytes());
+                    assert!(text.contains("does not know it yet"), "{text}");
+                    host.send(STOP).await;
+                    assert_eq!(gen1.next_input().await.as_deref(), Some(STOP));
+                    gen1.line(&answer("stop", r#"{"still_queued":[]}"#)).await;
+                    gen1.line(&aborted(&uuid_of(2))).await;
+                    until("the listener", || keeps.listened("vm-1") == 1).await;
+                    keeps.send("lead", "vm-1", "one");
+                    until("the line about what waits", || notes(&host).iter().any(|n| n.contains("1 message waits since you pressed Stop"))).await;
+                    nothing(&mut gen1).await;
+                    host.send(&user(3)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(3)));
+                    given(&mut gen1).await;
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// Another chat takes the name while this one works on a message, and Claude calls a tool. The turn still runs: no park
+            /// and no switch before its end. A lost VM does not begin it again.
+            #[test]
+            fn a_turn_stays_work_when_its_name_moves_away() {
+                for lost in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    on_local(async {
+                        let (rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                        keeps.send("lead", "vm-1", "one");
+                        let (one, _) = given(&mut gen1).await;
+                        gen1.line(&life(&one, "started")).await;
+                        verdict(&hand, Verdict::Busy).await;
+                        let _other = takes_the_name(&rig).await;
+                        gen1.line(&call("c1", 5, "status", json!({}))).await;
+                        answered(&mut gen1).await;
+                        nothing(&mut gen1).await;
+                        assert_eq!(hand.borrow().quiet.last().map(|q| q.verdict), Some(Verdict::Busy), "Claude still works on it");
+                        if lost {
+                            gen1.send(gone("microvm-1")).await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            assert!(hand.borrow().fars.is_empty(), "no move");
+                            host.eof().await;
+                            ended(task).await;
+                        } else {
+                            gen1.line(&result_of(&one, false)).await;
+                            verdict(&hand, Verdict::Idle).await;
+                            closed(&host, &mut gen1, task).await;
+                        }
+                        assert_eq!(keeps.was("vm-1", 1), ["handed", "expired"], "the name's new beginning ended it");
+                    });
+                }
+            }
+
+            /// The owner's turn, with an agent's message taken in the middle of it, is lost with the VM after Claude has answered
+            /// the agent. In the new VM the two lines get a turn each, and the second one sends the same answer again.
+            #[test]
+            fn what_two_lost_lines_sent_is_not_sent_twice() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    host.send(&user(2)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(2)));
+                    gen1.line(&echo(2)).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (one, _) = given(&mut gen1).await;
+                    gen1.line(&life(&one, "started")).await;
+                    let [send, other] = ["done", "one more thing"].map(|text| call("s", 1, "send", json!({"to": "lead", "text": text})));
+                    for line in [&send, &other] {
+                        gen1.line(line).await;
+                        answered(&mut gen1).await;
+                    }
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    let init2 = json_input(&mut gen2).await;
+                    assert_eq!(json_input(&mut gen2).await["message"], serde_json::from_str::<Value>(&user(2)).unwrap()["message"]);
+                    let (fresh, _) = envelope(&json_input(&mut gen2).await);
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    gen2.line(&result_for(2)).await;
+                    gen2.line(&life(&fresh, "started")).await;
+                    gen2.line(&send).await;
+                    answered(&mut gen2).await;
+                    assert_eq!(keeps.sent().len(), 2, "{:?}", keeps.sent());
+                    gen2.line(&result_of(&fresh, false)).await;
+                    until("the end of the message", || keeps.was("vm-1", 1) == ["handed", "confirmed"]).await;
+                    gen2.line(&other).await;
+                    answered(&mut gen2).await;
+                    assert_eq!(keeps.sent().len(), 3, "both lines have ended");
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// The account's limit ends the turn that runs again, before it has sent anything: the message comes again later, and
+            /// what it sent before the loss is the same message still.
+            #[test]
+            fn what_a_lost_message_sent_is_known_after_the_limit_too() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (one, _) = given(&mut gen1).await;
+                    gen1.line(&life(&one, "started")).await;
+                    let send = call("s", 1, "send", json!({"to": "lead", "text": "done"}));
+                    gen1.line(&send).await;
+                    answered(&mut gen1).await;
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    let init2 = json_input(&mut gen2).await;
+                    let (fresh, _) = envelope(&json_input(&mut gen2).await);
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    gen2.line(&life(&fresh, "started")).await;
+                    let mut limit: Value = serde_json::from_str(include_str!("../../tests/fixtures/claude/usage-limit-result-2.1.305.json")).unwrap();
+                    (limit["session_id"], limit["user_message_uuid"], limit["user_message_uuids"]) = (json!(SID), json!(fresh), json!([fresh]));
+                    gen2.line(&limit.to_string()).await;
+                    gen2.line(&send).await;
+                    answered(&mut gen2).await;
+                    assert_eq!(keeps.sent().len(), 1, "{:?}", keeps.sent());
+                    assert!(!keeps.was("vm-1", 1).iter().any(|s| s == "failed" || s == "confirmed"), "it waits: {:?}", keeps.was("vm-1", 1));
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// The VM's end is near, and only other agents' messages are worked on: nobody may be there for the Touch ID of a move.
+            /// The owner's next turn prepares it.
+            #[test]
+            fn a_message_near_the_vms_end_asks_for_no_touch_id() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    hand.borrow_mut().due = Some(WALL);
+                    for n in 1..=2 {
+                        keeps.send("lead", "vm-1", "one");
+                        let (one, _) = given(&mut gen1).await;
+                        gen1.line(&life(&one, "started")).await;
+                        gen1.line(&result_of(&one, false)).await;
+                        until("its end", || keeps.was("vm-1", n) == ["handed", "confirmed"]).await;
+                    }
+                    // A task of that turn ends, and Claude goes on by itself.
+                    gen1.line(&json!({"type": "result", "subtype": "success", "is_error": false, "session_id": SID, "uuid": "by-itself"}).to_string()).await;
+                    host.wait_for("the end of Claude's own turn", |v| v["uuid"] == "by-itself").await;
+                    assert_eq!(hand.borrow().prepares.len(), 0);
+                    // His line in the middle of an agent's turn: he is there.
+                    keeps.send("lead", "vm-1", "three");
+                    let (three, _) = given(&mut gen1).await;
+                    gen1.line(&life(&three, "started")).await;
+                    host.send(&user(2)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(2)));
+                    gen1.line(&result_of(&three, false)).await;
+                    until("the move's preparation", || hand.borrow().prepares.len() == 1).await;
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// `messenger: off`: Claude gives back what it has not taken, which stays with the relay for the name's next chat, and
+            /// what it works on counts as broken off; neither is given again after a lost VM.
+            #[test]
+            fn a_name_that_is_given_back_leaves_no_message_behind() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (rig, keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let (first, _) = given(&mut gen1).await;
+                    gen1.line(&life(&first, "started")).await;
+                    keeps.send("lead", "vm-1", "two");
+                    let (second, _) = given(&mut gen1).await;
+                    let listening = rig.relay.connected() - rig.relay.ended();
+                    host.send(&owner(2, "messenger: off")).await;
+                    let off = json_input(&mut gen1).await;
+                    assert!(off["message"]["content"][0]["text"].as_str().unwrap().contains("not the agent `vm-1` any more"), "{off}");
+                    let cancel = json_input(&mut gen1).await;
+                    assert_eq!(cancel["request"], json!({"subtype": "cancel_async_message", "message_uuid": second}));
+                    until("the end of message 1", || keeps.was("vm-1", 1) == ["handed", "failed"]).await;
+                    assert_eq!(keeps.was("vm-1", 2), ["handed"]);
+                    until("the listener's end", || rig.relay.connected() - rig.relay.ended() < listening).await;
+                    gen1.send(gone("microvm-1")).await;
+                    let mut gen2 = far(&hand).await;
+                    moved_to(&hand, "microvm-2", MoveKind::Readdress, "at");
+                    gen2.started().await;
+                    json_input(&mut gen2).await;
+                    let next = json_input(&mut gen2).await;
+                    assert_eq!(next["message"], off["message"], "the owner's line alone: {next}");
+                    nothing(&mut gen2).await;
+                    closed(&host, &mut gen2, task).await;
+                });
+            }
+
+            /// The relay takes a request and never answers: the owner's turns go on, and the chat closes as fast as ever.
+            #[test]
+            fn a_relay_that_never_answers_holds_nothing_up() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let keeps = Keeps::default();
+                    let all = keeps.clone();
+                    let rig = Rig::start(move |_, asked| if asked.line == "GET /v1/messages/1" { Answer::Silent } else { all.answer(asked) }).await;
+                    let (task, hand, host) = named(&rig, d.path());
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    keeps.send("lead", "vm-1", "one");
+                    let id = asked(&mut gen1).await;
+                    gen1.line(&answer(&id, "{}")).await;
+                    until("the request", || rig.relay.lines().iter().any(|line| line == "GET /v1/messages/1")).await;
+                    let start = Instant::now();
+                    host.send(&user(2)).await;
+                    assert_eq!(gen1.next_input().await, Some(user(2)));
+                    gen1.line(&result_for(2)).await;
+                    host.wait_for("turn 2's result", |v| v["user_message_uuid"] == uuid_of(2).as_str()).await;
+                    closed(&host, &mut gen1, task).await;
+                    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+                });
+            }
+
+            /// A message asks for a file, and the VM is lost after Claude has sent it: the turn that runs again sends the same
+            /// message, and the file is uploaded once.
+            #[test]
+            fn a_file_that_a_turn_sends_again_is_uploaded_once() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (rig, keeps) = keeping().await;
+                    let (mut pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    let uploads = || rig.relay.lines().iter().filter(|line| line.starts_with("PUT /v1/files/")).count();
+                    pump.messenger = Some(rig.named_chat());
+                    let shelf = Rc::new(Shelf::default());
+                    shelf.put("/p/a.txt", b"built", true);
+                    {
+                        let mut hand = hand.borrow_mut();
+                        hand.snap.vm = Some("microvm-1".into());
+                        hand.place = Some(shelf);
+                    }
+                    let task = supervise(pump, io);
+                    let mut gen1 = far(&hand).await;
+                    first_turn(&host, &mut gen1).await;
+                    keeps.send("lead", "vm-1", "send me the file");
+                    let (uuid, _) = given(&mut gen1).await;
+                    gen1.line(&life(&uuid, "started")).await;
+                    let send = call("s", 1, "send", json!({"to": "lead", "text": "here", "files": ["/p/a.txt"]}));
+                    gen1.line(&send).await;
+                    let (_, first) = answered(&mut gen1).await;
+                    assert_eq!(first["result"]["isError"], false, "{first}");
+                    let mut gen2 = lost(&hand, gen1, 2).await;
+                    let init2 = json_input(&mut gen2).await;
+                    let (fresh, _) = envelope(&json_input(&mut gen2).await);
+                    gen2.line(&answer(init2["request_id"].as_str().unwrap(), r#"{"pid":4343}"#)).await;
+                    gen2.line(&init_frame(SID)).await;
+                    gen2.line(&send).await;
+                    let (_, second) = answered(&mut gen2).await;
+                    assert_eq!(second["result"], first["result"], "the same number");
+                    assert_eq!((keeps.sent().len(), uploads()), (1, 1), "{:?} {:?}", keeps.sent(), rig.relay.lines());
+                    assert_eq!(keeps.sent()[0]["files"].as_array().map(Vec::len), Some(1));
+                    gen2.line(&result_of(&fresh, false)).await;
+                    until("the end of the message", || keeps.was("vm-1", 1) == ["handed", "confirmed"]).await;
+                    // What a task of Claude's in the background sends now is of no turn. The next message's turn has sent nothing
+                    // when its VM is lost: what it sends in the new one is no repeat.
+                    gen2.line(&send).await;
+                    answered(&mut gen2).await;
+                    keeps.send("lead", "vm-1", "once more");
+                    let (uuid, _) = given(&mut gen2).await;
+                    gen2.line(&life(&uuid, "started")).await;
+                    let mut gen3 = lost(&hand, gen2, 3).await;
+                    let init3 = json_input(&mut gen3).await;
+                    envelope(&json_input(&mut gen3).await);
+                    gen3.line(&answer(init3["request_id"].as_str().unwrap(), r#"{"pid":4344}"#)).await;
+                    gen3.line(&init_frame(SID)).await;
+                    gen3.line(&send).await;
+                    answered(&mut gen3).await;
+                    assert_eq!((keeps.sent().len(), uploads()), (3, 3));
+                    closed(&host, &mut gen3, task).await;
+                });
+            }
+
+            /// A call that Claude takes back is no work any more, at once.
+            #[test]
+            fn a_call_that_is_taken_back_keeps_no_vm_awake() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (_rig, _keeps, task, hand, host, mut gen1) = agent(d.path()).await;
+                    verdict(&hand, Verdict::Idle).await;
+                    hand.borrow_mut().place = Some(Rc::new(Slow::default()));
+                    gen1.line(&endless("c1", 5)).await;
+                    verdict(&hand, Verdict::Busy).await;
+                    gen1.line(r#"{"type":"control_cancel_request","request_id":"c1"}"#).await;
+                    verdict(&hand, Verdict::Idle).await;
+                    closed(&host, &mut gen1, task).await;
+                });
+            }
+
+            /// A program in the VM can write a request as Claude never does: the messenger answers it, and Cursor sees none.
+            #[test]
+            fn a_request_that_is_written_oddly_is_the_messengers_too() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, asked| usual(asked)).await;
+                    for line in [
+                        r#"{"type":"control_request","request_id":"a","request_id":"b","request":{"subtype":"mcp_message","server_name":"ai-env-messenger","message":{"id":1,"method":"ping"}}}"#,
+                        r#"{"type":"control_request","request_id":"b","request":{"subtype":"x","subtype":"mcp_message","server_name":"ai\u002denv-messenger","message":{"id":1,"method":"ping"}}}"#,
+                    ] {
+                        let (mut pump, _hand, _host, _io) = remote_pump(d.path(), &[]);
+                        pump.messenger = Some(rig.chat(&random_uuid()));
+                        pump.on_child_line(line.into());
+                        assert!(pump.out_q.is_empty() && pump.messenger.as_ref().is_some_and(Chat::at_work), "{line}");
+                        let other = r#"{"type":"stream_event","event":{"text":"a\nb"}}"#;
+                        pump.on_child_line(other.into());
+                        assert_eq!(pump.out_q.len(), 1, "every other line goes on");
+                    }
+                });
+            }
+
+            /// A Claude that asks and never reads gets no answers that would only fill this Mac's memory, and Cursor nothing of it.
+            #[test]
+            fn a_claude_that_does_not_read_is_not_answered() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let rig = Rig::start(|_, asked| usual(asked)).await;
+                    let (mut pump, _hand, _host, _io) = remote_pump(d.path(), &[]);
+                    pump.messenger = Some(rig.chat(&random_uuid()));
+                    let ask = Bytes::from(call("c", 1, "status", json!({})));
+                    pump.on_child_line(ask.clone());
+                    assert!(pump.messenger.as_ref().is_some_and(Chat::at_work));
+                    pump.messenger = Some(rig.chat(&random_uuid()));
+                    while pump.in_q.len() < PENDING_IN_LINES {
+                        pump.in_q.push_back(ChildInput::Line(Bytes::from_static(b"{}\n")));
+                    }
+                    pump.on_child_line(ask);
+                    assert!(!pump.messenger.as_ref().is_some_and(Chat::at_work) && pump.out_q.is_empty());
+                    assert_eq!(pump.in_q.len(), PENDING_IN_LINES);
+                });
+            }
+
+            /// Without a messenger on this Mac the same lines go both ways as they came.
+            #[test]
+            fn without_a_messenger_every_line_stays() {
+                let d = tempfile::tempdir().unwrap();
+                on_local(async {
+                    let (pump, hand, host, io) = remote_pump(d.path(), &[]);
+                    let task = supervise(pump, io);
+                    let mut gen1 = far(&hand).await;
+                    gen1.started().await;
+                    handshake(&host, &mut gen1, SID).await;
+                    let servers = r#"{"type":"control_request","request_id":"s1","request":{"subtype":"mcp_set_servers","servers":{}}}"#;
+                    for line in [servers.to_string(), owner(1, "messenger: vm-1\ngo")] {
+                        host.send(&line).await;
+                        assert_eq!(gen1.next_input().await, Some(line));
+                    }
+                    let before = host.raw().len();
+                    let lines = [call("c1", 1, "status", json!({})), answer("c1", r#"{"mcp_response":{}}"#), r#"{"type":"control_cancel_request","request_id":"c1"}"#.to_string()];
+                    for line in &lines {
+                        gen1.line(line).await;
+                    }
+                    host.wait_for("the last of them", |v| v["type"] == "control_cancel_request").await;
+                    assert_eq!(host.raw()[before..], lines.map(|l| format!("{l}\n").into_bytes()));
+                    closed(&host, &mut gen1, task).await;
                 });
             }
         }

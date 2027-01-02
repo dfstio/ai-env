@@ -12,7 +12,7 @@ use ai_env_relay_proto::v1::relay_client::RelayClient;
 use ai_env_worker::agent_env::LIST_TOKENS_MAX;
 use rustls::pki_types::ServerName;
 use std::future::Future;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -84,7 +84,7 @@ struct DialState {
 /// How a link reaches the relay: the TLS configuration, the address and the name its certificate must carry.
 struct Dialer {
     tls: Arc<rustls::ClientConfig>,
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     name: ServerName<'static>,
     state: Mutex<DialState>,
 }

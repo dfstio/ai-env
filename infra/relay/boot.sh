@@ -8,9 +8,11 @@ install -d -m 0700 -o root -g root /var/lib/ai-env-relay/stage
 install -d -m 0750 -o ai-env-relay -g ai-env-relay /var/log/ai-env-relay/requests
 [ -e /var/log/ai-env-relay/relay.log ] || install -m 0644 -o root -g root /dev/null /var/log/ai-env-relay/relay.log
 printf 'PARAM_PREFIX=%s\nREGION=%s\n' '@PARAM_PREFIX@' '@REGION@' > /etc/ai-env-relay/reload.env
-printf '%s\n' 'AI_ENV_RELAY_PUBLIC_ADDR=0.0.0.0:443' 'AI_ENV_RELAY_PRIVATE_ADDR=@RELAY_IP@:@RELAY_PORT@' 'AI_ENV_RELAY_PRIVATE_PEERS=@VM_SUBNET_CIDR@' \
-  'AI_ENV_RELAY_LIVE_DIR=/var/lib/ai-env-relay/live' 'AI_ENV_RELAY_REQUEST_LOG=/var/log/ai-env-relay/requests/requests.log' > /etc/ai-env-relay/relay.env
+printf '%s\n' 'AI_ENV_RELAY_PUBLIC_ADDR=@PUBLIC_ADDR@' 'AI_ENV_RELAY_PRIVATE_ADDR=@PRIVATE_ADDR@' 'AI_ENV_RELAY_PRIVATE_PEERS=@VM_CIDR@' \
+  'AI_ENV_RELAY_LIVE_DIR=/var/lib/ai-env-relay/live' 'AI_ENV_RELAY_REQUEST_LOG=/var/log/ai-env-relay/requests/requests.log'@MORE_SETTINGS@ > /etc/ai-env-relay/relay.env
 chmod 0644 /etc/ai-env-relay/reload.env /etc/ai-env-relay/relay.env
+printf 'net.ipv6.bindv6only = 0\n' > /etc/sysctl.d/90-ai-env-relay.conf
+sysctl -q -p /etc/sysctl.d/90-ai-env-relay.conf || true
 
 base64 -d <<'AIENV_RELAY_RELOAD_EOF' | python3 -I -c 'import gzip,sys; sys.stdout.buffer.write(gzip.decompress(sys.stdin.buffer.read()))' > /usr/local/sbin/ai-env-relay-reload
 @RELOAD_PY_GZ@
@@ -27,7 +29,10 @@ if [ "$rc" = 1 ] && echo "$out" | grep -qi 'reboot is required'; then say "a reb
 [ "$rc" = 0 ] || say "dnf needs-restarting -r exited $rc, no reboot: the relay restarts"
 systemctl try-restart ai-env-relay.service
 AIENV_RELAY_PATCH_EOF
-chmod 0755 /usr/local/sbin/ai-env-relay-reload /usr/local/sbin/ai-env-relay-patch
+cat > /usr/local/sbin/ai-env-relay-proof <<'AIENV_RELAY_PROOF_EOF'
+@PROOF_SH@
+AIENV_RELAY_PROOF_EOF
+chmod 0755 /usr/local/sbin/ai-env-relay-reload /usr/local/sbin/ai-env-relay-patch /usr/local/sbin/ai-env-relay-proof
 
 cat > /etc/systemd/system/ai-env-relay.service <<'AIENV_RELAY_UNIT_EOF'
 @RELAY_UNIT@
@@ -37,6 +42,9 @@ cat > /etc/systemd/system/ai-env-relay-guard.service <<'AIENV_RELAY_UNIT_EOF'
 AIENV_RELAY_UNIT_EOF
 cat > /etc/ai-env-relay/guard.nft <<'AIENV_RELAY_UNIT_EOF'
 @GUARD_NFT@
+AIENV_RELAY_UNIT_EOF
+cat > /etc/ai-env-relay/peers.nft <<'AIENV_RELAY_UNIT_EOF'
+@PEERS_NFT@
 AIENV_RELAY_UNIT_EOF
 cat > /etc/systemd/system/ai-env-relay-reload.service <<'AIENV_RELAY_UNIT_EOF'
 [Unit]
@@ -84,6 +92,23 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 AIENV_RELAY_UNIT_EOF
+cat > /etc/systemd/system/ai-env-relay-proof.service <<'AIENV_RELAY_UNIT_EOF'
+[Unit]
+Description=ai-env relay: what this start of the server has, in proof.log
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/ai-env-relay/reload.env
+Environment="RESOLVERS=@RESOLVERS@"
+ExecStart=/usr/local/sbin/ai-env-relay-proof
+TimeoutStartSec=900
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
+AIENV_RELAY_UNIT_EOF
 cat > /etc/systemd/system/logrotate.timer.d/ai-env.conf <<'AIENV_RELAY_UNIT_EOF'
 [Timer]
 OnCalendar=
@@ -95,7 +120,7 @@ cat > /etc/systemd/system/amazon-cloudwatch-agent.service.d/ai-env.conf <<'AIENV
 [Service]
 SupplementaryGroups=ai-env-relay
 AIENV_RELAY_UNIT_EOF
-chmod 0644 /etc/ai-env-relay/guard.nft
+chmod 0644 /etc/ai-env-relay/guard.nft /etc/ai-env-relay/peers.nft
 systemctl daemon-reload
 
 for try in 1 2 3; do
@@ -134,3 +159,5 @@ cat > /etc/ai-env-relay/cloudwatch-agent.json <<'AIENV_RELAY_CW_EOF'
 @CW_AGENT_JSON@
 AIENV_RELAY_CW_EOF
 /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/etc/ai-env-relay/cloudwatch-agent.json || logger -s -t ai-env-relay-user-data 'the CloudWatch agent did not start; the relay serves without log shipping' || true
+systemctl enable ai-env-relay-proof.service
+systemctl start --no-block ai-env-relay-proof.service

@@ -135,6 +135,17 @@ async fn the_worker_trusts_only_its_pinned_ca_over_tls13() {
     assert!(no_ca.to_string().contains("no certificate"), "{no_ca}");
 }
 
+/// A relay at an IPv6 address: `[<address>]:<port>`, as `ai-env relay status` prints it and a worker's config takes it, is
+/// dialed over IPv6, and the certificate is checked for the same name as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_dials_an_ipv6_address_in_brackets() {
+    let pki = pki();
+    let mut relay = FakeRelay::start_tcp_at(&pki.relay_a, "[::1]:0").await;
+    let addr = format!("[::1]:{}", relay.port.expect("a TCP port"));
+    let report = check(&mut relay, worker(&addr, &pki.ca_a, "ai-env-relay")).await.expect("the handshake completes");
+    assert_eq!((report.relay_id.as_str(), relay.connections()), ("relay-test", 1));
+}
+
 /// WM-T32: the same handshake in a child process of this binary with every proxy variable at a closed port.
 #[test]
 fn proxy_variables_are_ignored() {

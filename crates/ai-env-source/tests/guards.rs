@@ -52,7 +52,7 @@ fn words(name: &str) -> Vec<String> {
 #[test]
 fn the_makefile_guards_name_the_relay_crates() {
     assert_eq!(words("RELAY_LIBS"), ["ai-env-relay-proto", "ai-env-source", "ai-env-worker"]);
-    assert_eq!(words("RELAY_CRATES"), ["$(RELAY_LIBS)", "ai-env-relay"]);
+    assert_eq!(words("RELAY_CRATES"), ["$(RELAY_LIBS)", "ai-env-messenger", "ai-env-relay"]);
     assert_eq!(words("RELAY_PINNED").first().map(String::as_str), Some("ai-env-worker"), "the worker trusts the pinned relay CA alone");
 
     let features = recipe("check-features");
@@ -113,10 +113,14 @@ fn the_makefile_guards_name_the_relay_crates() {
         "cargo +$(MSRV_OLD) build -p ai-env-worker --no-default-features",
         "cargo +$(MSRV_OLD) build -p ai-env-worker --features journald",
         "cargo +$(MSRV_OLD) build -p ai-env-source --features testkit",
-        "cargo +$(MSRV_OLD) build -p ai-env-relay",
+        "cargo +$(MSRV_OLD) build -p ai-env-messenger",
     ] {
         assert!(msrv.iter().any(|l| l == build), "check-msrv runs {build}");
     }
+    // The relay needs what its messenger's signatures need, so it is held to its own version, as ai-env-cli is.
+    let own = recipe("check-msrv-cli");
+    line_with(&own, "check-msrv-cli", &["for p in $(PKG) ai-env-relay;"]);
+    line_with(&own, "check-msrv-cli", &[r#"cargo "+$$v" check -p $$p --locked || exit 1;"#]);
 
     let clippy = recipe("clippy");
     // No clippy run takes other lints than these; `-F` ones cannot be allowed again in the code.

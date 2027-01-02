@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use ai_env_source::testkit::temp::{random_alnum, random_bytes, random_word};
 
 /// Scanned, and each must exist (P-R87).
-const REQUIRED_DIRS: [&str; 7] = [
+const REQUIRED_DIRS: [&str; 8] = [
     "crates/ai-env-relay-proto",
     "crates/ai-env-source",
     "tools/relay-protogen",
     "crates/ai-env-worker",
+    "crates/ai-env-messenger",
     "crates/ai-env-relay",
     "templates/worker",
     "crates/ai-env-relay-client",
@@ -42,7 +43,11 @@ const ALLOWED_SOURCE_TYPES: [&str; 16] = [
 const GENERIC_NAMES: [&str; 5] = ["echo", "scripted", "http-json", "example", "test"];
 /// The hosts a URL may name besides the reserved and placeholder forms (P-R88 (b)).
 /// `ai-env-relay` is the relay certificate's own DNS name (X-3), the name a worker verifies: ai-env's, not a host's.
-const ALLOWED_HOSTS: [&str; 9] = ["github.com", "crates.io", "docs.rs", "json-schema.org", "claude.ai", "downloads.claude.ai", "code.claude.com", "age-encryption.org", "ai-env-relay"];
+/// Of Amazon's names: where its root certificates are published, the name of S3's XML, and three services in no region.
+const ALLOWED_HOSTS: [&str; 14] = [
+    "github.com", "crates.io", "docs.rs", "json-schema.org", "claude.ai", "downloads.claude.ai", "code.claude.com", "age-encryption.org", "ai-env-relay",
+    "www.amazontrust.com", "s3.amazonaws.com", "s3.{region}.amazonaws.com", "dynamodb.{region}.amazonaws.com", "ssm.{region}.api.aws",
+];
 /// The directories whose paths name a user's home (P-R88 (c)).
 const HOME_DIRS: [&str; 3] = ["Users", "home", "root"];
 /// The environment names a crate may read besides `AI_ENV_*` and `CARGO_*` (P-R88 (g)).
@@ -115,9 +120,10 @@ fn quads(line: &str) -> Vec<(&str, [u8; 4])> {
     out
 }
 
-/// P-R88 (a)'s ranges: loopback, 0.0.0.0, ai-env's VPC, link-local and the three documentation ranges.
+/// P-R88 (a)'s ranges: loopback, 0.0.0.0, ai-env's VPC, link-local and the three documentation ranges. And 224.0.0.1, the
+/// group of all hosts, which is nobody's: a test needs an address to which no system connects.
 fn allowed_quad(o: [u8; 4]) -> bool {
-    o[0] == 127 || o == [0; 4] || o[..2] == [10, 42] || o[..2] == [169, 254] || o[..3] == [192, 0, 2] || o[..3] == [198, 51, 100] || o[..3] == [203, 0, 113]
+    o[0] == 127 || o == [0; 4] || o == [224, 0, 0, 1] || o[..2] == [10, 42] || o[..2] == [169, 254] || o[..3] == [192, 0, 2] || o[..3] == [198, 51, 100] || o[..3] == [203, 0, 113]
 }
 
 /// (a) `ipv4`.
@@ -443,6 +449,9 @@ fn the_leak_checks_fire_on_planted_text() {
     let corp = format!("{}.corp.internal", random_word());
     assert_eq!(one(url_host, "url-host", "x.md", &format!("see https://{corp}/x")), corp);
     none(url_host, "x.md", "see https://relay.example.com:443 and https://github.com/dfstio/ai-env");
+    none(url_host, "x.rs", "https://s3.{REGION}.amazonaws.com:443/a");
+    let regional = format!("s3.{}.amazonaws.com", random_word());
+    assert_eq!(one(url_host, "url-host", "x.rs", &format!("https://{regional}/a")), regional, "a region says where");
     none(url_host, "x.rs", "format!(\"https://{host}:443\")");
     for dir in ["Users", "home", "root"] {
         assert_eq!(one(home_path, "home-path", "x.rs", &format!("/{dir}/{}", random_word())), format!("/{dir}/"));

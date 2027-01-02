@@ -1,0 +1,19 @@
+[package]
+name = "ai-env-messenger"
+version.workspace = true
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository.workspace = true
+description = "What the messenger's two sides share: names, tokens, limits, the messages on the wire and the filter for secrets."
+publish = false
+
+# No HTTP, TLS or AWS crate: the relay and ai-env-cli each bring their own.
+[dependencies]
+# The length of a signature.
+ai-env-source = { workspace = true }
+# The published keys, the revoked list and ML-DSA-65: the shared formats only, never the runtime.
+ai-env-worker = { workspace = true, default-features = false }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

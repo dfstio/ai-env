@@ -15,7 +15,7 @@
 use super::common::*;
 use ai_env_cli::bridge::config::{BridgeConfig, Paths};
 use ai_env_cli::bridge::doctor::{row_egress, row_infra_state};
-use ai_env_cli::bridge::egress::{internet_egress_arn, ConnectorAlias};
+use ai_env_cli::bridge::egress::{internet_egress_arn, ConnectorAlias, VMS_HAVE_IPV6};
 use ai_env_cli::bridge::infra::read_infra_state;
 use ai_env_cli::bridge::wrapper::ProbeRow;
 use ai_env_cli::commands::{DoctorLine, Tag};
@@ -693,6 +693,74 @@ fn status_records_the_relay_and_refuses_a_foreign_relay_address() {
     assert_eq!(stdout(&o), "", "nothing shown either");
     assert!(!log.exists(), "no aws call");
     assert_eq!(tree(&bridge(t)), before, "nothing changed");
+}
+
+/// The private relay: what the VMs' sessions, the tunnel and `egress status` read lands in `state/infra.toml`, the bastion's
+/// port from a number, and the stage's word comes back out of it; outputs of two stages at once are refused like a foreign
+/// address, before any aws call and with nothing written.
+#[test]
+fn status_records_the_private_relay_and_refuses_the_outputs_of_two_stages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let mut v = outputs("eu-central-1");
+    let for_vms = if VMS_HAVE_IPV6 { "[2001:db8:1234:1a02::20]:7443" } else { "10.42.2.20:7443" };
+    for (k, value) in [
+        ("relayInstanceId", serde_json::json!("i-0123456789abcdef2")),
+        ("relayPrivateIp", serde_json::json!("10.42.2.20")),
+        ("relaySecurityGroupId", serde_json::json!("sg-0ccc9999dddd0000f")),
+        ("relayRoleArn", serde_json::json!("arn:aws:iam::123456789012:role/ai-env-relay")),
+        ("relayEntrances", serde_json::json!("moved")),
+        ("relayOldInstanceId", serde_json::json!("i-0123456789abcdef1")),
+        ("relayPublicIp", serde_json::json!("203.0.113.20")),
+        ("vpcId", serde_json::json!("vpc-0123456789abcdef0")),
+        ("vpcIpv6Block", serde_json::json!("2001:db8:1234:1a00::/56")),
+        ("relayAddress", serde_json::json!("2001:db8:1234:1a02::20")),
+        ("relayVmAddress", serde_json::json!(for_vms)),
+        ("bastionIpv6", serde_json::json!("2001:db8:77::10")),
+        ("bastionIpv4", serde_json::json!("198.51.100.7")),
+        ("bastionUser", serde_json::json!("jump-relay")),
+        ("bastionPort", serde_json::json!(8022)),
+    ] {
+        v[k] = value;
+    }
+    let json = write_json(t, "outputs.json", &v);
+    let o = run(&mut infra_status(t, &["--json-in", json.to_str().unwrap(), "--write"]));
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let text = std::fs::read_to_string(bridge(t).join("state/infra.toml")).unwrap();
+    for (k, want) in [
+        ("relay_entrances", "moved"),
+        ("relay_instance_id", "i-0123456789abcdef2"),
+        ("relay_old_instance_id", "i-0123456789abcdef1"),
+        ("relay_private_ip", "10.42.2.20"),
+        ("vpc_id", "vpc-0123456789abcdef0"),
+        ("vpc_ipv6_block", "2001:db8:1234:1a00::/56"),
+        ("relay_address", "2001:db8:1234:1a02::20"),
+        ("relay_vm_address", for_vms),
+        ("bastion_ipv6", "2001:db8:77::10"),
+        ("bastion_ipv4", "198.51.100.7"),
+        ("bastion_user", "jump-relay"),
+        ("bastion_port", "8022"),
+    ] {
+        assert!(text.contains(&format!("\n{k} = \"{want}\"\n")), "{k}: {text}");
+    }
+    let s = read_infra_state(&Paths::from_root_and_env(bridge(t), None)).unwrap().unwrap();
+    assert_eq!(s.entrances().unwrap().word(), "moved");
+    let before = tree(&bridge(t));
+    let log = t.join("aws.log");
+    for (k, value, said) in [
+        ("relayEntrances", "public", "stack output relayPrivateIp \"10.42.2.20\" is not 10.42.0.20, "),
+        ("relayEntrances", "half", "stack output relayEntrances \"half\" is not one of public, both, moved, private, done: update ai-env"),
+        ("relayVmAddress", "10.42.0.20:7443", &format!("stack output relayVmAddress \"10.42.0.20:7443\" is not {for_vms}, ")),
+        ("relayAddress", "2001:db8:1234:1a03::20", "stack output relayAddress \"2001:db8:1234:1a03::20\" is not 2001:db8:1234:1a02::20, "),
+    ] {
+        let mut bad = v.clone();
+        bad[k] = serde_json::json!(value);
+        let json = write_json(t, "bad.json", &bad);
+        let o = run(infra_status(t, &["--json-in", json.to_str().unwrap(), "--write"]).env("FAKE_AWS_LOG", &log));
+        assert_eq!(o.status.code(), Some(7), "{k}={value}: {}{}", stdout(&o), stderr(&o));
+        assert!(stderr(&o).starts_with(&format!("ai-env: {said}")) && stderr(&o).ends_with("; nothing written\n"), "{k}={value}: {}", stderr(&o));
+        assert!(!log.exists() && tree(&bridge(t)) == before, "{k}={value}: no aws call, nothing changed");
+    }
 }
 
 /// S8 operators: without an operator identity (no `ai-env as …`, no sealed

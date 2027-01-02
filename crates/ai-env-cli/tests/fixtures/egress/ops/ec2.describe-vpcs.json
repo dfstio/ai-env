@@ -3,6 +3,7 @@
         {
             "OwnerId": "123456789012",
             "InstanceTenancy": "default",
+            "Ipv6CidrBlockAssociationSet": [],
             "CidrBlockAssociationSet": [
                 {
                     "AssociationId": "vpc-cidr-assoc-0123456789abcdef0",

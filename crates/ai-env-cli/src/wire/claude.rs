@@ -457,6 +457,30 @@ pub fn classify_host(line: &[u8]) -> HostFrame<'_> {
     }
 }
 
+/// M3: Cursor's "Send now" on a line that waits behind the running turn: an `interrupt` with `send_now`. Claude ends that turn,
+/// or takes the line into it; it is no Stop.
+#[must_use]
+pub fn is_send_now(frame: &HostFrame<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow, default)]
+        send_now: Option<&'a RawValue>,
+    }
+    let HostFrame::ControlRequest { request: Some(request), .. } = frame else { return false };
+    serde_json::from_str::<Request<'_>>(request.get()).is_ok_and(|r| flag(r.send_now))
+}
+
+/// M3: the user line that a request of the host's is about (`cancel_async_message`, an `interrupt` with `send_now`).
+#[must_use]
+pub fn message_uuid(request: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow, default)]
+        message_uuid: Option<&'a RawValue>,
+    }
+    serde_json::from_str::<Request<'_>>(request.get()).ok().and_then(|r| text(r.message_uuid)).map(Cow::into_owned)
+}
+
 /// Is `subtype` recorded as session state (see [`STATE_SUBTYPES`])?
 #[must_use]
 pub fn is_state_subtype(subtype: &str) -> bool {
@@ -978,6 +1002,19 @@ mod tests {
         let not_error = br#"{"type":"result","subtype":"success","is_error":false,"errors":["No conversation found with session ID: x"]}"#;
         assert!(!is_resume_miss(&classify_child(not_error)));
         assert!(!is_resume_miss(&ChildFrame::Other));
+    }
+
+    #[test]
+    fn send_now_is_told_from_stop() {
+        for (request, now) in [
+            (r#"{"subtype":"interrupt","send_now":true,"message_uuid":"u"}"#, true),
+            (r#"{"subtype":"interrupt","send_now":false}"#, false),
+            (r#"{"subtype":"interrupt","send_now":"yes"}"#, false),
+            (r#"{"subtype":"interrupt"}"#, false),
+        ] {
+            let line = format!(r#"{{"type":"control_request","request_id":"r","request":{request}}}"#);
+            assert_eq!(is_send_now(&classify_host(line.as_bytes())), now, "{request}");
+        }
     }
 
     #[test]

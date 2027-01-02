@@ -21,8 +21,8 @@
 # call failed. Each `x=$(aws ...)` therefore carries its own `|| exit 1`.
 #
 # Env (set by infra/infra.mk): REGION, IMAGE_NAME, IMAGE_OUT, STACK, IMAGE_WAIT_TIMEOUT, IMAGE_WAIT_POLL,
-# VERSIONS_WARN, VERSIONS_QUOTA, CONNECTOR_WAIT_TIMEOUT, CONNECTOR_WAIT_POLL; AI_ENV_CLI (connector-probe,
-# post-deploy and key-issue only: the make target's $(AI_ENV), split on blanks and not passed on to any child);
+# VERSIONS_WARN, VERSIONS_QUOTA, CONNECTOR_WAIT_TIMEOUT, CONNECTOR_WAIT_POLL; AI_ENV_CLI (connector-probe
+# and key-issue only: the make target's $(AI_ENV), split on blanks and not passed on to any child);
 # BREAKGLASS (identity only: 1 when given on the make command line) and ROTATE
 # (key-issue only, the same); AI_ENV_BRIDGE_AS, the marker `ai-env as` sets, read by identity, and by the printed
 # recovery commands, which start with the runner of the identity that must run them (as_writer).
@@ -323,6 +323,29 @@ cmd_vm_guard() {
     echo "vm-guard: every VM of $name is TERMINATED"
 }
 
+# messenger-guard: make destroy deletes the messenger's table and bucket with the rest of the stack. Where they exist this
+# names the oldest record and asks; anything but `yes` stops the destroy. Without them it asks nothing.
+cmd_messenger_guard() {
+    local acct bucket found oldest answer=""
+    acct=$(account_id) || exit 1
+    bucket="ai-env-messenger-$acct"
+    found=$(aws s3api list-buckets --region "$region" --query "Buckets[?Name=='$bucket'].Name" --output text) \
+        || { echo "messenger-guard: the buckets cannot be listed: nothing deleted"; exit 1; }
+    if [ -z "$(none "$found")" ]; then
+        echo "messenger-guard: no bucket ai-env-messenger-*, hence no record of the messenger"
+        return 0
+    fi
+    echo "messenger-guard: looking for the oldest record of the messenger: this can take minutes"
+    # As JSON: the CLI then joins every page of the listing before it takes the oldest.
+    oldest=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix record/ --region "$region" --query 'min_by(Contents || `[]`, &LastModified)' --output json) \
+        || { echo "messenger-guard: the records cannot be listed: nothing deleted"; exit 1; }
+    oldest=$(printf '%s' "$oldest" | jsq 'j && `${j.LastModified} (${j.Key})`') || { echo "messenger-guard: the oldest record cannot be read: nothing deleted"; exit 1; }
+    echo "messenger-guard: destroy deletes the messenger's messages, files and records for good. The oldest record: ${oldest:-none}"
+    printf 'Delete them? Only yes goes on: '
+    read -r answer || true
+    if [ "$answer" != yes ]; then echo "messenger-guard: not confirmed: nothing deleted"; exit 1; fi
+}
+
 # delete-image: out-of-band delete, the recovery for a first build that left CREATE_FAILED (§13).
 cmd_delete_image() {
     local arn
@@ -379,21 +402,29 @@ operator users are gone): paste each command line on its own; its step's numbere
  11. all four parameters listed as invalid (none exists), and no $log_group (nor ${log_group%/*}/dns):
      aws ssm get-parameters --names $prefix/squid.conf $prefix/allow $prefix/extras $prefix/suspended --query InvalidParameters --region $region --endpoint-url https://ssm.$region.amazonaws.com
      aws logs describe-log-groups --log-group-name-prefix ${log_group%/*} --region $region --endpoint-url https://logs.$region.amazonaws.com
- 12. the relay instance, terminated only, and no Elastic IP of the stack left (one still allocated is billed):
-     aws ec2 describe-instances --filters Name=tag:Name,Values=ai-env-relay --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text --region $region --endpoint-url $ec2_url
+ 12. the relay instances (the private one, and the one before it if the stack still had it), terminated only, and no Elastic IP of the stack left (one still allocated is billed):
+     aws ec2 describe-instances --filters Name=tag:Name,Values=ai-env-private-relay,ai-env-relay --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text --region $region --endpoint-url $ec2_url
      aws ec2 describe-addresses --filters Name=tag:Name,Values=ai-env-relay --query 'Addresses[].[AllocationId,PublicIp]' --output text --region $region --endpoint-url $ec2_url
- 13. no relay log group; the relay's artifact parameter listed as invalid; the eight ai-env relay writes Pulumi never held, deleted by hand (the only write of this list):
+ 13. no relay log group; the relay's binary and artifact parameters listed as invalid; the eight ai-env relay writes Pulumi never held, deleted by hand (the only write of this list):
      aws logs describe-log-groups --log-group-name-prefix $relay_group --region $region --endpoint-url https://logs.$region.amazonaws.com
-     aws ssm get-parameters --names $relay_prefix/artifact $relay_prefix/workers $relay_prefix/grants $relay_prefix/token-signers $relay_prefix/agent-key $relay_prefix/agent-revoked $relay_prefix/peers $relay_prefix/access $relay_prefix/tls --query InvalidParameters --region $region --endpoint-url https://ssm.$region.amazonaws.com
+     aws ssm get-parameters --names $relay_prefix/binary $relay_prefix/artifact $relay_prefix/workers $relay_prefix/grants $relay_prefix/token-signers $relay_prefix/agent-key $relay_prefix/agent-revoked $relay_prefix/peers $relay_prefix/access $relay_prefix/tls --query InvalidParameters --region $region --endpoint-url https://ssm.$region.amazonaws.com
      aws ssm delete-parameters --names $relay_prefix/workers $relay_prefix/grants $relay_prefix/token-signers $relay_prefix/agent-key $relay_prefix/agent-revoked $relay_prefix/peers $relay_prefix/access $relay_prefix/tls --region $region --endpoint-url https://ssm.$region.amazonaws.com
  14. NoSuchEntity for each:
      aws iam get-role --role-name $(econf operatorRoleName) --region $region; aws iam get-role --role-name $(econf proxyRoleName) --region $region; aws iam get-instance-profile --instance-profile-name $(econf proxyInstanceProfileName) --region $region
      aws iam get-role --role-name ai-env-relay --region $region; aws iam get-instance-profile --instance-profile-name ai-env-relay --region $region
- 15. bridge.toml [aws]: clear image_arn, execution_role_arn and budget_name, and remove egress_connector_arn and proxy_private_ip, by hand; delete state/infra.toml (infra status refuses a stack without outputs, so nothing rewrites it)
+ 15. of the messenger (messenger true in the settings), ResourceNotFoundException for its table, no bucket, no log group, and NoSuchEntity for its role:
+     aws dynamodb describe-table --table-name ai-env-messenger --region $region
+     aws s3api list-buckets --query "Buckets[?starts_with(Name, 'ai-env-messenger-')].Name" --region $region
+     aws logs describe-log-groups --log-group-name-prefix /ai-env/messenger --region $region --endpoint-url https://logs.$region.amazonaws.com
+     aws iam get-role --role-name ai-env-relay-messenger --region $region
+     and the connection with the bastion's network, which its side deletes (destroy only took it out of this stack), and no egress-only gateway:
+     aws ec2 describe-vpc-peering-connections --filters Name=accepter-vpc-info.cidr-block,Values=$vpc --query 'VpcPeeringConnections[].[VpcPeeringConnectionId,Status.Code]' --output text --region $region --endpoint-url $ec2_url
+     aws ec2 describe-egress-only-internet-gateways --filters Name=tag:Project,Values=ai-env --region $region --endpoint-url $ec2_url
+ 16. bridge.toml [aws]: clear image_arn, execution_role_arn and budget_name, and remove egress_connector_arn and proxy_private_ip, by hand; delete state/infra.toml (infra status refuses a stack without outputs, so nothing rewrites it)
      $(verified_note)
- 16. optional, the stack's own record in the Pulumi backend:
+ 17. optional, the stack's own record in the Pulumi backend:
      cd infra && pulumi stack rm $stack
- 17. the account root ran this destroy (BREAKGLASS=1): when done, unset its key and close this terminal (README "Break-glass"); delete the key when nothing else uses it (IAM console as the root, with MFA: Security credentials, Access keys)
+ 18. the account root ran this destroy (BREAKGLASS=1): when done, unset its key and close this terminal (README "Break-glass"); delete the key when nothing else uses it (IAM console as the root, with MFA: Security credentials, Access keys)
 EOF
 }
 
@@ -426,7 +457,7 @@ NO_KEY_ENV=(env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOK
 # need_ai_env: the ai-env command words of AI_ENV_CLI in the array ai_env, built first without any key, marker or
 # passphrase in its environment (D18): `<ai-env> --version`, which with the make targets' default (cargo run) compiles
 # the tree when it changed, so no later call compiles under the key `ai-env as` put in this process's environment
-# (key-issue, post-deploy and connector-probe run under it), or the passphrase an unseal put there.
+# (key-issue and connector-probe run under it), or the passphrase an unseal put there.
 need_ai_env() {
     local st
     test -n "$ai_env_line" || { echo "ops.sh: AI_ENV_CLI is empty (the make target passes \$(AI_ENV))" >&2; exit 1; }
@@ -514,7 +545,7 @@ wait_active() {
     done
 }
 
-# connector-wait: the stack's connector, by name, until ACTIVE (make deploy runs it after image-wait: RunMicrovm may
+# connector-wait: the stack's connector, by name, until ACTIVE (make connector-wait, after a deploy that made or changed it: RunMicrovm may
 # use a connector only once it is ACTIVE). A connector the listing does not show fails at once.
 cmd_connector_wait() {
     local list
@@ -724,7 +755,7 @@ cmd_connector_delete() {
     echo "connector-delete: $connector is gone after ${elapsed}s (AWSServiceRoleForLambda releases its ENIs: make connector-status lists the VM subnet's)"
     echo "the Pulumi state of stack $stack still holds it: remove it before the next deploy, which then creates it again:"
     echo "  cd infra && pulumi stack --show-urns --stack $stack | grep NetworkConnector"
-    echo "  cd infra && pulumi state delete '<that urn>' --stack $stack"
+    echo "  cd infra && pulumi state delete '<that urn>' --force --stack $stack" # --force: Pulumi protects it
     verified_note
 }
 
@@ -736,10 +767,12 @@ cmd_connector_delete() {
 # allowed and named: any change to a file embedded in its user-data replaces it by design. The same rule holds for a
 # VPC step turning enableDnsSupport or enableDnsHostnames from off (or unknown) to on (dnsMode none -> firewall): the
 # VPC's Amazon DNS answers the VMs before the DNS Firewall exists, so not while a connector exists. S13: a replaced
-# relay instance is allowed and named (its user data, which pins its boot object, LD-R56); a replaced Elastic IP is refused whatever the
-# connectors (every worker's relay URL names its address; the program can no longer plan one, so only drift could).
+# private relay is allowed and named (its user data, which pins its boot object, LD-R56). The old relay and its Elastic IP
+# are never replaced, whatever the connectors: that relay serves until everybody has moved to the private one, and every
+# worker's relay URL names its address (infra/relay.ts freezes both, so only a freeze that failed or drift could plan it). The
+# messenger's table or bucket deleted (the setting messenger taken away) or replaced is said, with what goes; Pulumi then asks.
 cmd_replace_guard() {
-    local plan verdict guarded proxies relays eips dns list
+    local plan verdict guarded proxies relays olds dns list
     plan=$(cat)
     verdict=$(printf '%s' "$plan" | node -e '
 let plan;
@@ -760,17 +793,19 @@ for (const s of plan.steps) {
             if (was !== true && (s.newState.inputs || {})[k] === true && !dns.has(k)) { dns.add(k); console.log(`dns\t${k}`); }
         }
     }
+    const records = parts[parts.length - 1] === "ai-env-messenger" && ["aws:dynamodb/table:Table", "aws:s3/bucket:Bucket"].includes(type);
+    if (records && (s.op === "delete" || replacing.has(s.op))) console.log(`messenger\t${what}`);
     if (!replacing.has(s.op) || seen.has(s.urn)) continue;
     seen.add(s.urn);
     if (guarded.has(type)) console.log(`guarded\t${what}`);
-    else if (type === "aws:ec2/instance:Instance" && parts[parts.length - 1] === "ai-env-relay") console.log(`relay\t${what}\t${(s.replaceReasons || []).join(", ")}`);
+    else if (type === "aws:ec2/instance:Instance" && parts[parts.length - 1] === "ai-env-private-relay") console.log(`relay\t${what}\t${(s.replaceReasons || []).join(", ")}`);
+    else if ((type === "aws:ec2/instance:Instance" && parts[parts.length - 1] === "ai-env-relay") || type === "aws:ec2/eip:Eip") console.log(`old\t${what}`);
     else if (type === "aws:ec2/instance:Instance") console.log(`proxy\t${what}\t${(s.replaceReasons || []).join(", ")}`);
-    else if (type === "aws:ec2/eip:Eip") console.log(`eip\t${what}`);
 }
 ') || { echo "replacement guard: cannot read the plan: refusing"; exit 1; }
     proxies=$(awk -F'\t' '$1 == "proxy" { print $2 "\t" $3 }' <<<"$verdict")
     relays=$(awk -F'\t' '$1 == "relay" { print $2 "\t" $3 }' <<<"$verdict")
-    eips=$(awk -F'\t' '$1 == "eip" { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$verdict")
+    olds=$(awk -F'\t' '$1 == "old" { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$verdict")
     guarded=$(awk -F'\t' '$1 == "guarded" { printf "%s%s", (n++ ? ", " : ""), $2 }' <<<"$verdict")
     dns=$(awk -F'\t' '$1 == "dns" { printf "%s%s", (n++ ? " and " : ""), $2 }' <<<"$verdict")
     if [ -n "$proxies" ]; then
@@ -780,11 +815,14 @@ for (const s of plan.steps) {
     fi
     if [ -n "$relays" ]; then
         while IFS=$'\t' read -r p why; do
-            echo "replacement guard: $p will be replaced (${why:-the plan names no reason}): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf on a t4g.nano): workers reconnect, VM relay calls fail meanwhile; the Elastic IP moves to it"
+            echo "replacement guard: $p will be replaced (${why:-the plan names no reason}): the relay is down until the new instance boots and its reload unit installs the binary (about 10 minutes, the boot's dnf): workers reconnect, VM relay calls and the messenger fail meanwhile; its two addresses stay"
         done <<<"$relays"
     fi
-    if [ -n "$eips" ]; then
-        echo "replacement guard: $eips would be replaced: every worker's relay URL names its address: refused (a new address is the account root's, after make destroy)"
+    if grep -q '^messenger' <<<"$verdict"; then
+        echo "replacement guard: THE PLAN DELETES THE MESSENGER'S RECORDS for good: $(awk -F'\t' '$1 == "messenger" { print $2 }' <<<"$verdict" | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+    fi
+    if [ -n "$olds" ]; then
+        echo "replacement guard: $olds would be replaced: the old relay stays as it is until it goes (every worker's relay URL names its address): refused"
         exit 1
     fi
     if [ -z "$guarded" ] && [ -z "$dns" ]; then
@@ -807,10 +845,62 @@ for (const s of plan.steps) {
     if [ -n "$dns" ]; then echo "replacement guard: the plan turns the VPC's $dns on: no network connector exists, so no VM reaches that DNS meanwhile"; fi
 }
 
-# plan-gate: make deploy's gate before anything is recorded or changed, over the real stack's `pulumi preview --json
+# old-relay-file: before every preview, the file of the old relay's binary back at the path that the stack's state names.
+# The program freezes that object (infra/relay.ts: ignoreChanges on its source), so Pulumi reads the file of the deploy that
+# uploaded it, <checkout>/target/relay/upload/<sha256>, and without it every preview stops with "failed to open asset file":
+# `make clean` is enough. The object itself lies in the artifacts bucket: it is read from there, compared with the hash that
+# the state and the path name, and put back read-only. No old relay in the state, or the file there: nothing to do. The
+# state is read from Pulumi's own storage, without the passphrase, and never shown: it carries the account id.
+cmd_old_relay_file() {
+    local row file sha bucket key dir tmp got
+    row=$(pulumi stack export --stack "$stack" --cwd "$infra" </dev/null | node -e '
+const state = JSON.parse(require("fs").readFileSync(0, "utf-8"));
+for (const r of (state.deployment || {}).resources || []) {
+    if (r.type !== "aws:s3/bucketObjectv2:BucketObjectv2" || String(r.urn).split("::").pop() !== "relay-artifact" || r.delete) continue;
+    const i = r.inputs || {}, s = i.source || {};
+    if (typeof s.path !== "string") continue;
+    const row = [s.path, String(s.hash), String(i.bucket), String(i.key)];
+    if (row.some((v) => /[\t\n]/.test(v))) throw new Error("a tab or a line end in the row of the old relay");
+    process.stdout.write(row.join("\t"));
+}') || { echo "old-relay-file: the state of stack $stack cannot be read (pulumi stack export): nothing changed"; exit 1; }
+    test -n "$row" || return 0
+    IFS=$'\t' read -r file sha bucket key <<<"$row"
+    if ! [[ "$sha" =~ ^[0-9a-f]{64}$ && "$file" == /*/target/relay/upload/"$sha" ]]; then
+        echo "old-relay-file: the state names $file for the old relay's binary, no file of make relay-artifact: nothing changed"
+        exit 1
+    fi
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        got=$(shasum -a 256 <"$file" | cut -d' ' -f1) || exit 1
+        test -f "$file" && test ! -L "$file" && test "$got" = "$sha" \
+            || { echo "old-relay-file: $file is not the old relay's binary any more: remove it and run this again"; exit 1; }
+        return 0
+    fi
+    dir=$(dirname "$file")
+    mkdir -p "$dir" || { echo "old-relay-file: no folder $dir for the old relay's binary, which Pulumi reads there"; exit 1; }
+    tmp="$dir/.$sha.$$.tmp"
+    if ! aws s3api get-object --bucket "$bucket" --key "$key" --region "$region" "$tmp" >/dev/null; then
+        rm -f "$tmp"
+        echo "old-relay-file: the old relay's binary cannot be read from the artifacts bucket ($key): nothing changed"
+        exit 1
+    fi
+    got=$(shasum -a 256 <"$tmp" | cut -d' ' -f1) || got=
+    if [ "$got" != "$sha" ]; then
+        rm -f "$tmp"
+        echo "old-relay-file: $key in the artifacts bucket has the SHA-256 ${got:-(none)}, the state names $sha: nothing changed"
+        exit 1
+    fi
+    if ! { chmod 0444 "$tmp" && mv "$tmp" "$file"; }; then
+        rm -f "$tmp"
+        echo "old-relay-file: $file cannot be written"
+        exit 1
+    fi
+    echo "old-relay-file: $file was gone, and is back from the artifacts bucket: Pulumi reads it as long as the old relay stands"
+}
+
+# plan-gate: the gate of make plan-gate and make deploy-policies, over the real stack's `pulumi preview --json
 # --show-sames --show-reads` on stdin (held in a variable, never written: it carries the account id). The plan check
-# (scripts/check-plan.sh --mode <dnsMode> --account-id <the caller's> --stack-env config/<stack>.env: the inventory, the
-# egress spec and the IAM documents, plans/s5-plan.md "W1 review"; microvm61b: the workers that file's WORKERS names) and
+# (scripts/check-plan.sh --mode <dnsMode> --account-id <the caller's>: the inventory, the egress spec and the IAM
+# documents, plans/s5-plan.md "W1 review", for the stack's settings, which the plan carries) and
 # the replacement guard both run, so both verdicts are shown; either refusal is exit 1, before `pulumi up`. The account
 # id is an argument only, never written.
 # --known-documents POLICY... (make deploy-policies, whose `pulumi up --target` updates those policies alone): each must
@@ -832,7 +922,7 @@ cmd_plan_gate() {
     mode=$(econf dnsMode)
     test -n "$mode" || { echo "deploy: no dnsMode in $infra/egress-config.json: the plan check cannot run; nothing deployed"; exit 1; }
     acct=$(account_id) || { echo "deploy: the plan check needs the caller's account id: nothing deployed"; exit 1; }
-    if printf '%s' "$plan" | "$infra/scripts/check-plan.sh" --mode "$mode" --account-id "$acct" --stack-env "$infra/config/$stack.env"; then :; else
+    if printf '%s' "$plan" | "$infra/scripts/check-plan.sh" --mode "$mode" --account-id "$acct"; then :; else
         st=$?
         echo "deploy: the plan check refused the plan (exit $st, above)"
         rc=1
@@ -872,163 +962,6 @@ let j;
 try { j = JSON.parse(require("fs").readFileSync(0, "utf-8")); } catch (e) { process.exit(0); }
 for (const d of j.diagnostics || []) if (d.severity === "error") process.stderr.write(`  ${String(d.message).trim().split("\n").slice(0, 4).join("\n  ")}\n`);
 ' || true
-}
-
-# infra_state_lag <outputs> <state/infra.toml>: the keys of the file whose value is not the stack output's (the egress
-# ids and hashes the ai-env egress commands read from it, S9's transcript store included: a deploy that only changes
-# the S3 endpoint's policy is lag, never drift; S10: the connector, which egress status judges by the ARN the file
-# records, compared as egress status compares connectors (a final :N version dropped: the file holds the live read's
-# ARN), and the names of the proxy documents, which every egress command holds to the ones it sends; S13: the relay's
-# instance, addresses and security group, which egress status's relay rows read), space-separated; "-" when the file
-# does not exist. Only keys whose lag egress status would call drift belong here: each one listed skips post-deploy's
-# drift check until make infra-status WRITE=1.
-infra_state_lag() {
-    printf '%s' "$1" | node -e '
-const fs = require("fs");
-const out = JSON.parse(fs.readFileSync(0, "utf-8"));
-let text;
-try { text = fs.readFileSync(process.argv[1], "utf-8"); } catch (e) { console.log("-"); process.exit(0); }
-const rec = {};
-for (const l of text.split("\n")) { const m = /^([a-z0-9_]+) = "(.*)"$/.exec(l); if (m) rec[m[1]] = m[2]; }
-const keys = { proxyInstanceId: "proxy_instance_id", proxyPrivateIp: "proxy_private_ip", egressVpcId: "egress_vpc_id", vmSubnetId: "vm_subnet_id",
-    vmEgressSecurityGroupId: "vm_egress_security_group_id", proxySecurityGroupId: "proxy_security_group_id", egressLogGroup: "egress_log_group",
-    dnsMode: "dns_mode", parameterPrefix: "parameter_prefix", squidConfSha256: "squid_conf_sha256", allowSha256: "allow_sha256",
-    transcriptsBucket: "transcripts_bucket", s3EndpointId: "s3_endpoint_id", s3EndpointPolicySha256: "s3_endpoint_policy_sha256",
-    transcriptsBucketPolicySha256: "transcripts_bucket_policy_sha256", proxyRouteTableId: "proxy_route_table_id",
-    connectorArn: "connector_arn", proxyReloadDocument: "proxy_reload_document", proxyStatusDocument: "proxy_status_document",
-    proxyPatchDocument: "proxy_patch_document", relayInstanceId: "relay_instance_id", relayPrivateIp: "relay_private_ip", relayPublicIp: "relay_public_ip",
-    relaySecurityGroupId: "relay_security_group_id" };
-// normalize_connector (src/bridge/egress/mod.rs): trimmed, a final all-digit segment after the resource name dropped.
-const connector = (a) => { const p = a.trim().split(":"); return p.length >= 8 && /^[0-9]+$/.test(p[p.length - 1]) ? p.slice(0, -1).join(":") : a.trim(); };
-const same = (k, a, b) => (k === "connectorArn" ? connector(a) === connector(b) : a === b);
-console.log(Object.keys(keys).filter((k) => !same(k, String(out[k] ?? ""), rec[keys[k]] ?? "")).map((k) => keys[k]).join(" "));
-' "$2"
-}
-
-# vpc_rows <state/vms dir>: the rows that may still run a VM with VPC egress (egress not internet, status not
-# terminated; a row without either key counts, as unreadable), by file stem, as `ai-env proxy stop` counts them.
-vpc_rows() {
-    local f stem egress status rows=""
-    for f in "$1"/*.toml; do
-        test -f "$f" || continue
-        stem=$(basename "$f" .toml)
-        egress=$(sed -n 's/^egress = "\([^"]*\)"$/\1/p' "$f" | head -1 || true)
-        status=$(sed -n 's/^status = "\([^"]*\)"$/\1/p' "$f" | head -1 || true)
-        if [ -z "$egress" ] || [ -z "$status" ]; then rows="$rows $stem (unreadable)"; continue; fi
-        if [ "$egress" = internet ] || [ "$status" = terminated ]; then continue; fi
-        rows="$rows $stem"
-    done
-    printf '%s' "${rows# }"
-}
-
-# post-deploy [--after-failure]: make deploy's egress steps, run on every exit once `pulumi up` started, in this order:
-#   1. `ai-env egress reload --if-changed` when the proxy instance runs (a stopped one reads its parameters when it
-#      starts, a new one did at boot);
-#   2. a warning naming the state/vms rows that may still run a vpc VM;
-#   3. "new image version: run `ai-env egress check`" when the active image version changed (the D29 snapshots): only a
-#      passing egress check records what the credential gate admits, per image version;
-#   4. `ai-env egress status`, the out-of-band drift check (`pulumi up` does not refresh): drift (exit 1) is named and
-#      fails the deploy at the very end; anything it could not verify (exit 7) is a warning.
-# --after-failure (pulumi up, image-wait or connector-wait failed): steps 1-3 as above (Pulumi may already have written
-# a proxy parameter), and when the reload did not run on a running proxy, a loud line that the proxy may still serve
-# the pre-deploy parameters — unless the stack outputs name no proxy at all (no S5 `pulumi up` has completed: a
-# proxy an S5 update created read squid.conf and allow at its own boot, and one an earlier failed deploy created may
-# serve what it booted with; nothing can name it until a deploy completes); no step 4 (a half-applied stack drifts by
-# definition).
-# The ai-env egress commands read the stack's ids from state/infra.toml; the outputs tell whether it is current: the
-# reload needs the same proxy instance and no proxy document the state names that the stack no longer exports (every
-# egress command refuses such a state), the status every egress id and hash, the connector and the proxy documents'
-# names (else a note says to run make infra-status WRITE=1 first). Exit 1 when the reload failed, the proxy's state
-# could not be read, or status found drift.
-cmd_post_deploy() {
-    local after=0 reloaded=0 have_outputs=1 bridge infra_toml outputs lag named_docs k proxy doc st rc=0 vms pre="$out/pre-deploy-image.json" post="$out/post-deploy-image.json" a b s report drift
-    case "${1:-}" in
-    "") ;;
-    --after-failure) after=1 ;;
-    *) echo "usage: ops.sh post-deploy [--after-failure]" >&2; exit 2 ;;
-    esac
-    need_ai_env
-    bridge=${AI_ENV_BRIDGE_DIR:-$HOME/.config/ai-env/bridge}
-    infra_toml="$bridge/state/infra.toml"
-    if ! outputs=$(stack_outputs); then
-        test "$after" = 1 || exit 1
-        outputs='{}'
-        have_outputs=0
-    fi
-    lag=$(infra_state_lag "$outputs" "$infra_toml") || exit 1
-    # The proxy documents the state names but the stack no longer exports (a renamed document): every egress command
-    # refuses such a state (exit 1), the reload included. A state that names none (from before the documents' outputs)
-    # passes the CLI's check, so its reload runs; lag "-" (no state) never reaches the grep.
-    named_docs=""
-    for k in proxy_reload_document proxy_status_document proxy_patch_document; do
-        if in_words "$k" "$lag" && grep -q "^$k = \"..*\"\$" "$infra_toml"; then named_docs="$named_docs $k"; fi
-    done
-    proxy=$(printf '%s' "$outputs" | jsq 'j.proxyInstanceId') || exit 1
-    if [ -z "$proxy" ]; then
-        echo "deploy: stack $stack exports no proxyInstanceId: egress reload skipped"
-    elif [ "$lag" = - ] || in_words proxy_instance_id "$lag"; then
-        echo "deploy: $infra_toml does not name the proxy instance $proxy yet (a new instance reads its parameters at boot): egress reload skipped; make infra-status WRITE=1, then make allowlist-reload if a parameter changed since the proxy booted (an earlier failed deploy counts)"
-    elif [ -n "$named_docs" ]; then
-        echo "deploy: $infra_toml names other proxy documents than this deploy's (${named_docs# }; every egress command refuses it): egress reload skipped; make infra-status WRITE=1, then make allowlist-reload"
-    elif doc=$(aws ec2 describe-instances --instance-ids "$proxy" --region "$region" --endpoint-url "$ec2_url" --output json) \
-        && st=$(printf '%s' "$doc" | jsq '(j.Reservations || []).flatMap((r) => r.Instances || []).map((i) => (i.State || {}).Name)'); then
-        case "$st" in
-        running)
-            echo "deploy: ai-env egress reload --if-changed (the proxy instance $proxy runs)"
-            if "${ai_env[@]}" egress reload --if-changed; then reloaded=1; else
-                echo "deploy: egress reload failed (exit $?, above): the proxy may not serve the deployed parameters (make allowlist-reload; make proxy-stop fails closed)"
-                rc=1
-            fi
-            ;;
-        stopped)
-            reloaded=1
-            echo "deploy: the proxy instance $proxy is stopped: it reads its parameters when it starts (make proxy-start); egress reload skipped"
-            ;;
-        *) echo "deploy: the proxy instance $proxy is ${st:-in no state}: egress reload skipped (make allowlist-reload once it runs)" ;;
-        esac
-    else
-        echo "deploy: cannot read the state of the proxy instance $proxy (ec2 describe-instances): egress reload skipped (make allowlist-reload)"
-        rc=1
-    fi
-    if [ "$after" = 1 ] && [ "$reloaded" = 0 ]; then
-        if [ "$have_outputs" = 1 ] && [ -z "$proxy" ]; then
-            echo "deploy: the stack outputs name no proxy yet (no S5 pulumi up has completed): nothing can be reloaded now. A proxy an S5 update created read squid.conf and allow at its own boot; if an earlier failed deploy created it and they changed since, run make infra-status WRITE=1 and make allowlist-reload after the next deploy that completes (make proxy-start and ai-env egress status refuse a proxy serving an older config). Fix the failure above and run make deploy again"
-        else
-            echo "deploy: THE DEPLOY FAILED AFTER pulumi up STARTED, AND THE PROXY WAS NOT RELOADED: it may still serve the pre-deploy parameters: make allowlist-reload (make infra-status WRITE=1 first when state/infra.toml does not name the proxy instance or names other proxy documents)"
-        fi
-    fi
-    vms=$(vpc_rows "$bridge/state/vms")
-    if [ -n "$vms" ]; then
-        echo "deploy: warning: state/vms rows that may still run a vpc VM: $vms; a replaced proxy or connector cut their egress, and they keep their image version (ai-env vm list; ai-env vm terminate ID)"
-    fi
-    if [ -f "$pre" ] && [ -f "$post" ]; then
-        a=$(json_field "$pre" latestActiveImageVersion) || exit 1
-        b=$(json_field "$post" latestActiveImageVersion) || exit 1
-        if [ "$a" != "$b" ]; then echo "new image version: run \`ai-env egress check\` (active version ${a:-none} -> ${b:-none}: the credential gate admits an image version only with its own passing egress check record) and re-run \`make test-egress\`, the broader live test"; fi
-    else
-        echo "deploy: no pre- and post-deploy image snapshots in $out: whether the image version changed is unknown (if it did: ai-env egress check)"
-    fi
-    if [ "$after" = 1 ]; then
-        echo "deploy: egress status skipped: the deploy failed (above); ai-env egress status once it is fixed"
-    elif [ "$lag" = - ]; then
-        echo "deploy: no $infra_toml: make infra-status WRITE=1, then make proxy-start (it waits for a new proxy's first boot: SSM online, squid serving the parameters), then ai-env egress status (the out-of-band drift check)"
-    elif [ -n "$lag" ]; then
-        echo "deploy: $infra_toml predates this deploy ($lag differ from the stack outputs): make infra-status WRITE=1, then make proxy-start (it waits for a new proxy's first boot: SSM online, squid serving the parameters), then ai-env egress status (the out-of-band drift check)"
-    else
-        echo "deploy: ai-env egress status (the out-of-band drift check: pulumi up does not refresh)"
-        if report=$("${ai_env[@]}" egress status 2>&1); then s=0; else s=$?; fi
-        test -z "$report" || printf '%s\n' "$report"
-        case "$s" in
-        0) ;;
-        1)
-            drift=$(sed -n 's/.*egress status: drift in //p' <<<"$report" | tail -1)
-            echo "deploy: DRIFT: ai-env egress status found drift in ${drift:-the rows above}: something changed outside Pulumi; every other step ran, the deploy fails"
-            rc=1
-            ;;
-        *) echo "deploy: warning: ai-env egress status exit $s (above; 7: a check could not be verified)" ;;
-        esac
-    fi
-    exit "$rc"
 }
 
 # ---- S8 operators (plans/s8-operators-contracts.md §9) -----------------------------------------------------------------
@@ -1156,15 +1089,15 @@ key_issue_undo() {
 # CLI that takes it (zeroized memory); this script never holds it. MODE sealed (ai-env-runtime into
 # credentials/aws.env, ai-env-ops into credentials/ops.env): `ai-env creds aws-set --user USER`, then `ai-env creds
 # aws-verify --user USER` (one Touch ID; it retries sts while IAM propagates); handover (ai-env-deployer): `ai-env creds
-# deployer-key --account <the stack's>`, which puts the id, then the secret, on the clipboard (this Mac only,
-# concealed) for the Strongbox entry, takes them pasted back and checks the key with sts. Both print `id <the full id>`
+# deployer-key --account <the stack's>`, which puts the key on the clipboard as ID:SECRET (this Mac only, concealed)
+# for the Strongbox entry, takes it pasted back and checks it with sts. Both print `id <the full id>`
 # and `arn <the ARN sts answered>` lines on stdout, which this captures. Whether a key was created is read from IAM
 # afterwards, never from an exit status (the key exists even when the CLI fails writing into a sealer that already
 # exited): a failure names the delete command of every new id. first (make operator-keys): only a user without a key
 # gets one, so a rerun resumes; never a rotation. ROTATE=1 issues and verifies a new key, then deletes the old one last
 # (under ai-env as deployer, deployer-key ROTATE=1 deletes the running key itself as its last call); when the new key
 # does not verify, the undo deletes it and restores the container aws-set kept as <file>.<unix seconds>.bak (sealed),
-# or says to put the Strongbox entry's previous values back (handover). LABEL is the make target, each line's prefix.
+# or says to put the previous key back in the Strongbox entry (handover). LABEL is the make target, each line's prefix.
 # Every `aws iam` line it prints for Mike to run starts with the runner of the identity that runs it here (as_writer:
 # the deployer's, or the account root's in its own terminal): a bare `aws` has no credentials on this Mac.
 # Env: ROTATE (1 or empty: the make command line's), AI_ENV_CLI (the make target's $(AI_ENV)).
@@ -1329,7 +1262,7 @@ cmd_key_issue() {
         elif [ "$mode" = sealed ]; then
             echo "$label: the sealed key $key does not identify as user/$user; the previous key (${old:-none}) is kept. If it never verifies, delete the new one:"
         else
-            echo "$label: the key $key does not identify as user/$user; the previous key (${old:-none}) is kept. If it never verifies, delete the new one and put the previous values back in the Strongbox entry (its history keeps them):"
+            echo "$label: the key $key does not identify as user/$user; the previous key (${old:-none}) is kept. If it never verifies, delete the new one and put the previous key back in the Strongbox entry, as ID:SECRET in its password (its history keeps it):"
         fi
         key_issue_undo
         exit 1
@@ -1368,18 +1301,19 @@ builds) cmd_builds "$@" ;;
 set-status) cmd_set_status "$@" ;;
 prune) cmd_prune "$@" ;;
 vm-guard) cmd_vm_guard ;;
+messenger-guard) cmd_messenger_guard ;;
 delete-image) cmd_delete_image ;;
 checklist) cmd_checklist ;;
 connector-wait) cmd_connector_wait ;;
 connector-status) cmd_connector_status ;;
 connector-probe) cmd_connector_probe ;;
 connector-delete) cmd_connector_delete ;;
+old-relay-file) cmd_old_relay_file ;;
 plan-gate) cmd_plan_gate "$@" ;;
 replace-guard) cmd_replace_guard ;;
 plan-errors) cmd_plan_errors ;;
-post-deploy) cmd_post_deploy "$@" ;;
 identity) cmd_identity "$@" ;;
 stack-deployer) cmd_stack_deployer ;;
 key-issue) cmd_key_issue "$@" ;;
-*) echo "usage: ops.sh snapshot <prefix> | wait | status | versions | builds [VERSION] | set-status ACTIVE|INACTIVE VERSION | prune KEEP [1] | vm-guard | delete-image | checklist | connector-wait | connector-status | connector-probe | connector-delete | plan-gate [--known-documents POLICY...] | replace-guard | plan-errors | post-deploy [--after-failure] | identity deployer|ops|root-keys|breakglass [LABEL] | stack-deployer | key-issue LABEL USER sealed|handover [first] (the plan on stdin for plan-gate, replace-guard, plan-errors)" >&2; exit 2 ;;
+*) echo "usage: ops.sh snapshot <prefix> | wait | status | versions | builds [VERSION] | set-status ACTIVE|INACTIVE VERSION | prune KEEP [1] | vm-guard | messenger-guard | delete-image | checklist | connector-wait | connector-status | connector-probe | connector-delete | old-relay-file | plan-gate [--known-documents POLICY...] | replace-guard | plan-errors | identity deployer|ops|root-keys|breakglass [LABEL] | stack-deployer | key-issue LABEL USER sealed|handover [first] (the plan on stdin for plan-gate, replace-guard, plan-errors)" >&2; exit 2 ;;
 esac

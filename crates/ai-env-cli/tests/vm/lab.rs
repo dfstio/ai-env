@@ -1411,15 +1411,15 @@ fn egress_check_records_a_pass_resting_on_the_network_and_squids_log() {
     assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("note: the case results are reported by the VM itself; a record rests on the network verification and squid's log"), "{out}");
-    // S13: the network verification's 21 rows (I-R60: the relay's two added).
-    assert!(out.contains("network: 21 checks ok: connector, connector-enis") && out.contains("squid log: from 10.42.1.17: 2 tunnels"), "{out}");
+    // S13: the network verification's 23 rows (I-R60: the relay's two added; and two of IPv6).
+    assert!(out.contains("network: 23 checks ok: connector, connector-enis") && out.contains("squid log: from 10.42.1.17: 2 tunnels"), "{out}");
     assert!(out.contains("egress check passed: recorded for image version 1.0"), "{out}");
     let v = verified(&w);
     assert_eq!(v.records.len(), 1, "{v:?}");
     let rec = &v.records[0];
     assert_eq!((rec.image_arn.as_str(), rec.image_version.as_str(), rec.connector.as_str(), rec.dns.as_str(), rec.dns_rule), (ai_env_cli::bridge::api::FAKE_IMAGE_ARN, "1.0", CONNECTOR, "no-dns", DNS_RULE));
     assert!(out.contains("dns: no-dns (asked d5eed5eed5eed5eed.example.com A; the credential gate accepts it: [egress].accept_platform_dns accepts no platform resolver (only no-dns passes))"), "{out}");
-    assert!(rec.network.starts_with("21 checks ok: connector") && rec.squid_log.contains("TCP_DENIED/403 for CONNECT n5eed5eed5eed5eed.example.com:443") && rec.cases.contains("allowed-last=pass"), "{rec:?}");
+    assert!(rec.network.starts_with("23 checks ok: connector") && rec.squid_log.contains("TCP_DENIED/403 for CONNECT n5eed5eed5eed5eed.example.com:443") && rec.cases.contains("allowed-last=pass"), "{rec:?}");
     // Bound to the connector's live facts (the golden get-network-connector) and the image version's created_at (the fake's 1.0).
     assert_eq!(
         (rec.connector_facts.id.as_str(), rec.connector_facts.version.as_str(), rec.connector_facts.subnet_ids.clone(), rec.connector_facts.security_group_ids.clone(), rec.image_created_at),
@@ -1810,7 +1810,7 @@ fn egress_check_judges_a_suspended_github_and_revokes() {
     assert_eq!(code(&o), 9, "{}\n{}", stdout(&o), stderr(&o));
     let err = stderr(&o);
     assert!(err.contains("proxy-github: OPEN: the proxy opened a tunnel: HTTP 200 (rc 0, 284512 bytes; 1 connect), CONNECT 200 (github.com was not on the proxy's effective allowlist as this check read it"), "{err}");
-    assert!(stdout(&o).contains("network: 21 checks ok: ") && !stdout(&o).lines().any(|l| l.starts_with("allowlisted:")) && !err.contains("allowlisted:"), "{}\n{err}", stdout(&o));
+    assert!(stdout(&o).contains("network: 23 checks ok: ") && !stdout(&o).lines().any(|l| l.starts_with("allowlisted:")) && !err.contains("allowlisted:"), "{}\n{err}", stdout(&o));
     let v = verified(&w);
     assert!(v.records.iter().all(|r| r.connector != CONNECTOR) && v.records.len() == 1, "revoked, nothing recorded: {v:?}");
     let last = check_audit(&w).pop().unwrap();
@@ -1966,6 +1966,7 @@ fn egress_check_if_needed_starts_nothing_for_a_version_already_verified() {
         dns: "no-dns".into(),
         dns_rule: DNS_RULE,
         egress_rule: EGRESS_RULE,
+        relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
         connector_facts: facts,
         image_created_at: Some(1_789_804_800),
         ..VerifiedRecord::default()
@@ -2183,6 +2184,7 @@ fn egress_check_if_needed_never_skips_for_a_padded_image_version() {
         dns: "no-dns".into(),
         dns_rule: DNS_RULE,
         egress_rule: EGRESS_RULE,
+        relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
         connector_facts: ai_env_cli::bridge::egress::ConnectorFacts::from_get(&golden).unwrap(),
         image_created_at: Some(1_789_804_800),
         ..VerifiedRecord::default()
@@ -2221,6 +2223,7 @@ fn if_due_world(age_s: u64) -> (World, String) {
         dns: "no-dns".into(),
         dns_rule: DNS_RULE,
         egress_rule: EGRESS_RULE,
+        relays: vec![ai_env_cli::bridge::egress::RELAY_IP.into()],
         connector_facts: ai_env_cli::bridge::egress::ConnectorFacts::from_get(&golden).unwrap(),
         image_created_at: Some(1_789_804_800),
         ..VerifiedRecord::default()
@@ -2274,7 +2277,7 @@ fn egress_check_if_due_asks_no_touch_id_while_the_record_is_fresh() {
     };
     due(&w, &["egress", "check", "--if-due", "130"], "130 h, more than the pass's 5 days left");
     let seeded = fs::read_to_string(w.bridge().join("state/egress-verified.toml")).unwrap();
-    for (from, to, what) in [("dns_rule = 1", "dns_rule = 0", "an earlier DNS rule"), ("egress_rule = 2", "egress_rule = 1", "an earlier egress rule"), ("image_created_at = 1789804800\n", "", "no build")] {
+    for (from, to, what) in [("dns_rule = 1", "dns_rule = 0", "an earlier DNS rule"), ("egress_rule = 3", "egress_rule = 2", "an earlier egress rule"), ("relays = [\"10.42.0.20\"]", "relays = []", "a relay it did not ask"), ("image_created_at = 1789804800\n", "", "no build")] {
         assert!(seeded.contains(from), "{what}: {seeded}");
         fs::write(w.bridge().join("state/egress-verified.toml"), seeded.replacen(from, to, 1)).unwrap();
         due(&w, &["egress", "check", "--if-due", "24"], what);

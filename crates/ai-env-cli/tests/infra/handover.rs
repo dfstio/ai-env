@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 
 const DEPLOYER: &str = "ai-env-deployer";
 const STACK: &str = "123456789012";
-const PASTED: &str = "press Enter here when it is pasted: ";
 const SAVED: &str = "press Enter here when the entry is saved: ";
-const ID_BACK: &str = "access key id (from Strongbox): ";
-const SECRET_BACK: &str = "secret access key (from Strongbox): ";
+const BACK: &str = "access key, as ID:SECRET (from Strongbox): ";
+/// The line after each paste-back: the clipboard is cleared before the value is judged.
+const BACK_CLEARED: &str = "ai-env: cleared the clipboard";
 const TRIED: &str = "press Enter here when you have tried: ";
 const CLIPBOARD_REFUSED: &str = "execution error: Error: Error: setString:forType: refused (-2700)";
 const CLEAR_ENTRY: &str = "  and clear the Strongbox entry (its history keeps the previous values)";
@@ -37,12 +37,14 @@ const CLEAR_ENTRY: &str = "  and clear the Strongbox entry (its history keeps th
 struct Key {
     id: String,
     secret: String,
+    /// `ID:SECRET`: what goes on the clipboard and is pasted back.
+    pair: String,
     json: String,
 }
 
 fn deployer_key() -> Key {
     let (id, secret) = (key_id(DEPLOYER_TAIL), aws_secret());
-    Key { json: create_access_key_json(DEPLOYER, &id, &secret), id, secret }
+    Key { json: create_access_key_json(DEPLOYER, &id, &secret), pair: format!("{id}:{secret}"), id, secret }
 }
 
 /// The cleanup note of `key` (contracts §6.3), with the third line once the paste-back matched. Its delete command
@@ -112,7 +114,7 @@ impl World {
     /// The hand-over of `key` for the stack's account, the fake pasteboard checking what each set places.
     fn handover(&self, key: &Key, extra: &[(&str, &str)]) -> Command {
         let mut cmd = self.cmd(&["--account", STACK]);
-        cmd.env("FAKE_PB_EXPECT_1", &key.id).env("FAKE_PB_EXPECT_2", &key.secret);
+        cmd.env("FAKE_PB_EXPECT_1", &key.pair);
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -325,11 +327,20 @@ impl Session {
     }
 
     /// [`Session::answer`] with bytes that need not be UTF-8.
-    fn answer_bytes(&mut self, prompt: &str, n: usize, line: &[u8]) {
+    pub(super) fn answer_bytes(&mut self, prompt: &str, n: usize, line: &[u8]) {
         self.wait_prompt(prompt, n);
         let mut typed = line.to_vec();
         typed.push(b'\n');
         (&self.master).write_all(&typed).unwrap();
+    }
+
+    /// While the fake osascript's `n`-th call runs (`FAKE_OSA_HOLD` keeps a
+    /// clear running), before the next prompt: the terminal does not echo; type
+    /// `line` and Enter.
+    pub(super) fn answer_early(&mut self, w: &World, n: usize, line: &str) {
+        self.wait(&format!("osascript's call {n}"), &|_| w.osa().len() >= n);
+        assert!(!echoes(&self.master), "the terminal echoes while the clipboard is cleared");
+        (&self.master).write_all(format!("{line}\n").as_bytes()).unwrap();
     }
 
     /// Ctrl-C on the terminal: SIGINT to its foreground process group, the child's.
@@ -380,20 +391,19 @@ impl Session {
 
 /// The whole conversation of a hand-over whose paste-back matches.
 fn converse(s: &mut Session, key: &Key) {
-    s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
-    s.answer(ID_BACK, 1, &key.id);
-    s.answer(SECRET_BACK, 1, &key.secret);
+    s.answer(BACK, 1, &key.pair);
 }
 
 /// The terminal of a conversation that matched at once: the prompts, each
 /// followed by the line break the reader writes, nothing typed.
 fn prompts_only() -> String {
-    format!("{PASTED}\n{SAVED}\n{ID_BACK}\n{SECRET_BACK}\n")
+    format!("{SAVED}\n{BACK}\n")
 }
 
-/// The id goes on the clipboard, then the secret, each cleared after its
-/// Enter; both are pasted back with no echo and match; sts answers after one
+/// The key goes on the clipboard as one value, `ID:SECRET`, cleared after the
+/// Enter; it is pasted back with no echo, the clipboard cleared again before
+/// the value is judged, and matches; sts answers after one
 /// refusal (IAM propagation) as ai-env-deployer of the stack's account: exit
 /// 0, stdout the `id` and `arn` lines, every stderr line the contract's, the
 /// terminal only the prompts, the clipboard's child without a key or the
@@ -408,10 +418,8 @@ fn the_deployer_key_is_handed_over_through_a_concealed_clipboard_and_checked_bac
     fs::write(answers.join("sts.get-caller-identity.1.stderr"), "\nAn error occurred (InvalidClientTokenId) when calling the GetCallerIdentity operation: The security token included in the request is invalid.\n").unwrap();
     let mut s = Session::start(w.handover(&key, &[("FAKE_AWS_ANSWERS", &answers.display().to_string())]), key.json.as_bytes(), true);
     // Something typed at an Enter prompt is discarded unseen.
-    s.answer(PASTED, 1, "typed-by-mistake");
-    s.answer(SAVED, 1, "");
-    s.answer(ID_BACK, 1, &key.id);
-    s.answer(SECRET_BACK, 1, &format!("  {}  ", key.secret));
+    s.answer(SAVED, 1, "typed-by-mistake");
+    s.answer(BACK, 1, &format!("  {}  ", key.pair));
     let done = s.finish();
     assert_eq!(done.code(), Some(0), "stderr:\n{}", done.stderr);
     assert_eq!(done.stdout, format!("id {}\narn arn:aws:iam::{STACK}:user/{DEPLOYER}\n", key.id));
@@ -420,13 +428,12 @@ fn the_deployer_key_is_handed_over_through_a_concealed_clipboard_and_checked_bac
         said,
         [
             "ai-env: hand-over of the ai-env-deployer access key ...9001 to Strongbox (the clipboard stays on this Mac and is marked concealed; nothing is shown)",
-            "ai-env: 1/2: the access key id is on the clipboard: paste it into the Strongbox entry's user name field",
+            "ai-env: the access key is on the clipboard as ID:SECRET: paste it into the password field of the Strongbox entry and save the entry",
             "ai-env: warning: something was typed or pasted at the Enter prompt: discarded, never shown",
             "ai-env: cleared the clipboard",
-            "ai-env: 2/2: the secret access key is on the clipboard: paste it into the same entry's password field and save the entry",
-            "ai-env: cleared the clipboard",
-            "ai-env: now copy both back from the saved Strongbox entry and paste them here (nothing is shown)",
-            "ai-env: both match the key that was created; cleared the clipboard",
+            "ai-env: now copy it back from the saved Strongbox entry and paste it here (nothing is shown)",
+            BACK_CLEARED,
+            "ai-env: it matches the key that was created",
             "ai-env: the key ...9001 does not answer yet (1/8: IAM propagation)",
             "ai-env: the access key ...9001 answers as user/ai-env-deployer: it is in Strongbox only; ai-env as deployer -- … asks for it",
         ]
@@ -436,8 +443,8 @@ fn the_deployer_key_is_handed_over_through_a_concealed_clipboard_and_checked_bac
     done.never_shows_id(&key.id, 0, "the full key id");
     assert!(!done.tty.contains("typed-by-mistake") && !done.stderr.contains("typed-by-mistake"));
     assert!(done.echo, "echo is on again");
-    // The fake pasteboard got the id, then the secret (each compared there, never logged), each cleared, then the copy from Strongbox cleared.
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "clear cleared"], "no ENV= suffix: neither a key nor the marker reached osascript");
+    // The fake pasteboard got the pair (compared there, never logged), cleared, then the copy from Strongbox cleared.
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared"], "no ENV= suffix: neither a key nor the marker reached osascript");
     // sts: twice, with the new key alone (the ops marker and key of this process gone, the files pinned).
     let sts = w.sts_calls();
     assert_eq!(sts.len(), 2, "{sts:?}");
@@ -452,106 +459,122 @@ fn the_deployer_key_is_handed_over_through_a_concealed_clipboard_and_checked_bac
     super::creds::assert_nowhere(w.env.root(), &key.secret, "the secret");
 }
 
+/// The terminal does not echo between two prompts either, while the clipboard
+/// is cleared: the key pasted back in that moment is not shown, and is the
+/// paste-back.
+#[test]
+fn nothing_pasted_between_two_prompts_of_the_handover_is_shown() {
+    let w = World::new();
+    let key = deployer_key();
+    let hold = w.env.root().join("hold");
+    let mut s = Session::start(w.handover(&key, &[("FAKE_OSA_HOLD", hold.to_str().unwrap())]), key.json.as_bytes(), true);
+    s.answer(SAVED, 1, "");
+    s.answer_early(&w, 2, &key.pair);
+    fs::write(&hold, "").unwrap();
+    let done = s.finish();
+    assert_eq!(done.code(), Some(0), "stderr:\n{}", done.stderr);
+    assert_eq!(done.tty, prompts_only());
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared"]);
+    done.never_shows(&key.secret, "the secret");
+    done.never_shows_id(&key.id, 0, "the full key id");
+    assert!(done.echo, "echo is on again");
+}
+
 /// A value pasted back that does not match goes back on the clipboard and is
-/// asked again (only it), three rounds at most: then exit 1 with the delete
-/// command (no third line: Strongbox never held the key as created), no sts
-/// call, and the clipboard, which held what was copied from Strongbox last,
-/// cleared on the way out. A paste of the user's name, registered with the
-/// scrubber as any paste, leaves the delete command whole.
+/// asked again, three rounds at most: then exit 1 with the delete command (no
+/// third line: Strongbox never held the key as created) and no sts call. Each
+/// paste is cleared from the clipboard before it is judged. The id alone, or
+/// the secret alone, is no match. A paste of the user's name, registered with
+/// the scrubber as any paste, leaves the delete command whole.
 #[test]
 fn a_paste_back_that_never_matches_prints_the_delete_command() {
     let w = World::new();
     let key = deployer_key();
-    let wrong = key_id("9099");
+    let wrong = format!("{}:{}", key_id("9099"), key.secret);
     let mut cmd = w.handover(&key, &[]);
-    cmd.env("FAKE_PB_EXPECT_3", &key.id).env("FAKE_PB_EXPECT_4", &key.id);
+    cmd.env("FAKE_PB_EXPECT_2", &key.pair).env("FAKE_PB_EXPECT_3", &key.pair);
     let mut s = Session::start(cmd, key.json.as_bytes(), true);
-    s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
-    s.answer(ID_BACK, 1, &format!(" {wrong} "));
-    s.answer(SECRET_BACK, 1, &key.secret);
+    s.answer(BACK, 1, &format!(" {wrong} "));
     s.answer(SAVED, 2, "");
     // The entry's title by mistake.
-    s.answer(ID_BACK, 2, DEPLOYER);
+    s.answer(BACK, 2, DEPLOYER);
     s.answer(SAVED, 3, "");
-    s.answer(ID_BACK, 3, &key.id[..10]);
+    s.answer(BACK, 3, &key.secret);
     let done = s.finish();
     assert_eq!(done.code(), Some(1), "stderr:\n{}", done.stderr);
     assert_eq!(done.stdout, format!("id {}\n", key.id), "no arn line: sts was never asked");
-    let again = |n: usize| format!("ai-env: the access key id pasted back does not match the one created ({n} characters, expected 20): it is on the clipboard again: paste it into the entry, save it, then paste it back here");
-    for n in [20, 15] {
-        assert_eq!(done.stderr.lines().filter(|l| *l == again(n)).count(), 1, "{n} characters:\n{}", done.stderr);
+    let again = |n: usize| format!("{BACK_CLEARED}\nai-env: the access key pasted back does not match the one created ({n} characters, expected 61): it is on the clipboard again: paste it into the entry, save it, then paste it back here\nai-env: cleared the clipboard\n");
+    for n in [61, 15] {
+        assert_eq!(done.stderr.matches(&again(n)).count(), 1, "{n} characters:\n{}", done.stderr);
     }
-    let end = format!("ai-env: creds deployer-key: the access key id pasted back never matched the one created (3 rounds): it was NOT handed over\n{}", cleanup(DEPLOYER, &key.id, false));
+    let end = format!("{BACK_CLEARED}\nai-env: creds deployer-key: the access key pasted back never matched the one created (3 rounds): it was NOT handed over\n{}", cleanup(DEPLOYER, &key.id, false));
     assert!(done.stderr.ends_with(&end), "{}", done.stderr);
-    assert!(!done.stderr.contains("both match") && !done.stderr.contains(CLEAR_ENTRY) && !done.stderr.contains("[redacted"), "{}", done.stderr);
-    assert_eq!((done.tty.matches(ID_BACK).count(), done.tty.matches(SECRET_BACK).count(), done.tty.matches(SAVED).count()), (3, 1, 3), "only the id is asked again:\n{}", done.tty);
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "set 3 match", "clear-if cleared", "set 4 match", "clear-if cleared", "clear cleared"]);
+    assert!(!done.stderr.contains("it matches") && !done.stderr.contains(CLEAR_ENTRY) && !done.stderr.contains("[redacted"), "{}", done.stderr);
+    assert_eq!((done.tty.matches(BACK).count(), done.tty.matches(SAVED).count()), (3, 3), "{}", done.tty);
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared", "set 2 match", "clear-if cleared", "clear cleared", "set 3 match", "clear-if cleared", "clear cleared"]);
     assert!(w.sts_calls().is_empty(), "{:?}", w.sts_calls());
     assert_eq!(w.last_audit().unwrap()["detail"]["result"], "mismatch");
     done.never_shows(&key.secret, "the secret");
-    done.never_shows_id(&wrong, 0, "the wrong id pasted back");
+    done.never_shows_id(&key_id("9099"), 0, "the wrong id pasted back");
     done.never_shows_id(&key.id, 1, "the full key id");
     assert!(done.echo);
 }
 
 /// A value that does not match in one round can match in the next: here the
-/// id pasted back could not be read (not UTF-8: a value that does not match,
-/// not the end of the hand-over) and the secret was a character short. Each
-/// goes back on the clipboard with its own line, only they are asked again,
-/// and the key is handed over.
+/// first could not be read (not UTF-8: a value that does not match, not the
+/// end of the hand-over) and the second was a character short. The key goes
+/// back on the clipboard with its own line each time, and is handed over.
 #[test]
 fn a_paste_back_that_matches_in_a_later_round_hands_the_key_over() {
     let w = World::new();
     let key = deployer_key();
     let other = aws_secret();
-    let short = &other[..39];
+    let short = format!("{}:{}", key.id, &other[..39]);
     let mut cmd = w.handover(&key, &[]);
-    cmd.env("FAKE_PB_EXPECT_3", &key.id).env("FAKE_PB_EXPECT_4", &key.secret);
+    cmd.env("FAKE_PB_EXPECT_2", &key.pair).env("FAKE_PB_EXPECT_3", &key.pair);
     let mut s = Session::start(cmd, key.json.as_bytes(), true);
-    s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
-    s.answer_bytes(ID_BACK, 1, b"\xc3\x28");
-    s.answer(SECRET_BACK, 1, short);
+    s.answer_bytes(BACK, 1, b"\xc3\x28");
     s.answer(SAVED, 2, "");
+    s.answer(BACK, 2, &short);
     s.answer(SAVED, 3, "");
-    s.answer(ID_BACK, 2, &key.id);
-    s.answer(SECRET_BACK, 2, &key.secret);
+    // What a copy may bring along is no part of the key.
+    s.answer(BACK, 3, &format!(" {}\t", key.pair));
     let done = s.finish();
     assert_eq!(done.code(), Some(0), "stderr:\n{}", done.stderr);
     assert_eq!(done.stdout, format!("id {}\narn arn:aws:iam::{STACK}:user/{DEPLOYER}\n", key.id));
-    let again = |what: &str, got: &str| format!("ai-env: the {what} pasted back does not match the one created ({got}): it is on the clipboard again: paste it into the entry, save it, then paste it back here");
-    for line in [again("access key id", "pasted input is not valid UTF-8; expected 20 characters"), again("secret access key", "39 characters, expected 40")] {
+    let again = |got: &str| format!("ai-env: the access key pasted back does not match the one created ({got}): it is on the clipboard again: paste it into the entry, save it, then paste it back here");
+    for line in [again("pasted input is not valid UTF-8; expected 61 characters"), again("60 characters, expected 61")] {
         assert_eq!(done.stderr.lines().filter(|l| *l == line).count(), 1, "{line}\n{}", done.stderr);
     }
-    assert!(done.stderr.contains("\nai-env: both match the key that was created; cleared the clipboard\n") && !done.stderr.contains("NOT handed over"), "{}", done.stderr);
-    assert_eq!((done.tty.matches(ID_BACK).count(), done.tty.matches(SECRET_BACK).count(), done.tty.matches(SAVED).count()), (2, 2, 3), "{}", done.tty);
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "set 3 match", "clear-if cleared", "set 4 match", "clear-if cleared", "clear cleared"]);
+    assert!(done.stderr.contains(&format!("\n{BACK_CLEARED}\nai-env: it matches the key that was created\n")) && !done.stderr.contains("NOT handed over"), "{}", done.stderr);
+    assert_eq!((done.tty.matches(BACK).count(), done.tty.matches(SAVED).count()), (3, 3), "{}", done.tty);
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared", "set 2 match", "clear-if cleared", "clear cleared", "set 3 match", "clear-if cleared", "clear cleared"]);
     assert_eq!(w.last_audit().unwrap()["detail"]["result"], "verified");
     done.never_shows(&key.secret, "the secret");
-    done.never_shows(short, "the short secret pasted back");
+    done.never_shows(&other[..39], "the short secret pasted back");
     done.never_shows_id(&key.id, 0, "the full key id");
     assert!(done.echo);
 }
 
 /// An empty paste-back is a cancel: exit 3, its one line and the delete
 /// command, no `ai-env: cancelled` line (D19); the clipboard (what was copied
-/// from Strongbox, if anything) is cleared first, without a word.
+/// from Strongbox, if anything) is cleared first.
 #[test]
 fn nothing_pasted_back_is_a_cancel_in_one_line() {
     let w = World::new();
     let key = deployer_key();
     let mut s = Session::start(w.handover(&key, &[]), key.json.as_bytes(), true);
-    s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
-    s.answer(ID_BACK, 1, "   ");
+    s.answer(BACK, 1, "   ");
     let done = s.finish();
     assert_eq!(done.code(), Some(3), "stderr:\n{}", done.stderr);
-    let after: Vec<&str> = done.stderr.lines().skip_while(|l| !l.starts_with("ai-env: now copy both back")).skip(1).collect();
-    assert_eq!(after.first().copied(), Some("ai-env: creds deployer-key: nothing was pasted back: cancelled, it was NOT handed over"), "{}", done.stderr);
+    let after: Vec<&str> = done.stderr.lines().skip_while(|l| !l.starts_with("ai-env: now copy it back")).skip(1).collect();
+    assert_eq!(after[..2], [BACK_CLEARED, "ai-env: creds deployer-key: nothing was pasted back: cancelled, it was NOT handed over"], "{}", done.stderr);
     assert!(done.stderr.ends_with(&format!("ai-env: creds deployer-key: nothing was pasted back: cancelled, it was NOT handed over\n{}", cleanup(DEPLOYER, &key.id, false))), "{}", done.stderr);
     assert!(!done.stderr.contains("ai-env: cancelled"), "{}", done.stderr);
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "clear cleared"]);
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared"]);
     assert_eq!(w.last_audit().unwrap()["detail"]["result"], "cancelled");
     assert!(w.sts_calls().is_empty() && done.echo);
 }
@@ -682,7 +705,7 @@ fn an_answer_as_another_identity_is_not_handed_over() {
     // The stack's deployer as state/infra.toml records it, under another path: its exact ARN decides.
     w.env.infra_state(&format!("stack = \"dev\"\naccount_id = \"{STACK}\"\ndeployer_user_arn = \"arn:aws:iam::{STACK}:user/x/{DEPLOYER}\"\n"));
     let mut cmd = w.cmd(&[]);
-    cmd.env("FAKE_PB_EXPECT_1", &key.id).env("FAKE_PB_EXPECT_2", &key.secret);
+    cmd.env("FAKE_PB_EXPECT_1", &key.pair);
     let mut s = Session::start(cmd, key.json.as_bytes(), true);
     converse(&mut s, &key);
     let done = s.finish();
@@ -737,7 +760,7 @@ fn a_clipboard_failure_stops_before_anything_is_shown() {
     let key = deployer_key();
     let route = |left: &str| {
         format!(
-            "ai-env: the clipboard could not be set this-Mac-only and concealed ({CLIPBOARD_REFUSED}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER} → Security credentials → Create access key), copy both into Strongbox there (never download the .csv), and check it with: ai-env as deployer -- true\n{}",
+            "ai-env: the clipboard could not be set this-Mac-only and concealed ({CLIPBOARD_REFUSED}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER} → Security credentials → Create access key), copy both into the Strongbox entry there, as ID:SECRET (never download the .csv), and check it with: ai-env as deployer -- true\n{}",
             cleanup(DEPLOYER, &key.id, false)
         )
     };
@@ -750,7 +773,7 @@ fn a_clipboard_failure_stops_before_anything_is_shown() {
         assert_eq!(done.code(), Some(1), "{fail}: {}", done.stderr);
         assert_eq!(done.stdout, format!("id {}\n", key.id));
         assert!(done.stderr.ends_with(&route(&left)), "{fail}: {}", done.stderr);
-        assert!(!done.stderr.contains("1/2:") && !done.stderr.contains("nothing was put on it"), "{}", done.stderr);
+        assert!(!done.stderr.contains("as ID:SECRET: paste it") && !done.stderr.contains("nothing was put on it"), "{}", done.stderr);
         assert!(done.tty.is_empty(), "nothing on the terminal: {:?}", done.tty);
         assert_eq!(w.osa(), osa, "{fail}: the failed place, then the clear");
         assert_eq!(w.last_audit().unwrap()["detail"]["result"], "clipboard");
@@ -814,52 +837,51 @@ fn a_clipboard_failure_stops_before_anything_is_shown() {
 /// before it failed), the rounds end, the clipboard is cleared, and the
 /// hand-over fails with A15's text once, `cleared, so nothing of the key is on
 /// it`, or `it could not be cleared either (…): the key may be on it` when the
-/// clear fails too, never with the paste-back's own warning beside it. A
-/// paste-back that ends otherwise (here a cancel) with the clear refused says
-/// that warning, once.
+/// clear fails too. A paste whose own clear is refused says that warning,
+/// once, before anything else.
 #[test]
 fn a_failed_place_at_the_paste_back_clears_the_clipboard_and_says_so_once() {
     let w = World::new();
     let key = deployer_key();
-    let wrong = key_id("9098");
+    let wrong = format!("{}:{}", key_id("9098"), key.secret);
     let route = |left: &str| {
         format!(
-            "ai-env: the clipboard could not be set this-Mac-only and concealed ({CLIPBOARD_REFUSED}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER} → Security credentials → Create access key), copy both into Strongbox there (never download the .csv), and check it with: ai-env as deployer -- true\n{}",
+            "ai-env: the clipboard could not be set this-Mac-only and concealed ({CLIPBOARD_REFUSED}): {left}. Delete the key, then create the deployer's key in the IAM console (Users → {DEPLOYER} → Security credentials → Create access key), copy both into the Strongbox entry there, as ID:SECRET (never download the .csv), and check it with: ai-env as deployer -- true\n{}",
             cleanup(DEPLOYER, &key.id, false)
         )
     };
-    // The third set is the id going back on the clipboard after round 1.
+    // The second set is the key going back on the clipboard after round 1.
     for (fail, left, last) in [
-        ("set@3", "cleared, so nothing of the key is on it".to_string(), "clear cleared"),
-        ("set@3 clear", format!("it could not be cleared either ({CLIPBOARD_REFUSED}): the key may be on it, clear it yourself"), "fail clear"),
+        ("set@2", "cleared, so nothing of the key is on it".to_string(), "clear cleared"),
+        ("set@2 clear", format!("it could not be cleared either ({CLIPBOARD_REFUSED}): the key may be on it, clear it yourself"), "fail clear"),
     ] {
         w.fresh_clipboard();
         let mut s = Session::start(w.handover(&key, &[("FAKE_OSA_FAIL", fail)]), key.json.as_bytes(), true);
-        s.answer(PASTED, 1, "");
         s.answer(SAVED, 1, "");
-        s.answer(ID_BACK, 1, &wrong);
-        s.answer(SECRET_BACK, 1, &key.secret);
+        s.answer(BACK, 1, &wrong);
         let done = s.finish();
         assert_eq!(done.code(), Some(1), "{fail}: {}", done.stderr);
         assert_eq!(done.stdout, format!("id {}\n", key.id), "{fail}: no arn line: sts was never asked");
         assert!(done.stderr.ends_with(&route(&left)), "{fail}: {}", done.stderr);
-        assert_eq!(done.stderr.matches("the clipboard could not be").count(), 1, "{fail}: A15's text alone, no warning beside it: {}", done.stderr);
-        assert!(!done.stderr.contains("warning:") && !done.stderr.contains("nothing was put on it") && !done.stderr.contains("it is on the clipboard again"), "{fail}: {}", done.stderr);
-        assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "fail set", last], "{fail}: the failed re-place, then the clear");
+        // The Enter's clear, then the paste's own, refused only in the second case, then A15's text once.
+        let warned = usize::from(last == "fail clear");
+        assert_eq!((done.stderr.matches("warning: the clipboard could not be cleared").count(), done.stderr.matches(BACK_CLEARED).count()), (warned, 2 - warned), "{fail}: {}", done.stderr);
+        assert_eq!(done.stderr.matches("the clipboard could not be set").count(), 1, "{fail}: {}", done.stderr);
+        assert!(!done.stderr.contains("nothing was put on it") && !done.stderr.contains("it is on the clipboard again"), "{fail}: {}", done.stderr);
+        assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", last, "fail set", last], "{fail}: the paste's clear, the failed re-place, then its clear");
         assert_eq!(w.last_audit().unwrap()["detail"]["result"], "clipboard", "{fail}");
         assert!(w.sts_calls().is_empty(), "{fail}: {:?}", w.sts_calls());
-        assert_eq!((done.tty.matches(ID_BACK).count(), done.tty.matches(SAVED).count()), (1, 1), "{fail}: no Enter prompt for a value never placed: {}", done.tty);
+        assert_eq!((done.tty.matches(BACK).count(), done.tty.matches(SAVED).count()), (1, 1), "{fail}: no Enter prompt for a value never placed: {}", done.tty);
         done.never_shows(&key.secret, "the secret");
-        done.never_shows_id(&wrong, 0, "the wrong id pasted back");
+        done.never_shows_id(&key_id("9098"), 0, "the wrong id pasted back");
         done.never_shows_id(&key.id, 1, "the full key id");
         assert!(done.echo, "{fail}");
     }
-    // A cancel at the paste-back with the clear refused: the paste-back's own warning, once, then the cancel's line.
+    // A cancel at the paste-back with the clear refused: the warning, once, then the cancel's line.
     w.fresh_clipboard();
     let mut s = Session::start(w.handover(&key, &[("FAKE_OSA_FAIL", "clear")]), key.json.as_bytes(), true);
-    s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
-    s.answer(ID_BACK, 1, "");
+    s.answer(BACK, 1, "");
     let done = s.finish();
     assert_eq!(done.code(), Some(3), "{}", done.stderr);
     let end = format!(
@@ -868,7 +890,7 @@ fn a_failed_place_at_the_paste_back_clears_the_clipboard_and_says_so_once() {
     );
     assert!(done.stderr.ends_with(&end), "{}", done.stderr);
     assert_eq!(done.stderr.matches("could not be cleared").count(), 1, "{}", done.stderr);
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "fail clear"]);
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "fail clear"]);
     assert_eq!(w.last_audit().unwrap()["detail"]["result"], "cancelled");
 }
 
@@ -889,7 +911,7 @@ fn the_handover_never_reads_its_prompts_from_stdin_even_with_the_debug_knob() {
     assert_eq!(done.code(), Some(0), "stderr:\n{}", done.stderr);
     assert_eq!(done.tty, prompts_only(), "every prompt on the terminal, none on stderr");
     assert!(!done.stderr.contains("press Enter") && !done.stderr.contains("(from Strongbox): "), "{}", done.stderr);
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "clear cleared"]);
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared"]);
     done.never_shows(&key.secret, "the secret");
     assert!(done.echo);
 }
@@ -905,7 +927,7 @@ fn assert_stop_row(w: &World, from: u64) {
 }
 
 /// Ctrl-C at a prompt (echo off) ends the hand-over through the stop handler:
-/// exit 130, the id it had put on the clipboard cleared, the delete command on
+/// exit 130, the key it had put on the clipboard cleared, the delete command on
 /// stderr, the terminal's echo back on, the audit row (`cancelled`). A Ctrl-C
 /// at a paste-back prompt clears what was copied from Strongbox the same way,
 /// or warns that it could not. A SIGTERM once the paste-back matched (sts
@@ -918,7 +940,7 @@ fn ctrl_c_during_the_handover_prints_the_delete_command_and_restores_echo() {
     let key = deployer_key();
     let from = ai_env_cli::wire::time::unix_now();
     let mut s = Session::start(w.handover(&key, &[]), key.json.as_bytes(), true);
-    s.wait(&format!("{PASTED:?}"), &|s| text(&s.tty.0).contains(PASTED));
+    s.wait(&format!("{SAVED:?}"), &|s| text(&s.tty.0).contains(SAVED));
     s.wait("echo off", &|s| !echoes(&s.master));
     // Ctrl-C on the terminal: SIGINT to its foreground process group, the child's.
     (&s.master).write_all(&[0x03]).unwrap();
@@ -927,7 +949,7 @@ fn ctrl_c_during_the_handover_prints_the_delete_command_and_restores_echo() {
     assert!(done.stderr.ends_with(&format!("ai-env: {}", cleanup(DEPLOYER, &key.id, false))) && !done.stderr.contains("could not be cleared"), "{}", done.stderr);
     assert!(done.echo, "the stop handler restored the terminal's echo");
     assert_eq!(done.stdout, format!("id {}\n", key.id));
-    assert_eq!(w.osa(), ["set 1 match", "clear cleared"], "the id was on the clipboard when it stopped: cleared");
+    assert_eq!(w.osa(), ["set 1 match", "clear cleared"], "the key was on the clipboard when it stopped: cleared");
     assert_stop_row(&w, from);
     done.never_shows(&key.secret, "the secret");
     done.never_shows_id(&key.id, 1, "the full key id");
@@ -935,16 +957,15 @@ fn ctrl_c_during_the_handover_prints_the_delete_command_and_restores_echo() {
     // At the paste-back, the clear refused: the warning, then the note.
     w.fresh_clipboard();
     let mut s = Session::start(w.handover(&key, &[("FAKE_OSA_FAIL", "clear")]), key.json.as_bytes(), true);
-    s.answer(PASTED, 1, "");
     s.answer(SAVED, 1, "");
-    s.wait(&format!("{ID_BACK:?}"), &|s| text(&s.tty.0).contains(ID_BACK));
+    s.wait(&format!("{BACK:?}"), &|s| text(&s.tty.0).contains(BACK));
     s.wait("echo off", &|s| !echoes(&s.master));
     (&s.master).write_all(&[0x03]).unwrap();
     let done = s.finish();
     assert_eq!(done.code(), Some(130), "stderr:\n{}", done.stderr);
     assert!(done.stderr.ends_with(&format!("ai-env: warning: the clipboard could not be cleared: clear it yourself\nai-env: {}", cleanup(DEPLOYER, &key.id, false))), "{}", done.stderr);
     assert!(done.echo);
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "fail clear"]);
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "fail clear"]);
     assert_stop_row(&w, from);
 
     w.fresh_clipboard();
@@ -962,7 +983,7 @@ fn ctrl_c_during_the_handover_prints_the_delete_command_and_restores_echo() {
     assert!(done.stderr.ends_with(&format!("ai-env: {}", cleanup(DEPLOYER, &key.id, true))), "{}", done.stderr);
     assert!(done.echo);
     assert_eq!(done.tty, prompts_only());
-    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "set 2 match", "clear-if cleared", "clear cleared"], "cleared once, at the match");
+    assert_eq!(w.osa(), ["set 1 match", "clear-if cleared", "clear cleared"], "cleared at the paste, and not again");
     assert_eq!(audit_rows(&w.env).len(), rows + 1, "one row");
     assert_stop_row(&w, from);
     done.never_shows(&key.secret, "the secret");

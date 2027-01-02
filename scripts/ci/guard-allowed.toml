@@ -88,6 +88,54 @@ line_sha256 = "d8c1175b59e235d746d2fecb5df656b2667d255fd1f505995e289b72b2f38173"
 reason = "A word in the wire protocol's pinned lines, not a credential; the Mac's end and the VM's are both tested against them."
 
 [[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "password"
+line_sha256 = "e8e573484a3f528d2a4cfb1f7d7e98b722c2b7e10d1604eab6222b9be1205a28"
+reason = "The name of a rule of the messenger's filter, in the code; no value."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "password"
+line_sha256 = "d72d9aca05014ce2eceda2426e1d2822be5e89647a66f2b8503b6d97cd3bf304"
+reason = "What a person reads when that rule finds something; no value."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "credential"
+line_sha256 = "ec0713393a760d2967155c7ee6c54b3908135e7aa9300d96ebaa9f65bcb5a8de"
+reason = "The value is made when the test runs; the rest are the words of a token server's answer."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "password"
+line_sha256 = "c98892bef51512f5d62d02db8f00836532b5648ad98dd151ddd07ac9bd5491e7"
+reason = "The value is made when the test runs."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "password"
+line_sha256 = "5cf2a9ab9e458ad1128c8a51fa7919ddacdf49cf2e8de3a47aaa16802a360f1f"
+reason = "Code that names a password and holds none: the filter must let it pass."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "credential"
+line_sha256 = "c29472e7b048946ebd6c127afd619fb4274cff8c0045b0d45cda2f9c3a0bf5a0"
+reason = "The name of a header of EC2's metadata service: the filter must let it pass."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "credential"
+line_sha256 = "ab3aec678121652dd2d3ff0d564b37db9ab5d360374646839ae91a99f5b89883"
+reason = "The name of a secret with an account of zeros, no value: the filter must let it pass."
+
+[[allow]]
+path = "crates/ai-env-messenger/src/secrets.rs"
+rule = "password"
+line_sha256 = "5489f798de187bb9c267c92e3435ada7d5255472e8c63a765fd4225b15854dd6"
+reason = "A text that costs the filter much time: a variable's name, no value."
+
+[[allow]]
 path = "crates/ai-env-relay-proto/src/gen/descriptor.bin"
 rule = "binary"
 file_sha256 = "d7f48d835081d28952ebe540b7c1f5893cb06a5d4799e6679d23f62bc30546bb"
@@ -108,14 +156,38 @@ reason = "The first line that the PEM writer under test must write; no certifica
 [[allow]]
 path = "infra/relay/reload.py.gz"
 rule = "binary"
-file_sha256 = "7f562c838e50ac5f3a697523480567a48ccb84e50c2749afcec492bd6a4a8f38"
-reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in tests/infra/relay.rs compares the two."
+file_sha256 = "a708628bee116f1d1d32f1f8742e3d4c8aa00744c0ce216a569235d20598de74"
+reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in crates/ai-env-relay/tests/deploy/render.rs compares the two."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "c09ef04745fdf2979c0a7de3405fef3e85f78c2ec1a4299ca215fcb628d44704"
+reason = "The SHA-256 of a public download: Node.js for the rehearsal."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "4ce3638f2b427d7cd61ebf1e7cf65c1abbe1b44946c849100b902d7566575f45"
+reason = "The SHA-256 of a public download: the Pulumi command line for the rehearsal."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "cc47acdf10b2f592113b6cc2222423ec6a4eb90605e1d021670c530357596b8b"
+reason = "The SHA-256 of a public download: the provider aws for the rehearsal."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "5221280472c519ae1b870e861c72f887e1b0c2a8e436f69cc41e7fdb4826f05e"
+reason = "The SHA-256 of a public download: the provider aws-native for the rehearsal."
 
 [[allow]]
 path = "infra/workers-spec.ts"
 rule = "pem-block"
 line_sha256 = "24dd1a5f05354eec18a012632597566c8601c00f90f890bd5f76dcbf99ab5c02"
-reason = "The pattern that RELAY_CA_PEM must match, not a certificate."
+reason = "The pattern that the relay CA's certificate must match, not a certificate."
 
 [[allow]]
 path = "templates/worker/secrets/fetch-worker-env"

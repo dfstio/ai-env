@@ -3,7 +3,7 @@
 //
 //   node print-policies.js --account-id <12 digits> --image-config infra/image-config.json --egress-config infra/egress-config.json
 //                          [--bucket NAME] [--vm-subnet-id ID] [--vm-security-group-id ID] [--connector-arn ARN] [--proxy-instance-id ID]
-//                          [--s3-endpoint-id ID] [--relay-instance-id ID]
+//                          [--s3-endpoint-id ID] [--relay-instance-id ID] [--messenger on|off] [--entrances public|both|moved|private|done]
 //       one line per document: <name> TAB <IDENTITY_POLICY|RESOURCE_POLICY> TAB <resource type or ->
 //   ... --name <name>
 //       that document as compact JSON (what validate-policy / simulate-custom-policy take)
@@ -39,27 +39,33 @@
 //
 // S13: the relay's role (`relay-trust`, `relay`); the ops policy names the relay instance, whose id exists only in a
 // stack: --relay-instance-id, else a placeholder of the real shape (not the proxy's). The relay's ARNs the simulations
-// ask are printed (--arn relay-*): its role and profile, a list parameter (`workers`), the TLS pair, the artifact
-// parameter, its log group, an artifact object and (LD-R56) a boot object.
+// ask are printed (--arn relay-*): its role and profile, a list parameter (`workers`), the TLS pair, the parameter that
+// names its binary, its log group, an artifact object and (LD-R56) a boot object. `--entrances` is the stack's
+// relay.entrances (entrances.ts), which says whose parameters the relay's role and ai-env-ops read; without it `done`, a
+// stack without the setting.
 //
-// microvm61b: a worker's role (`worker-trust`, `worker`), for a placeholder worker whatever the stack's WORKERS says:
-// worker-a from 203.0.113.10/32 (a documentation address, through workers-spec.ts's parser), through a trust anchor of
+// microvm61b: a worker's role (`worker-trust`, `worker`), for a placeholder worker whatever the stack's settings say:
+// worker-a from 203.0.113.10/32 (a documentation address), through a trust anchor of
 // the real shape with the uuid placeholder's id. Its ARNs are built by check-policies itself (sections 6, 7 and 11),
 // never printed.
 //
+// The messenger: with `--messenger on` its role, its endpoint's policy and its bucket's (which names the S3 endpoint), and the documents of the relay's
+// role, ai-env-ops and the S3 endpoint as a stack with the messenger has them. Without it, a stack without the messenger.
+//
 // The account id is passed in by the caller (from `aws sts get-caller-identity`) and only ever printed to stdout.
 import * as fs from "fs";
-import { egressNames, loadEgressConfig } from "../egress-spec";
+import { loadEgressConfig, stackEgressNames } from "../egress-spec";
+import { ENTRANCES, Entrances } from "../entrances";
 import {
     AL2023_REPO_BUCKET, BUCKET_PREFIX, BUILD_ROLE_NAME, CONNECTOR_OPERATOR_POLICY_ARN, DEPLOYER_POLICY_NAME, DEPLOYER_USER_NAME, DEPLOY_DNS_POLICY_NAME, DEPLOY_EGRESS_POLICY_NAME,
     DEPLOY_POLICY_NAME, EGRESS_CHECK_PREFIX, EXECUTION_ROLE_NAME, Names, OPS_POLICY_NAME, OPS_USER_NAME, REGION, RELAY_INSTANCE_PROFILE_NAME, RELAY_KEY_PREFIX, RELAY_ROLE_NAME,
     RELAY_TLS, RUNTIME_USER_NAME, SSM_INSTANCE_POLICY_ARN, TRANSCRIPTS_KEY_PREFIX, allPolicies, dnsQueryLogGroupArns, egressLogGroupArns, imageArn, instanceProfileArn,
     internetEgressConnectorArn, logGroupArns, policyArn, proxyParameterArn, relayLogGroupArns, relayParameterArn, roleArn, rolesAnywhereArn, transcriptsBucketName, userArn,
 } from "../policies";
-import { parseWorkers } from "../workers-spec";
+import { WorkerSpec } from "../workers-spec";
 
 function usage(msg: string): never {
-    process.stderr.write(`print-policies: ${msg}\nusage: print-policies --account-id <12 digits> --image-config <file> --egress-config <file> [--bucket NAME] [--vm-subnet-id ID] [--vm-security-group-id ID] [--connector-arn ARN] [--proxy-instance-id ID] [--s3-endpoint-id ID] [--relay-instance-id ID] [--name NAME | --arn KIND]\n`);
+    process.stderr.write(`print-policies: ${msg}\nusage: print-policies --account-id <12 digits> --image-config <file> --egress-config <file> [--bucket NAME] [--vm-subnet-id ID] [--vm-security-group-id ID] [--connector-arn ARN] [--proxy-instance-id ID] [--s3-endpoint-id ID] [--relay-instance-id ID] [--messenger on|off] [--entrances ${[...ENTRANCES, "done"].join("|")}] [--name NAME | --arn KIND]\n`);
     process.exit(2);
 }
 
@@ -75,6 +81,10 @@ if (!/^[0-9]{12}$/.test(accountId)) usage("--account-id must be 12 digits");
 const configFile = args.get("image-config") ?? usage("--image-config is required");
 const config = JSON.parse(fs.readFileSync(configFile, "utf-8"));
 const egressConfig = loadEgressConfig(args.get("egress-config") ?? usage("--egress-config is required"));
+const messenger = args.get("messenger") ?? "off";
+if (messenger !== "on" && messenger !== "off") usage("--messenger must be on or off");
+const entrances = args.get("entrances") ?? "done";
+if (!([...ENTRANCES, "done"] as string[]).includes(entrances)) usage(`--entrances must be one of ${[...ENTRANCES, "done"].join(", ")}`);
 const names: Names = {
     accountId,
     region: REGION,
@@ -83,7 +93,7 @@ const names: Names = {
     imageName: config.imageName,
     logGroup: config.logGroup,
     egress: {
-        ...egressNames(egressConfig),
+        ...stackEgressNames(egressConfig, { entrances: entrances as Entrances }),
         // Placeholders of the real shape: the ids exist only once a stack created the subnet and the group.
         vmSubnetId: args.get("vm-subnet-id") ?? "subnet-00000000000000000",
         vmSecurityGroupId: args.get("vm-security-group-id") ?? "sg-00000000000000000",
@@ -99,10 +109,11 @@ const names: Names = {
     // S9: the transcripts bucket (the account's) and the S3 gateway endpoint's id (a placeholder of the real shape).
     transcriptsBucket: transcriptsBucketName(accountId),
     s3EndpointId: args.get("s3-endpoint-id") ?? "vpce-0123456789abcdef0",
+    messenger: messenger === "on",
 };
-// microvm61b: the placeholder worker, parsed as WORKERS is, and an anchor id of the real shape (the uuid placeholder:
+// microvm61b: the placeholder worker, and an anchor id of the real shape (the uuid placeholder:
 // an all-zero one ends in twelve digits, which the repository's scan reads as an account id).
-const [placeholder] = parseWorkers("worker-a:203.0.113.10/32");
+const placeholder: WorkerSpec = { id: "worker-a", cidrs: ["203.0.113.10/32"] };
 const policies = allPolicies(names, { ...placeholder, anchorArn: rolesAnywhereArn(names, "trust-anchor", "0199a1b2-0000-7000-8000-0000000000a1") });
 
 const name = args.get("name");
@@ -151,13 +162,13 @@ if (name !== undefined) {
         ["other-bucket-object", "arn:aws:s3:::not-ai-env-transcripts/v1/x"],
         ["al2023-object", `arn:aws:s3:::${AL2023_REPO_BUCKET}/core/mirrors/latest/aarch64/mirror.list`],
         ["s3-endpoint", names.s3EndpointId as string],
-        // S13: the relay's role, instance profile, a list parameter, the TLS pair, the artifact parameter, its log group,
+        // S13: the relay's role, instance profile, a list parameter, the TLS pair, its binary's parameter, its log group,
         // an artifact object of the bucket and (LD-R56) a boot object.
         ["relay-role", roleArn(names, RELAY_ROLE_NAME)],
         ["relay-instance-profile", instanceProfileArn(names, RELAY_INSTANCE_PROFILE_NAME)],
         ["relay-parameter", relayParameterArn(names, "workers")],
         ["relay-tls", relayParameterArn(names, RELAY_TLS)],
-        ["relay-artifact-parameter", relayParameterArn(names, "artifact")],
+        ["relay-artifact-parameter", relayParameterArn(names, entrances === "public" ? "artifact" : "binary")],
         ["relay-log-group", relayLogGroupArns(names)[0]],
         ["relay-artifact-object", `arn:aws:s3:::${names.bucket}/${RELAY_KEY_PREFIX}0123456789abcdef`],
         ["relay-boot-object", `arn:aws:s3:::${names.bucket}/${RELAY_KEY_PREFIX}boot-0123456789abcdef`],
@@ -165,9 +176,9 @@ if (name !== undefined) {
     process.stdout.write(`${arns.get(arn) ?? usage(`no ARN kind ${arn}`)}\n`);
 } else {
     for (const p of policies) {
-        // S9's resource policies: the bucket's is validated as an S3 bucket policy; the endpoint's has no resource type.
+        // The resource policies: a bucket's is validated as an S3 bucket policy; an endpoint's has no resource type.
         const [type, resource] = p.kind === "trust" ? ["RESOURCE_POLICY", "AWS::IAM::AssumeRolePolicyDocument"]
-            : p.kind === "resource" ? ["RESOURCE_POLICY", p.name === "transcripts-bucket" ? "AWS::S3::Bucket" : "-"]
+            : p.kind === "resource" ? ["RESOURCE_POLICY", p.name.endsWith("-bucket") ? "AWS::S3::Bucket" : "-"]
             : ["IDENTITY_POLICY", "-"];
         process.stdout.write(`${p.name}\t${type}\t${resource}\n`);
     }

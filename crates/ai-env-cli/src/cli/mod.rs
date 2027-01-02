@@ -289,6 +289,21 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: WorkerCmd,
     },
+    /// The messenger, through which agents write to each other: who may write to whom, from ~/.config/ai-env/messenger/agents.toml, signed as one token for each agent (tokens: one Touch ID), its switch and blocks (on, off, revoke, release, unpause) and what it does (status, log), as ai-env-ops: the key of ai-env as …, else credentials/ops.env; and whether its three copies agree (compare)
+    #[cfg(feature = "bridge")]
+    Messenger {
+        #[command(subcommand)]
+        cmd: MessengerCmd,
+    },
+    /// The messenger for an agent whose program runs on this computer: send, read, get, status, wait until a message comes, and the same as a tool server (mcp). It uses the token that `ai-env messenger tokens` made for NAME: no AWS call, no Touch ID
+    #[cfg(feature = "bridge")]
+    Msg {
+        /// The agent's own name
+        #[arg(long = "as", global = true, env = "AI_ENV_MESSENGER_NAME", value_name = "NAME")]
+        name: Option<String>,
+        #[command(subcommand)]
+        cmd: MsgCmd,
+    },
     /// Run CMD as one AWS operator identity: deployer (its key pasted from Strongbox), ops (credentials/ops.env, one Touch ID), root (the bootstrap and break-glass only) or ambient (the aws CLI's own credentials, never the root)
     #[cfg(feature = "bridge")]
     As {
@@ -900,7 +915,7 @@ pub enum RelayCmd {
     },
     /// Allow a network on the relay's public face (as ai-env-deployer); --mine allows this Mac's current address
     AllowIp {
-        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, n 0 to 32
+        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, n 0 to 32: IPv4 only
         #[arg(value_name = "CIDR", required_unless_present = "mine", conflicts_with = "mine")]
         cidr: Option<String>,
         /// The entry's id: what the network is (an entry with this label is replaced)
@@ -922,7 +937,7 @@ pub enum RelayCmd {
     },
     /// Remove a network from the relay's public face (as ai-env-deployer)
     RevokeIp {
-        /// The network, a.b.c.d (read as /32) or a.b.c.d/n
+        /// The network, a.b.c.d (read as /32) or a.b.c.d/n, or an IPv6 address (read as /128) or network
         #[arg(value_name = "CIDR", required_unless_present = "label", conflicts_with = "label")]
         cidr: Option<String>,
         /// The entry's label, in place of its network
@@ -1003,6 +1018,11 @@ pub enum RelayCmd {
         #[arg(long)]
         der: bool,
     },
+    /// This Mac's tunnel to a relay without a public address, through the bastion: its key, start, stop and status
+    Way {
+        #[command(subcommand)]
+        cmd: crate::bridge::relay::way::WayCmd,
+    },
 }
 
 /// `ai-env relay tls …` (feature `bridge`).
@@ -1023,20 +1043,23 @@ pub enum RelayTlsCmd {
 #[cfg(feature = "bridge")]
 #[derive(Subcommand)]
 pub enum RelayTokenCmd {
-    /// Mint one token for each [agent_scope.NAME] of bridge.toml named, all with one Touch ID, and print a .env line for each on stdout (AI_ENV_JWT_NAME=TOKEN)
+    /// Mint one token for each [agent_scope.NAME] of bridge.toml named, and for each agent, all with one Touch ID, and print a .env line for each on stdout (AI_ENV_JWT_NAME=TOKEN)
     Mint {
         /// The scopes, 1 to 32, each an [agent_scope.NAME] table of bridge.toml
         #[arg(value_name = "SCOPE", required = true)]
         scopes: Vec<String>,
-        /// The agent the tokens are for: a label of your choice (an id), which the logs show and token revoke --agent takes
-        #[arg(long, value_name = "LABEL")]
-        agent: String,
+        /// The agent the tokens are for: a label of your choice (an id), which the logs show and token revoke --agent takes. Give it more than once for several agents, with --out-dir: at most 32 tokens at once
+        #[arg(long, value_name = "LABEL", required = true)]
+        agent: Vec<String>,
         /// How long they last
         #[arg(long, value_enum)]
         ttl: TokenTtl,
         /// Write the lines into the .env of this chat's checkout in its VM instead: stdout then holds no token
         #[arg(long, value_name = "UUID")]
         chat: Option<String>,
+        /// Write each agent's lines to DIR/LABEL.env (0600, replaced when there) instead: stdout then holds no token. DIR is made when missing, and must be yours alone (0700)
+        #[arg(long, value_name = "DIR", conflicts_with = "chat")]
+        out_dir: Option<PathBuf>,
     },
     /// The tokens this Mac minted, never their text: id, agent, scope, end and state (no AWS call, no Touch ID)
     List {
@@ -1058,7 +1081,152 @@ pub enum RelayTokenCmd {
     },
 }
 
-/// An agent token's three lifetimes.
+/// `ai-env messenger …` (feature `bridge`).
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum MessengerCmd {
+    /// Sign a token of 7 days for each agent of agents.toml, all with one Touch ID, after showing what changes, and show them to the relay, which ends the older ones; a run that was cut is finished by the next one
+    Tokens {
+        /// These agents only
+        #[arg(long, value_name = "NAME", num_args = 1..)]
+        only: Vec<String>,
+        /// Do not ask before the Touch ID
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Block an agent at once (as ai-env-ops): its token is refused and its connection ends, until release
+    Revoke {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Let a revoked agent in again (as ai-env-ops); it then needs a new token
+    Release {
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Switch the messenger on, for all agents (as ai-env-ops)
+    On,
+    /// Switch the messenger off, for all agents (as ai-env-ops): what waits stays
+    Off,
+    /// Lift the pause after too many messages from one agent to another (as ai-env-ops)
+    Unpause {
+        /// Who wrote too much
+        #[arg(value_name = "FROM")]
+        from: String,
+        /// To whom
+        #[arg(value_name = "TO")]
+        to: String,
+    },
+    /// Show how the messenger is (as ai-env-ops, after what this Mac knows alone): the tokens of agents.toml, the switch, the blocked agents, the relay's side, what waits for each agent and the pauses
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what happened (as ai-env-ops): every message with the beginning of its text, every step of it, and what you changed, the oldest first
+    Log {
+        /// Only what has to do with these agents (repeatable)
+        #[arg(long, value_name = "NAME")]
+        name: Vec<String>,
+        /// How far back: 30m, 24h, 7d; at most 30d
+        #[arg(long, value_name = "TIME", default_value = "1h", value_parser = since)]
+        since: u64,
+        /// Go on with what happens now, until Ctrl-C
+        #[arg(long)]
+        follow: bool,
+        /// The entries as they are, one JSON object a line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare the three copies of every message, the table and the log with the record in S3, as ai-env-deployer, who alone may read all of them (ai-env as deployer -- ai-env messenger compare); exit 1 with a difference
+    Compare {
+        /// How far back: 30m, 24h, 7d; at most 30d, and more than the last 2 minutes, which are not compared
+        #[arg(long, value_name = "TIME", default_value = "24h", value_parser = since)]
+        since: u64,
+        /// Read every file from S3 too and compute its SHA-256 here
+        #[arg(long)]
+        files: bool,
+    },
+}
+
+/// `30m`, `24h` or `7d` in seconds, at most the 30 days that the messenger keeps anything.
+#[cfg(feature = "bridge")]
+fn since(text: &str) -> std::result::Result<u64, String> {
+    let (number, unit) = text.split_at_checked(text.len().saturating_sub(1)).unwrap_or_default();
+    let unit = match unit {
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => 0,
+    };
+    let seconds = number.parse::<u32>().ok().filter(|_| number.bytes().all(|b| b.is_ascii_digit())).map(|n| u64::from(n) * unit);
+    seconds.filter(|s| (1..=ai_env_messenger::limits::KEEP_S).contains(s)).ok_or_else(|| "a time such as 30m, 24h or 7d, at most 30d".to_string())
+}
+
+/// `ai-env msg --as NAME …` (feature `bridge`). Each prints one JSON object; exit 0, 1 for a refusal, 2 for wrong arguments.
+#[cfg(feature = "bridge")]
+#[derive(Subcommand)]
+pub enum MsgCmd {
+    /// Send a message to other agents, with files if needed
+    Send {
+        /// A receiver; once for each
+        #[arg(long, value_name = "NAME", required_unless_present = "again")]
+        to: Vec<String>,
+        /// What the text is (default: text)
+        #[arg(long, value_parser = ["text", "markdown", "json"])]
+        kind: Option<String>,
+        /// A file that goes with it, from the project folder or the messenger's download folder; once for each
+        #[arg(long, value_name = "PATH")]
+        file: Vec<PathBuf>,
+        /// The number of the message that this one answers
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        reply_to: Option<u64>,
+        /// Repeat a send of which it was not known whether the message was stored; its answer named the ID
+        #[arg(long, value_name = "ID", conflicts_with_all = ["to", "kind", "file", "reply_to", "text"])]
+        again: Option<String>,
+        /// The text; - reads it from standard input
+        #[arg(value_name = "TEXT")]
+        text: Option<String>,
+    },
+    /// The messages that wait, the oldest first, or message N
+    Read {
+        #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        number: Option<u64>,
+        /// First report that the work on message N has ended; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        done: Vec<u64>,
+        /// First report that message N could not be done; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        failed: Vec<u64>,
+    },
+    /// Save the files of message N, or file K alone, and its text in ~/.ai-env-messages/NAME/N/
+    Get {
+        #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        number: u64,
+        #[arg(value_name = "K", value_parser = clap::value_parser!(u64).range(1..))]
+        file: Option<u64>,
+    },
+    /// Where the sent message N stands at each receiver; without N, this agent's name, whom it may write to and when its token ends
+    Status {
+        #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        number: Option<u64>,
+    },
+    /// Wait until a message comes, print it and end: for hours, without a word; exit 3 when another program listens for NAME
+    Wait {
+        /// First report that the work on message N has ended; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        done: Vec<u64>,
+        /// First report that message N could not be done; once for each
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        failed: Vec<u64>,
+        /// End without a message after so many seconds
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
+    /// The tools as a tool server (MCP) on standard input and output
+    Mcp,
+}
+
+/// An agent token's four lifetimes.
 #[cfg(feature = "bridge")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum TokenTtl {
@@ -1068,6 +1236,8 @@ pub enum TokenTtl {
     H8,
     #[value(name = "24h")]
     H24,
+    #[value(name = "7d")]
+    D7,
 }
 
 /// `ai-env relay token-key …` (feature `bridge`).
@@ -2110,6 +2280,10 @@ pub fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "bridge")]
         Cmd::Relay { cmd } => crate::bridge::relay::cli::main(&store, cmd),
         #[cfg(feature = "bridge")]
+        Cmd::Messenger { cmd } => crate::bridge::messenger::main(&store, cmd),
+        #[cfg(feature = "bridge")]
+        Cmd::Msg { name, cmd } => crate::bridge::messenger::msg::main(&store, name.as_deref(), cmd),
+        #[cfg(feature = "bridge")]
         Cmd::Worker { cmd } => crate::bridge::workers::main(&store, cmd),
         #[cfg(feature = "bridge")]
         Cmd::As { identity, account, check, command } => crate::bridge::identity::cmd_as(&store, identity, account.as_deref(), check, &command),
@@ -2147,7 +2321,7 @@ fn doctor(store: &Keystore, file: &std::path::Path, json: bool) -> Result<()> {
 
 #[cfg(all(test, feature = "bridge"))]
 mod tests {
-    use super::{BoxCmd, Cli, Cmd, EgressCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
+    use super::{since, BoxCmd, Cli, Cmd, EgressCmd, MessengerCmd, MsgCmd, RelayCmd, RelayTlsCmd, RelayTokenCmd, RelayTokenKeyCmd, SessionCmd, TokenTtl, VmCmd, WorkerCmd, WrapperCmd, WrapperModeArg};
     use clap::{CommandFactory as _, Parser as _};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -2156,6 +2330,16 @@ mod tests {
 
     fn cmd(args: &[&str]) -> Cmd {
         parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}")).cmd
+    }
+
+    #[test]
+    fn the_messengers_times_are_minutes_hours_or_days_up_to_30() {
+        for (text, seconds) in [("30m", 1_800), ("24h", 86_400), ("7d", 604_800), ("30d", 2_592_000), ("720h", 2_592_000), ("1m", 60)] {
+            assert_eq!(since(text), Ok(seconds), "{text}");
+        }
+        for bad in ["", "h", "5", "5s", "0m", "31d", "721h", "-1h", "+1h", " 1h", "1.5h", "1 h", "4294967295d", "99999999999d", "1\u{e9}", "\u{e9}"] {
+            assert_eq!(since(bad), Err("a time such as 30m, 24h or 7d, at most 30d".to_string()), "{bad:?}");
+        }
     }
 
     /// S8's commands and flags (C8) parse with their values; what clap
@@ -2389,8 +2573,70 @@ mod tests {
         assert!(doctor.ends_with("(exit 1 when any row is [NO ], 5 when AWS refuses the key of the identity ai-env as declared)") && !doctor.contains("credentials are unavailable"), "{doctor}");
     }
 
-    /// `relay token` and `relay token-key`: `mint` takes 1 or more scopes, a label and one of three lifetimes, none of them by
-    /// default; `revoke` one of ids, `--agent` and `--kid`; `show` one of `--ring` and `--json`. No command names a token.
+    /// `messenger`: `tokens` for all or for the names after `--only`; the others take what they are about and nothing else.
+    #[test]
+    fn messenger_commands_parse() {
+        let of = |args: &[&str]| match cmd(&[&["messenger"], args].concat()) {
+            Cmd::Messenger { cmd } => cmd,
+            _ => panic!("{args:?}: not messenger"),
+        };
+        let MessengerCmd::Tokens { only, yes: false } = of(&["tokens"]) else { panic!("tokens") };
+        assert!(only.is_empty());
+        let MessengerCmd::Tokens { only, yes: true } = of(&["tokens", "--only", "a", "b", "--yes"]) else { panic!("tokens --only") };
+        assert_eq!(only, ["a", "b"]);
+        let (MessengerCmd::On, MessengerCmd::Off) = (of(&["on"]), of(&["off"])) else { panic!("on, off") };
+        let MessengerCmd::Revoke { name } = of(&["revoke", "vm-1"]) else { panic!("revoke") };
+        assert_eq!(name, "vm-1");
+        let MessengerCmd::Release { name } = of(&["release", "vm-1"]) else { panic!("release") };
+        assert_eq!(name, "vm-1");
+        let MessengerCmd::Unpause { from, to } = of(&["unpause", "lead", "vm-1"]) else { panic!("unpause") };
+        assert_eq!((from.as_str(), to.as_str()), ("lead", "vm-1"));
+        for bad in [&["messenger"][..], &["messenger", "tokens", "--only"], &["messenger", "tokens", "a"], &["messenger", "on", "a"], &["messenger", "revoke"], &["messenger", "release", "a", "b"], &["messenger", "unpause", "a"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `msg`: the name before or after the command, the numbers from 1 on, and nothing beside `--again`.
+    #[test]
+    fn msg_commands_parse() {
+        let of = |args: &[&str]| match cmd(&[&["msg"], args].concat()) {
+            Cmd::Msg { name, cmd } => (name, cmd),
+            _ => panic!("{args:?}: not msg"),
+        };
+        for args in [&["--as", "lead", "mcp"][..], &["mcp", "--as", "lead"]] {
+            assert!(matches!(of(args), (Some(name), MsgCmd::Mcp) if name == "lead"), "{args:?}");
+        }
+        let (_, MsgCmd::Send { to, kind, file, reply_to, again: None, text }) = of(&["send", "--to", "a", "--to", "b", "--kind", "json", "--file", "x", "--file", "y", "--reply-to", "3", "-"]) else { panic!("send") };
+        assert_eq!((to, kind.as_deref(), file.len(), reply_to, text.as_deref()), (vec!["a".to_string(), "b".to_string()], Some("json"), 2, Some(3), Some("-")));
+        let (_, MsgCmd::Send { again: Some(id), .. }) = of(&["send", "--again", "id"]) else { panic!("send --again") };
+        assert_eq!(id, "id");
+        let (_, MsgCmd::Read { number: None, done, failed }) = of(&["read", "--done", "1", "--done", "2", "--failed", "3"]) else { panic!("read") };
+        assert_eq!((done, failed), (vec![1, 2], vec![3]));
+        assert!(matches!(of(&["read", "4"]).1, MsgCmd::Read { number: Some(4), .. }) && matches!(of(&["get", "4", "2"]).1, MsgCmd::Get { number: 4, file: Some(2) }));
+        assert!(matches!(of(&["status"]).1, MsgCmd::Status { number: None }) && matches!(of(&["status", "9"]).1, MsgCmd::Status { number: Some(9) }));
+        assert!(matches!(of(&["wait", "--done", "5", "--timeout", "60"]).1, MsgCmd::Wait { done, timeout: Some(60), .. } if done == [5]));
+        for bad in [
+            &["msg"][..],
+            &["msg", "send", "x"],
+            &["msg", "send", "--to", "a", "--kind", "html", "x"],
+            &["msg", "send", "--again", "id", "--to", "a"],
+            &["msg", "send", "--again", "id", "x"],
+            &["msg", "send", "--to", "a", "--reply-to", "0", "x"],
+            &["msg", "read", "0"],
+            &["msg", "read", "--done"],
+            &["msg", "get"],
+            &["msg", "get", "1", "0"],
+            &["msg", "status", "-1"],
+            &["msg", "wait", "5"],
+            &["msg", "wait", "--timeout", "soon"],
+            &["msg", "mcp", "x"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `relay token` and `relay token-key`: `mint` takes 1 or more scopes, 1 or more labels and one of four lifetimes, none of them by
+    /// default, and one of `--chat` and `--out-dir`; `revoke` one of ids, `--agent` and `--kid`; `show` one of `--ring` and `--json`. No command names a token.
     #[test]
     fn relay_token_commands_parse() {
         let relay = |args: &[&str]| -> RelayCmd {
@@ -2408,10 +2654,12 @@ mod tests {
             RelayCmd::TokenKey { cmd } => cmd,
             _ => panic!("{args:?}: not token-key"),
         };
-        for (text, ttl) in [("1h", TokenTtl::H1), ("8h", TokenTtl::H8), ("24h", TokenTtl::H24)] {
-            let RelayTokenCmd::Mint { scopes, agent, ttl: parsed, chat: None } = token(&["mint", "shop", "logs", "--agent", "review", "--ttl", text]) else { panic!("mint --ttl {text}") };
-            assert_eq!((scopes, agent.as_str(), parsed), (vec!["shop".to_string(), "logs".to_string()], "review", ttl));
+        for (text, ttl) in [("1h", TokenTtl::H1), ("8h", TokenTtl::H8), ("24h", TokenTtl::H24), ("7d", TokenTtl::D7)] {
+            let RelayTokenCmd::Mint { scopes, agent, ttl: parsed, chat: None, out_dir: None } = token(&["mint", "shop", "logs", "--agent", "review", "--ttl", text]) else { panic!("mint --ttl {text}") };
+            assert_eq!((scopes, agent, parsed), (vec!["shop".to_string(), "logs".to_string()], vec!["review".to_string()], ttl));
         }
+        let RelayTokenCmd::Mint { scopes, agent, out_dir: Some(dir), .. } = token(&["mint", "--agent", "a", "shop", "--agent", "b", "logs", "--ttl", "7d", "--out-dir", "tokens"]) else { panic!("mint --out-dir") };
+        assert_eq!((scopes, agent, dir), (vec!["shop".to_string(), "logs".to_string()], vec!["a".to_string(), "b".to_string()], std::path::PathBuf::from("tokens")), "a label a flag");
         let RelayTokenCmd::Mint { chat: Some(chat), .. } = token(&["mint", "shop", "--agent", "review", "--ttl", "8h", "--chat", "0199a1b2-0000-7000-8000-0000000012a1"]) else { panic!("mint --chat") };
         assert_eq!(chat, "0199a1b2-0000-7000-8000-0000000012a1");
         let RelayTokenCmd::List { json: false } = token(&["list"]) else { panic!("list") };
@@ -2436,6 +2684,9 @@ mod tests {
             &["relay", "token", "mint", "shop", "--ttl", "8h"],
             &["relay", "token", "mint", "shop", "--agent", "review"],
             &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "2h"],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "7"],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "8h", "--out-dir", ""],
+            &["relay", "token", "mint", "shop", "--agent", "review", "--ttl", "8h", "--out-dir", "tokens", "--chat", "0199a1b2-0000-7000-8000-0000000012a1"],
             &["relay", "token", "revoke"],
             &["relay", "token", "revoke", "a", "--agent", "review"],
             &["relay", "token", "revoke", "a", "--kid", "k"],

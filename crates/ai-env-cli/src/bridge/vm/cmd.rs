@@ -508,9 +508,9 @@ pub(crate) fn sealed_token_plan(ctx: &Ctx) -> Result<crate::bridge::agent::crede
 /// the fallback names the most recently recorded version, never the oldest.
 /// `credential::check` judges the chosen VM's own row afterwards.
 pub(crate) fn provisional_gate(ctx: &Ctx, plan: &run::RunPlan) -> Result<()> {
-    use crate::bridge::egress::{credential_precheck, newest_dns_path, normalize_connector, EgressVerified};
+    use crate::bridge::egress::{credential_precheck, newest_dns_path, normalize_connector, relays_now, EgressVerified};
     let verified = EgressVerified::load(&ctx.paths)?;
-    let dns = newest_dns_path(&ctx.paths);
+    let (dns, relays) = (newest_dns_path(&ctx.paths), relays_now(&ctx.paths));
     let want = plan.want_version.trim();
     let mut versions = Vec::new();
     // `active` judged on the version state/infra.toml records (a refusal then says how to update that file).
@@ -552,7 +552,7 @@ pub(crate) fn provisional_gate(ctx: &Ctx, plan: &run::RunPlan) -> Result<()> {
             execution_role: plan.execution_role_arn.clone(),
             ..VmRow::default()
         };
-        match credential_precheck(&ctx.cfg, &row, &verified, &dns, now) {
+        match credential_precheck(&ctx.cfg, &row, &verified, &dns, &relays, now) {
             Ok(()) => return Ok(()),
             Err(r) => {
                 if refused.as_ref().is_none_or(|(_, kept)| precheck_stage(r.condition) >= precheck_stage(kept.condition)) {
@@ -576,15 +576,15 @@ pub(crate) fn provisional_gate(ctx: &Ctx, plan: &run::RunPlan) -> Result<()> {
 
 /// How far `credential_precheck` got before it refused with `condition`, in
 /// its own order: no record for the version, then the record's time and
-/// age, then its DNS rule, its egress rule (S9) and its DNS verdict, then the
-/// newest dns-path verdict, which every version shares. What it judges
+/// age, then its DNS rule, its egress rule (S9), the relays it asked and its
+/// DNS verdict, then the newest dns-path verdict, which every version shares. What it judges
 /// before the record (the configuration, the row) is alike for every
 /// candidate.
 fn precheck_stage(condition: &str) -> u8 {
     match condition {
         "no_record" => 0,
         "record_time" | "record_age" => 1,
-        "dns_rule" | "egress_rule" | "dns_record" => 2,
+        "dns_rule" | "egress_rule" | "relays" | "dns_record" => 2,
         _ => 3,
     }
 }
@@ -2450,6 +2450,7 @@ mod tests {
     #[test]
     fn the_egress_rule_ranks_with_the_records_own_rules() {
         assert_eq!(precheck_stage("egress_rule"), precheck_stage("dns_rule"));
+        assert_eq!((precheck_stage("relays"), precheck_stage("relays_unknown")), (precheck_stage("egress_rule"), precheck_stage("dns_path_missing")), "the record's own, and what every version shares");
         assert!(precheck_stage("record_age") < precheck_stage("egress_rule") && precheck_stage("egress_rule") < precheck_stage("dns_path_missing"));
         assert!(precheck_stage("no_record") < precheck_stage("record_time"));
     }

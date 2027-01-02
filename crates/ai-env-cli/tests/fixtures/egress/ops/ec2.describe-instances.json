@@ -26,7 +26,16 @@
                     "MetadataOptions": {
                         "HttpTokens": "required",
                         "HttpPutResponseHopLimit": 1
-                    }
+                    },
+                    "NetworkInterfaces": [
+                        {
+                            "NetworkInterfaceId": "eni-0ccc00000000000c1",
+                            "Ipv6Addresses": [],
+                            "PrivateIpAddress": "10.42.0.10",
+                            "SubnetId": "subnet-0ccc2222dddd3333e",
+                            "Status": "in-use"
+                        }
+                    ]
                 }
             ]
         }

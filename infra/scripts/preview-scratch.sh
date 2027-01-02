@@ -10,22 +10,26 @@
 # public SSM parameter). Nothing is written to a log file: the preview's outputs carry the account id, so they go
 # to the terminal only (the --json plan is held in a shell variable and fed to the plan check on stdin).
 #
-# microvm61b: the scratch's settings (config/scratch.env) name two placeholder workers of the documentation ranges, one
+# microvm61b: the scratch's settings (ai-env:settings) name two placeholder workers of the documentation ranges, one
 # with an IPv6 network, and a relay CA of the scratch's own (openssl, its key deleted at once: only the certificate is
-# the anchor's), so every run holds the workers' trust anchor, roles and profile too, and the plan check reads that file
-# (--stack-env) as `make deploy` reads the stack's.
+# the anchor's), so every run holds the workers' trust anchor, roles and profile too, and the plan check reads them from
+# the plan, as in `make plan-gate`. They also turn the messenger on, so its parts are in
+# every plan as well; a stack without it is the smaller one that the offline tests hold (crates/ai-env-cli/tests/infra).
+# They name a bastion of the documentation ranges and no relay.entrances: the scratch is a new stack, which never has the
+# relay with a public address. The way from that one to the private relay needs a state to start from: `make infra-plans`
+# walks it offline (scripts/plans-test.sh), from the live stack's.
 #
-# The normal run must succeed, then the plan check (scripts/check-plan.sh, the same one `make deploy` runs; always
+# The normal run must succeed, then the plan check (scripts/check-plan.sh, the same one `make plan-gate` runs; always
 # the repo's copy, never the edited scratch copy) must accept the --json plan: exactly the stack inventory per type
-# and name (95 in dnsMode none: S3's 16, S5's 38 with the operator role's Deny, S8 operators' 13, the users
+# and name (100 in dnsMode none: S3's 16, S5's 38 with the operator role's Deny, S8 operators' 13, the users
 # ai-env-deployer and ai-env-ops, the policies ai-env-deployer and ai-env-ops, the six user policy attachments and
 # the proxy's three SSM documents, S9's 8, the transcripts bucket with its six settings and the S3 gateway
-# endpoint, S13's 19, the relay, and LD-R56's boot object; microvm61b's 6 of the scratch's two workers, 101 in all;
-# EGRESS_MODE=firewall previews the copy with dnsMode firewall: 106), the pinned providers, every egress input and
+# endpoint, and the private relay's 25, its network, its server and the connection with the bastion; microvm61b's 6 of the
+# scratch's two workers; the messenger's 15, 121 in all; EGRESS_MODE=firewall previews the copy with dnsMode firewall: 126), the pinned providers, every egress input and
 # reference, every IAM document (for the caller's account, read once from `aws sts
 # get-caller-identity` into a shell variable), who holds which policy, the documents' content (the files) and no
-# update of the parameters `ai-env egress` owns. A --json plan has no stack outputs, so the 44 outputs `ai-env infra
-# status` reads (S5's 14 egress outputs, S8 operators' 11, S9's 5, S13's 10, microvm61b's 4) are checked in the text preview,
+# update of the parameters `ai-env egress` owns. A --json plan has no stack outputs, so the 59 outputs `ai-env infra
+# status` reads (S5's 14 egress outputs, S8 operators' 11, S9's 5, S13's 9, the way to the relay's 9, microvm61b's 4, the messenger's 7) are checked in the text preview,
 # squidConfSha256 and allowSha256 against the SHA-256 of the planned parameter values, s3EndpointPolicySha256 against
 # the canonical hash of the planned endpoint policy, relayPrivateIp and relayPort against the constants, and
 # relayArtifactSha256 against the binary previewed (S13: unless RELAY_JSON names an existing relay.json, a planted
@@ -45,7 +49,7 @@
 # attachment of the deployer replaced; the user ai-env-deployer replaced; the bootstrap creating ai-env-deployer before
 # its five policies; the status document's content carrying a duplicate key (it parses to the file, but is not the file);
 # MacRuntimePolicy bound to ai-env-ops (the daily key would hold the runtime grants); S13: ai-env-ops sending commands to
-# the relay instance, or reading its TLS pair; the relay role without NoOtherDecrypt; the relay's artifact parameter
+# the relay instance, or reading its TLS pair; the relay role without NoOtherDecrypt; the relay's binary parameter
 # naming another key than the object's; the relay's boot object holding another text than its key and the user data pin.
 # A fresh scratch stack only creates, and a check that saw only creates once
 # refused every deploy after the first. The operator role's Deny is proven compared there only: in a fresh preview its
@@ -64,6 +68,10 @@
 #   vm-sg-open       an egress rule TCP 443 to 0.0.0.0/0 added to the VM security group's spec: spec, guard, plan
 #   private-route    a route 0.0.0.0/0 to the IGW added to the VM route table's spec: spec, guard, plan
 #   nacl-open        an allow rule added to the VM subnet's NACL in the spec: spec, guard, plan
+#   vm-sg-ipv6       IPv6: an egress rule TCP 443 to ::/0 added to the VM security group's spec: spec, guard, plan
+#   vm-route-ipv6    IPv6: a route ::/0 to the IGW added to the VM route table's spec: spec, guard, plan
+#   proxy-subnet-ipv6
+#                    IPv6: the proxy's subnet gets an IPv6 network, the relay's: guard, plan
 #   dns-support-on-in-none-mode
 #                    enableDnsSupport true in the spec (spec), then in egress.ts's VPC arguments with the spec
 #                    intact (guard, plan)
@@ -109,12 +117,17 @@
 #                    S9: the bucket policy built without the S3 gateway endpoint (another endpoint's id in its
 #                    aws:SourceVpce conditions): guard (a known document while the endpoint's id is not), plan (not
 #                    built from the endpoint, by URN; not policies.ts's document)
-#   relay-sg-open    S13: an ingress TCP 7443 from 0.0.0.0/0 added to the relay group's spec: spec, guard, plan
-#   vm-relay-wide    S13: the VM group's rule to the relay widened to the proxy subnet: spec, guard, plan
-#   relay-nacl-wide  S13: the NACL's relay egress entry widened to 10.42.0.0/16: spec, guard, plan
-#   relay-imds       S13: the relay instance's IMDS hop limit 2: guard, plan
-#   relay-eip-elsewhere
-#                    S13: the Elastic IP associated with the proxy instance: plan (the ids are unknown in a preview)
+#   relay-sg-open    S13: an ingress TCP 7443 from 0.0.0.0/0 added to the private relay group's spec: spec, guard, plan
+#   relay-sg-open-ipv6
+#                    IPv6: an ingress TCP 443 from ::/0 added to it: spec, guard, plan
+#   vm-relay-wide    S13: the VM group's rule to the private relay widened to its IPv4 subnet: spec, guard, plan
+#   vm-relay-https   S13: that rule for port 443, the port of the workers: spec, guard, plan
+#   relay-nacl-wide  S13: the NACL's entry for the private relay widened to 10.42.0.0/16: spec, guard, plan
+#   relay-route-ipv4 a route 0.0.0.0/0 to the internet gateway added to the relay's route table's spec: spec, guard, plan
+#   relay-route-igw  that table's ::/0 to the internet gateway, not the egress-only one: spec, guard, plan
+#   relay-imds       S13: the private relay's IMDS hop limit 2: guard, plan
+#   relay-public-ip  a public address for the private relay: guard, plan
+#   peering-other    another connection accepted than the settings name: guard, plan
 #   relay-role-widen S13: the relay role's policy reading every parameter under its prefix (<prefix>/*): plan
 #   worker-trust-open
 #                    microvm61b: worker-a's trust built from no anchor (aws:SourceArn "*"): plan (by URN, and known while
@@ -125,7 +138,7 @@
 #   worker-profile-extra-role
 #                    microvm61b: the profile also lists the VM's execution role: guard, plan
 #   worker-anchor-other-pem
-#                    microvm61b: the trust anchor holds another CA's certificate than RELAY_CA_PEM's: guard, plan
+#                    microvm61b: the trust anchor holds another CA's certificate than relayCaPem's: guard, plan
 #
 # Env (set by infra/infra.mk): AI_ENV_REPO_ROOT, REGION, IMAGE_JSON (absolute), RELAY_JSON (absolute), SCRATCH, NEGATIVE,
 # EGRESS_MODE.
@@ -138,7 +151,7 @@ negative=${NEGATIVE:-}
 mode=${EGRESS_MODE:-}
 real_image_json=${IMAGE_JSON:?}
 
-negatives="no-logging no-logging-cast region vm-sg-open private-route nacl-open dns-support-on-in-none-mode stray-rule stray-type late-transform early-transform dns-firewall-qtype miswired iam-widen owned-param-reset identity-widen document-widen endpoint-on-vm-table endpoint-policy-widen bucket-policy-no-vpce relay-sg-open vm-relay-wide relay-nacl-wide relay-imds relay-eip-elsewhere relay-role-widen worker-trust-open worker-role-widen worker-profile-extra-role worker-anchor-other-pem"
+negatives="no-logging no-logging-cast region vm-sg-open private-route nacl-open vm-sg-ipv6 vm-route-ipv6 proxy-subnet-ipv6 dns-support-on-in-none-mode stray-rule stray-type late-transform early-transform dns-firewall-qtype miswired iam-widen owned-param-reset identity-widen document-widen endpoint-on-vm-table endpoint-policy-widen bucket-policy-no-vpce relay-sg-open relay-sg-open-ipv6 vm-relay-wide vm-relay-https relay-nacl-wide relay-route-ipv4 relay-route-igw relay-imds relay-public-ip peering-other relay-role-widen worker-trust-open worker-role-widen worker-profile-extra-role worker-anchor-other-pem"
 case " $negatives " in *" $negative "*) ;; *) test -z "$negative" || { echo "preview-scratch: unknown NEGATIVE=$negative ($negatives)" >&2; exit 2; } ;; esac
 case "$mode" in "" | none | firewall) ;; *) echo "preview-scratch: unknown EGRESS_MODE=$mode (none, firewall)" >&2; exit 2 ;; esac
 if [ "$mode" = firewall ] && [ -n "$negative" ]; then echo "preview-scratch: EGRESS_MODE=firewall is a positive preview; run the negatives without it" >&2; exit 2; fi
@@ -174,8 +187,8 @@ scratch_ca() {
 }
 scratch_ca "$scratch/infra/config/scratch.relay-ca.pem"
 scratch_ca "$scratch/infra/config/scratch.other-ca.pem"
-printf 'BUDGET_EMAIL=example@example.com\nBUDGET_LIMIT_USD=40\nWORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.0/24,2001:db8::/64\nRELAY_CA_PEM=config/scratch.relay-ca.pem\n' \
-    >"$scratch/infra/config/scratch.env"
+# What a bastion's own deploy would have written down, of the documentation ranges.
+printf '{"peeringConnectionIds":{"ai-env":"pcx-0123456789abcdef0"},"bastionIpv6":"2001:db8:1:2::10","bastionIpv4":"203.0.113.10"}\n' >"$scratch/bastion.json"
 
 (umask 077 && openssl rand -hex 32 >"$scratch/passphrase")
 unset PULUMI_CONFIG_PASSPHRASE PULUMI_ACCESS_TOKEN
@@ -215,6 +228,12 @@ test -n "$relay_sha" || fail "$relay_json holds no sha256"
 cd "$scratch/infra"
 out=$(pulumi stack init scratch --non-interactive 2>&1) || { echo "$out"; fail "pulumi stack init scratch failed"; }
 pulumi config set --path 'pulumi:disable-default-providers[0]' '*' --stack scratch
+pulumi config set-all --stack scratch --path --plaintext 'ai-env:settings.budget.email=example@example.com' --plaintext 'ai-env:settings.budget.limitUsd=40' \
+    --plaintext 'ai-env:settings.workers[0].id=worker-a' --plaintext 'ai-env:settings.workers[0].networks[0]=203.0.113.10/32' \
+    --plaintext 'ai-env:settings.workers[1].id=worker-b' --plaintext 'ai-env:settings.workers[1].networks[0]=198.51.100.0/24' --plaintext 'ai-env:settings.workers[1].networks[1]=2001:db8::/64' \
+    --plaintext 'ai-env:settings.relayCaPem=config/scratch.relay-ca.pem' --plaintext 'ai-env:settings.messenger=true' \
+    --plaintext "ai-env:settings.relay.bastion.outputs=$scratch/bastion.json" --plaintext 'ai-env:settings.relay.bastion.peer=ai-env' \
+    --plaintext 'ai-env:settings.relay.bastion.user=tunnel' --plaintext 'ai-env:settings.relay.bastion.port=8022'
 
 # edit_file <file> <sed expression>...: edit a file of the scratch copy (through its scratch:* markers).
 edit_file() {
@@ -232,13 +251,13 @@ preview() { pulumi preview --non-interactive --diff --color never --stack scratc
 typecheck() { node_modules/.bin/tsc --noEmit --pretty false 2>&1; }
 dns_mode() { sed -n 's/.*"dnsMode": *"\([^"]*\)".*/\1/p' egress-config.json; }
 # The plan check of the repo (never the edited copy's), over the scratch copy's config, the plan on stdin. The
-# account id only lives in this shell variable (the IAM documents are compared for it). microvm61b: the scratch's
-# settings name its workers, as config/<stack>.env does for `make deploy` (ops.sh plan-gate).
+# account id only lives in this shell variable (the IAM documents are compared for it). The scratch's
+# settings are in the plan, and relayCaPem is a path from the egress config's directory.
 acct=$(aws sts get-caller-identity --region "$REGION" --query Account --output text)
 [[ "$acct" =~ ^[0-9]{12}$ ]] || fail "aws sts get-caller-identity did not answer an account id"
 plan_check() {
     PLAN_CHECK_OUT="$scratch/plan-check" "$root/infra/scripts/check-plan.sh" --mode "$(dns_mode)" --account-id "$acct" \
-        --egress-config "$scratch/infra/egress-config.json" --image-config "$scratch/infra/image-config.json" --stack-env "$scratch/infra/config/scratch.env"
+        --egress-config "$scratch/infra/egress-config.json" --image-config "$scratch/infra/image-config.json"
 }
 # json_plan: the --json plan on stdout (a shell variable for the caller, never a file); the text preview's tail when it fails.
 json_plan() {
@@ -249,9 +268,9 @@ json_plan() {
 }
 # Disable a layer in the scratch copy, so the next one alone must refuse (the spec layer: both asserts of index.ts).
 no_spec() {
-    edit_file index.ts '/scratch:assert$/s/assertEgressSpec(egress, allowText);/void assertEgressSpec;/' \
+    edit_file index.ts '/scratch:assert$/s/assertEgressSpec(egress, allowText);/void [assertEgressSpec, allowText];/' \
         '/scratch:assert-documents$/s/assertProxyDocuments(documents);/void assertProxyDocuments;/'
-    grep -qF 'void assertEgressSpec; // scratch:assert' index.ts || fail "the scratch:assert marker no longer disables assertEgressSpec"
+    grep -qF 'void [assertEgressSpec, allowText]; // scratch:assert' index.ts || fail "the scratch:assert marker no longer disables assertEgressSpec"
     grep -qF 'void assertProxyDocuments; // scratch:assert-documents' index.ts || fail "the scratch:assert-documents marker no longer disables assertProxyDocuments"
 }
 no_guard() {
@@ -312,24 +331,26 @@ expect_plan_refusal() {
 # relay role without NoOtherDecrypt) | artifact-other-key (the artifact parameter names another key than the object's) |
 # boot-other-text (the relay's boot object holds another text than its key and the user data pin) | microvm61b:
 # worker-trust-open (worker-a's trust without its subject's CN; NEGATIVE=worker-trust-open's).
-# The relay's artifact parameter, unknown in a fresh preview (the bucket and the object are created), is rendered from
-# them and $RELAY_JSON, as the program renders it, and so is its user data, from the bucket and the boot object (LD-R56).
+# The private relay's binary parameter, unknown in a fresh preview (the bucket and the object are created), is rendered from
+# them and $RELAY_JSON, as the program renders it, and so is its user data, from the bucket and the boot object (LD-R56),
+# whose text is unknown too (it holds the relay's address, of the block that AWS gives the VPC): any text serves, since the
+# plan check holds its key and the user data to it. The addresses of that block are ipv6Plan's.
 # microvm61b: the workers' trust anchor and profile get ids of AWS's shape, each worker role's trust is rendered for the
-# anchor's, its policy for the scratch's WORKERS, and the profile's roleArns are the roles' ARNs (several dependencies:
+# anchor's, its policy for the scratch's workers, and the profile's roleArns are the roles' ARNs (several dependencies:
 # resolve() cannot pick one).
 existing_plan() {
     ACCOUNT_ID="$acct" node -e '
 const fs = require("fs");
 const path = require("path");
-const [out, egressConfig, imageConfig, variant, stackEnv] = process.argv.slice(1);
+const [out, egressConfig, imageConfig, variant] = process.argv.slice(1);
 const pol = require(`${out}/policies.js`);
 const spec = require(`${out}/egress-spec.js`);
 const relaySpec = require(`${out}/relay-spec.js`);
-const workers = require(`${out}/workers-spec.js`).loadWorkersSpec(stackEnv).workers;
 const relayJson = JSON.parse(fs.readFileSync(process.env.RELAY_JSON, "utf-8"));
 const cfg = spec.loadEgressConfig(egressConfig);
 const img = JSON.parse(fs.readFileSync(imageConfig, "utf-8"));
 const plan = JSON.parse(fs.readFileSync(0, "utf-8"));
+const { workers: { workers }, messenger, way } = require(`${out}/settings.js`).planSettings(plan.config, path.dirname(egressConfig));
 const acct = process.env.ACCOUNT_ID;
 const UNKNOWN = "04da6b54-80e4-46f7-96ec-b56ff0331ba9";
 const name = (s) => s.urn.split("::").pop();
@@ -345,6 +366,7 @@ for (const s of plan.steps) {
         : t === "aws:s3/bucket:Bucket" ? i.bucket
         : t === "aws:ec2/subnet:Subnet" ? hex("subnet") : t === "aws:ec2/securityGroup:SecurityGroup" ? hex("sg") : t === "aws:ec2/vpc:Vpc" ? hex("vpc")
         : t === "aws:ec2/instance:Instance" ? hex("i") : t === "aws:ec2/vpcEndpoint:VpcEndpoint" ? hex("vpce")
+        : t === "aws:ec2/vpcPeeringConnectionAccepter:VpcPeeringConnectionAccepter" ? i.vpcPeeringConnectionId
         : t === "aws:rolesanywhere/trustAnchor:TrustAnchor" || t === "aws:rolesanywhere/profile:Profile" ? `0199a1b2-0000-7000-8000-${k.toString(16).padStart(12, "0")}`
         : t.startsWith("pulumi:providers:") ? `00000000-0000-4000-8000-${k.toString(16).padStart(12, "0")}` : hex("id"));
 }
@@ -360,23 +382,24 @@ const s3EndpointId = ids.get(byName("aws:ec2/vpcEndpoint:VpcEndpoint", spec.NET.
 // The connector ARN (the runtime policy, S7 D5) and the proxy instance id (the ops policy, S8 operators).
 const connectorArn = ids.get(byName("aws-native:lambda:NetworkConnector", cfg.connectorName).urn);
 const proxyInstanceId = ids.get(byName("aws:ec2/instance:Instance", "ai-env-egress-proxy").urn);
-// S13: the id of the relay instance (Instances of the ops policy).
-const relayInstanceId = ids.get(byName("aws:ec2/instance:Instance", spec.NET.relayInstance).urn);
+// S13: the id of the private relay instance (Instances of the ops policy).
+const relayInstanceId = ids.get(byName("aws:ec2/instance:Instance", spec.NET.privateRelay).urn);
 const names = (subnet) => ({ accountId: acct, region: pol.REGION, bucket, imageName: img.imageName, logGroup: img.logGroup,
-    egress: { ...spec.egressNames(cfg), vmSubnetId: subnet, vmSecurityGroupId: vmSg, connectorArn, proxyInstanceId, relayInstanceId },
-    transcriptsBucket: pol.transcriptsBucketName(acct), s3EndpointId });
+    egress: { ...spec.stackEgressNames(cfg, way), vmSubnetId: subnet, vmSecurityGroupId: vmSg, connectorArn, proxyInstanceId, relayInstanceId },
+    transcriptsBucket: pol.transcriptsBucketName(acct), s3EndpointId, messenger });
 const docs = (subnet) => new Map(pol.allPolicies(names(subnet)).map((d) => [d.name, JSON.stringify(d.document)]));
 const good = docs(vmSubnet), bad = docs(proxySubnet);
 // Which document each IAM input is (print-policies names).
 const doc = { "aws:iam/role:Role": { "ai-env-image-build": "build-trust", "ai-env-vm-exec": "execution-trust", [cfg.proxyRoleName]: "proxy-trust", [cfg.operatorRoleName]: "operator-trust",
-        [pol.RELAY_ROLE_NAME]: "relay-trust" },
+        [pol.RELAY_ROLE_NAME]: "relay-trust", [pol.MESSENGER_ROLE_NAME]: "messenger-trust" },
     "aws:iam/rolePolicy:RolePolicy": { "ai-env-image-build": "build", "ai-env-vm-exec": "execution", [cfg.proxyRoleName]: "proxy", [cfg.operatorRoleName]: "operator",
-        [pol.RELAY_ROLE_NAME]: "relay" },
+        [pol.RELAY_ROLE_NAME]: "relay", [pol.MESSENGER_ROLE_NAME]: "messenger" },
     "aws:iam/userPolicy:UserPolicy": { MacRuntimePolicy: "runtime" },
     "aws:iam/policy:Policy": { "ai-env-deploy": "deploy", "ai-env-deploy-egress": "deploy-egress", "ai-env-deploy-dns": "deploy-dns", "ai-env-deployer": "deployer", "ai-env-ops": "ops" },
-    // S9: the two resource policies (their `policy` input, as for a role policy).
-    "aws:ec2/vpcEndpoint:VpcEndpoint": { [spec.NET.s3Endpoint]: "s3-endpoint" }, "aws:s3/bucketPolicy:BucketPolicy": { [pol.TRANSCRIPTS_RESOURCE]: "transcripts-bucket" } };
-// microvm61b: the trust of each worker role, for the id of the anchor above, and its policy, for WORKERS of the scratch.
+    // S9: the two resource policies (their `policy` input, as for a role policy); and the two of the messenger.
+    "aws:ec2/vpcEndpoint:VpcEndpoint": { [spec.NET.s3Endpoint]: "s3-endpoint", [pol.MESSENGER_RESOURCE]: "messenger-endpoint" },
+    "aws:s3/bucketPolicy:BucketPolicy": { [pol.TRANSCRIPTS_RESOURCE]: "transcripts-bucket", [pol.MESSENGER_RESOURCE]: "messenger-bucket" } };
+// microvm61b: the trust of each worker role, for the id of the anchor above, and its policy, for the workers of the scratch.
 const anchorStep = byName("aws:rolesanywhere/trustAnchor:TrustAnchor", pol.WORKERS_RESOURCE);
 for (const w of workers) {
     const role = pol.workerRoleName(w.id);
@@ -392,7 +415,7 @@ for (const w of workers) {
 const statement = (d, sid) => d.Statement.find((x) => x.Sid === sid);
 const edits = {
     "ops-runshell": ["ops", (d) => statement(d, "ProxyCommands").Resource.push(`arn:aws:ssm:${pol.REGION}::document/AWS-RunShellScript`)],
-    "ops-extras": ["ops", (d) => { statement(d, "WriteSuspendedParameter").Resource = [pol.proxyParameterArn(names(vmSubnet))]; }],
+    "ops-extras": ["ops", (d) => { statement(d, "WriteParameters").Resource = [pol.proxyParameterArn(names(vmSubnet))]; }],
     "ops-any-instance": ["ops", (d) => { statement(d, "Instances").Resource = [`arn:aws:ec2:${pol.REGION}:${acct}:instance/*`]; }],
     "runtime-widen": ["runtime", (d) => d.Statement.push({ Sid: "Widen", Effect: "Allow", Action: ["*"], Resource: ["*"] })],
     "ops-relay-commands": ["ops", (d) => statement(d, "ProxyCommands").Resource.push(pol.relayInstanceArn(names(vmSubnet)))],
@@ -400,14 +423,16 @@ const edits = {
     "relay-no-other-decrypt": ["relay", (d) => { d.Statement = d.Statement.filter((x) => x.Sid !== "NoOtherDecrypt"); }],
     "worker-trust-open": ["worker-trust:worker-a", (d) => { delete statement(d, "WorkerCertificate").Condition.StringEquals["aws:PrincipalTag/x509Subject/CN"]; }],
 };
-// S13: the value of the artifact parameter, as relay.ts renders it from the bucket, the key of the object and relay.json.
-const relayObjectKey = byName("aws:s3/bucketObjectv2:BucketObjectv2", spec.NET.relayArtifact).newState.inputs.key;
+// S13: the value of the binary parameter, as private-relay.ts renders it from the bucket, the key of the object and relay.json.
+const relayObjectKey = byName("aws:s3/bucketObjectv2:BucketObjectv2", spec.NET.privateRelayBinary).newState.inputs.key;
 const artifactValue = () => variant === "artifact-other-key"
     ? relaySpec.relayArtifactValue({ bucket, key: "relay/ai-env-relay-ffffffffffffffff", sha256: "f".repeat(64), version: relayJson.version })
     : relaySpec.relayArtifactValue({ bucket, key: relayObjectKey, sha256: relayJson.sha256, version: relayJson.version });
-// LD-R56: the user data of the relay, as relay.ts renders it from the bucket and the text of the boot object.
-const relayBootInputs = byName("aws:s3/bucketObjectv2:BucketObjectv2", spec.NET.relayBoot).newState.inputs;
-const relayUserData = () => relaySpec.renderRelayUserData(bucket, relaySpec.relayBootPin(relayBootInputs.content), pol.REGION, path.join(path.dirname(egressConfig), "relay"));
+// IPv6: the block the VPC has in its old state, and what is of it, which no dependency resolves.
+const vpcBlock = "2001:db8:1234:5600::/56", v6 = spec.ipv6Plan(vpcBlock), relayNetwork = `${v6.address}/128`;
+// LD-R56: the user data of the relay, as private-relay.ts renders it from the bucket and the text of the boot object.
+const bootText = "#!/bin/bash\n# the boot script of a stack that exists\n", bootPin = relaySpec.relayBootPin(bootText);
+const relayUserData = () => relaySpec.renderRelayUserData(bucket, bootPin, pol.REGION, path.join(path.dirname(egressConfig), "relay"));
 const render = (which, text) => {
     const e = edits[variant];
     if (e === undefined || e[0] !== which) return text;
@@ -415,13 +440,17 @@ const render = (which, text) => {
     e[1](d);
     return JSON.stringify(d);
 };
-// resolve(value, deps, key): every unknown in value, the id of its one dependency (under a connector list key, the
-// dependency of that kind); with several, a placeholder (a by-value check against it can only refuse, never pass).
+// resolve(value, deps, key): every unknown in value, the id of its one dependency (under a key that says its kind, the
+// dependency of that kind; in a list with one dependency for each entry, that of the entry); with several, a placeholder (a
+// by-value check against it can only refuse, never pass). An unknown IPv6 network of a rule is that of the private relay.
+const KIND = { subnetIds: "aws:ec2/subnet:Subnet", securityGroupIds: "aws:ec2/securityGroup:SecurityGroup", egressOnlyGatewayId: "aws:ec2/egressOnlyInternetGateway:EgressOnlyInternetGateway",
+    vpcPeeringConnectionId: "aws:ec2/vpcPeeringConnectionAccepter:VpcPeeringConnectionAccepter" };
 const resolve = (v, deps, key) => {
-    if (Array.isArray(v)) return v.map((x) => resolve(x, deps, key));
+    if (Array.isArray(v)) return v.map((x, i) => resolve(x, v.length > 1 && v.length === deps.length && v.every((y) => y === UNKNOWN) ? [deps[i]] : deps, key));
     if (v !== null && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolve(x, deps, k)]));
     if (v !== UNKNOWN) return v;
-    const want = key === "subnetIds" ? "aws:ec2/subnet:Subnet" : key === "securityGroupIds" ? "aws:ec2/securityGroup:SecurityGroup" : undefined;
+    if (key === "ipv6CidrBlock" || key === "cidrIpv6") return relayNetwork;
+    const want = KIND[key];
     const d = want ? deps.filter((u) => u.split("::").slice(-2, -1)[0] === want) : deps;
     return d.length === 1 ? ids.get(d[0]) : `resolved-${key}`;
 };
@@ -435,9 +464,10 @@ for (const s of plan.steps) {
         const tampered = (variant === "deploy-proxy-subnet" && which === "deploy") || ((variant === "operator-proxy-subnet" || variant === "operator-new-proxy-subnet") && which === "operator");
         inputs[k] = which && k === iamKey ? render(which, (tampered ? bad : good).get(which) ?? v) : resolve(v, (st.propertyDependencies || {})[k] || [], k);
     }
-    if (st.type === "aws:ssm/parameter:Parameter" && name(s) === spec.NET.relayArtifactParameter) inputs.insecureValue = artifactValue();
-    if (st.type === "aws:ec2/instance:Instance" && name(s) === spec.NET.relayInstance) inputs.userData = relayUserData();
-    if (variant === "boot-other-text" && st.type === "aws:s3/bucketObjectv2:BucketObjectv2" && name(s) === spec.NET.relayBoot) inputs.content = `${inputs.content}# another text\n`;
+    if (st.type === "aws:ssm/parameter:Parameter" && name(s) === spec.NET.relayBinaryParameter) inputs.insecureValue = artifactValue();
+    if (st.type === "aws:ec2/instance:Instance" && name(s) === spec.NET.privateRelay) Object.assign(inputs, { userData: relayUserData(), ipv6Addresses: [v6.address] });
+    if (st.type === "aws:ec2/subnet:Subnet" && inputs.ipv6CidrBlock !== undefined) inputs.ipv6CidrBlock = name(s) === spec.NET.relay ? v6.relay : v6.vms;
+    if (st.type === "aws:s3/bucketObjectv2:BucketObjectv2" && name(s) === spec.NET.privateRelayBoot) Object.assign(inputs, { key: bootPin.bootKey, content: variant === "boot-other-text" ? `${bootText}# another text\n` : bootText });
     if (st.type === "aws-native:lambda:NetworkConnector") {
         // An ARN cannot be resolved from its two dependencies (the role and its attachment): it is the ARN of the operator role.
         inputs.operatorRole = pol.roleArn(names(vmSubnet), variant === "connector-operator-role" ? "ai-env-vm-exec" : cfg.operatorRoleName);
@@ -469,6 +499,7 @@ for (const s of plan.steps) {
     if (variant === "attachment-replaced" && st.type === "aws:iam/userPolicyAttachment:UserPolicyAttachment" && name(s) === pol.attachmentName(pol.DEPLOYER_USER_NAME, pol.DEPLOYER_POLICY_NAME)) s.op = "replace";
     s.newState = kept;
     s.oldState = st.type === "pulumi:pulumi:Stack" ? { ...kept } : { ...kept, id: ids.get(s.urn), outputs: { ...inputs, id: ids.get(s.urn) } };
+    if (st.type === "aws:ec2/vpc:Vpc") s.oldState.outputs.ipv6CidrBlock = vpcBlock;
     if (st.provider) {
         const purn = st.provider.slice(0, st.provider.lastIndexOf("::"));
         s.provider = s.newState.provider = s.oldState.provider = `${purn}::${ids.get(purn)}`;
@@ -543,7 +574,7 @@ if (variant === "bootstrap" || variant === "bootstrap-unordered") {
     if (variant === "bootstrap-unordered") byName("aws:iam/user:User", pol.DEPLOYER_USER_NAME).newState.dependencies = [];
 }
 process.stdout.write(JSON.stringify(plan));
-' "$scratch/plan-check" "$scratch/infra/egress-config.json" "$scratch/infra/image-config.json" "$1" "$scratch/infra/config/scratch.env"
+' "$scratch/plan-check" "$scratch/infra/egress-config.json" "$scratch/infra/image-config.json" "$1"
 }
 
 case "$negative" in
@@ -565,16 +596,22 @@ case "$negative" in
         deployerUserName deployerUserArn opsUserName opsUserArn deployerPolicyArn opsPolicyArn deployEgressPolicyArn deployDnsPolicyArn \
         proxyReloadDocument proxyStatusDocument proxyPatchDocument \
         transcriptsBucket s3EndpointId s3EndpointPolicySha256 transcriptsBucketPolicySha256 proxyRouteTableId \
-        relayInstanceId relayPrivateIp relayPublicIp relaySecurityGroupId relayRoleArn relayLogGroup relayParameterPrefix relayPort relayArtifactSha256 relayVersion \
-        workerTrustAnchorArn workerProfileArn workerRoleArns workerParameterPrefix; do
+        relayInstanceId relayPrivateIp relaySecurityGroupId relayRoleArn relayLogGroup relayParameterPrefix relayPort relayArtifactSha256 relayVersion \
+        relayEntrances vpcId vpcIpv6Block relayAddress relayVmAddress bastionIpv6 bastionIpv4 bastionUser bastionPort \
+        workerTrustAnchorArn workerProfileArn workerRoleArns workerParameterPrefix \
+        messengerTable messengerBucket messengerBucketPolicySha256 messengerLogGroup messengerRoleArn dynamodbEndpointId dynamodbEndpointPolicySha256; do
         grep -qE "^ +$k +: " <<<"$outputs" || fail "the preview plans no stack output $k"
     done
+    # A new stack has no old relay, and no public address of a relay.
+    for k in relayPublicIp relayOldInstanceId; do ! grep -qE "^ +$k +: " <<<"$outputs" || fail "the preview plans the stack output $k, which only a stack with the old relay has"; done
+    got=$(sed -n 's/^ *relayEntrances *: "\(.*\)"$/\1/p' <<<"$outputs")
+    test "$got" = done || fail "output relayEntrances (${got:-none}) is not done"
     # microvm61b: the workers' parameters' prefix is the one `ai-env worker push` writes under.
     got=$(sed -n 's/^ *workerParameterPrefix *: "\(.*\)"$/\1/p' <<<"$outputs")
     test "$got" = /ai-env/workers || fail "output workerParameterPrefix (${got:-none}) is not /ai-env/workers"
     # S13: the relay's address and port are the constants the VMs' rules and the Mac name; its binary is the one previewed.
     got=$(sed -n 's/^ *relayPrivateIp *: "\(.*\)"$/\1/p' <<<"$outputs")
-    test "$got" = 10.42.0.20 || fail "output relayPrivateIp (${got:-none}) is not 10.42.0.20"
+    test "$got" = 10.42.2.20 || fail "output relayPrivateIp (${got:-none}) is not 10.42.2.20"
     got=$(sed -n 's/^ *relayPort *: \([0-9]*\)$/\1/p' <<<"$outputs")
     test "$got" = 7443 || fail "output relayPort (${got:-none}) is not 7443"
     got=$(sed -n 's/^ *relayArtifactSha256 *: "\([0-9a-f]\{64\}\)"$/\1/p' <<<"$outputs")
@@ -585,7 +622,7 @@ case "$negative" in
     want=$(node -e '
 const pol = require(process.argv[1] + "/policies.js");
 const plan = JSON.parse(require("fs").readFileSync(0, "utf-8"));
-const s = plan.steps.find((x) => x.newState && x.newState.type === "aws:ec2/vpcEndpoint:VpcEndpoint");
+const s = plan.steps.find((x) => x.newState && x.newState.type === "aws:ec2/vpcEndpoint:VpcEndpoint" && x.urn.endsWith("::ai-env-s3"));
 process.stdout.write(s ? pol.canonicalPolicySha256(s.newState.inputs.policy) : "");
 ' "$scratch/plan-check" <<<"$plan")
     test -n "$got" && test "$got" = "$want" || fail "output s3EndpointPolicySha256 (${got:-none}) is not the canonical hash of the planned S3 endpoint policy (${want:-none})"
@@ -647,7 +684,7 @@ process.stdout.write(s ? require("crypto").createHash("sha256").update(s.newStat
             ;;
         ops-relay-commands | ops-reads-tls) t="aws:iam/policy:Policy ai-env-ops: policy is not policies.ts opsPolicy(); a statement differs" ;;
         relay-no-other-decrypt) t="aws:iam/rolePolicy:RolePolicy ai-env-relay: policy is not policies.ts relayRolePolicy(); missing NoOtherDecrypt" ;;
-        artifact-other-key) t="relay artifact parameter: key relay/ai-env-relay-ffffffffffffffff is not the artifact object's key" ;;
+        artifact-other-key) t="private relay binary parameter: key relay/ai-env-relay-ffffffffffffffff is not the binary object's key" ;;
         boot-other-text) t="is not its content's, relay/ai-env-relay-boot-" ;;
         *) fail "existing stack, $v: no expected refusal" ;;
         esac
@@ -659,7 +696,7 @@ process.stdout.write(s ? require("crypto").createHash("sha256").update(s.newStat
             echo "existing stack, $v: $diag"
         done
     done
-    echo "$label: ok (dnsMode $(dns_mode): the preview, the plan check and the 44 egress, operator, transcript store, relay and worker outputs passed; the existing-stack plans (same, update, the Deny created, the bootstrap) passed, their twenty-six tampered copies were refused)"
+    echo "$label: ok (dnsMode $(dns_mode): the preview, the plan check and the 59 egress, operator, transcript store, relay, worker and messenger outputs passed; the existing-stack plans (same, update, the Deny created, the bootstrap) passed, their twenty-six tampered copies were refused)"
     ;;
 no-logging)
     edit '/scratch:logging/d'
@@ -702,12 +739,12 @@ region)
 vm-sg-open)
     edit_file egress-spec.ts 's|^\( *\)], // scratch:vm-rules$|\1{ direction: "egress", protocol: "tcp", port: 443, peer: { cidr: "0.0.0.0/0" }, description: "open" }], // scratch:vm-rules|'
     grep -qF 'description: "open" }], // scratch:vm-rules' egress-spec.ts || fail "the scratch:vm-rules marker no longer adds a rule to the VM security group"
-    expect_refusal spec "the VM security group allows exactly two rules, egress TCP 3128 to 10.42.0.10/32 and TCP 7443 to 10.42.0.20/32"
+    expect_refusal spec "ai-env-vm-egress egress tcp 443 0.0.0.0/0: a rule of the VM security group names one address"
     no_spec
     expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-0.0.0.0-0-tcp-443"
     no_guard
     expect_plan_refusal "not in the stack inventory: ai-env-vm-egress-to-0.0.0.0-0-tcp-443" \
-        "ai-env-vm-egress-to-0.0.0.0-0-tcp-443: ai-env-vm-egress egress tcp 443 0.0.0.0/0: the VM security group allows exactly two rules"
+        "ai-env-vm-egress-to-0.0.0.0-0-tcp-443: ai-env-vm-egress egress tcp 443 0.0.0.0/0: a rule of the VM security group names one address"
     echo "$label: ok (spec, guard and plan each refused an open VM security group)"
     ;;
 private-route)
@@ -724,12 +761,44 @@ private-route)
 nacl-open)
     edit_file egress-spec.ts 's|^\( *\)], // scratch:nacl-egress$|\1{ ruleNo: 200, protocol: "tcp", action: "allow", cidr: "0.0.0.0/0", fromPort: 443, toPort: 443 }], // scratch:nacl-egress|'
     grep -qF 'fromPort: 443, toPort: 443 }], // scratch:nacl-egress' egress-spec.ts || fail "the scratch:nacl-egress marker no longer adds a rule to the VM subnet's NACL"
-    expect_refusal spec "the VM subnet's network ACL must allow exactly two egress rules"
+    expect_refusal spec "the VM subnet's network ACL must allow exactly 3 egress rules"
     no_spec
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/networkAcl:NetworkAcl ai-env-egress-vms: the VM subnet's network ACL must allow exactly two egress rules"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/networkAcl:NetworkAcl ai-env-egress-vms: the VM subnet's network ACL must allow exactly 3 egress rules"
     no_guard
-    expect_plan_refusal "network ACL ai-env-egress-vms: the VM subnet's network ACL must allow exactly two egress rules"
+    expect_plan_refusal "network ACL ai-env-egress-vms: the VM subnet's network ACL must allow exactly 3 egress rules"
     echo "$label: ok (spec, guard and plan each refused an extra allow rule on the VM subnet's NACL)"
+    ;;
+vm-sg-ipv6)
+    # The VMs' way out past the proxy, over IPv6.
+    edit_file egress-spec.ts 's|^\( *\)], // scratch:vm-rules$|\1{ direction: "egress", protocol: "tcp", port: 443, peer: { cidr: "::/0" }, description: "open" }], // scratch:vm-rules|'
+    grep -qF 'peer: { cidr: "::/0" }, description: "open" }], // scratch:vm-rules' egress-spec.ts || fail "the scratch:vm-rules marker no longer adds an IPv6 rule to the VM security group"
+    expect_refusal spec "ai-env-vm-egress egress tcp 443 ::/0: a rule of the VM security group names one address"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-ipv6-any-tcp-443"
+    no_guard
+    expect_plan_refusal "not in the stack inventory: ai-env-vm-egress-to-ipv6-any-tcp-443" \
+        "ai-env-vm-egress-to-ipv6-any-tcp-443: ai-env-vm-egress egress tcp 443 ::/0: a rule of the VM security group names one address"
+    echo "$label: ok (spec, guard and plan each refused an IPv6 rule on the VM security group)"
+    ;;
+vm-route-ipv6)
+    edit_file egress-spec.ts '/scratch:vms-routes/s|routes: \[\]|routes: [{ cidr: "::/0", target: "igw" }]|'
+    grep -qF 'routes: [{ cidr: "::/0", target: "igw" }] }, // scratch:vms-routes' egress-spec.ts || fail "the scratch:vms-routes marker no longer adds an IPv6 route to the VM route table"
+    expect_refusal spec "the VM route table must have no route (only the implicit local one), got ::/0 -> igw"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/routeTable:RouteTable ai-env-egress-vms: the VM route table must have no route"
+    no_guard
+    expect_plan_refusal "route table ai-env-egress-vms: the VM route table must have no route (only the implicit local one), got ::/0 -> igw" \
+        "aws:ec2/routeTable:RouteTable ai-env-egress-vms: routes depends on aws:ec2/internetGateway:InternetGateway::ai-env-egress, expected"
+    echo "$label: ok (spec, guard and plan each refused an IPv6 route on the VM route table)"
+    ;;
+proxy-subnet-ipv6)
+    # The spec holds no IPv6 network (it is the VPC's to give), so the guard is the first to see it.
+    edit_file egress.ts '/scratch:subnet-ipv6/s|(t === "proxy" ?|(false ?|' '/scratch:subnet-ipv6/s|x?.\[t\] as string|x?.relay as string|'
+    grep -qF '...(false ? {} : { ipv6CidrBlock: v6.apply((x) => x?.relay as string) }), // scratch:subnet-ipv6' egress.ts || fail "the scratch:subnet-ipv6 marker no longer gives the proxy's subnet an IPv6 network"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/subnet:Subnet ai-env-egress-proxy: input ipv6CidrBlock is outside the stack spec"
+    no_guard
+    expect_plan_refusal "aws:ec2/subnet:Subnet ai-env-egress-proxy: input ipv6CidrBlock must be unset"
+    echo "$label: ok (guard and plan each refused an IPv6 network on the proxy's subnet)"
     ;;
 dns-support-on-in-none-mode)
     test "$(dns_mode)" = none || fail "egress-config.json is not in dnsMode none"
@@ -867,7 +936,7 @@ miswired)
     edit_file index.ts '/scratch:ops-names/s|pulumi.all(\[names, net.instance.id, relay.instance.id\])|pulumi.all([names, net.vmSubnet.id, net.vmSubnet.id])|'
     grep -qF 'pulumi.all([names, net.vmSubnet.id, net.vmSubnet.id]).apply(([n, proxyInstanceId, relayInstanceId]) => ({ // scratch:ops-names' index.ts || fail "the scratch:ops-names marker no longer builds the ops policy from the VM subnet's id"
     expect_plan_refusal "aws:iam/policy:Policy ai-env-ops: policy does not depend on aws:ec2/instance:Instance::ai-env-egress-proxy" \
-        "aws:iam/policy:Policy ai-env-ops: policy does not depend on aws:ec2/instance:Instance::ai-env-relay"
+        "aws:iam/policy:Policy ai-env-ops: policy does not depend on aws:ec2/instance:Instance::ai-env-private-relay"
     echo "$label: ok (the plan check refused swapped route table associations, rules on the wrong group, a self-referencing rule, an operator role Deny built from the proxy subnet and an ops policy built from the VM subnet)"
     ;;
 iam-widen)
@@ -1046,9 +1115,9 @@ fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n");
 endpoint-on-vm-table)
     # S9: the S3 gateway endpoint on the VM route table: the VMs would reach S3 past squid. In a preview the route
     # tables' ids are unknown, so only the plan check (by URN) can see it.
-    edit_file egress.ts '/scratch:endpoint-table/s|routeTableIds: \[proxyRoutes.table.id\]|routeTableIds: [vmRoutes.table.id]|'
-    grep -qF 'routeTableIds: [vmRoutes.table.id], // scratch:endpoint-table' egress.ts || fail "the scratch:endpoint-table marker no longer puts the S3 endpoint on the VM route table"
-    expect_plan_refusal "aws:ec2/vpcEndpoint:VpcEndpoint ai-env-s3: routeTableIds depends on aws:ec2/routeTable:RouteTable::ai-env-egress-vms, expected aws:ec2/routeTable:RouteTable::ai-env-egress-proxy"
+    edit_file egress.ts '/scratch:endpoint-table/s|routeTableIds: \[proxyRoutes.table.id, relayRoutes.table.id\]|routeTableIds: [proxyRoutes.table.id, vmRoutes.table.id]|'
+    grep -qF 'routeTableIds: [proxyRoutes.table.id, vmRoutes.table.id], // scratch:endpoint-table' egress.ts || fail "the scratch:endpoint-table marker no longer puts the S3 endpoint on the VM route table"
+    expect_plan_refusal "aws:ec2/vpcEndpoint:VpcEndpoint ai-env-s3: routeTableIds depends on aws:ec2/routeTable:RouteTable::ai-env-egress-proxy, aws:ec2/routeTable:RouteTable::ai-env-egress-vms, expected aws:ec2/routeTable:RouteTable::ai-env-egress-proxy, aws:ec2/routeTable:RouteTable::ai-env-egress-relay"
     echo "$label: ok (the plan check refused the S3 gateway endpoint on the VM route table)"
     ;;
 endpoint-policy-widen)
@@ -1074,60 +1143,110 @@ bucket-policy-no-vpce)
     echo "$label: ok (guard and plan each refused a bucket policy not bound to the S3 gateway endpoint)"
     ;;
 relay-sg-open)
-    # S13: the relay's private port open to the internet (only the VM group may reach it).
+    # S13: the private relay's port for MicroVMs open to the internet (only the VM group may reach it).
     edit_file egress-spec.ts 's|^\( *\)], // scratch:relay-rules$|\1{ direction: "ingress", protocol: "tcp", port: 7443, peer: { cidr: "0.0.0.0/0" }, description: "open" }], // scratch:relay-rules|'
-    grep -qF 'description: "open" }], // scratch:relay-rules' egress-spec.ts || fail "the scratch:relay-rules marker no longer adds a rule to the relay security group"
-    expect_refusal spec "ai-env-relay ingress tcp 7443 0.0.0.0/0: the relay security group allows only"
+    grep -qF 'description: "open" }], // scratch:relay-rules' egress-spec.ts || fail "the scratch:relay-rules marker no longer adds a rule to the private relay security group"
+    expect_refusal spec "ai-env-private-relay ingress tcp 7443 0.0.0.0/0: the private relay takes nothing from anywhere"
     no_spec
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-relay-from-0.0.0.0-0-tcp-7443"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-private-relay-from-0.0.0.0-0-tcp-7443"
     no_guard
-    expect_plan_refusal "not in the stack inventory: ai-env-relay-from-0.0.0.0-0-tcp-7443" \
-        "ai-env-relay-from-0.0.0.0-0-tcp-7443: ai-env-relay ingress tcp 7443 0.0.0.0/0: the relay security group allows only"
-    echo "$label: ok (spec, guard and plan each refused the relay's private port open to anywhere)"
+    expect_plan_refusal "not in the stack inventory: ai-env-private-relay-from-0.0.0.0-0-tcp-7443" \
+        "ai-env-private-relay-from-0.0.0.0-0-tcp-7443: ai-env-private-relay ingress tcp 7443 0.0.0.0/0: the private relay takes nothing from anywhere"
+    echo "$label: ok (spec, guard and plan each refused the private relay's port open to anywhere)"
+    ;;
+relay-sg-open-ipv6)
+    # The same over IPv6, where the private relay has a global address.
+    edit_file egress-spec.ts 's|^\( *\)], // scratch:relay-rules$|\1{ direction: "ingress", protocol: "tcp", port: 443, peer: { cidr: "::/0" }, description: "open" }], // scratch:relay-rules|'
+    grep -qF 'peer: { cidr: "::/0" }, description: "open" }], // scratch:relay-rules' egress-spec.ts || fail "the scratch:relay-rules marker no longer adds an IPv6 rule to the private relay security group"
+    expect_refusal spec "ai-env-private-relay ingress tcp 443 ::/0: the private relay takes nothing from anywhere"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule ai-env-private-relay-from-ipv6-any-tcp-443"
+    no_guard
+    expect_plan_refusal "not in the stack inventory: ai-env-private-relay-from-ipv6-any-tcp-443" \
+        "ai-env-private-relay-from-ipv6-any-tcp-443: ai-env-private-relay ingress tcp 443 ::/0: the private relay takes nothing from anywhere"
+    echo "$label: ok (spec, guard and plan each refused the private relay open to the IPv6 internet)"
     ;;
 vm-relay-wide)
-    # S13: the VM group's rule to the relay widened from its address to the proxy subnet (the proxy's other ports, any host there).
-    edit_file egress-spec.ts '/scratch:vm-relay-rule/s|peer: { cidr: relayCidr(cfg) }|peer: { cidr: cfg.proxySubnetCidr }|'
-    grep -qF 'peer: { cidr: cfg.proxySubnetCidr }, description: "to the relay private port" }, // scratch:vm-relay-rule' egress-spec.ts || fail "the scratch:vm-relay-rule marker no longer widens the VM group's rule to the relay"
-    expect_refusal spec "ai-env-vm-egress egress tcp 7443 10.42.0.0/24: the VM security group allows exactly two rules"
+    # S13: the VM group's rule to the private relay widened from its address to its subnet.
+    edit_file egress-spec.ts '/scratch:vm-relay-rule/s|{ cidr: toRelay }|{ cidr: cfg.relaySubnetCidr }|'
+    grep -qF '{ cidr: cfg.relaySubnetCidr }, "to the private relay")] : []), // scratch:vm-relay-rule' egress-spec.ts || fail "the scratch:vm-relay-rule marker no longer widens the VM group's rule to the private relay"
+    expect_refusal spec "ai-env-vm-egress egress tcp 7443 10.42.2.0/24: a rule of the VM security group names one address"
     no_spec
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-10.42.0.0-24-tcp-7443"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-10.42.2.0-24-tcp-7443"
     no_guard
-    expect_plan_refusal "not in the stack inventory: ai-env-vm-egress-to-10.42.0.0-24-tcp-7443" \
-        "ai-env-vm-egress-to-10.42.0.0-24-tcp-7443: ai-env-vm-egress egress tcp 7443 10.42.0.0/24: the VM security group allows exactly two rules"
-    echo "$label: ok (spec, guard and plan each refused the VM group's relay rule widened to the proxy subnet)"
+    expect_plan_refusal "not in the stack inventory: ai-env-vm-egress-to-10.42.2.0-24-tcp-7443" \
+        "ai-env-vm-egress-to-10.42.2.0-24-tcp-7443: ai-env-vm-egress egress tcp 7443 10.42.2.0/24: a rule of the VM security group names one address"
+    echo "$label: ok (spec, guard and plan each refused the VM group's rule widened to the relay's subnet)"
+    ;;
+vm-relay-https)
+    # S13: that rule for the port of the workers, whose clients the relay tells apart by it.
+    edit_file egress-spec.ts '/scratch:vm-relay-rule/s|tcp("egress", cfg.relayPort,|tcp("egress", HTTPS,|'
+    grep -qF 'tcp("egress", HTTPS, { cidr: toRelay }, "to the private relay")] : []), // scratch:vm-relay-rule' egress-spec.ts || fail "the scratch:vm-relay-rule marker no longer moves the VM group's rule to port 443"
+    expect_refusal spec "ai-env-vm-egress egress tcp 443 relay-ipv6/128: the VM security group allows exactly"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule ai-env-vm-egress-to-relay-ipv6-tcp-443"
+    no_guard
+    expect_plan_refusal "not in the stack inventory: ai-env-vm-egress-to-relay-ipv6-tcp-443" \
+        "ai-env-vm-egress-to-relay-ipv6-tcp-443: ai-env-vm-egress egress tcp 443 relay-ipv6/128: the VM security group allows exactly"
+    echo "$label: ok (spec, guard and plan each refused the VMs' way to the port of the workers)"
     ;;
 relay-nacl-wide)
-    # S13: the NACL's relay egress entry widened to the VPC (the entry right above the scratch:nacl-egress marker).
-    edit_file egress-spec.ts '/RELAY_NACL_RULE_NO.*fromPort: cfg.relayPort/s|cidr: relayCidr(cfg)|cidr: "10.42.0.0/16"|'
-    grep -qF 'cidr: "10.42.0.0/16", fromPort: cfg.relayPort, toPort: cfg.relayPort },' egress-spec.ts || fail "the NACL's relay egress entry above scratch:nacl-egress can no longer be widened"
-    expect_refusal spec "the VM subnet's network ACL must allow exactly two egress rules"
+    # S13: the NACL's entry for the private relay widened to the VPC.
+    edit_file egress-spec.ts '/scratch:nacl-relay/s|PRIVATE_RELAY_NACL_RULE_NO, toRelay,|PRIVATE_RELAY_NACL_RULE_NO, "10.42.0.0/16",|'
+    grep -qF 'PRIVATE_RELAY_NACL_RULE_NO, "10.42.0.0/16", cfg.relayPort, cfg.relayPort)] : []), // scratch:nacl-relay' egress-spec.ts || fail "the scratch:nacl-relay marker no longer widens the NACL's entry for the private relay"
+    expect_refusal spec "the VM subnet's network ACL must allow exactly 3 egress rules"
     no_spec
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/networkAcl:NetworkAcl ai-env-egress-vms: the VM subnet's network ACL must allow exactly two egress rules"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/networkAcl:NetworkAcl ai-env-egress-vms: the VM subnet's network ACL must allow exactly 3 egress rules"
     no_guard
-    expect_plan_refusal "network ACL ai-env-egress-vms: the VM subnet's network ACL must allow exactly two egress rules"
-    echo "$label: ok (spec, guard and plan each refused the NACL's relay entry widened to the VPC)"
+    expect_plan_refusal "network ACL ai-env-egress-vms: the VM subnet's network ACL must allow exactly 3 egress rules"
+    echo "$label: ok (spec, guard and plan each refused the NACL's entry for the relay widened to the VPC)"
+    ;;
+relay-route-ipv4 | relay-route-igw)
+    # The private relay's way out: an IPv4 route to the internet beside it, or the gateway that lets connections in as well.
+    if [ "$negative" = relay-route-ipv4 ]; then
+        edit_file egress-spec.ts '/scratch:relay-routes/s|target: "eigw" }, |target: "eigw" }, { cidr: "0.0.0.0/0", target: "igw" }, |'
+        grep -qF '{ cidr: ANYWHERE6, target: "eigw" }, { cidr: "0.0.0.0/0", target: "igw" }, ' egress-spec.ts || fail "the scratch:relay-routes marker no longer adds an IPv4 route to the relay's route table"
+    else
+        edit_file egress-spec.ts '/scratch:relay-routes/s|target: "eigw"|target: "igw"|'
+        grep -qF '{ cidr: ANYWHERE6, target: "igw" }, ' egress-spec.ts || fail "the scratch:relay-routes marker no longer sends the relay's ::/0 to the internet gateway"
+    fi
+    expect_refusal spec "the relay route table must have exactly 2001:db8:1:2::10/128 -> peering and ::/0 -> eigw"
+    no_spec
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/routeTable:RouteTable ai-env-egress-relay: the relay route table must have exactly"
+    no_guard
+    expect_plan_refusal "route table ai-env-egress-relay: the relay route table must have exactly 2001:db8:1:2::10/128 -> peering and ::/0 -> eigw"
+    echo "$label: ok (spec, guard and plan each refused a way from the private relay's subnet to the internet gateway)"
     ;;
 relay-imds)
-    # S13: the relay instance's IMDS reachable through one more hop (a container on it could reach the role).
-    edit_file relay.ts '/scratch:relay-imds/s|httpPutResponseHopLimit: 1|httpPutResponseHopLimit: 2|'
-    grep -qF 'httpPutResponseHopLimit: 2, instanceMetadataTags: "disabled" }, // scratch:relay-imds' relay.ts || fail "the scratch:relay-imds marker no longer raises the relay's hop limit"
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/instance:Instance ai-env-relay: metadataOptions must require IMDSv2 with hop limit 1"
+    # S13: the private relay's IMDS reachable through one more hop (a container on it could reach the role).
+    edit_file private-relay.ts '/scratch:relay-imds/s|httpPutResponseHopLimit: 1|httpPutResponseHopLimit: 2|'
+    grep -qF 'httpPutResponseHopLimit: 2, instanceMetadataTags: "disabled" }, // scratch:relay-imds' private-relay.ts || fail "the scratch:relay-imds marker no longer raises the relay's hop limit"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/instance:Instance ai-env-private-relay: metadataOptions must require IMDSv2 with hop limit 1"
     no_guard
-    expect_plan_refusal 'relay instance IMDS: ["required",2], expected ["required",1]'
+    expect_plan_refusal 'private relay instance IMDS: ["required",2], expected ["required",1]'
     echo "$label: ok (guard and plan each refused the relay's IMDS hop limit 2)"
     ;;
-relay-eip-elsewhere)
-    # S13: the relay's Elastic IP on the proxy (every worker would dial the proxy). The ids are unknown in a preview:
-    # only the plan check, by URN, sees it.
-    edit_file relay.ts '/scratch:relay-eip/s|instanceId: instance.id|instanceId: net.instance.id|'
-    grep -qF 'instanceId: net.instance.id }, opts); // scratch:relay-eip' relay.ts || fail "the scratch:relay-eip marker no longer moves the Elastic IP to the proxy"
-    expect_plan_refusal "aws:ec2/eipAssociation:EipAssociation ai-env-relay: instanceId depends on aws:ec2/instance:Instance::ai-env-egress-proxy, expected aws:ec2/instance:Instance::ai-env-relay"
-    echo "$label: ok (the plan check refused the relay's Elastic IP on another instance)"
+relay-public-ip)
+    # The private relay with a public address: AWS would give it one at its first boot, and take it for good.
+    edit_file private-relay.ts '/scratch:relay-public/s|associatePublicIpAddress: false|associatePublicIpAddress: true|'
+    grep -qF 'associatePublicIpAddress: true, // scratch:relay-public' private-relay.ts || fail "the scratch:relay-public marker no longer gives the private relay a public address"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/instance:Instance ai-env-private-relay: associatePublicIpAddress must be false"
+    no_guard
+    expect_plan_refusal "private relay instance associatePublicIpAddress: true, expected false"
+    echo "$label: ok (guard and plan each refused a public address on the private relay)"
+    ;;
+peering-other)
+    # Our side of a connection that somebody else asked for.
+    edit_file egress.ts '/scratch:peering/s|vpcPeeringConnectionId: bastion.peering|vpcPeeringConnectionId: "pcx-0fedcba9876543210"|'
+    grep -qF 'vpcPeeringConnectionId: "pcx-0fedcba9876543210", autoAccept: true' egress.ts || fail "the scratch:peering marker no longer accepts another connection"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:ec2/vpcPeeringConnectionAccepter:VpcPeeringConnectionAccepter ai-env-bastion: vpcPeeringConnectionId must be"
+    no_guard
+    expect_plan_refusal "the bastion's connection vpcPeeringConnectionId"
+    echo "$label: ok (guard and plan each refused the connection of another network)"
     ;;
 relay-role-widen)
     # S13: the relay role reading every parameter under its prefix (Track B's /ai-env/away/* would be next to it).
-    edit_file relay.ts '/scratch:relay-policy/s|JSON.stringify(relayRolePolicy(n))|JSON.stringify(relayRolePolicy(n)).split(`parameter${n.egress.relayParameterPrefix}/artifact"`).join(`parameter${n.egress.relayParameterPrefix}/*"`)|'
+    edit_file relay.ts '/scratch:relay-policy/s|JSON.stringify(relayRolePolicy(n))|JSON.stringify(relayRolePolicy(n)).split(`parameter${n.egress.relayParameterPrefix}/binary"`).join(`parameter${n.egress.relayParameterPrefix}/*"`)|'
     grep -qF '/*"`)) }, opts); // scratch:relay-policy' relay.ts || fail "the scratch:relay-policy marker no longer widens the relay role's parameters"
     expect_plan_refusal "aws:iam/rolePolicy:RolePolicy ai-env-relay: policy is not policies.ts relayRolePolicy(); a statement differs"
     echo "$label: ok (the plan check refused the relay role widened to every parameter under its prefix)"
@@ -1173,13 +1292,13 @@ worker-profile-extra-role)
     echo "$label: ok (guard and plan each refused the workers' profile with another role)"
     ;;
 worker-anchor-other-pem)
-    # microvm61b: the trust anchor holds another CA's certificate than RELAY_CA_PEM's (the scratch's second one): every
-    # certificate that CA issued would reach the workers' roles. The guard, then the plan, against the RELAY_CA_PEM file.
+    # microvm61b: the trust anchor holds another CA's certificate than relayCaPem's (the scratch's second one): every
+    # certificate that CA issued would reach the workers' roles. The guard, then the plan, against the relayCaPem file.
     edit_file workers.ts '/scratch:worker-anchor/s|x509CertificateData: spec.relayCaPem|x509CertificateData: require("fs").readFileSync(require("path").join(__dirname, "config", "scratch.other-ca.pem"), "utf-8")|'
     grep -qF '"scratch.other-ca.pem"), "utf-8") } }, // scratch:worker-anchor' workers.ts || fail "the scratch:worker-anchor marker no longer puts another certificate in the anchor"
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (RELAY_CA_PEM)"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (relayCaPem)"
     no_guard
-    expect_plan_refusal "aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (RELAY_CA_PEM)"
+    expect_plan_refusal "aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (relayCaPem)"
     echo "$label: ok (guard and plan each refused a trust anchor of another CA)"
     ;;
 esac

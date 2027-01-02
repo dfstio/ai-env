@@ -4,7 +4,7 @@
 mod common;
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -22,7 +22,7 @@ use ai_env_worker::policy;
 use common::certs::{self, Ca, Leaf};
 use common::clock::ManualClock;
 use common::keys::key_seed;
-use common::rig::{catalog_a, default_grants, default_workers, mac_signer, mint, with_token, NOT_AFTER, T0};
+use common::rig::{callers, catalog_a, default_grants, default_workers, mac_signer, mint, with_token, worker_entry, NOT_AFTER, T0};
 use common::worker::{hello, proof, Script, TestWorker};
 use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -55,9 +55,14 @@ impl Drop for WatchdogEnv {
     }
 }
 
+/// The bastion of these tests, from which every client of the public face comes: the loopback's address, because `run`'s
+/// sockets see no other.
+const BASTION: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
 /// A relay with its live directory, for `run` or `admit`.
 struct Box_ {
     app: RelayApp,
+    cfg: Config,
     sink: Arc<MemorySink>,
     dir: tempfile::TempDir,
     ca: Ca,
@@ -107,14 +112,18 @@ fn write_agent_lists(dir: &std::path::Path) {
     write(dir, ai_env_relay::lists::AGENT_REVOKED_FILE, b"[]");
 }
 
+/// The public face at the relay's one address, the private face for `peers`.
 fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> Box_ {
+    relay_at("[::1]:0", limits, peers, with_tls, notifier)
+}
+
+/// The same with its public face at `public`.
+fn relay_at(public: &str, limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> Box_ {
     let dir = tempfile::tempdir().unwrap();
     let ca = Ca::new("test relay CA", key_seed(11));
     write(dir.path(), WORKERS_FILE, policy::render_workers(&workers_under(&ca)).unwrap().as_bytes());
     write(dir.path(), SIGNERS_FILE, policy::render_signers(&[mac_signer(NOT_AFTER)]).unwrap().as_bytes());
     write(dir.path(), GRANTS_FILE, policy::render_grants(&default_grants()).unwrap().as_bytes());
-    // The rig's peers (R-89): loopback and the two documentation ranges every test of this file dials from.
-    write(dir.path(), ai_env_relay::lists::PEERS_FILE, policy::render_peers(&common::rig::default_peers()).unwrap().as_bytes());
     write_agent_lists(dir.path());
     write(dir.path(), "fetched", format!("{T0}\n").as_bytes());
     if with_tls {
@@ -124,15 +133,56 @@ fn relay(limits: Limits, peers: &[&str], with_tls: bool, notifier: Notifier) -> 
     let sink = Arc::new(MemorySink::default());
     let cfg = Config {
         relay_id: "relay-test".into(),
-        public_addr: "127.0.0.1:0".parse().unwrap(),
+        public_addr: public.parse().unwrap(),
         private_addr: "127.0.0.1:0".parse().unwrap(),
-        private_peers: peers.iter().map(|p| p.parse().unwrap()).collect(),
+        callers: callers(&BASTION.to_string(), &peers.join(",")),
         live_dir: dir.path().to_path_buf(),
         request_log: dir.path().join("requests.log"),
+        messenger: Default::default(),
         limits,
     };
-    let app = RelayApp::new(cfg, Deps { clock: clock.clone(), sink: sink.clone(), params_key: key_seed(9), notifier }).unwrap();
-    Box_ { app, sink, dir, ca, clock }
+    let app = RelayApp::new(cfg.clone(), Deps { clock: clock.clone(), sink: sink.clone(), params_key: key_seed(9), notifier }).unwrap();
+    Box_ { app, cfg, sink, dir, ca, clock }
+}
+
+/// What the logs call a certificate.
+fn cert_word(leaf: &Leaf) -> String {
+    hex::encode(leaf.sha256())[..12].to_string()
+}
+
+/// A worker with a key and a client certificate of its own, for what counts by certificate.
+struct Holder {
+    id: String,
+    seed: u8,
+    leaf: Leaf,
+    cfg: Arc<rustls::ClientConfig>,
+}
+
+impl Holder {
+    fn word(&self) -> String {
+        cert_word(&self.leaf)
+    }
+
+    /// A new connection's handshake whose proof `breaks` or not (`handshake_of`).
+    async fn shakes(&self, app: &RelayApp, face: &PublicFace, breaks: bool) -> Result<TestWorker, Code> {
+        handshake_of(app, face, Arc::clone(&self.cfg), &self.id, self.seed, breaks).await
+    }
+}
+
+/// `N` such workers on the relay's list, beside the rig's three.
+fn holders<const N: usize>(b: &Box_) -> [Holder; N] {
+    let mut list = workers_under(&b.ca);
+    let made = std::array::from_fn(|i| {
+        let seed = 60 + i as u8;
+        let id = format!("worker-{seed}");
+        let leaf = b.ca.client_leaf(u64::from(seed), &id, key_seed(seed + 100));
+        list.push(policy::WorkerEntry { tls_fp: tls_fp(&leaf), ..worker_entry(&id, seed, &["example.alpha*"], NOT_AFTER) });
+        let cfg = client_presenting(&[&b.ca], &[&rustls::version::TLS13], &[&leaf.cert_der], &leaf);
+        Holder { id, seed, leaf, cfg }
+    });
+    write(b.dir.path(), WORKERS_FILE, policy::render_workers(&list).unwrap().as_bytes());
+    b.app.poll_files();
+    made
 }
 
 fn limits() -> Limits {
@@ -284,6 +334,28 @@ async fn the_relay_speaks_tls13_only() {
     task.await.unwrap().unwrap();
 }
 
+/// Through `run`, on a socket for both families: the public face admits the bastion's one address. Anybody else is closed with
+/// no byte written, an IPv4 caller too, which the socket shows as `::ffff:a.b.c.d`: a MicroVM's side is named in the peer
+/// line, a stranger's address is in it. The private face stays as it is.
+#[tokio::test]
+async fn the_public_face_admits_the_bastion_alone() {
+    let _serial = SERIAL.lock().await;
+    for (inside, other) in [("127.0.0.0/8", "inside"), ("10.42.1.0/24", "127.0.0.1")] {
+        let b = relay_at("[::]:0", limits(), &[inside], true, Notifier::disabled());
+        let (task, public, private) = running(&b).await;
+        assert!(public.is_ipv6() && private.is_ipv4());
+        let at = |ip: &str| SocketAddr::from((ip.parse::<IpAddr>().unwrap(), public.port()));
+        let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
+        let worker = TestWorker::open_on(channel(at("::1"), cfg).await).await.expect("the Challenge for the bastion");
+        drop(worker);
+        let refused = TcpStream::connect(at("127.0.0.1")).await.unwrap();
+        assert!(read_to_close(refused, Duration::from_secs(30)).await.is_empty(), "closed with no byte written");
+        assert_eq!(public_refusals(&b), [("not_in_peers".to_string(), other.to_string())]);
+        b.app.shutdown();
+        task.await.unwrap().unwrap();
+    }
+}
+
 /// TLS 2.
 #[tokio::test]
 async fn no_tls_material_means_no_service() {
@@ -323,7 +395,7 @@ async fn a_peer_outside_the_vm_cidr_is_dropped() {
     assert!(read_to_close(tcp, Duration::from_secs(5)).await.is_empty());
     let peers: Vec<serde_json::Value> = b.sink.lines().iter().map(|l| serde_json::from_str(l).unwrap()).filter(|v: &serde_json::Value| v["ev"] == "peer").collect();
     assert_eq!(peers.len(), 1);
-    assert_eq!((peers[0]["face"].as_str(), peers[0]["reason"].as_str()), (Some("private"), Some("not_in_peers")));
+    assert_eq!((peers[0]["face"].as_str(), peers[0]["reason"].as_str(), peers[0]["peer"].as_str()), (Some("private"), Some("not_in_peers"), Some("127.0.0.1")));
     b.app.shutdown();
     task.await.unwrap().unwrap();
 
@@ -404,7 +476,7 @@ async fn a_slow_tls_client_is_cut() {
     b.app.poll_files();
     let (_client, server) = tokio::io::duplex(1 << 16);
     let t0 = tokio::time::Instant::now();
-    assert!(b.app.admit(Face::Public, server, "198.51.100.7".parse().unwrap()).await.is_none(), "no TLS");
+    assert!(b.app.admit(Face::Public, server, BASTION).await.is_none(), "no TLS");
     assert_eq!(t0.elapsed(), Duration::from_millis(300), "cut at the relay's own limit");
     assert_eq!(peer_lines(&b, "tls_timeout").len(), 1);
 
@@ -424,64 +496,202 @@ async fn a_slow_tls_client_is_cut() {
 /// Both ends of an admitted duplex connection.
 type Admitted = (ai_env_relay::Peered<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>>, tokio_rustls::client::TlsStream<tokio::io::DuplexStream>);
 
-/// One connection through `admit` over duplex from `ip`, its TLS client run beside it; Some when admitted.
-async fn admitted(app: &RelayApp, cfg: Arc<rustls::ClientConfig>, ip: IpAddr) -> Option<Admitted> {
-    admitted_over(app, cfg, ip, 1 << 16).await
+/// One connection of the bastion's through `admit` over duplex, its TLS client run beside it; Some when admitted.
+async fn admitted(app: &RelayApp, cfg: Arc<rustls::ClientConfig>) -> Option<Admitted> {
+    admitted_over(app, cfg, 1 << 16).await
 }
 
 /// `admitted` over a pipe of `pipe` bytes each way.
-async fn admitted_over(app: &RelayApp, cfg: Arc<rustls::ClientConfig>, ip: IpAddr, pipe: usize) -> Option<Admitted> {
+async fn admitted_over(app: &RelayApp, cfg: Arc<rustls::ClientConfig>, pipe: usize) -> Option<Admitted> {
     let (client, server) = tokio::io::duplex(pipe);
     let connector = tokio_rustls::TlsConnector::from(cfg);
-    let (served, client) = tokio::join!(app.admit(Face::Public, server, ip), connector.connect(ServerName::try_from("ai-env-relay").unwrap(), client));
+    let (served, client) = tokio::join!(app.admit(Face::Public, server, BASTION), connector.connect(ServerName::try_from("ai-env-relay").unwrap(), client));
     match (served, client) {
         (Some(s), Ok(c)) => Some((s, c)),
         _ => None,
     }
 }
 
-/// TLS 6 (paused; R-2): the accept bucket and the live count per IP; after the stop, on either face, a peer line
-/// `shutting_down`. The bucket gets a token back each 3 s: on the real clock, twenty slow handshakes would earn one.
+/// One public connection that the certificate's own limits refuse, for `reason`: nothing but a finished handshake says whose
+/// it is, so it is closed after that one, with no byte and one peer line that names the certificate.
+async fn refused_after_tls(b: &Box_, cfg: &Arc<rustls::ClientConfig>, cert: &str, reason: &str) {
+    let before = cert_lines(b, reason, cert);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(cfg));
+    let (served, client) = tokio::join!(b.app.admit(Face::Public, server, BASTION), connector.connect(ServerName::try_from("ai-env-relay").unwrap(), client));
+    assert!(served.is_none(), "{cert}: {reason}");
+    let mut got = Vec::new();
+    client.expect("the client's own handshake ends first").read_to_end(&mut got).await.ok();
+    assert!(got.is_empty(), "{cert}: closed with no byte");
+    assert_eq!(cert_lines(b, reason, cert), before + 1, "{cert}: {reason}: {:?}", b.sink.lines());
+}
+
+/// The public face's peer lines for `reason` that name this certificate.
+fn cert_lines(b: &Box_, reason: &str, cert: &str) -> usize {
+    peer_lines(b, reason).iter().filter(|l| l["face"] == "public" && l["peer"] == "bastion" && l["cert"] == cert).count()
+}
+
+/// TLS 6 (paused; R-2): every worker has the bastion's address, so what one does counts against its certificate. Twenty
+/// connections of one within a minute, and its next is refused `rate_limited`, while another certificate's is admitted. Four
+/// live ones, and its fifth is refused `too_many_connections`, while nine workers, more than an address had places for once, are
+/// all connected. After the stop, on either face, a peer line `shutting_down`.
 #[tokio::test(start_paused = true)]
-async fn public_admission_limits_per_ip() {
+async fn public_admission_limits_by_certificate() {
     let _serial = SERIAL.lock().await;
     let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
     b.app.poll_files();
-    let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let one: IpAddr = "198.51.100.7".parse().unwrap();
+    let workers: [Holder; 10] = holders(&b);
+    let (busy, workers) = workers.split_first().unwrap();
     for i in 0..20 {
-        assert!(admitted(&b.app, Arc::clone(&cfg), one).await.is_some(), "connection {i} within the burst");
+        assert!(admitted(&b.app, Arc::clone(&busy.cfg)).await.is_some(), "connection {i} within the burst");
     }
-    let (mut client, server) = tokio::io::duplex(1 << 16);
     let t0 = tokio::time::Instant::now();
-    assert!(b.app.admit(Face::Public, server, one).await.is_none(), "the 21st within a minute");
+    refused_after_tls(&b, &busy.cfg, &busy.word(), "rate_limited").await;
     assert_eq!(t0.elapsed(), Duration::ZERO, "refused at once");
-    let mut got = Vec::new();
-    client.write_all(b"\x16\x03\x01").await.ok();
-    client.read_to_end(&mut got).await.ok();
-    assert!(got.is_empty(), "closed before any TLS byte");
-    assert!(admitted(&b.app, Arc::clone(&cfg), "203.0.113.9".parse().unwrap()).await.is_some(), "another IP completes");
+    let live: Vec<Admitted> = {
+        let mut live = Vec::new();
+        for worker in workers {
+            live.push(admitted(&b.app, Arc::clone(&worker.cfg)).await.expect("nine workers behind the one address, each connected"));
+        }
+        live
+    };
+    assert_eq!(live.len(), 9);
 
-    let ip: IpAddr = "198.51.100.8".parse().unwrap();
-    let mut live = Vec::new();
-    for _ in 0..8 {
-        live.push(admitted(&b.app, Arc::clone(&cfg), ip).await.expect("eight live from one IP"));
+    let ninth = &workers[8];
+    let mut more = Vec::new();
+    for _ in 0..3 {
+        more.push(admitted(&b.app, Arc::clone(&ninth.cfg)).await.expect("four live ones of one certificate"));
     }
-    assert!(admitted(&b.app, Arc::clone(&cfg), ip).await.is_none(), "the ninth live connection");
-    let reasons: Vec<String> = b.sink.lines().iter().filter(|l| l.contains("\"ev\":\"peer\"")).cloned().collect();
-    assert!(reasons.iter().any(|l| l.contains("rate_limited")) && reasons.iter().any(|l| l.contains("too_many_connections")), "{reasons:?}");
+    refused_after_tls(&b, &ninth.cfg, &ninth.word(), "too_many_connections").await;
+    drop(more);
+    assert!(admitted(&b.app, Arc::clone(&ninth.cfg)).await.is_some(), "its places are free again");
     drop(live);
 
     // R-2's first check: after the stop, on either face, a peer line `shutting_down` (with no check, `admit` still ends
     // in None, but after the TLS timeout and with another line).
     b.app.shutdown();
-    for (face, word, ip) in [(Face::Public, "public", "198.51.100.9"), (Face::Private, "private", "127.0.0.1")] {
+    for (face, word, ip, side) in [(Face::Public, "public", BASTION, "bastion"), (Face::Private, "private", "127.0.0.1".parse().unwrap(), "inside")] {
         let (_client, server) = tokio::io::duplex(1 << 16);
-        assert!(b.app.admit(face, server, ip.parse().unwrap()).await.is_none(), "{word}: nobody is admitted after the stop");
+        assert!(b.app.admit(face, server, ip).await.is_none(), "{word}: nobody is admitted after the stop");
         let lines = peer_lines(&b, "shutting_down");
-        assert!(lines.last().is_some_and(|l| l["face"] == word && l["peer"] == ip), "{word}: {lines:?}");
+        assert!(lines.last().is_some_and(|l| l["face"] == word && l["peer"] == side), "{word}: {lines:?}");
     }
     assert_eq!(peer_lines(&b, "shutting_down").len(), 2);
+}
+
+/// One silent caller of the public face: its client's end, and `admit`'s answer to it.
+fn silent_caller(app: &RelayApp) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<bool>) {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let app = app.clone();
+    (client, tokio::spawn(async move { app.admit(Face::Public, server, BASTION).await.is_some() }))
+}
+
+/// TLS 28 (paused): twelve callers that say nothing hold every place that the public face has for connections without a
+/// finished handshake. A worker is admitted at once all the same: it takes the place of the oldest, which is closed then and
+/// not at the TLS timeout, with a peer line `too_many_connections`. A new silent one follows each time, and nothing changes.
+/// The status counts those that lost their place, and none whose handshake ran out of time by itself.
+#[tokio::test(start_paused = true)]
+async fn silent_callers_keep_no_worker_out() {
+    let _serial = SERIAL.lock().await;
+    let b = relay(limits(), &["127.0.0.0/8"], true, Notifier::disabled());
+    b.app.poll_files();
+    let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
+    assert_eq!(Limits::default().public_unproven_max, 12);
+    let mut silent = std::collections::VecDeque::new();
+    for _ in 0..12 {
+        silent.push_back(silent_caller(&b.app));
+        // Each is in `admit` before the next one comes, so the first is the oldest.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(silent.iter().all(|(_, answer)| !answer.is_finished()), "all twelve have their place");
+    assert_eq!(b.app.snapshot().refused_unproven, 0);
+    for round in 1..=10u64 {
+        let t0 = tokio::time::Instant::now();
+        assert!(admitted(&b.app, Arc::clone(&cfg)).await.is_some(), "the worker gets in");
+        let (_client, answer) = silent.pop_front().unwrap();
+        assert!(!answer.await.unwrap(), "the oldest silent caller lost its place");
+        assert_eq!(t0.elapsed(), Duration::ZERO, "at once, not at a timeout");
+        assert_eq!((cert_lines(&b, "too_many_connections", "") as u64, b.app.snapshot().refused_unproven), (round, round));
+        assert!(silent.iter().all(|(_, answer)| !answer.is_finished()), "and nobody else");
+        silent.push_back(silent_caller(&b.app));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for (_client, answer) in silent {
+        assert!(!answer.await.unwrap());
+    }
+    assert_eq!(cert_lines(&b, "tls_timeout", ""), 12);
+    assert_eq!(b.app.snapshot().refused_unproven, 10, "a handshake that runs out of time is no matter of the limit");
+}
+
+/// TLS 29 (paused): the public face takes 20 new connections a second after a burst of 40, whoever they are, and closes the
+/// next one before any TLS byte. What runs does not notice: a tunnel lives on, and a call goes through it.
+#[tokio::test(start_paused = true)]
+async fn a_flood_ends_at_the_bucket_and_no_tunnel_ends_with_it() {
+    let _serial = SERIAL.lock().await;
+    let b = relay(limits(), &["10.42.1.0/24"], true, Notifier::disabled());
+    b.app.poll_files();
+    let (face, private) = (public_face(&b.app), private_face(&b.app));
+    let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
+    let flight = client_hello(&cfg);
+    let (tunnel, closed) = worker_channel(&b.app, &face, Arc::clone(&cfg)).await;
+    let mut w = TestWorker::open_on(tunnel).await.expect("the Challenge");
+    w.authenticate("worker-a", 1).await.expect("authenticated");
+    w.register(catalog_a()).await;
+    let w = w.serve(Script::echo("worker-a"));
+    installed(&b.app, 1).await;
+    let vm: IpAddr = "10.42.1.10".parse().unwrap();
+    let (channel, _closed) = vm_channel(&b.app, &private, Arc::clone(&cfg), vm).await;
+    let mut client = RelayClient::new(channel);
+
+    // A caller of the flood: gone as soon as it is in, so what refuses the next one is the bucket and not the places.
+    let knock = || async {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        drop(client);
+        assert!(b.app.admit(Face::Public, server, BASTION).await.is_none());
+    };
+    // A full bucket again, whatever the lines above took of it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut refused = b.app.snapshot().refused_unproven;
+    for (second, taken) in [40, 20, 20, 20].into_iter().enumerate() {
+        for i in 0..taken {
+            knock().await;
+            assert_eq!(b.app.snapshot().refused_unproven, refused, "second {second}, connection {i}: taken");
+        }
+        refused_before_tls(&b.app, Face::Public, &flight, BASTION).await;
+        refused += 1;
+        assert_eq!(b.app.snapshot().refused_unproven, refused);
+        let answer = common::rig::call(&mut client, &token(), "example.alpha", "get", b"{}").await.expect("the call goes through");
+        let (chunks, _) = common::rig::drain(answer).await;
+        assert!(chunks.last().is_some_and(|c| c.r#final && c.error.is_none()), "{chunks:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(w.closes().is_empty() && closed.lock().unwrap().is_none(), "the tunnel lives on");
+    assert_eq!(b.app.snapshot().tunnels, 1);
+}
+
+/// TLS 30 (paused): bans, buckets and counts live in the relay's memory alone. A certificate that is banned and has spent its
+/// bucket is admitted by the relay's next process, on the same live directory.
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_no_ban_and_no_count() {
+    let _serial = SERIAL.lock().await;
+    let b = relay(Limits { ban_faults: 1, cert_accepts_burst: 2, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
+    b.app.poll_files();
+    let [spent, bad] = holders(&b);
+    for _ in 0..2 {
+        assert!(admitted(&b.app, Arc::clone(&spent.cfg)).await.is_some());
+    }
+    refused_after_tls(&b, &spent.cfg, &spent.word(), "rate_limited").await;
+    let face = public_face(&b.app);
+    assert_eq!(bad.shakes(&b.app, &face, true).await.err(), Some(Code::Unauthenticated));
+    refused_after_tls(&b, &bad.cfg, &bad.word(), "banned").await;
+
+    let next = RelayApp::new(b.cfg.clone(), Deps { clock: b.clock.clone(), sink: b.sink.clone(), params_key: key_seed(9), notifier: Notifier::disabled() }).unwrap();
+    next.poll_files();
+    let face = public_face(&next);
+    for holder in [&spent, &bad] {
+        holder.shakes(&next, &face, false).await.expect("the new process knows nothing of it");
+    }
+    assert_eq!(next.snapshot().refused_unproven, 0);
 }
 
 /// TLS 7.
@@ -528,94 +738,60 @@ fn client_hello(cfg: &Arc<rustls::ClientConfig>) -> Vec<u8> {
     flight
 }
 
-/// One public connection through `admit`, on the paused clock, that must be refused before any TLS byte: a whole
-/// ClientHello (`flight`) already waits in the pipe, `admit` gives nothing and takes no time (as TLS 6's refusal; TLS
-/// would have waited up to `tls_handshake_timeout_ms`), and the client reads the end with no byte (a relay that began
-/// TLS answers it).
-async fn refused_before_tls(app: &RelayApp, flight: &[u8], ip: &str) {
+/// One connection from `ip` through `admit`, on the paused clock, that must be refused before any TLS byte: a whole
+/// ClientHello (`flight`) already waits in the pipe, `admit` gives nothing and takes no time (TLS would have waited up to
+/// `tls_handshake_timeout_ms`), and the client reads the end with no byte (a relay that began TLS answers it).
+async fn refused_before_tls(app: &RelayApp, face: Face, flight: &[u8], ip: IpAddr) {
     let (mut client, server) = tokio::io::duplex(1 << 16);
     client.write_all(flight).await.unwrap();
     let t0 = tokio::time::Instant::now();
-    assert!(app.admit(Face::Public, server, ip.parse().unwrap()).await.is_none(), "{ip} refused");
+    assert!(app.admit(face, server, ip).await.is_none(), "{ip} refused");
     assert_eq!(t0.elapsed(), Duration::ZERO, "{ip}: refused at once, not after a handshake");
     let mut got = Vec::new();
     client.read_to_end(&mut got).await.ok();
     assert!(got.is_empty(), "{ip}: closed before any TLS byte");
 }
 
-/// TLS 12 (R-89): the public face admits the peers file's in-force networks alone, before its per-IP state and any
-/// TLS byte. Through `run`, with no peers.json: a loopback client of the public face sends a whole ClientHello and is
-/// closed at once (within half of `tls_handshake_timeout_ms`, a minute here) with no byte written and one peer line
-/// `no_peers`, while the private face completes TLS (it never reads the file). Through `admit`, on the paused clock,
-/// with one accept a minute per address: a listed `/32` and an address inside a listed `/24` are admitted; an address
-/// beside them is refused `not_in_peers` five times and never `rate_limited` (the check precedes the bucket); a lapsed
-/// entry's address is refused; the file turned stale refuses a listed address `no_peers` while the private face still
-/// admits; `poll_files` gives eight outcomes, peers and access after tls (R-144, its absence admitted as ever). Each
-/// refusal answers no ClientHello and comes at once (`refused_before_tls`).
-#[tokio::test]
-async fn the_public_face_admits_listed_peers_only() {
+/// TLS 12 (paused): each face admits its own side alone, before its limits and before any TLS byte. The bastion is one
+/// address: its neighbour in the same /64 is a stranger. An IPv4 address that a socket for both families gives as an
+/// IPv4-mapped one is that IPv4 address. A MicroVM at the public face and the bastion at the private one are named by their
+/// side, a stranger by its address. Each face has one accept a minute here, and is asked by the wrong ones first: they take
+/// nothing of it. No file of the live directory has a say: with every list stale, both sides are admitted as before.
+#[tokio::test(start_paused = true)]
+async fn each_face_admits_its_own_side_alone() {
     let _serial = SERIAL.lock().await;
-    let b = relay(Limits { tls_handshake_timeout_ms: 60_000, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
-    std::fs::remove_file(b.dir.path().join(ai_env_relay::lists::PEERS_FILE)).unwrap();
-    let (task, public, private) = running(&b).await;
-    let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let flight = client_hello(&cfg);
-    let mut tcp = TcpStream::connect(public).await.unwrap();
-    // The relay may have closed already: then the write fails, or the close it meets resets the connection.
-    tcp.write_all(&flight).await.ok();
-    assert!(read_to_close(tcp, Duration::from_secs(30)).await.is_empty(), "closed before any handshake's wait with no byte written, the ClientHello unanswered");
-    assert_eq!(public_refusals(&b), [("no_peers".to_string(), "127.0.0.1".to_string())]);
-    tls_connect(private, Arc::clone(&cfg)).await.expect("the private face never reads the peers file");
-    let mut client = RelayClient::new(channel(private, cfg).await);
-    client.list_sources(with_token(ListSourcesRequest::default(), &token())).await.expect("a ListSources on the private face");
-    drop(client);
-    b.app.shutdown();
-    task.await.unwrap().unwrap();
-
-    tokio::time::pause();
-    let b = relay(Limits { public_accepts_burst: 1, public_accepts_per_min: 1, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
-    let lapsed = policy::PeerEntry { not_after: "2027-01-15T07:59:59Z".into(), ..common::rig::peer_entry("192.0.2.0/24", "lapsed") };
-    let until_t0 = policy::PeerEntry { not_after: "2027-01-15T08:00:00Z".into(), ..common::rig::peer_entry("203.0.113.0/24", "office") };
-    let list = [common::rig::peer_entry("198.51.100.7/32", "host"), until_t0, lapsed];
-    write(b.dir.path(), ai_env_relay::lists::PEERS_FILE, policy::render_peers(&list).unwrap().as_bytes());
+    let one = Limits { public_accepts_burst: 1, public_accepts_per_min: 1, private_accepts_burst: 1, private_accepts_per_min: 1, ..limits() };
+    let b = relay(one, &["10.42.1.0/24", "2001:db8:0:1::/64"], true, Notifier::disabled());
     let polled = b.app.poll_files();
-    let names: Vec<&str> = polled.iter().map(|(file, _)| *file).collect();
-    assert_eq!(names, ["workers", "token-signers", "grants", "tls", "peers", "access", "agent-key", "agent-revoked"]);
-    assert!(matches!(polled[4].1, ai_env_relay::files::Poll::Loaded { .. }), "{polled:?}");
-    assert_eq!(polled[5].1, ai_env_relay::files::Poll::Missing, "no access list written: {polled:?}");
+    assert_eq!(polled.iter().map(|(file, _)| *file).collect::<Vec<_>>(), ["workers", "token-signers", "grants", "tls", "access", "agent-key", "agent-revoked"]);
+    assert_eq!(polled[4].1, ai_env_relay::files::Poll::Missing, "no access list written: {polled:?}");
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
     let flight = client_hello(&cfg);
-    assert!(admitted(&b.app, Arc::clone(&cfg), "198.51.100.7".parse().unwrap()).await.is_some(), "a listed /32");
-    assert!(admitted(&b.app, Arc::clone(&cfg), "203.0.113.9".parse().unwrap()).await.is_some(), "inside a listed /24, in force through T0");
-    assert!(admitted(&b.app, Arc::clone(&cfg), "::ffff:203.0.113.10".parse().unwrap()).await.is_some(), "an IPv4-mapped address is its IPv4 address");
-    for _ in 0..5 {
-        refused_before_tls(&b.app, &flight, "198.51.100.8").await;
+    let strangers = [("::2", "::2"), ("2001:db8:0:9::17", "2001:db8:0:9::17"), ("198.51.100.8", "198.51.100.8"), ("::ffff:198.51.100.8", "198.51.100.8"), ("10.42.2.5", "10.42.2.5")];
+    let inside = [("10.42.1.10", "inside"), ("::ffff:10.42.1.10", "inside"), ("2001:db8:0:1::5", "inside")];
+    for (face, word, wrong) in [(Face::Public, "public", &inside[..]), (Face::Private, "private", &[("::1", "bastion")][..])] {
+        for (ip, said) in strangers.iter().chain(wrong) {
+            refused_before_tls(&b.app, face, &flight, ip.parse().unwrap()).await;
+            let line = peer_lines(&b, "not_in_peers").pop().expect("a peer line");
+            assert_eq!((line["face"].as_str(), line["peer"].as_str(), line["cert"].as_str()), (Some(word), Some(*said), Some("")), "{ip}");
+        }
     }
-    refused_before_tls(&b.app, &flight, "192.0.2.7").await;
-    refused_before_tls(&b.app, &flight, "2001:db8::7").await;
-    let reasons = public_refusals(&b);
-    assert_eq!(reasons.iter().filter(|(r, ip)| r == "not_in_peers" && ip == "198.51.100.8").count(), 5, "{reasons:?}");
-    assert!(reasons.contains(&("not_in_peers".to_string(), "192.0.2.7".to_string())), "the lapsed entry's address: {reasons:?}");
-    assert!(reasons.contains(&("not_in_peers".to_string(), "2001:db8::7".to_string())), "{reasons:?}");
-    assert!(reasons.iter().all(|(r, _)| r == "not_in_peers"), "never rate_limited: {reasons:?}");
-
-    // Stale: every list past its fetch's 900 s. A listed address meets `no_peers`, not its spent bucket (the peers
-    // check comes first); the private face admits as before.
+    assert!(peer_lines(&b, "rate_limited").is_empty(), "none of them took a token");
     b.clock.set(T0 + 901);
-    assert_eq!(b.app.poll_files()[4].1, ai_env_relay::files::Poll::Stale);
-    refused_before_tls(&b.app, &flight, "198.51.100.7").await;
-    assert_eq!(public_refusals(&b).last(), Some(&("no_peers".to_string(), "198.51.100.7".to_string())));
-    let (server_end, client_end) = tokio::io::duplex(1 << 16);
-    let connector = tokio_rustls::TlsConnector::from(cfg);
-    let (served, client) = tokio::join!(b.app.admit(Face::Private, server_end, "127.0.0.1".parse().unwrap()), connector.connect(ServerName::try_from("ai-env-relay").unwrap(), client_end));
-    assert!(served.is_some() && client.is_ok(), "the private face never reads the peers file");
+    assert_eq!(b.app.poll_files()[0].1, ai_env_relay::files::Poll::Stale);
+    assert!(admitted(&b.app, Arc::clone(&cfg)).await.is_some(), "the bastion, which is asked nothing else");
+    assert!(admitted_private(&b.app, Arc::clone(&cfg), "::ffff:10.42.1.10".parse().unwrap()).await.is_some(), "a MicroVM");
+    refused_before_tls(&b.app, Face::Public, &flight, BASTION).await;
+    refused_before_tls(&b.app, Face::Private, &flight, "2001:db8:0:1::5".parse().unwrap()).await;
+    let lines = peer_lines(&b, "rate_limited");
+    let said: Vec<_> = lines.iter().map(|l| (l["face"].as_str().unwrap(), l["peer"].as_str().unwrap())).collect();
+    assert_eq!(said, [("public", "bastion"), ("private", "inside")], "each face's one accept is its own side's");
 }
 
-/// TLS 13 (R-91, R-144): `ai-env-relay check`, the built binary, on a temporary env file and live directory: eight lines in
-/// poll order, the fifth `peers.json: loaded version=<16 hex> entries=1 age_s=<n>`, the sixth `access.json: loaded
-/// version=<16 hex> entries=1 age_s=<n>`, exit 0 with every file loaded and every list fresh. access.json, agent-key.json
-/// or agent-revoked.json refused: its line says so, the other seven stand, and the exit is 1; removed: `FILE: missing` and
-/// the exit is 0, the state of each until its first write. Every list stale, those among them: the exit is 1. peers.json
+/// TLS 13 (R-91, R-144): `ai-env-relay check`, the built binary, on a temporary env file and live directory: seven lines in
+/// poll order and one for the messenger, the fifth `access.json: loaded version=<16 hex> entries=1 age_s=<n>`, exit 0 with every file loaded and every list fresh. access.json, agent-key.json
+/// or agent-revoked.json refused: its line says so, the other six stand, and the exit is 1; removed: `FILE: missing` and
+/// the exit is 0, the state of each until its first write. Every list stale, those among them: the exit is 1. token-signers.json
 /// refused, then removed: its line says so, the others stand, and the exit is 1. No line holds a value of a list.
 #[tokio::test]
 async fn check_prints_one_line_per_live_file() {
@@ -628,8 +804,6 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, SIGNERS_FILE, policy::render_signers(&[mac_signer(NOT_AFTER)]).unwrap().as_bytes());
     write(&live, GRANTS_FILE, policy::render_grants(&default_grants()).unwrap().as_bytes());
     write(&live, TLS_FILE, certs::tls_pem(&leaf(&ca, 1, 12), &ca).as_bytes());
-    let peers = policy::render_peers(&[common::rig::peer_entry("198.51.100.0/24", "office")]).unwrap();
-    write(&live, ai_env_relay::lists::PEERS_FILE, peers.as_bytes());
     let access = policy::render_access(&[common::rig::access_entry(common::rig::CHAT, &["g-all"])]).unwrap();
     write(&live, ai_env_relay::lists::ACCESS_FILE, access.as_bytes());
     write_agent_lists(&live);
@@ -638,32 +812,29 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, "fetched", format!("{now}\n").as_bytes());
     let env = dir.path().join("relay.env");
     let vars = format!(
-        "AI_ENV_RELAY_PUBLIC_ADDR=127.0.0.1:0\nAI_ENV_RELAY_PRIVATE_ADDR=127.0.0.1:0\nAI_ENV_RELAY_PRIVATE_PEERS=127.0.0.0/8\nAI_ENV_RELAY_LIVE_DIR={}\nAI_ENV_RELAY_REQUEST_LOG={}\n",
+        "AI_ENV_RELAY_PUBLIC_ADDR=127.0.0.1:0\nAI_ENV_RELAY_PRIVATE_ADDR=127.0.0.1:0\nAI_ENV_RELAY_PRIVATE_PEERS=127.0.0.0/8\nAI_ENV_RELAY_BASTION=::1\nAI_ENV_RELAY_LIVE_DIR={}\nAI_ENV_RELAY_REQUEST_LOG={}\n",
         live.display(),
         dir.path().join("requests.log").display()
     );
-    std::fs::write(&env, vars).unwrap();
+    std::fs::write(&env, &vars).unwrap();
     let check = || {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ai-env-relay")).arg("check").arg("--env-file").arg(&env).output().expect("the built binary runs");
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     let access_file = ai_env_relay::lists::ACCESS_FILE;
     let agent_files = [ai_env_relay::lists::AGENT_KEY_FILE, ai_env_relay::lists::AGENT_REVOKED_FILE];
-    let files = [WORKERS_FILE, SIGNERS_FILE, GRANTS_FILE, TLS_FILE, ai_env_relay::lists::PEERS_FILE, access_file, agent_files[0], agent_files[1]];
+    let files = [WORKERS_FILE, SIGNERS_FILE, GRANTS_FILE, TLS_FILE, access_file, agent_files[0], agent_files[1]];
     // Every file loaded but the one at `but`.
     let others_stand = |lines: &[&str], but: usize| lines.iter().zip(files).enumerate().all(|(i, (line, file))| i == but || line.starts_with(&format!("{file}: loaded ")));
 
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 8, "{stdout}");
-    assert!(others_stand(&lines, 8), "poll order: {stdout}");
-    let version = ai_env_relay::files::content_version(peers.as_bytes());
-    let fifth = lines[4].strip_prefix(&format!("peers.json: loaded version={version:016x} entries=1 age_s=")).unwrap_or_else(|| panic!("{stdout}"));
-    assert!(fifth.parse::<u64>().is_ok_and(|age| age < 600), "a fresh list's age: {stdout}");
+    assert!(others_stand(&lines, 7), "poll order: {stdout}");
     let version = ai_env_relay::files::content_version(access.as_bytes());
-    let sixth = lines[5].strip_prefix(&format!("access.json: loaded version={version:016x} entries=1 age_s=")).unwrap_or_else(|| panic!("{stdout}"));
-    assert!(sixth.parse::<u64>().is_ok_and(|age| age < 600), "a fresh list's age: {stdout}");
-    for (line, entries) in lines[6..].iter().zip([1, 0]) {
+    let fifth = lines[4].strip_prefix(&format!("access.json: loaded version={version:016x} entries=1 age_s=")).unwrap_or_else(|| panic!("{stdout}"));
+    assert!(fifth.parse::<u64>().is_ok_and(|age| age < 600), "a fresh list's age: {stdout}");
+    for (line, entries) in lines[5..].iter().zip([1, 0]) {
         assert!(line.contains(&format!(" entries={entries} age_s=")), "{stdout}");
     }
     let agent_key = common::rig::agent_entry(&[], &[]);
@@ -671,8 +842,16 @@ async fn check_prints_one_line_per_live_file() {
     assert!(values.iter().all(|v| !stdout.contains(v)), "no value of a list: {stdout}");
     assert_eq!(code, Some(0), "{stdout}");
 
+    // The messenger's line is the last one, and no fault of its settings changes the exit.
+    assert_eq!(lines[7], "messenger: none");
+    std::fs::write(&env, format!("{vars}AI_ENV_RELAY_MESSENGER_ADDR=[::]:8443\nAI_ENV_RELAY_MESSENGER_REGION=xx\n")).unwrap();
+    let (code, stdout) = check();
+    let line = stdout.lines().last().unwrap();
+    assert!(line.starts_with("messenger: off (not set: AI_ENV_RELAY_MESSENGER_TABLE, ") && code == Some(0), "{code:?}: {stdout}");
+    std::fs::write(&env, &vars).unwrap();
+
     // An agent list: refused, exit 1; missing, exit 0.
-    for (at, file) in [(6, agent_files[0]), (7, agent_files[1])] {
+    for (at, file) in [(5, agent_files[0]), (6, agent_files[1])] {
         let good = std::fs::read(live.join(file)).unwrap();
         write(&live, file, b"[");
         let (code, stdout) = check();
@@ -692,8 +871,8 @@ async fn check_prints_one_line_per_live_file() {
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 8, "{stdout}");
-    assert_eq!(lines[5], "access.json: refused (access: not a JSON array (line 1, column 1))");
-    assert!(others_stand(&lines, 5), "{stdout}");
+    assert_eq!(lines[4], "access.json: refused (access: not a JSON array (line 1, column 1))");
+    assert!(others_stand(&lines, 4), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
 
     // Missing: exit 0.
@@ -701,8 +880,8 @@ async fn check_prints_one_line_per_live_file() {
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 8, "{stdout}");
-    assert_eq!(lines[5], "access.json: missing");
-    assert!(others_stand(&lines, 5), "{stdout}");
+    assert_eq!(lines[4], "access.json: missing");
+    assert!(others_stand(&lines, 4), "{stdout}");
     assert_eq!(code, Some(0), "{stdout}");
 
     // Stale: `fetched` is every list's, so the exit is 1 for all of them.
@@ -710,23 +889,23 @@ async fn check_prints_one_line_per_live_file() {
     write(&live, "fetched", format!("{}\n", now - 901).as_bytes());
     let (code, stdout) = check();
     assert_eq!(code, Some(1), "{stdout}");
-    assert!(stdout.lines().nth(5).is_some_and(|l| l.starts_with("access.json: loaded ")), "{stdout}");
+    assert!(stdout.lines().nth(4).is_some_and(|l| l.starts_with("access.json: loaded ")), "{stdout}");
     write(&live, "fetched", format!("{now}\n").as_bytes());
 
-    write(&live, ai_env_relay::lists::PEERS_FILE, b"[");
+    write(&live, SIGNERS_FILE, b"[");
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 8, "{stdout}");
-    assert_eq!(lines[4], "peers.json: refused (peers: not a JSON array (line 1, column 1))");
-    assert!(others_stand(&lines, 4), "{stdout}");
+    assert_eq!(lines[1], "token-signers.json: refused (token-signers: not a JSON array (line 1, column 1))");
+    assert!(others_stand(&lines, 1), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
 
-    std::fs::remove_file(live.join(ai_env_relay::lists::PEERS_FILE)).unwrap();
+    std::fs::remove_file(live.join(SIGNERS_FILE)).unwrap();
     let (code, stdout) = check();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 8, "{stdout}");
-    assert_eq!(lines[4], "peers.json: missing");
-    assert!(others_stand(&lines, 4), "{stdout}");
+    assert_eq!(lines[1], "token-signers.json: missing");
+    assert!(others_stand(&lines, 1), "{stdout}");
     assert_eq!(code, Some(1), "{stdout}");
 }
 
@@ -779,9 +958,9 @@ impl AsyncWrite for Watched {
     }
 }
 
-/// A worker's HTTP/2 channel over one connection admitted from `ip` and served on `face`, and its close's instant.
-async fn worker_channel(app: &RelayApp, face: &PublicFace, cfg: Arc<rustls::ClientConfig>, ip: &str) -> (Channel, Closed) {
-    let (served, client) = admitted(app, cfg, ip.parse().unwrap()).await.expect("admitted");
+/// A worker's HTTP/2 channel over one connection admitted and served on `face`, and its close's instant.
+async fn worker_channel(app: &RelayApp, face: &PublicFace, cfg: Arc<rustls::ClientConfig>) -> (Channel, Closed) {
+    let (served, client) = admitted(app, cfg).await.expect("admitted");
     served_channel(face, served, client).await
 }
 
@@ -829,9 +1008,9 @@ async fn closed_at(closed: &Closed) -> tokio::time::Instant {
 }
 
 /// TLS 8 (paused): a public connection with no `Open` within `handshake_timeout_ms` (5 s) of its TLS accept is closed
-/// then, not before, with a peer line `open_timeout`, and its slot is free again (R-2, R-2a): from one IP, eight idle
-/// connections are served and watched, and a ninth is refused; at 5 s the eight are closed and no longer watched,
-/// and a ninth is admitted.
+/// then, not before, with a peer line `open_timeout`, and its slot is free again (R-2, R-2a): four idle connections
+/// of one certificate are served and watched, and a fifth is refused; at 5 s the four are closed and no longer watched,
+/// and a fifth is admitted.
 #[tokio::test(start_paused = true)]
 async fn an_idle_public_connection_is_closed_and_frees_its_slot() {
     let _serial = SERIAL.lock().await;
@@ -839,16 +1018,15 @@ async fn an_idle_public_connection_is_closed_and_frees_its_slot() {
     b.app.poll_files();
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let ip: IpAddr = "198.51.100.7".parse().unwrap();
     let t0 = tokio::time::Instant::now();
     let mut idle = Vec::new();
-    for _ in 0..8 {
-        let (served, client) = admitted(&b.app, Arc::clone(&cfg), ip).await.expect("eight from one IP");
+    for _ in 0..4 {
+        let (served, client) = admitted(&b.app, Arc::clone(&cfg)).await.expect("four of one certificate");
         face.send(Ok(served)).unwrap();
         idle.push(client);
     }
-    assert!(admitted(&b.app, Arc::clone(&cfg), ip).await.is_none(), "a ninth while the eight are up");
-    watching(&b.app, 8).await;
+    assert!(admitted(&b.app, Arc::clone(&cfg)).await.is_none(), "a fifth while the four are up");
+    watching(&b.app, 4).await;
     for mut client in idle {
         // The relay's SETTINGS, then the connection's end (with no close_notify: an error, or none).
         let mut rest = Vec::new();
@@ -857,9 +1035,9 @@ async fn an_idle_public_connection_is_closed_and_frees_its_slot() {
     }
     assert_eq!(b.app.public_conns(), 0, "each watch ended with its cut");
     let lines = open_timeouts(&b);
-    assert_eq!(lines.len(), 8, "{lines:?}");
-    assert!(lines.iter().all(|l| l.contains("\"face\":\"public\"") && l.contains("\"peer\":\"198.51.100.7\"")), "{lines:?}");
-    assert!(admitted(&b.app, cfg, ip).await.is_some(), "the slots are free again: a ninth is admitted");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(cert_lines(&b, "open_timeout", &cert_word(&client_leaf(&b.ca, 1))), 4, "each names the certificate: {lines:?}");
+    assert!(admitted(&b.app, cfg).await.is_some(), "the slots are free again: a fifth is admitted");
 }
 
 /// TLS 9 (paused): a public connection closes 1 s after its tunnel ends, and never while the tunnel lives (R-2a). A
@@ -875,7 +1053,7 @@ async fn a_public_connection_closes_after_its_tunnel_and_never_before() {
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
 
-    let (channel, closed) = worker_channel(&b.app, &face, Arc::clone(&cfg), "198.51.100.7").await;
+    let (channel, closed) = worker_channel(&b.app, &face, Arc::clone(&cfg)).await;
     let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
     let h = hello("worker-a", 1);
     let mut p = proof(&w.challenge, &h, 1);
@@ -887,7 +1065,7 @@ async fn a_public_connection_closes_after_its_tunnel_and_never_before() {
     assert_eq!(closed_at(&closed).await - ended, Duration::from_secs(1), "closed 1 s after the tunnel's end");
     assert_eq!(b.app.public_conns(), 0, "the watch ended with its cut");
 
-    let (channel, closed) = worker_channel(&b.app, &face, cfg, "198.51.100.8").await;
+    let (channel, closed) = worker_channel(&b.app, &face, cfg).await;
     let accepted = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(4900)).await;
     let mut a = TestWorker::open_on(channel).await.expect("an Open before the deadline");
@@ -925,7 +1103,7 @@ async fn a_public_connection_is_watched_from_its_accept_to_its_end() {
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
 
     let t0 = tokio::time::Instant::now();
-    let (served, client) = admitted(&b.app, Arc::clone(&cfg), "198.51.100.7".parse().unwrap()).await.expect("admitted");
+    let (served, client) = admitted(&b.app, Arc::clone(&cfg)).await.expect("admitted");
     face.send(Ok(served)).unwrap();
     watching(&b.app, 1).await;
     tokio::time::sleep_until(t0 + Duration::from_secs(1)).await;
@@ -936,7 +1114,7 @@ async fn a_public_connection_is_watched_from_its_accept_to_its_end() {
     tokio::time::sleep_until(t0 + Duration::from_secs(6)).await;
     assert!(open_timeouts(&b).is_empty(), "a connection that ended before its deadline has no open_timeout line");
 
-    let (served, mut client) = admitted(&b.app, cfg, "198.51.100.8".parse().unwrap()).await.expect("admitted");
+    let (served, mut client) = admitted(&b.app, cfg).await.expect("admitted");
     let accepted = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_secs(3)).await;
     face.send(Ok(served)).unwrap();
@@ -945,7 +1123,7 @@ async fn a_public_connection_is_watched_from_its_accept_to_its_end() {
     assert_eq!(accepted.elapsed(), Duration::from_secs(5), "the deadline counts from the TLS accept, not from the face's take");
     assert_eq!(b.app.public_conns(), 0);
     let lines = open_timeouts(&b);
-    assert!(lines.len() == 1 && lines[0].contains("\"peer\":\"198.51.100.8\""), "{lines:?}");
+    assert_eq!((lines.len(), cert_lines(&b, "open_timeout", &cert_word(&client_leaf(&b.ca, 1)))), (1, 1), "{lines:?}");
 }
 
 /// TLS 11 (paused): an `Open` at 4.9 s after the TLS accept gets no fresh 5 s (F24): its `Hello` and `AuthProof` share
@@ -959,7 +1137,7 @@ async fn an_open_late_in_its_window_gets_no_fresh_budget() {
     b.app.poll_files();
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let (channel, closed) = worker_channel(&b.app, &face, cfg, "198.51.100.7").await;
+    let (channel, closed) = worker_channel(&b.app, &face, cfg).await;
     let accepted = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(4900)).await;
     let mut w = TestWorker::open_on(channel).await.expect("an Open before the deadline gets its Challenge");
@@ -1023,17 +1201,22 @@ fn peer_lines(b: &Box_, reason: &str) -> Vec<serde_json::Value> {
     b.sink.lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|v| v["ev"] == "peer" && v["reason"] == reason).collect()
 }
 
-/// The tunnel lines of `ip` so far.
-fn tunnel_lines(b: &Box_, ip: &str) -> Vec<serde_json::Value> {
-    b.sink.lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|v| v["ev"] == "tunnel" && v["peer"] == ip).collect()
+/// The tunnel lines of this certificate so far, all of them the bastion's.
+fn tunnel_lines(b: &Box_, cert: &str) -> Vec<serde_json::Value> {
+    b.sink.lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|v| v["ev"] == "tunnel" && v["peer"] == "bastion" && v["cert"] == cert).collect()
 }
 
-/// A handshake from `ip` whose proof `breaks` or not; its end, 16 (the AuthOk when it authenticates).
-async fn handshake(app: &RelayApp, face: &PublicFace, cfg: Arc<rustls::ClientConfig>, ip: &str, breaks: bool) -> Result<TestWorker, Code> {
-    let (channel, _closed) = worker_channel(app, face, cfg, ip).await;
+/// `worker-a`'s handshake on a new connection (`handshake_of`).
+async fn handshake(app: &RelayApp, face: &PublicFace, cfg: Arc<rustls::ClientConfig>, breaks: bool) -> Result<TestWorker, Code> {
+    handshake_of(app, face, cfg, "worker-a", 1, breaks).await
+}
+
+/// This worker's handshake on a new connection, whose proof `breaks` or not; its end, 16 (the AuthOk when it authenticates).
+async fn handshake_of(app: &RelayApp, face: &PublicFace, cfg: Arc<rustls::ClientConfig>, id: &str, seed: u8, breaks: bool) -> Result<TestWorker, Code> {
+    let (channel, _closed) = worker_channel(app, face, cfg).await;
     let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
-    let h = hello("worker-a", 1);
-    let mut p = proof(&w.challenge, &h, 1);
+    let h = hello(id, seed);
+    let mut p = proof(&w.challenge, &h, seed);
     if breaks {
         p.signature[0] ^= 1;
     }
@@ -1046,173 +1229,137 @@ async fn handshake(app: &RelayApp, face: &PublicFace, cfg: Arc<rustls::ClientCon
     }
 }
 
-/// TLS 14 (paused, through `admit`): twenty faults ban an address for `ban_s` (R-98 to R-102). Twenty bad handshakes
-/// (`bad_signature`) from one address, then its next connection is refused `banned` before any TLS byte, with a peer
-/// line `banned`; another address authenticates; `ban_s` later the first authenticates. An `open_timeout` counts.
-/// Never a fault, 25 times each from an address of its own: a refusal while the workers file is not loaded
-/// (`not_loaded`, at `open()`, R-126) or stale (`no_peers` at admission, `stale` for a connection admitted before), a client's end of
-/// stream after its `Hello` (`eof`), and a TCP connection closed before any byte (a peer line `tls_failed`). R-102's TLS faults ban too (review B finding 6), each set from
-/// an address of its own: 20 connections that send one byte and fail TLS (`tls_failed`), and 20 that send nothing
-/// until the TLS timeout (`tls_timeout`). R-98's exemption, through `Tunnel::run`: an address holding a live tunnel takes 25
-/// bad handshakes and is still admitted, with no `banned` line; `ban_window_s` and a second after its tunnel's end,
-/// twenty bad handshakes ban it.
+/// TLS 14 (paused, through `admit`): twenty faults ban a certificate for `ban_s` (R-98 to R-102), and nobody else, though
+/// everybody comes from one address. Twenty bad handshakes (`bad_signature`) of one certificate, and its next connection is
+/// refused `banned` once its handshake has said whose it is; another certificate authenticates beside it, and `ban_s` later the
+/// first one does. An `open_timeout` counts, and an undecodable frame before `AuthOk` (`malformed`). Never a fault, 25 times
+/// each of a certificate of its own: a refusal while the workers file is not loaded (`not_loaded`, at `open()`, R-126) or
+/// stale (at `open()`, and at the Hello of a connection opened before), and a client's end of stream after its `Hello`
+/// (`eof`). Nobody's fault, 25 times each: a connection closed before any byte, one with a byte that is no TLS, one that is
+/// silent until the TLS timeout. They have no certificate, so every worker is admitted after them. R-98's exemption, through
+/// `Tunnel::run`: a certificate with a live tunnel takes 25 bad handshakes and is still admitted, with no `banned` line;
+/// `ban_window_s` and a second after its tunnel's end, twenty bad handshakes ban it.
 #[tokio::test(start_paused = true)]
-async fn twenty_faults_ban_an_address_for_ban_s() {
+async fn twenty_faults_ban_a_certificate_for_ban_s() {
     let _serial = SERIAL.lock().await;
-    // R-2's bucket and live counts out of the way: the ban is the subject.
-    let l = Limits { public_accepts_burst: 1000, public_accepts_per_min: 6000, public_conns_per_ip: 1024, public_conns_max: 4096, ..limits() };
+    // R-2's buckets and live counts out of the way: the ban is the subject.
+    let l = Limits { public_accepts_burst: 1000, public_accepts_per_min: 6000, cert_accepts_burst: 1000, cert_accepts_per_min: 6000, cert_conns_max: 1024, public_conns_max: 4096, ..limits() };
     let b = relay(l, &["127.0.0.0/8"], true, Notifier::disabled());
     b.app.poll_files();
+    let [a, other, c, d, e, f, j, k]: [Holder; 8] = holders(&b);
     let face = public_face(&b.app);
-    let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let banned = |b: &Box_, ip: &str| peer_lines(b, "banned").iter().filter(|l| l["peer"] == ip && l["face"] == "public").count();
 
-    let a = "198.51.100.7";
     for i in 0..20 {
-        assert_eq!(handshake(&b.app, &face, Arc::clone(&cfg), a, true).await.err(), Some(Code::Unauthenticated), "bad handshake {i}");
+        assert_eq!(a.shakes(&b.app, &face, true).await.err(), Some(Code::Unauthenticated), "bad handshake {i}");
     }
-    let (mut client, server) = tokio::io::duplex(1 << 16);
-    assert!(b.app.admit(Face::Public, server, a.parse().unwrap()).await.is_none(), "the 21st connection is refused");
-    let mut got = Vec::new();
-    client.read_to_end(&mut got).await.ok();
-    assert!(got.is_empty(), "refused before any TLS byte");
-    assert_eq!(banned(&b, a), 1);
-    handshake(&b.app, &face, Arc::clone(&cfg), "203.0.113.9", false).await.expect("another address authenticates");
+    refused_after_tls(&b, &a.cfg, &a.word(), "banned").await;
+    other.shakes(&b.app, &face, false).await.expect("another certificate authenticates from the same address");
     tokio::time::sleep(Duration::from_secs(u64::from(Limits::default().ban_s))).await;
-    handshake(&b.app, &face, Arc::clone(&cfg), a, false).await.expect("ban_s later the first authenticates");
+    a.shakes(&b.app, &face, false).await.expect("ban_s later the first authenticates");
 
     // Nineteen bad handshakes and one connection with no `Open`: the `open_timeout` is the twentieth fault.
-    let c = "198.51.100.20";
     for _ in 0..19 {
-        assert!(handshake(&b.app, &face, Arc::clone(&cfg), c, true).await.is_err());
+        assert!(c.shakes(&b.app, &face, true).await.is_err());
     }
-    let (served, mut idle) = admitted(&b.app, Arc::clone(&cfg), c.parse().unwrap()).await.expect("admitted after 19 faults");
+    let (served, mut idle) = admitted(&b.app, Arc::clone(&c.cfg)).await.expect("admitted after 19 faults");
     face.send(Ok(served)).unwrap();
     let mut rest = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(60), idle.read_to_end(&mut rest)).await.expect("cut at open_timeout");
-    assert!(admitted(&b.app, Arc::clone(&cfg), c.parse().unwrap()).await.is_none(), "banned by its open_timeout");
-    assert_eq!(banned(&b, c), 1);
+    refused_after_tls(&b, &c.cfg, &c.word(), "banned").await;
 
     // The relay's own refusals: the workers file missing, then stale.
-    let (d, e, f, g) = ("198.51.100.21", "198.51.100.22", "198.51.100.23", "198.51.100.24");
     let workers = std::fs::read(b.dir.path().join(WORKERS_FILE)).unwrap();
     std::fs::remove_file(b.dir.path().join(WORKERS_FILE)).unwrap();
     b.app.poll_files();
     for _ in 0..25 {
-        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&cfg), d).await;
+        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&d.cfg)).await;
         assert_eq!(TestWorker::open_on(channel).await.err().map(|s| s.code()), Some(Code::Unauthenticated), "not_loaded");
     }
-    let lines = tunnel_lines(&b, d);
+    let lines = tunnel_lines(&b, &d.word());
     assert!(!lines.is_empty() && lines.iter().all(|l| l["reason"] == "not_loaded" && l["worker"] == ""), "refused at `open()`: {lines:?}");
     write(b.dir.path(), WORKERS_FILE, &workers);
-    b.app.poll_files();
-    // Stale: `fetched` is the peers file's too, so nobody new is admitted (R-89's `no_peers`) ...
-    b.clock.set(T0 + 901);
-    b.app.poll_files();
-    for _ in 0..25 {
-        assert!(admitted(&b.app, Arc::clone(&cfg), e.parse().unwrap()).await.is_none(), "no_peers");
-    }
-    assert_eq!(peer_lines(&b, "no_peers").iter().filter(|l| l["peer"] == e).count(), 25);
-    // ... and a connection admitted before that meets the workers file's own refusal at its Hello.
     for _ in 0..25 {
         b.clock.set(T0);
         b.app.poll_files();
-        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&cfg), e).await;
+        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&e.cfg)).await;
         let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
         b.clock.set(T0 + 901);
         b.app.poll_files();
-        let h = hello("worker-a", 1);
-        let p = proof(&w.challenge, &h, 1);
+        let h = hello(&e.id, e.seed);
+        let p = proof(&w.challenge, &h, e.seed);
         w.send(worker_frame::Msg::Hello(h)).await;
         w.send(worker_frame::Msg::AuthProof(p)).await;
         assert_eq!(w.next().await.expect_err("stale").code(), Code::Unauthenticated);
+        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&e.cfg)).await;
+        assert_eq!(TestWorker::open_on(channel).await.err().map(|s| s.code()), Some(Code::Unauthenticated), "stale at `open()`");
     }
-    let lines = tunnel_lines(&b, e);
-    assert!(!lines.is_empty() && lines.iter().all(|l| l["reason"] == "stale" && l["worker"] == "worker-a"), "`open()` ran while fresh, so each Hello met `stale`: {lines:?}");
+    let lines = tunnel_lines(&b, &e.word());
+    assert!(!lines.is_empty() && lines.iter().all(|l| l["reason"] == "stale"), "{lines:?}");
     write(b.dir.path(), "fetched", format!("{}\n", T0 + 901).as_bytes());
     b.app.poll_files();
     // A client's end of stream after its Hello.
     for _ in 0..25 {
-        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&cfg), f).await;
+        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&f.cfg)).await;
         let w = TestWorker::open_on(channel).await.expect("the Challenge");
-        w.send(worker_frame::Msg::Hello(hello("worker-a", 1))).await;
+        w.send(worker_frame::Msg::Hello(hello(&f.id, f.seed))).await;
         let TestWorker { out, mut inbound, .. } = w;
         drop(out);
         assert_eq!(inbound.message().await.expect_err("eof: 16").code(), Code::Unauthenticated);
     }
-    // TCP connections closed before any byte (a bare probe, `relay status`'s among them).
+    // Callers that prove no certificate: closed before any byte (a bare probe, `relay status`'s among them), one byte that is
+    // no TLS, and silence until the TLS timeout.
+    for sent in [&b""[..], &b"x"[..]] {
+        for _ in 0..25 {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            client.write_all(sent).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(b.app.admit(Face::Public, server, BASTION).await.is_none(), "no TLS");
+        }
+    }
+    assert_eq!(cert_lines(&b, "tls_failed", ""), 50);
     for _ in 0..25 {
-        let (client, server) = tokio::io::duplex(1 << 16);
-        drop(client);
-        assert!(b.app.admit(Face::Public, server, g.parse().unwrap()).await.is_none());
-    }
-    assert_eq!(peer_lines(&b, "tls_failed").iter().filter(|l| l["peer"] == g).count(), 25);
-    for ip in [d, e, f, g] {
-        handshake(&b.app, &face, Arc::clone(&cfg), ip, false).await.unwrap_or_else(|code| panic!("{ip} was banned: {code:?}"));
-    }
-    assert_eq!(peer_lines(&b, "banned").len(), 2, "only the first two addresses were ever banned");
-
-    // The TLS faults: one byte, then the client's end; then silence until the TLS timeout.
-    let (h, i) = ("198.51.100.25", "198.51.100.26");
-    for _ in 0..20 {
-        let (mut client, server) = tokio::io::duplex(1 << 16);
-        client.write_all(b"x").await.unwrap();
-        client.shutdown().await.unwrap();
-        assert!(b.app.admit(Face::Public, server, h.parse().unwrap()).await.is_none(), "one byte and no TLS");
-    }
-    assert_eq!(peer_lines(&b, "tls_failed").iter().filter(|l| l["peer"] == h).count(), 20);
-    for _ in 0..20 {
         let (_client, server) = tokio::io::duplex(1 << 16);
         let start = tokio::time::Instant::now();
-        assert!(b.app.admit(Face::Public, server, i.parse().unwrap()).await.is_none(), "no TLS");
+        assert!(b.app.admit(Face::Public, server, BASTION).await.is_none(), "no TLS");
         assert_eq!(start.elapsed(), Duration::from_millis(u64::from(Limits::default().tls_handshake_timeout_ms)), "cut at the TLS timeout");
     }
-    assert_eq!(peer_lines(&b, "tls_timeout").iter().filter(|l| l["peer"] == i).count(), 20);
-    for ip in [h, i] {
-        let (mut client, server) = tokio::io::duplex(1 << 16);
-        assert!(b.app.admit(Face::Public, server, ip.parse().unwrap()).await.is_none(), "{ip}: refused");
-        let mut got = Vec::new();
-        client.read_to_end(&mut got).await.ok();
-        assert!(got.is_empty(), "{ip}: refused before any TLS byte");
-        assert_eq!(banned(&b, ip), 1, "{ip}: banned by its TLS faults");
+    assert!(cert_lines(&b, "tls_timeout", "") > 0);
+    for holder in [&d, &e, &f] {
+        holder.shakes(&b.app, &face, false).await.unwrap_or_else(|code| panic!("{} was banned: {code:?}", holder.id));
     }
+    assert_eq!(peer_lines(&b, "banned").len(), 2, "only the first two certificates were ever banned");
 
     // A frame that does not decode before AuthOk (here a Hello over `catalog_max_bytes`) is `malformed`, a fault: 20
-    // of them ban their address.
-    let j = "198.51.100.27";
+    // of them ban their certificate.
     for _ in 0..20 {
-        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&cfg), j).await;
+        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&j.cfg)).await;
         let w = TestWorker::open_on(channel).await.expect("the Challenge");
-        let mut h = hello("worker-a", 1);
+        let mut h = hello(&j.id, j.seed);
         h.public_key = vec![0; 300_000];
         w.send(worker_frame::Msg::Hello(h)).await;
         let TestWorker { out, mut inbound, .. } = w;
         assert_eq!(inbound.message().await.expect_err("refused").code(), Code::Unauthenticated);
         drop(out);
     }
-    let lines: Vec<String> = b.sink.lines().into_iter().filter(|l| l.contains("\"ev\":\"tunnel\"") && l.contains(&format!("\"peer\":\"{j}\""))).collect();
-    assert!(lines.len() == 20 && lines.iter().all(|l| l.contains("\"reason\":\"malformed\"")), "{lines:?}");
-    let (_client, server) = tokio::io::duplex(1 << 16);
-    assert!(b.app.admit(Face::Public, server, j.parse().unwrap()).await.is_none());
-    assert_eq!(banned(&b, j), 1, "banned by its undecodable frames");
+    let lines = tunnel_lines(&b, &j.word());
+    assert!(lines.len() == 20 && lines.iter().all(|l| l["reason"] == "malformed"), "{lines:?}");
+    refused_after_tls(&b, &j.cfg, &j.word(), "banned").await;
 
     // R-98's exemption, wired: `Tunnel::run`'s `Exempt`, at the tunnel's AuthOk and at its end.
-    let k = "198.51.100.28";
-    let w = handshake(&b.app, &face, Arc::clone(&cfg), k, false).await.expect("authenticated");
+    let w = k.shakes(&b.app, &face, false).await.expect("authenticated");
     w.register(catalog_a()).await;
     installed(&b.app, 1).await;
     for i in 0..25 {
-        assert_eq!(handshake(&b.app, &face, Arc::clone(&cfg), k, true).await.err(), Some(Code::Unauthenticated), "bad handshake {i} beside a live tunnel");
+        assert_eq!(k.shakes(&b.app, &face, true).await.err(), Some(Code::Unauthenticated), "bad handshake {i} beside a live tunnel");
     }
-    assert!(admitted(&b.app, Arc::clone(&cfg), k.parse().unwrap()).await.is_some(), "a live tunnel's address is never banned");
-    assert_eq!(banned(&b, k), 0);
+    assert!(admitted(&b.app, Arc::clone(&k.cfg)).await.is_some(), "a live tunnel's certificate is never banned");
+    assert_eq!(cert_lines(&b, "banned", &k.word()), 0);
     drop(w);
     tokio::time::sleep(Duration::from_secs(u64::from(Limits::default().ban_window_s) + 1)).await;
     for i in 0..20 {
-        assert_eq!(handshake(&b.app, &face, Arc::clone(&cfg), k, true).await.err(), Some(Code::Unauthenticated), "bad handshake {i} after its tunnel's window");
+        assert_eq!(k.shakes(&b.app, &face, true).await.err(), Some(Code::Unauthenticated), "bad handshake {i} after its tunnel's window");
     }
-    assert!(admitted(&b.app, Arc::clone(&cfg), k.parse().unwrap()).await.is_none(), "the 21st connection is refused");
-    assert_eq!(banned(&b, k), 1, "banned, its tunnel's end long past");
+    refused_after_tls(&b, &k.cfg, &k.word(), "banned").await;
 }
 
 /// Waits (on tokio's clock, at most a second) until `n` tunnels are installed (R-12's count).
@@ -1257,13 +1404,13 @@ async fn an_idle_private_connection_is_cut_and_frees_its_slot() {
     }
     assert_eq!(closed_at(&closed).await - accepted, Duration::from_secs(5), "a refused request restarts nothing");
     let lines = peer_lines(&b, "auth_timeout");
-    assert!(lines.len() == 2 && lines.iter().all(|l| l["face"] == "private" && l["peer"] == "10.42.1.10"), "{lines:?}");
+    assert!(lines.len() == 2 && lines.iter().all(|l| l["face"] == "private" && l["peer"] == "inside"), "{lines:?}");
     drop(client);
 
     // A verified token, then a call pending its whole 600 s deadline: no cut while it is pending; the idle cut 600 s
     // after it ended.
     let public = public_face(&b.app);
-    let (wchannel, _wclosed) = worker_channel(&b.app, &public, Arc::clone(&cfg), "198.51.100.7").await;
+    let (wchannel, _wclosed) = worker_channel(&b.app, &public, Arc::clone(&cfg)).await;
     let mut w = TestWorker::open_on(wchannel).await.expect("the Challenge");
     w.authenticate("worker-a", 1).await.expect("authenticated");
     w.register(catalog_a()).await;
@@ -1344,7 +1491,7 @@ async fn the_thirty_third_private_connection_waits_for_a_cut() {
     assert_eq!(peer_lines(&b, "auth_timeout").len(), 32);
     assert!(admitted_private(&b.app, cfg, vm).await.is_some(), "admitted after the cut");
 
-    // R-104's order (LD-R42): an address outside `private_peers` is refused before the face's one bucket, so with a
+    // R-104's order (LD-R42): a stranger's address is refused before the face's one bucket, so with a
     // burst of 4, five of them take none of its tokens (each `not_in_peers`, none `rate_limited`), and a VM is
     // admitted after them.
     let b = relay(Limits { private_accepts_burst: 4, ..limits() }, &["10.42.1.0/24"], true, Notifier::disabled());
@@ -1359,41 +1506,29 @@ async fn the_thirty_third_private_connection_waits_for_a_cut() {
     assert!(admitted_private(&b.app, cfg, vm).await.is_some(), "a VM is admitted after them");
 }
 
-/// One public connection through `admit` from `ip` whose certificate the relay must refuse: `admit` gives nothing, and
+/// One public connection through `admit` whose certificate the relay must refuse: `admit` gives nothing, and
 /// the client reads no byte, only the alert. TLS 1.3 ends the client's handshake with its Finished, before the relay's
 /// verdict on its certificate, so the verdict is the first thing it reads; no byte before it, so no HTTP/2 and no
 /// `Challenge`.
-async fn refused_by_tls(app: &RelayApp, cfg: Arc<rustls::ClientConfig>, ip: &str) -> rustls::AlertDescription {
+async fn refused_by_tls(app: &RelayApp, cfg: Arc<rustls::ClientConfig>) -> rustls::AlertDescription {
     let (client, server) = tokio::io::duplex(1 << 16);
     let connector = tokio_rustls::TlsConnector::from(cfg);
-    let (served, client) = tokio::join!(app.admit(Face::Public, server, ip.parse().unwrap()), connector.connect(ServerName::try_from("ai-env-relay").unwrap(), client));
-    assert!(served.is_none(), "{ip}: refused");
+    let (served, client) = tokio::join!(app.admit(Face::Public, server, BASTION), connector.connect(ServerName::try_from("ai-env-relay").unwrap(), client));
+    assert!(served.is_none(), "refused");
     let mut client = client.expect("the client's own handshake ends first");
     let mut first = [0u8; 1];
     let refused = client.read(&mut first).await.expect_err("an alert, and no byte");
     match rustls_error(&refused) {
         Some(rustls::Error::AlertReceived(alert)) => *alert,
-        other => panic!("{ip}: {other:?}"),
+        other => panic!("{other:?}"),
     }
-}
-
-/// The next public connection from `ip` is refused `banned` before any TLS byte: its faults so far started a ban.
-async fn banned_before_tls(b: &Box_, ip: &str) {
-    let lines = |b: &Box_| peer_lines(b, "banned").iter().filter(|l| l["peer"] == ip && l["face"] == "public").count();
-    let before = lines(b);
-    let (mut client, server) = tokio::io::duplex(1 << 16);
-    assert!(b.app.admit(Face::Public, server, ip.parse().unwrap()).await.is_none(), "{ip}: refused");
-    let mut got = Vec::new();
-    client.read_to_end(&mut got).await.ok();
-    assert!(got.is_empty(), "{ip}: refused before any TLS byte");
-    assert_eq!(lines(b), before + 1, "{ip}: banned");
 }
 
 /// TLS 17 (R-124, R-125, R-132, LD-R61; `run`'s faces and `admit`): the public face requires a client certificate under the CA.
 /// A client with none, one under another CA, one with EKU serverAuth only (the relay's own leaf), a leaf under a sub-CA
 /// of the CA sent with that sub-CA (the leaf alone is read, `LeafOnly`), and a worker's certificate without its key each
-/// fail the handshake and get no `Challenge`: one peer line `tls_failed` from its address, no tunnel line, and one fault
-/// (with `ban_faults` 1, its next connection is refused `banned`). A certificate under the CA is admitted with its
+/// fail the handshake and get no `Challenge`: one peer line `tls_failed` that names no certificate, no tunnel
+/// line, and nobody's fault (with `ban_faults` 1, `worker-a`'s own certificate is admitted after all five). A certificate under the CA is admitted with its
 /// leaf's SHA-256 in `PeerInfo` and is served on `run`'s public face (TLS 1's other cases hold with identities). The
 /// private face serves a client without a certificate, and asks for none from one that has it (`cert_fp` none).
 /// `client_certs` follows the loaded config, and a first `tls.pem` that is refused loads none: both faces refuse `no_tls`
@@ -1411,22 +1546,20 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     let sub = b.ca.sub_ca(50, "a sub-CA", key_seed(22));
     let under_sub = sub.client_leaf(51, "worker-a", key_seed(31));
     let cases = [
-        ("198.51.100.7", client_bare(&[&b.ca], tls13), rustls::AlertDescription::CertificateRequired),
-        ("198.51.100.8", client_presenting(&[&b.ca], tls13, &[&foreign.cert_der], &foreign), rustls::AlertDescription::UnknownCA),
-        ("198.51.100.9", client_presenting(&[&b.ca], tls13, &[&own.cert_der], &own), rustls::AlertDescription::UnsupportedCertificate),
-        ("198.51.100.11", client_presenting(&[&b.ca], tls13, &[&under_sub.cert_der, &sub.cert_der], &under_sub), rustls::AlertDescription::UnknownCA),
-        ("198.51.100.12", client_without_its_key(&[&b.ca], tls13, &client_leaf(&b.ca, 1), &own), rustls::AlertDescription::DecryptError),
+        ("none", client_bare(&[&b.ca], tls13), rustls::AlertDescription::CertificateRequired),
+        ("another CA's", client_presenting(&[&b.ca], tls13, &[&foreign.cert_der], &foreign), rustls::AlertDescription::UnknownCA),
+        ("the relay's own", client_presenting(&[&b.ca], tls13, &[&own.cert_der], &own), rustls::AlertDescription::UnsupportedCertificate),
+        ("a sub-CA's", client_presenting(&[&b.ca], tls13, &[&under_sub.cert_der, &sub.cert_der], &under_sub), rustls::AlertDescription::UnknownCA),
+        ("worker-a's without its key", client_without_its_key(&[&b.ca], tls13, &client_leaf(&b.ca, 1), &own), rustls::AlertDescription::DecryptError),
     ];
-    for (ip, cfg, alert) in cases {
-        assert_eq!(refused_by_tls(&b.app, cfg, ip).await, alert, "{ip}");
-        let failed = peer_lines(&b, "tls_failed");
-        assert_eq!(failed.iter().filter(|l| l["peer"] == ip && l["face"] == "public").count(), 1, "{ip}: {failed:?}");
-        banned_before_tls(&b, ip).await;
+    for (n, (what, cfg, alert)) in cases.into_iter().enumerate() {
+        assert_eq!(refused_by_tls(&b.app, cfg).await, alert, "{what}");
+        assert_eq!((cert_lines(&b, "tls_failed", ""), peer_lines(&b, "tls_failed").len()), (n + 1, n + 1), "{what}: {:?}", peer_lines(&b, "tls_failed"));
     }
     assert!(!b.sink.lines().iter().any(|l| l.contains("\"ev\":\"tunnel\"")), "nothing reached `open()`");
 
     let identity = client_leaf(&b.ca, 1);
-    let (served, _client) = admitted(&b.app, client_config(&[&b.ca], tls13), "198.51.100.10".parse().unwrap()).await.expect("a certificate under the CA");
+    let (served, _client) = admitted(&b.app, client_config(&[&b.ca], tls13)).await.expect("a certificate under the CA");
     assert_eq!(served.info().cert_fp, Some(identity.sha256()), "the SHA-256 of its leaf");
     let local: IpAddr = "127.0.0.1".parse().unwrap();
     let (served, _client) = admitted_private(&b.app, client_bare(&[&b.ca], tls13), local).await.expect("the private face asks for no certificate");
@@ -1458,9 +1591,9 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     assert_eq!(first.app.poll_files()[3].1, ai_env_relay::files::Poll::Refused("tls.pem: no issuer for client certificates".into()));
     let status = first.app.snapshot();
     assert_eq!((status.tls_loaded, status.client_certs), (false, false), "a refused first file loads nothing");
-    for (face, ip, word) in [(Face::Public, "198.51.100.17", "public"), (Face::Private, "127.0.0.1", "private")] {
+    for (face, ip, word) in [(Face::Public, BASTION, "public"), (Face::Private, "127.0.0.1".parse().unwrap(), "private")] {
         let (mut client, server) = tokio::io::duplex(1 << 16);
-        assert!(first.app.admit(face, server, ip.parse().unwrap()).await.is_none(), "{word}: no TLS material, no service");
+        assert!(first.app.admit(face, server, ip).await.is_none(), "{word}: no TLS material, no service");
         let mut got = Vec::new();
         client.read_to_end(&mut got).await.ok();
         assert!(got.is_empty(), "{word}: closed with no byte written");
@@ -1476,21 +1609,21 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     assert!(matches!(r.app.poll_files()[3].1, ai_env_relay::files::Poll::Loaded { .. }));
     let under_old = client_leaf(&r.ca, 1);
     let old_client = client_presenting(&[&new_ca], tls13, &[&under_old.cert_der], &under_old);
-    assert_eq!(refused_by_tls(&r.app, old_client, "198.51.100.13").await, rustls::AlertDescription::UnknownCA, "the old CA's client");
-    let (served, _client) = admitted(&r.app, client_config(&[&new_ca], tls13), "198.51.100.14".parse().unwrap()).await.expect("the new CA's client");
+    assert_eq!(refused_by_tls(&r.app, old_client).await, rustls::AlertDescription::UnknownCA, "the old CA's client");
+    let (served, _client) = admitted(&r.app, client_config(&[&new_ca], tls13)).await.expect("the new CA's client");
     assert_eq!(served.info().cert_fp, Some(client_leaf(&new_ca, 1).sha256()));
 
     let no_issuer = [certs::pem_block("CERTIFICATE", &new_leaf.cert_der), certs::pem_block(certs::KEY_LABEL, &new_leaf.key_pkcs8)].concat();
     write(r.dir.path(), TLS_FILE, no_issuer.as_bytes());
     assert_eq!(r.app.poll_files()[3].1, ai_env_relay::files::Poll::Refused("tls.pem: no issuer for client certificates".into()));
-    assert_eq!(refused_by_tls(&r.app, client_bare(&[&new_ca], tls13), "198.51.100.15").await, rustls::AlertDescription::CertificateRequired, "the loaded config stands");
+    assert_eq!(refused_by_tls(&r.app, client_bare(&[&new_ca], tls13)).await, rustls::AlertDescription::CertificateRequired, "the loaded config stands");
     let status = r.app.snapshot();
     assert_eq!((status.tls_loaded, status.client_certs), (true, true), "the loaded config stands");
 
     std::fs::remove_file(r.dir.path().join(TLS_FILE)).unwrap();
     assert_eq!(r.app.poll_files()[3].1, ai_env_relay::files::Poll::Missing);
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    assert!(r.app.admit(Face::Public, server, "198.51.100.16".parse().unwrap()).await.is_none(), "no TLS material, no service");
+    assert!(r.app.admit(Face::Public, server, BASTION).await.is_none(), "no TLS material, no service");
     let mut got = Vec::new();
     client.read_to_end(&mut got).await.ok();
     assert!(got.is_empty(), "closed with no byte written");
@@ -1499,29 +1632,28 @@ async fn the_public_face_requires_a_client_certificate_under_the_ca() {
     assert_eq!((status.tls_loaded, status.client_certs), (false, false), "no TLS config now");
 }
 
-/// One public connection from `ip` presenting `cfg`'s certificate, refused at `open()` (R-126): 16 `authentication
+/// One public connection presenting `cfg`'s certificate, which the logs call `cert`, refused at `open()` (R-126): 16 `authentication
 /// failed` with no `Challenge` and no frame (`open_on` panics at any other first frame), its tunnel line (phase `auth`,
 /// outcome `refused`, reason `reason`, no worker, no sdk), and the connection closed 1 s later.
-async fn refused_at_open(b: &Box_, face: &PublicFace, cfg: Arc<rustls::ClientConfig>, ip: &str, reason: &str) {
-    let (channel, closed) = worker_channel(&b.app, face, cfg, ip).await;
-    let status = TestWorker::open_on(channel.clone()).await.err().unwrap_or_else(|| panic!("{ip}: a Challenge, not {reason}"));
+async fn refused_at_open(b: &Box_, face: &PublicFace, cfg: Arc<rustls::ClientConfig>, cert: &str, reason: &str) {
+    let (channel, closed) = worker_channel(&b.app, face, cfg).await;
+    let status = TestWorker::open_on(channel.clone()).await.err().unwrap_or_else(|| panic!("{cert}: a Challenge, not {reason}"));
     let refused = tokio::time::Instant::now();
-    assert_eq!((status.code(), status.message()), (Code::Unauthenticated, "authentication failed"), "{ip}: {reason}");
+    assert_eq!((status.code(), status.message()), (Code::Unauthenticated, "authentication failed"), "{cert}: {reason}");
     let lines = b.sink.lines();
     let line = lines.iter().rfind(|l| l.contains("\"ev\":\"tunnel\"")).expect("a tunnel line");
     let line: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!((line["phase"].as_str(), line["outcome"].as_str(), line["reason"].as_str()), (Some("auth"), Some("refused"), Some(reason)), "{line}");
-    assert_eq!((line["peer"].as_str(), line["worker"].as_str(), line["sdk"].as_str()), (Some(ip), Some(""), Some("")), "{line}");
+    assert_eq!((line["peer"].as_str(), line["cert"].as_str(), line["worker"].as_str(), line["sdk"].as_str()), (Some("bastion"), Some(cert), Some(""), Some("")), "{line}");
     assert_eq!(line["kx"], "x25519mlkem768", "rustls' default groups: {line}");
-    assert_eq!(closed_at(&closed).await - refused, Duration::from_secs(1), "{ip}: {reason}: closed 1 s after the refusal");
+    assert_eq!(closed_at(&closed).await - refused, Duration::from_secs(1), "{cert}: {reason}: closed 1 s after the refusal");
     drop(channel);
 }
 
 /// TLS 18 (paused, through `admit`; `ban_faults` 2): a certificate under the CA gets a `Challenge` only when an entry in
-/// force holds its fingerprint (R-126). One that no entry holds: refused at `open()`, `unknown_cert`, one fault (its
-/// address is admitted again, and the second refusal bans it). A lapsed entry's certificate the same, while an entry at
-/// its `not_after` second is in force. With the workers file unloaded, and then stale (the peers list staying fresh, so
-/// `admit` lets the connection through), each `not_loaded` and `stale` at `open()`, and no fault however many (LD-R33).
+/// force holds its fingerprint (R-126). One that no entry holds: refused at `open()`, `unknown_cert`, one fault (it is
+/// admitted again, and the second refusal bans it). A certificate with another worker's key is `cert_mismatch`, which counts the same. A lapsed entry's certificate the same, while an entry at
+/// its `not_after` second is in force. With the workers file unloaded, and then stale, each `not_loaded` and `stale` at `open()`, and no fault however many (LD-R33).
 /// A client presenting `[leaf, CA]` is served under its leaf's `tls_fp`.
 #[tokio::test(start_paused = true)]
 async fn an_unknown_certificate_gets_no_challenge() {
@@ -1533,11 +1665,18 @@ async fn an_unknown_certificate_gets_no_challenge() {
 
     let stranger = b.ca.client_leaf(200, "worker-x", key_seed(41));
     let unknown = client_presenting(&[&b.ca], tls13, &[&stranger.cert_der], &stranger);
-    let ip = "198.51.100.7";
-    refused_at_open(&b, &face, Arc::clone(&unknown), ip, "unknown_cert").await;
-    refused_at_open(&b, &face, unknown, ip, "unknown_cert").await;
-    banned_before_tls(&b, ip).await;
+    refused_at_open(&b, &face, Arc::clone(&unknown), &cert_word(&stranger), "unknown_cert").await;
+    refused_at_open(&b, &face, Arc::clone(&unknown), &cert_word(&stranger), "unknown_cert").await;
+    refused_after_tls(&b, &unknown, &cert_word(&stranger), "banned").await;
     assert_eq!(b.app.public_conns(), 0, "each watch ended with its cut");
+
+    // A listed certificate and another worker's key with a sound proof: R-127's fault is the certificate's.
+    let [mixed]: [Holder; 1] = holders(&b);
+    for _ in 0..2 {
+        assert_eq!(handshake_of(&b.app, &face, Arc::clone(&mixed.cfg), "worker-b", 2, false).await.err(), Some(Code::Unauthenticated));
+        assert_eq!(tunnel_lines(&b, &mixed.word()).pop().unwrap()["reason"], "cert_mismatch");
+    }
+    refused_after_tls(&b, &mixed.cfg, &mixed.word(), "banned").await;
 
     // B's entry lapsed before T0, C's lapsing at T0 itself: in force through that second.
     let mut list = workers_under(&b.ca);
@@ -1546,19 +1685,19 @@ async fn an_unknown_certificate_gets_no_challenge() {
     write(b.dir.path(), WORKERS_FILE, policy::render_workers(&list).unwrap().as_bytes());
     b.app.poll_files();
     let (lapsed, at_not_after) = (client_leaf(&b.ca, 2), client_leaf(&b.ca, 5));
-    refused_at_open(&b, &face, client_presenting(&[&b.ca], tls13, &[&lapsed.cert_der], &lapsed), "198.51.100.8", "unknown_cert").await;
-    let (channel, _closed) = worker_channel(&b.app, &face, client_presenting(&[&b.ca], tls13, &[&at_not_after.cert_der], &at_not_after), "198.51.100.9").await;
+    refused_at_open(&b, &face, client_presenting(&[&b.ca], tls13, &[&lapsed.cert_der], &lapsed), &cert_word(&lapsed), "unknown_cert").await;
+    let (channel, _closed) = worker_channel(&b.app, &face, client_presenting(&[&b.ca], tls13, &[&at_not_after.cert_der], &at_not_after)).await;
     let mut c = TestWorker::open_on(channel).await.expect("in force through its not_after second");
     c.authenticate("worker-c", 5).await.expect("authenticated");
     drop(c);
 
     // The workers file unloaded: the relay's own refusal, no fault of the peer's.
     let a = client_config(&[&b.ca], tls13);
-    let (d, e) = ("198.51.100.20", "198.51.100.21");
+    let word = cert_word(&client_leaf(&b.ca, 1));
     std::fs::remove_file(b.dir.path().join(WORKERS_FILE)).unwrap();
     b.app.poll_files();
     for _ in 0..3 {
-        refused_at_open(&b, &face, Arc::clone(&a), d, "not_loaded").await;
+        refused_at_open(&b, &face, Arc::clone(&a), &word, "not_loaded").await;
     }
     // Stale alone: every list fresh as of T0 + 1000, then the workers file loaded as of a fetch 901 s older (LD-R47).
     b.clock.set(T0 + 1000);
@@ -1568,21 +1707,19 @@ async fn an_unknown_certificate_gets_no_challenge() {
     write(b.dir.path(), WORKERS_FILE, policy::render_workers(&workers_under(&b.ca)).unwrap().as_bytes());
     b.app.poll_files();
     for _ in 0..3 {
-        refused_at_open(&b, &face, Arc::clone(&a), e, "stale").await;
+        refused_at_open(&b, &face, Arc::clone(&a), &word, "stale").await;
     }
-    assert_eq!(peer_lines(&b, "banned").len(), 1, "neither word is a fault");
+    assert_eq!(peer_lines(&b, "banned").len(), 2, "neither word is a fault");
 
-    // Fresh again, and the same addresses, never banned, get their Challenge. Then a client presenting its chain: the
+    // Fresh again, and the same certificate, never banned, gets its Challenge. Then a client presenting its chain: the
     // first certificate is its leaf.
     write(b.dir.path(), "fetched", format!("{}\n", T0 + 1000).as_bytes());
     b.app.poll_files();
-    for ip in [d, e] {
-        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&a), ip).await;
-        drop(TestWorker::open_on(channel).await.expect("the Challenge"));
-    }
+    let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&a)).await;
+    drop(TestWorker::open_on(channel).await.expect("the Challenge"));
     let identity = client_leaf(&b.ca, 1);
     let chain = client_presenting(&[&b.ca], tls13, &[&identity.cert_der, &b.ca.cert_der], &identity);
-    let (channel, _closed) = worker_channel(&b.app, &face, chain, "198.51.100.22").await;
+    let (channel, _closed) = worker_channel(&b.app, &face, chain).await;
     let mut w = TestWorker::open_on(channel).await.expect("served under its leaf's tls_fp");
     w.authenticate("worker-a", 1).await.expect("authenticated");
 }
@@ -1757,17 +1894,15 @@ mod h2bare {
     }
 }
 
-/// `ban_faults` 2 makes one address's faults countable: with exactly one so far, its next connection is admitted, and
-/// that connection's own `open_timeout` then bans the address.
-async fn assert_one_fault(b: &Box_, face: &PublicFace, cfg: &Arc<rustls::ClientConfig>, ip: &str) {
-    let lines = |b: &Box_| peer_lines(b, "banned").iter().filter(|l| l["peer"] == ip).count();
-    let (served, mut idle) = admitted(&b.app, Arc::clone(cfg), ip.parse().unwrap()).await.unwrap_or_else(|| panic!("{ip}: more than one fault"));
-    assert_eq!(lines(b), 0);
+/// `ban_faults` 2 makes one certificate's faults countable: with exactly one so far, its next connection is admitted, and
+/// that connection's own `open_timeout` then bans the certificate.
+async fn assert_one_fault(b: &Box_, face: &PublicFace, cfg: &Arc<rustls::ClientConfig>, cert: &str) {
+    let (served, mut idle) = admitted(&b.app, Arc::clone(cfg)).await.unwrap_or_else(|| panic!("{cert}: more than one fault"));
+    assert_eq!(cert_lines(b, "banned", cert), 0);
     face.send(Ok(served)).unwrap();
     let mut rest = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(60), idle.read_to_end(&mut rest)).await.expect("cut at its open_timeout");
-    assert!(admitted(&b.app, Arc::clone(cfg), ip.parse().unwrap()).await.is_none(), "{ip}: no fault before that open_timeout");
-    assert_eq!(lines(b), 1);
+    refused_after_tls(b, cfg, cert, "banned").await;
 }
 
 /// Runs the other tasks until `f` holds, without moving tokio's clock (a read budget refills with time).
@@ -1799,6 +1934,7 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     let b = relay(Limits { ban_faults: 2, ..limits() }, &["127.0.0.0/8"], true, Notifier::disabled());
     b.app.poll_files();
     let face = public_face(&b.app);
+    let [exact, flood] = holders(&b);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
     let ack = frame(PING, ACK, 0, &[0; 8]);
     let ping = |payload: &[u8; 8]| frame(PING, 0, 0, payload);
@@ -1818,9 +1954,8 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     }
 
     // Exactly the budget, the PING at its end answered: one byte over it would not be.
-    let exact = "198.51.100.7";
     let accepted = tokio::time::Instant::now();
-    let (served, client) = admitted_over(&b.app, Arc::clone(&cfg), exact.parse().unwrap(), 1 << 22).await.expect("admitted");
+    let (served, client) = admitted_over(&b.app, Arc::clone(&exact.cfg), 1 << 22).await.expect("admitted");
     let seq = served.info().conn_seq;
     face.send(Ok(served)).unwrap();
     settled("its read budget", || is_metered(seq)).await;
@@ -1840,14 +1975,13 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     assert!(answers(&mut rd, None).await.is_empty(), "past the budget nothing more is read");
     assert_eq!(accepted.elapsed(), Duration::from_secs(5), "cut at its deadline");
     watching(&b.app, 0).await;
-    assert_eq!(peer_lines(&b, "open_timeout").iter().filter(|l| l["peer"] == exact).count(), 1);
+    assert_eq!(cert_lines(&b, "open_timeout", &exact.word()), 1);
     assert!(!is_metered(seq), "the deadline's cut forgets its budget");
     drop((rd, wr));
-    assert_one_fault(&b, &face, &cfg, exact).await;
+    assert_one_fault(&b, &face, &exact.cfg, &exact.word()).await;
 
     // 1 MiB of PING ACKs with no `Open`: a PING before them answered, the PING after them never.
-    let flood = "198.51.100.8";
-    let (served, client) = admitted_over(&b.app, Arc::clone(&cfg), flood.parse().unwrap(), 1 << 22).await.expect("admitted");
+    let (served, client) = admitted_over(&b.app, Arc::clone(&flood.cfg), 1 << 22).await.expect("admitted");
     let seq = served.info().conn_seq;
     let accepted = tokio::time::Instant::now();
     face.send(Ok(served)).unwrap();
@@ -1865,13 +1999,13 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     assert!(answers(&mut rd, None).await.is_empty(), "the PING after the flood is never answered");
     assert_eq!(accepted.elapsed(), Duration::from_secs(5), "cut at its deadline, with nothing more read");
     watching(&b.app, 0).await;
-    assert_eq!(peer_lines(&b, "open_timeout").iter().filter(|l| l["peer"] == flood).count(), 1);
+    assert_eq!(cert_lines(&b, "open_timeout", &flood.word()), 1);
     assert!(!is_metered(seq), "no entry outlives its connection");
     drop((rd, wr));
-    assert_one_fault(&b, &face, &cfg, flood).await;
+    assert_one_fault(&b, &face, &flood.cfg, &flood.word()).await;
 
     // A client that leaves first.
-    let (served, client) = admitted(&b.app, Arc::clone(&cfg), "198.51.100.9".parse().unwrap()).await.expect("admitted");
+    let (served, client) = admitted(&b.app, Arc::clone(&cfg)).await.expect("admitted");
     let seq = served.info().conn_seq;
     face.send(Ok(served)).unwrap();
     settled("its read budget", || is_metered(seq)).await;
@@ -1881,7 +2015,7 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     assert!(!is_metered(seq), "the client's leaving forgets it");
 
     // A refused handshake: the cut a second after it.
-    let (served, client) = admitted(&b.app, Arc::clone(&cfg), "198.51.100.10".parse().unwrap()).await.expect("admitted");
+    let (served, client) = admitted(&b.app, Arc::clone(&cfg)).await.expect("admitted");
     let seq = served.info().conn_seq;
     let (channel, closed) = served_channel(&face, served, client).await;
     let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
@@ -1899,7 +2033,7 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     // A refusal at `open()` (R-126): the same cut, and no Challenge.
     let stranger = b.ca.client_leaf(200, "worker-x", key_seed(41));
     let unknown = client_presenting(&[&b.ca], &[&rustls::version::TLS13], &[&stranger.cert_der], &stranger);
-    let (served, client) = admitted(&b.app, unknown, "198.51.100.12".parse().unwrap()).await.expect("admitted");
+    let (served, client) = admitted(&b.app, unknown).await.expect("admitted");
     let seq = served.info().conn_seq;
     let (channel, closed) = served_channel(&face, served, client).await;
     assert!(TestWorker::open_on(channel.clone()).await.is_err(), "unknown_cert at `open()`");
@@ -1910,7 +2044,7 @@ async fn a_flood_before_auth_meets_its_read_budget() {
     assert!(!is_metered(seq), "the refusal's cut forgets it");
 
     // A tunnel: its own budget replaces this one at its AuthOk, and goes at its end.
-    let (served, client) = admitted(&b.app, Arc::clone(&cfg), "198.51.100.11".parse().unwrap()).await.expect("admitted");
+    let (served, client) = admitted(&b.app, Arc::clone(&cfg)).await.expect("admitted");
     let seq = served.info().conn_seq;
     let (channel, _closed) = served_channel(&face, served, client).await;
     let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
@@ -1924,37 +2058,36 @@ async fn a_flood_before_auth_meets_its_read_budget() {
 }
 
 /// TLS 20 (paused, through `admit`; R-12, R-102): at `tunnels_max` a new worker's handshake reads 8 `too many tunnels`
-/// after its proof, 25 times from one address, and that is no fault: its next connection is admitted, with no `banned`
+/// after its proof, 25 times with one certificate, and that is no fault: its next connection is admitted, with no `banned`
 /// line. The tunnel's own worker may still reconnect (R-12 spares the id it holds).
 #[tokio::test(start_paused = true)]
 async fn too_many_tunnels_is_refused_and_no_fault() {
     let _serial = SERIAL.lock().await;
-    let l = Limits { tunnels_max: 1, public_accepts_burst: 1000, public_accepts_per_min: 6000, public_conns_per_ip: 1024, public_conns_max: 4096, ..limits() };
+    let l = Limits { tunnels_max: 1, public_accepts_burst: 1000, public_accepts_per_min: 6000, cert_accepts_burst: 1000, cert_accepts_per_min: 6000, cert_conns_max: 1024, public_conns_max: 4096, ..limits() };
     let b = relay(l, &["127.0.0.0/8"], true, Notifier::disabled());
     b.app.poll_files();
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&cfg), "198.51.100.7").await;
+    let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&cfg)).await;
     let mut a = TestWorker::open_on(channel).await.expect("the Challenge");
     a.authenticate("worker-a", 1).await.expect("authenticated");
     a.register(catalog_a()).await;
     installed(&b.app, 1).await;
 
-    // A different address, so worker-a's exemption (R-98) hides no fault, with worker-b's own certificate (R-127).
-    let other = "203.0.113.9";
+    // Worker-b's own certificate (R-127), so worker-a's exemption (R-98) hides no fault.
     let holder_b = client_leaf(&b.ca, 2);
     let worker_b = client_presenting(&[&b.ca], &[&rustls::version::TLS13], &[&holder_b.cert_der], &holder_b);
     for i in 0..25 {
-        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&worker_b), other).await;
+        let (channel, _closed) = worker_channel(&b.app, &face, Arc::clone(&worker_b)).await;
         let mut w = TestWorker::open_on(channel).await.expect("the Challenge");
         let s = w.authenticate("worker-b", 2).await.expect_err("the one tunnel is worker-a's");
         assert_eq!((s.code(), s.message()), (Code::ResourceExhausted, "too many tunnels"), "attempt {i}");
     }
-    let refused = b.sink.lines().into_iter().filter(|l| l.contains("\"reason\":\"too_many_tunnels\"") && l.contains(other)).count();
+    let refused = tunnel_lines(&b, &cert_word(&holder_b)).iter().filter(|l| l["reason"] == "too_many_tunnels").count();
     assert_eq!(refused, 25);
-    assert!(admitted(&b.app, Arc::clone(&cfg), other.parse().unwrap()).await.is_some(), "no fault: its next connection is admitted");
+    assert!(admitted(&b.app, worker_b).await.is_some(), "no fault: its next connection is admitted");
     assert!(peer_lines(&b, "banned").is_empty(), "{:?}", peer_lines(&b, "banned"));
-    let (channel, _closed) = worker_channel(&b.app, &face, cfg, other).await;
+    let (channel, _closed) = worker_channel(&b.app, &face, cfg).await;
     let mut again = TestWorker::open_on(channel).await.expect("the Challenge");
     again.authenticate("worker-a", 1).await.expect("the holder of the one tunnel may reconnect");
 }
@@ -1971,8 +2104,8 @@ async fn sixty_five_refused_streams_end_a_connection_with_a_fault() {
     b.app.poll_files();
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let ip = "198.51.100.7";
-    let (served, client) = admitted_over(&b.app, Arc::clone(&cfg), ip.parse().unwrap(), 1 << 20).await.expect("admitted");
+    let word = cert_word(&client_leaf(&b.ca, 1));
+    let (served, client) = admitted_over(&b.app, Arc::clone(&cfg), 1 << 20).await.expect("admitted");
     face.send(Ok(served)).unwrap();
     let (mut rd, mut wr) = tokio::io::split(client);
     let headers = open_headers();
@@ -2006,9 +2139,9 @@ async fn sixty_five_refused_streams_end_a_connection_with_a_fault() {
     watching(&b.app, 0).await;
     settled("the tunnel line", || b.sink.lines().iter().any(|l| l.contains("\"ev\":\"tunnel\""))).await;
     let lines: Vec<serde_json::Value> = b.sink.lines().iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|v| v["ev"] == "tunnel").collect();
-    assert!(lines.len() == 1 && lines[0]["outcome"] == "refused" && lines[0]["reason"] == "malformed" && lines[0]["peer"] == ip, "{lines:?}");
+    assert!(lines.len() == 1 && lines[0]["outcome"] == "refused" && lines[0]["reason"] == "malformed" && lines[0]["cert"] == word.as_str(), "{lines:?}");
     assert!(peer_lines(&b, "open_timeout").is_empty());
-    assert_one_fault(&b, &face, &cfg, ip).await;
+    assert_one_fault(&b, &face, &cfg, &word).await;
 }
 
 /// The Challenge that opened a bare client's stream.
@@ -2032,8 +2165,8 @@ async fn a_flood_with_an_open_held_meets_the_handshake_timeout() {
     b.app.poll_files();
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let ip = "198.51.100.7";
-    let (served, client) = admitted_over(&b.app, Arc::clone(&cfg), ip.parse().unwrap(), 1 << 22).await.expect("admitted");
+    let word = cert_word(&client_leaf(&b.ca, 1));
+    let (served, client) = admitted_over(&b.app, Arc::clone(&cfg), 1 << 22).await.expect("admitted");
     let seq = served.info().conn_seq;
     let accepted = tokio::time::Instant::now();
     face.send(Ok(served)).unwrap();
@@ -2049,11 +2182,11 @@ async fn a_flood_with_an_open_held_meets_the_handshake_timeout() {
     assert_eq!(accepted.elapsed(), Duration::from_secs(6), "the handshake's 5 s and the cut's second");
     watching(&b.app, 0).await;
     assert!(!is_metered(seq), "no entry outlives its connection");
-    let lines = tunnel_lines(&b, ip);
+    let lines = tunnel_lines(&b, &word);
     assert!(lines.len() == 1 && lines[0]["outcome"] == "refused" && lines[0]["reason"] == "timeout", "{lines:?}");
     assert!(peer_lines(&b, "open_timeout").is_empty(), "its `Open` came in time");
     drop((rd, wr));
-    assert_one_fault(&b, &face, &cfg, ip).await;
+    assert_one_fault(&b, &face, &cfg, &word).await;
 }
 
 /// TLS 23 (paused, through `admit`; LD-R60): the largest handshake the face's caps let through fits its read budget. A
@@ -2073,7 +2206,7 @@ async fn the_largest_handshake_fits_its_read_budget() {
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
     let cap = limits().catalog_max_bytes as usize;
-    let (served, client) = admitted_over(&b.app, cfg, "198.51.100.7".parse().unwrap(), 1 << 22).await.expect("admitted");
+    let (served, client) = admitted_over(&b.app, cfg, 1 << 22).await.expect("admitted");
     let accepted = tokio::time::Instant::now();
     face.send(Ok(served)).unwrap();
     let (mut rd, mut wr) = tokio::io::split(client);
@@ -2133,8 +2266,7 @@ async fn a_read_budget_short_at_the_auth_ok_stays_short() {
     b.app.poll_files();
     let face = public_face(&b.app);
     let cfg = client_config(&[&b.ca], &[&rustls::version::TLS13]);
-    let ip = "198.51.100.7";
-    let (served, client) = admitted_over(&b.app, cfg, ip.parse().unwrap(), 1 << 22).await.expect("admitted");
+    let (served, client) = admitted_over(&b.app, cfg, 1 << 22).await.expect("admitted");
     let seq = served.info().conn_seq;
     let accepted = tokio::time::Instant::now();
     face.send(Ok(served)).unwrap();
@@ -2169,7 +2301,7 @@ async fn a_read_budget_short_at_the_auth_ok_stays_short() {
     assert_eq!(accepted.elapsed(), Duration::from_secs(1), "the cut, a second after the tunnel's end");
     watching(&b.app, 0).await;
     assert!(!is_metered(seq), "no entry outlives its connection");
-    let lines = tunnel_lines(&b, ip);
+    let lines = tunnel_lines(&b, &cert_word(&client_leaf(&b.ca, 1)));
     assert!(lines.len() == 2 && lines[0]["outcome"] == "ok" && lines[1]["outcome"] == "closed" && lines[1]["reason"] == "rate", "{lines:?}");
 }
 
@@ -2212,7 +2344,7 @@ fn client_of(kx_groups: &[&'static dyn SupportedKxGroup], ca: &Ca) -> Arc<rustls
 /// The group a new client of `cfg` agrees on through `admit`, and how its handshake went, the same on both faces. The
 /// relay's `PeerInfo` holds the group the client's end names.
 async fn agreed(b: &Box_, cfg: impl Fn() -> Arc<rustls::ClientConfig>) -> (NamedGroup, HandshakeKind) {
-    let public = admitted(&b.app, cfg(), "198.51.100.7".parse().unwrap()).await.expect("the public face");
+    let public = admitted(&b.app, cfg()).await.expect("the public face");
     let private = admitted_private(&b.app, cfg(), "127.0.0.1".parse().unwrap()).await.expect("the private face");
     let [public, private] = [public, private].map(|(served, client)| {
         let client = client.get_ref().1;
@@ -2256,20 +2388,23 @@ async fn the_log_names_and_counts_each_key_exchange() {
     };
     assert_eq!(counts(), (0, 0));
     let workers = [
-        ("198.51.100.7", vm_client(&b.ca), "secp384r1mlkem1024", (2, 0)),
-        ("198.51.100.8", client_config(&[&b.ca], tls13), "x25519mlkem768", (4, 0)),
-        ("198.51.100.9", client_of(&OLDER_GROUPS, &b.ca), "x25519mlkem768", (6, 0)),
-        ("198.51.100.10", client_of(&[kx_group::X25519], &b.ca), "x25519", (6, 2)),
-        ("198.51.100.11", client_of(&[kx_group::SECP384R1], &b.ca), "secp384r1", (6, 4)),
+        (vm_client(&b.ca), "secp384r1mlkem1024", (2, 0)),
+        (client_config(&[&b.ca], tls13), "x25519mlkem768", (4, 0)),
+        (client_of(&OLDER_GROUPS, &b.ca), "x25519mlkem768", (6, 0)),
+        (client_of(&[kx_group::X25519], &b.ca), "x25519", (6, 2)),
+        (client_of(&[kx_group::SECP384R1], &b.ca), "secp384r1", (6, 4)),
     ];
-    for (ip, cfg, word, total) in workers {
-        drop(handshake(&b.app, &face, Arc::clone(&cfg), ip, false).await.expect("authenticated"));
-        settled("its tunnel's close line", || tunnel_lines(&b, ip).len() == 2).await;
-        assert_eq!(handshake(&b.app, &face, cfg, ip, true).await.err(), Some(Code::Unauthenticated));
-        let lines = tunnel_lines(&b, ip);
+    // Each of them has worker-a's certificate: its lines are those since the last one.
+    let since = |before: usize| tunnel_lines(&b, &cert_word(&client_leaf(&b.ca, 1))).split_off(before);
+    for (cfg, word, total) in workers {
+        let before = since(0).len();
+        drop(handshake(&b.app, &face, Arc::clone(&cfg), false).await.expect("authenticated"));
+        settled("its tunnel's close line", || since(before).len() == 2).await;
+        assert_eq!(handshake(&b.app, &face, cfg, true).await.err(), Some(Code::Unauthenticated));
+        let lines = since(before);
         let said: Vec<_> = lines.iter().map(|l| (l["phase"].as_str().unwrap(), l["outcome"].as_str().unwrap(), l["kx"].as_str().unwrap())).collect();
-        assert_eq!(said, [("auth", "ok", word), ("close", "closed", word), ("auth", "refused", word)], "{ip}");
-        assert_eq!(counts(), total, "{ip}");
+        assert_eq!(said, [("auth", "ok", word), ("close", "closed", word), ("auth", "refused", word)], "{word}");
+        assert_eq!(counts(), total, "{word}");
     }
 
     let vm: IpAddr = "127.0.0.1".parse().unwrap();
@@ -2277,7 +2412,7 @@ async fn the_log_names_and_counts_each_key_exchange() {
         admitted_private(&b.app, cfg, vm).await.expect("the private face");
         assert_eq!(counts(), total, "the private face's");
     }
-    assert_eq!(refused_by_tls(&b.app, client_bare(&[&b.ca], tls13), "198.51.100.12").await, rustls::AlertDescription::CertificateRequired);
+    assert_eq!(refused_by_tls(&b.app, client_bare(&[&b.ca], tls13)).await, rustls::AlertDescription::CertificateRequired);
     let mut pem = std::fs::read(b.dir.path().join(TLS_FILE)).unwrap();
     pem.push(b'\n');
     write(b.dir.path(), TLS_FILE, &pem);

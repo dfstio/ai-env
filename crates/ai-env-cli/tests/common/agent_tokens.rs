@@ -21,6 +21,24 @@ pub fn agent_token_at(sources: &[&str], op: &str, exp: u64, fill: u8) -> String 
     assemble(&signing_input(&"k".repeat(43), &claims).expect("a signing input"), &[fill; 3_309])
 }
 
+/// A messenger token of the agent `sub`, as whole as [`agent_token_at`]'s.
+#[cfg(feature = "bridge")]
+pub fn messenger_token(sub: &str, fill: u8) -> String {
+    use ai_env_messenger::{limits::TOKEN_TTL_S, token};
+    let claims = token::Claims {
+        iss: "mac".into(),
+        sub: sub.into(),
+        aud: token::audience("relay-test"),
+        iat: 1_800_000_000,
+        exp: 1_800_000_000 + TOKEN_TTL_S,
+        ttl: TOKEN_TTL_S,
+        jti: format!("0199a1b2-0000-7000-8000-0000000000{fill:02x}"),
+        per_hour: 5,
+        to: vec!["somebody".into()],
+    };
+    token::assemble(&token::signing_input(&"k".repeat(43), &claims).expect("a signing input"), &[fill; 3_309])
+}
+
 /// [`agent_token_at`] for one source, ending in `ends_in` seconds.
 pub fn agent_token(source: &str, op: &str, ends_in: i64, fill: u8) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("a clock past 1970").as_secs();

@@ -4,8 +4,9 @@
 //!
 //! One JSON object per line, each kind with exactly its key set (`CALL_KEYS` … `STATUS_KEYS`), every key on every
 //! line (an empty string or 0 when unknown). Values are ids, words and numbers (R-62): source and op names only when
-//! they are ids, worker ids only when the handshake parsed them as such, and the peer's IP only on the tunnel and
-//! peer lines.
+//! they are ids, worker ids only when the handshake parsed them as such. The tunnel and peer lines say which side a
+//! connection came from, `bastion` or `inside`, and the first 12 digits of its client certificate; an address stands only on
+//! the peer line of one that is on neither side.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -87,19 +88,22 @@ pub const CALL_KEYS: [&str; 21] = [
 ];
 /// A list line's keys (R-61; `jti`, the ids of the agent tokens that verified, with commas between).
 pub const LIST_KEYS: [&str; 13] = ["ts", "ev", "request_id", "caller", "session", "vm", "grant", "jti", "sources", "duration_ms", "outcome", "code", "suppressed"];
-/// A tunnel line's keys (R-65; `kx`, the connection's key exchange group).
-pub const TUNNEL_KEYS: [&str; 13] = ["ts", "ev", "tunnel", "worker", "peer", "sdk", "kx", "phase", "outcome", "reason", "sources", "duration_ms", "suppressed"];
+/// A tunnel line's keys (R-65; `cert`, the start of the client certificate's SHA-256; `kx`, the connection's key exchange
+/// group).
+pub const TUNNEL_KEYS: [&str; 14] = ["ts", "ev", "tunnel", "worker", "peer", "cert", "sdk", "kx", "phase", "outcome", "reason", "sources", "duration_ms", "suppressed"];
 /// A reload line's keys.
 pub const RELOAD_KEYS: [&str; 7] = ["ts", "ev", "file", "outcome", "version", "entries", "age_s"];
-/// A peer line's keys.
-pub const PEER_KEYS: [&str; 6] = ["ts", "ev", "face", "peer", "reason", "suppressed"];
-/// The status line's keys (R-67; `log_suppressed`, F23; `peers_version`, `peers_age_s` and `client_certs`, §RS.3.1;
-/// `access_version` and `access_age_s`, R-146; the agent key's and the revoked list's; `kx_hybrid` and `kx_classic`, the
-/// handshakes of each key exchange).
-pub const STATUS_KEYS: [&str; 31] = [
+/// A peer line's keys (`cert` as on the tunnel line, empty before the handshake is done).
+pub const PEER_KEYS: [&str; 7] = ["ts", "ev", "face", "peer", "cert", "reason", "suppressed"];
+/// The status line's keys (R-67; `log_suppressed`, F23; `client_certs`, §RS.3.1; `access_version` and `access_age_s`, R-146;
+/// the agent key's and the revoked list's; `kx_hybrid` and `kx_classic`, the handshakes of each key exchange;
+/// `refused_unproven`, a flood on the public face; the messenger's at the end, the same for its port last of all).
+pub const STATUS_KEYS: [&str; 40] = [
     "ts", "ev", "relay_version", "protocol", "uptime_s", "tunnels", "sources_live", "sources_offline", "calls_in_flight", "sessions", "workers_version",
-    "workers_age_s", "signers_version", "signers_age_s", "grants_version", "grants_age_s", "peers_version", "peers_age_s", "access_version", "access_age_s",
-    "agent_keys_version", "agent_keys_age_s", "revoked_version", "revoked_age_s", "tls_loaded", "client_certs", "kx_hybrid", "kx_classic", "unknown_frames", "log_dropped", "log_suppressed",
+    "workers_age_s", "signers_version", "signers_age_s", "grants_version", "grants_age_s", "access_version", "access_age_s",
+    "agent_keys_version", "agent_keys_age_s", "revoked_version", "revoked_age_s", "tls_loaded", "client_certs", "kx_hybrid", "kx_classic", "unknown_frames", "log_dropped", "log_suppressed", "refused_unproven",
+    "messenger", "messenger_why", "messenger_listeners", "messenger_waiting", "messenger_lost", "messenger_log_dropped", "messenger_bucket_good",
+    "messenger_table_good", "messenger_keys_until", "messenger_refused_unproven",
 ];
 
 /// R-63: the first 16 hex characters of HMAC-SHA256(key, params).
@@ -140,10 +144,6 @@ pub struct StatusLine {
     pub grants_version: String,
     /// Seconds since its last confirmed fetch.
     pub grants_age_s: u64,
-    /// `peers.json`'s version, or "" when not loaded (§RS.3.1).
-    pub peers_version: String,
-    /// Seconds since its last confirmed fetch.
-    pub peers_age_s: u64,
     /// `access.json`'s version, or "" when not loaded (R-146).
     pub access_version: String,
     /// Seconds since its last confirmed fetch.
@@ -170,11 +170,34 @@ pub struct StatusLine {
     pub log_dropped: u64,
     /// relay.log lines its cap suppressed (F23, `LogCap`).
     pub log_suppressed: u64,
+    /// Public connections that a limit ended before their TLS handshake was done, since the relay started: the face's
+    /// bucket, its cap, or a newer one that took the place. It grows when somebody floods the relay through the bastion.
+    pub refused_unproven: u64,
+    /// The messenger: `none` without its settings, `on` while its port is open, else `off`.
+    pub messenger: &'static str,
+    /// Why it is off: a text of its own that shows no value of a setting; empty otherwise.
+    pub messenger_why: String,
+    /// Who listens there.
+    pub messenger_listeners: u64,
+    /// Entries of its record that wait for S3.
+    pub messenger_waiting: u64,
+    /// Entries of its record that were given up.
+    pub messenger_lost: u64,
+    /// Lines that its own log lost.
+    pub messenger_log_dropped: u64,
+    /// The last write that S3 took from it, unix seconds; 0 for none since the start.
+    pub messenger_bucket_good: u64,
+    /// The same of DynamoDB.
+    pub messenger_table_good: u64,
+    /// Until when its keys for AWS are good, unix seconds; 0 without any.
+    pub messenger_keys_until: u64,
+    /// `refused_unproven` of its port: connections that a limit ended before a good token came.
+    pub messenger_refused_unproven: u64,
 }
 
 /// The kinds R-66 limits, each to its own `log_refusals_per_min` with its own `suppressed` count. The peer lines are
-/// three kinds, so the internet's noise that the allowlist refuses never suppresses a `banned` line or a private
-/// face's line (§RS.9's R-66).
+/// three kinds, so a flood of connections that never prove a certificate suppresses no line that names one (`banned`), and
+/// no line of the private face (§RS.9's R-66).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Limited {
     /// Private-face request lines with outcome `unauthenticated`, `rate_limited`, `denied` or `too_many`: every refusal
@@ -182,9 +205,9 @@ pub(crate) enum Limited {
     Request,
     /// Tunnel lines with outcome `refused`.
     Tunnel,
-    /// The public face's allowlist refusals: peer lines `no_peers` and `not_in_peers` (R-89).
-    Unlisted,
-    /// The public face's other peer lines.
+    /// The public face's peer lines without a certificate.
+    Unproven,
+    /// Those with one.
     PublicPeer,
     /// The private face's peer lines.
     PrivatePeer,
@@ -196,10 +219,10 @@ impl Limited {
         matches!(outcome, "unauthenticated" | "rate_limited" | "denied" | "too_many").then_some(Limited::Request)
     }
 
-    /// A peer line's kind, by its face and reason.
-    fn of_peer(face: &str, reason: &str) -> Limited {
-        match (face, reason) {
-            ("public", "no_peers" | "not_in_peers") => Limited::Unlisted,
+    /// A peer line's kind, by its face and certificate.
+    fn of_peer(face: &str, cert: &str) -> Limited {
+        match (face, cert) {
+            ("public", "") => Limited::Unproven,
             ("public", _) => Limited::PublicPeer,
             _ => Limited::PrivatePeer,
         }
@@ -216,7 +239,7 @@ struct Budget {
 struct Limiter {
     request: Budget,
     tunnel: Budget,
-    unlisted: Budget,
+    unproven: Budget,
     public_peer: Budget,
     private_peer: Budget,
 }
@@ -228,7 +251,7 @@ impl Limiter {
         match kind {
             Limited::Request => &mut self.request,
             Limited::Tunnel => &mut self.tunnel,
-            Limited::Unlisted => &mut self.unlisted,
+            Limited::Unproven => &mut self.unproven,
             Limited::PublicPeer => &mut self.public_peer,
             Limited::PrivatePeer => &mut self.private_peer,
         }
@@ -354,7 +377,8 @@ pub(crate) struct ListFields {
 pub(crate) struct TunnelFields {
     pub(crate) tunnel: String,
     pub(crate) worker: String,
-    pub(crate) peer: String,
+    pub(crate) peer: &'static str,
+    pub(crate) cert: String,
     pub(crate) sdk: String,
     pub(crate) kx: &'static str,
     pub(crate) phase: &'static str,
@@ -369,7 +393,7 @@ impl RequestLog {
     pub fn new(sink: Arc<dyn Sink>, key: [u8; 32], refusals_per_min: u32) -> RequestLog {
         let now = tokio::time::Instant::now();
         let budget = || Budget { bucket: TokenBucket::new(refusals_per_min, refusals_per_min, now), suppressed: 0 };
-        let limiter = Limiter { request: budget(), tunnel: budget(), unlisted: budget(), public_peer: budget(), private_peer: budget() };
+        let limiter = Limiter { request: budget(), tunnel: budget(), unproven: budget(), public_peer: budget(), private_peer: budget() };
         RequestLog { sink, key, limiter: Mutex::new(limiter) }
     }
 
@@ -445,7 +469,8 @@ impl RequestLog {
         let line = Line::new(ts, "tunnel")
             .str("tunnel", &f.tunnel)
             .str("worker", &f.worker)
-            .str("peer", &f.peer)
+            .str("peer", f.peer)
+            .str("cert", &f.cert)
             .str("sdk", &f.sdk)
             .str("kx", f.kx)
             .str("phase", f.phase)
@@ -471,9 +496,9 @@ impl RequestLog {
     }
 
     /// One `ev:"peer"` line (R-2, R-66), limited as its kind (`Limited::of_peer`).
-    pub(crate) fn peer(&self, ts: SystemTime, face: &str, peer: &str, reason: &str) {
-        let Some(suppressed) = self.admit(Some(Limited::of_peer(face, reason))) else { return };
-        let line = Line::new(ts, "peer").str("face", face).str("peer", peer).str("reason", reason).num("suppressed", suppressed).done();
+    pub(crate) fn peer(&self, ts: SystemTime, face: &str, peer: &str, cert: &str, reason: &str) {
+        let Some(suppressed) = self.admit(Some(Limited::of_peer(face, cert))) else { return };
+        let line = Line::new(ts, "peer").str("face", face).str("peer", peer).str("cert", cert).str("reason", reason).num("suppressed", suppressed).done();
         self.sink.write_line(&line);
     }
 
@@ -494,8 +519,6 @@ impl RequestLog {
             .num("signers_age_s", s.signers_age_s)
             .str("grants_version", &s.grants_version)
             .num("grants_age_s", s.grants_age_s)
-            .str("peers_version", &s.peers_version)
-            .num("peers_age_s", s.peers_age_s)
             .str("access_version", &s.access_version)
             .num("access_age_s", s.access_age_s)
             .str("agent_keys_version", &s.agent_keys_version)
@@ -509,6 +532,17 @@ impl RequestLog {
             .num("unknown_frames", s.unknown_frames)
             .num("log_dropped", s.log_dropped)
             .num("log_suppressed", s.log_suppressed)
+            .num("refused_unproven", s.refused_unproven)
+            .str("messenger", s.messenger)
+            .str("messenger_why", &s.messenger_why)
+            .num("messenger_listeners", s.messenger_listeners)
+            .num("messenger_waiting", s.messenger_waiting)
+            .num("messenger_lost", s.messenger_lost)
+            .num("messenger_log_dropped", s.messenger_log_dropped)
+            .num("messenger_bucket_good", s.messenger_bucket_good)
+            .num("messenger_table_good", s.messenger_table_good)
+            .num("messenger_keys_until", s.messenger_keys_until)
+            .num("messenger_refused_unproven", s.messenger_refused_unproven)
             .done();
         self.sink.write_line(&line);
     }
@@ -524,8 +558,9 @@ static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
 /// The transport crates relay.log holds at `error` (F23): none of their `warn` lines is operator-actionable, and h2
 /// writes one for every PING ACK a peer sends that answers no ping of its own. A directive's target is a prefix, so
-/// `hyper` holds hyper-util too.
-pub const TRANSPORT_TARGETS: [&str; 5] = ["h2", "hyper", "rustls", "tonic", "tower"];
+/// `hyper` holds hyper-util too. `aws_sigv4` is held for another reason: its trace lines show the requests it signs, a
+/// link's signature among them.
+pub const TRANSPORT_TARGETS: [&str; 6] = ["aws_sigv4", "h2", "hyper", "rustls", "tonic", "tower"];
 
 /// relay.log's level filter: `spec` (`RUST_LOG`; `info` when absent or unreadable), then each of `TRANSPORT_TARGETS`
 /// at `error`, which replaces what `spec` said of that same target. A directive for a module inside one is more
@@ -687,9 +722,9 @@ mod tests {
         let ts = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_123);
         log.call(ts, &CallFields::default(), "ok", 0, 1, 1, false, 5);
         log.list(ts, &ListFields::default(), "ok", 0, 1);
-        log.tunnel(ts, &TunnelFields { sdk: "0.1.0".into(), kx: "x25519", phase: "auth", outcome: "ok", ..TunnelFields::default() });
+        log.tunnel(ts, &TunnelFields { peer: "bastion", cert: "0123456789ab".into(), sdk: "0.1.0".into(), kx: "x25519", phase: "auth", outcome: "ok", ..TunnelFields::default() });
         log.reload(ts, "workers", "loaded", "0123456789abcdef", 1, 0);
-        log.peer(ts, "public", "198.51.100.7", "rate_limited");
+        log.peer(ts, "public", "bastion", "0123456789ab", "rate_limited");
         log.status(ts, &StatusLine {
             relay_version: "0.0.0".into(),
             protocol: 1,
@@ -705,8 +740,6 @@ mod tests {
             signers_age_s: 0,
             grants_version: String::new(),
             grants_age_s: 0,
-            peers_version: "0123456789abcdef".into(),
-            peers_age_s: 7,
             access_version: "fedcba9876543210".into(),
             access_age_s: 9,
             agent_keys_version: "0011223344556677".into(),
@@ -720,21 +753,39 @@ mod tests {
             unknown_frames: 0,
             log_dropped: 0,
             log_suppressed: 0,
+            refused_unproven: 20,
+            messenger: "off",
+            messenger_why: "switched off".into(),
+            messenger_listeners: 21,
+            messenger_waiting: 22,
+            messenger_lost: 23,
+            messenger_log_dropped: 24,
+            messenger_bucket_good: 25,
+            messenger_table_good: 26,
+            messenger_keys_until: 27,
+            messenger_refused_unproven: 28,
         });
         let lines = sink.lines();
         assert_eq!(lines.len(), 6);
         assert_eq!((CALL_KEYS.len(), LIST_KEYS.len()), (21, 13), "jti in both");
-        assert_eq!(STATUS_KEYS.len(), 31, "§RS.3.1: F's log_suppressed, L's peers_version and peers_age_s, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic; four of the agent lists");
-        assert_eq!(STATUS_KEYS[16..20], ["peers_version", "peers_age_s", "access_version", "access_age_s"], "R-146: right after peers_age_s");
-        // The peers, access, agent list, client_certs and kx keys in their place, each with its own value.
+        assert_eq!(STATUS_KEYS.len(), 40, "§RS.3.1: F's log_suppressed, T-relay's client_certs; R-146: access_version and access_age_s; kx_hybrid and kx_classic; four of the agent lists; refused_unproven; ten of the messenger");
+        // The access, agent list, client_certs and kx keys in their place, each with its own value.
         assert!(
             lines[5].contains(
-                r#""grants_age_s":0,"peers_version":"0123456789abcdef","peers_age_s":7,"access_version":"fedcba9876543210","access_age_s":9,"agent_keys_version":"0011223344556677","agent_keys_age_s":11,"revoked_version":"7766554433221100","revoked_age_s":13,"tls_loaded":false,"client_certs":true,"kx_hybrid":3,"kx_classic":4,"unknown_frames":0"#
+                r#""grants_age_s":0,"access_version":"fedcba9876543210","access_age_s":9,"agent_keys_version":"0011223344556677","agent_keys_age_s":11,"revoked_version":"7766554433221100","revoked_age_s":13,"tls_loaded":false,"client_certs":true,"kx_hybrid":3,"kx_classic":4,"unknown_frames":0"#
             ),
             "{}",
             lines[5]
         );
-        assert!(lines[2].contains(r#""sdk":"0.1.0","kx":"x25519","phase":"auth""#), "kx right after sdk: {}", lines[2]);
+        assert!(
+            lines[5].ends_with(
+                r#""log_suppressed":0,"refused_unproven":20,"messenger":"off","messenger_why":"switched off","messenger_listeners":21,"messenger_waiting":22,"messenger_lost":23,"messenger_log_dropped":24,"messenger_bucket_good":25,"messenger_table_good":26,"messenger_keys_until":27,"messenger_refused_unproven":28}"#
+            ),
+            "the messenger's after all others: {}",
+            lines[5]
+        );
+        assert!(lines[2].contains(r#""peer":"bastion","cert":"0123456789ab","sdk":"0.1.0","kx":"x25519","phase":"auth""#), "who, by side and certificate: {}", lines[2]);
+        assert!(lines[4].contains(r#""peer":"bastion","cert":"0123456789ab","reason":"rate_limited""#), "{}", lines[4]);
         let sets: [&[&str]; 6] = [&CALL_KEYS, &LIST_KEYS, &TUNNEL_KEYS, &RELOAD_KEYS, &PEER_KEYS, &STATUS_KEYS];
         for (line, set) in lines.iter().zip(sets) {
             assert_eq!(keys(line), sorted(set), "{line}");
@@ -775,14 +826,14 @@ mod tests {
         let refused = TunnelFields { phase: "auth", outcome: "refused", reason: "bad_signature", ..TunnelFields::default() };
         for _ in 0..70 {
             log.tunnel(ts, &refused);
-            log.peer(ts, "public", "198.51.100.7", "rate_limited");
+            log.peer(ts, "public", "bastion", "", "rate_limited");
         }
         log.tunnel(ts, &TunnelFields { phase: "auth", outcome: "ok", ..TunnelFields::default() });
         assert_eq!(sink.lines().len(), 65 + 60 + 60 + 1, "60 of each kind; a tunnel line `ok` is never limited");
         tokio::time::sleep(Duration::from_secs(60)).await;
         log.call(ts, &CallFields::default(), "unauthenticated", 16, 0, 0, false, 0);
         log.tunnel(ts, &refused);
-        log.peer(ts, "public", "198.51.100.7", "rate_limited");
+        log.peer(ts, "public", "bastion", "", "rate_limited");
         let lines = sink.lines();
         let last: Vec<serde_json::Value> = lines[lines.len() - 3..].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         let counts: Vec<(&str, u64)> = last.iter().map(|v| (v["ev"].as_str().unwrap(), v["suppressed"].as_u64().unwrap())).collect();
@@ -817,9 +868,9 @@ mod tests {
     }
 
     /// Unit 49 (paused; R-66 amended): the peer lines are three kinds, each with its own 60 a minute and its own
-    /// count. The public face's allowlist refusals (`no_peers` and `not_in_peers`, one kind) fill their budget and
-    /// the next written one carries their count; meanwhile a public `banned` line and private lines (`auth_timeout`,
-    /// and the private face's own `not_in_peers`) are written with `suppressed` 0.
+    /// count. The public face's lines without a certificate (a flood's) fill their budget and the next written one carries
+    /// their count; meanwhile a public line that names a certificate and private lines (`auth_timeout`, and the private face's
+    /// own `not_in_peers`) are written with `suppressed` 0.
     #[tokio::test(start_paused = true)]
     async fn peer_lines_are_limited_per_kind() {
         let sink = Arc::new(MemorySink::default());
@@ -827,29 +878,29 @@ mod tests {
         let ts = SystemTime::UNIX_EPOCH;
         let lines = || -> Vec<serde_json::Value> { sink.lines().iter().map(|l| serde_json::from_str(l).unwrap()).collect() };
         for _ in 0..100 {
-            log.peer(ts, "public", "192.0.2.7", "not_in_peers");
+            log.peer(ts, "public", "bastion", "", "rate_limited");
         }
         assert_eq!(lines().len(), 60, "60 of 100 within the minute");
-        log.peer(ts, "public", "192.0.2.8", "no_peers");
-        assert_eq!(lines().len(), 60, "no_peers shares not_in_peers' budget");
-        log.peer(ts, "public", "198.51.100.7", "banned");
-        log.peer(ts, "private", "10.42.1.10", "auth_timeout");
-        log.peer(ts, "private", "192.0.2.9", "not_in_peers");
+        log.peer(ts, "public", "bastion", "", "tls_failed");
+        assert_eq!(lines().len(), 60, "every line without a certificate shares that budget");
+        log.peer(ts, "public", "bastion", "0123456789ab", "banned");
+        log.peer(ts, "private", "inside", "", "auth_timeout");
+        log.peer(ts, "private", "192.0.2.9", "", "not_in_peers");
         let written = lines();
         assert_eq!(written.len(), 63);
         let last: Vec<(&str, &str, u64)> = written[60..].iter().map(|v| (v["face"].as_str().unwrap(), v["reason"].as_str().unwrap(), v["suppressed"].as_u64().unwrap())).collect();
         assert_eq!(last, [("public", "banned", 0), ("private", "auth_timeout", 0), ("private", "not_in_peers", 0)], "the other kinds' budgets are their own");
         for _ in 0..100 {
-            log.peer(ts, "public", "198.51.100.7", "tls_failed");
+            log.peer(ts, "public", "bastion", "ba9876543210", "open_timeout");
         }
-        assert_eq!(lines().len(), 63 + 59, "the public face's other lines: 60 a minute, `banned` among them");
+        assert_eq!(lines().len(), 63 + 59, "the public face's lines with a certificate: 60 a minute, `banned` among them");
         tokio::time::sleep(Duration::from_secs(60)).await;
-        log.peer(ts, "public", "192.0.2.7", "not_in_peers");
-        log.peer(ts, "public", "198.51.100.7", "banned");
-        log.peer(ts, "private", "10.42.1.10", "idle");
+        log.peer(ts, "public", "bastion", "", "rate_limited");
+        log.peer(ts, "public", "bastion", "0123456789ab", "banned");
+        log.peer(ts, "private", "inside", "", "idle");
         let written = lines();
         let next: Vec<(&str, u64)> = written[written.len() - 3..].iter().map(|v| (v["reason"].as_str().unwrap(), v["suppressed"].as_u64().unwrap())).collect();
-        assert_eq!(next, [("not_in_peers", 41), ("banned", 41), ("idle", 0)], "each kind's next line carries its own count");
+        assert_eq!(next, [("rate_limited", 41), ("banned", 41), ("idle", 0)], "each kind's next line carries its own count");
     }
 
     /// relay.log's lines, as the formatter wrote them (a `MakeWriter` for `log_subscriber`).
@@ -897,12 +948,14 @@ mod tests {
     /// then holds it to its budget; the relay's own lines all pass.
     #[test]
     fn relay_log_holds_the_transport_crates() {
-        assert_eq!(TRANSPORT_TARGETS, ["h2", "hyper", "rustls", "tonic", "tower"], "each crate's warn line below");
+        assert_eq!(TRANSPORT_TARGETS, ["aws_sigv4", "h2", "hyper", "rustls", "tonic", "tower"], "each crate's warn line below");
         let written = Written::default();
         let w = written.clone();
-        let spec = "info,h2=warn,hyper=debug,rustls=warn,tonic=warn,tower=warn";
+        let spec = "trace,aws_sigv4=trace,h2=warn,hyper=debug,rustls=warn,tonic=warn,tower=warn";
         tracing::subscriber::with_default(log_subscriber(Some(spec), 2, move || w.clone()), || {
             for _ in 0..10 {
+                // Such a line shows a request with its signature.
+                tracing::trace!(target: "aws_sigv4::http_request::sign", "a transport warning");
                 tracing::warn!(target: "h2::proto::ping_pong", "recv PING ack that we never sent");
                 tracing::warn!(target: "hyper::proto", "a transport warning");
                 tracing::warn!(target: "hyper_util::server::conn", "a transport warning");

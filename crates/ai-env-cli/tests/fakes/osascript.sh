@@ -27,6 +27,8 @@
 #                   osascript: 1 every call; set, clear-if or clear every call
 #                   of that operation; set@<n> the set of ordinal <n> only (a
 #                   failed set does not count, so a retry of it fails too)
+#   FAKE_OSA_HOLD   a path: a clear or clear-if, once logged, answers only when
+#                   that file exists (or after 8 s)
 #   FAKE_OSA_LOG    one line per call: "set <n> match", "set <n> mismatch",
 #                   "set <n> unchecked", "clear-if cleared", "clear-if kept",
 #                   "clear cleared", "fail <op>" (FAKE_OSA_FAIL, an empty value
@@ -45,6 +47,13 @@ log() {
   if [ -n "${FAKE_OSA_LOG:-}" ]; then
     printf '%s%s\n' "$1" "${leaked:+ ENV=$leaked}" >> "$FAKE_OSA_LOG"
   fi
+}
+hold() {
+  i=0
+  while [ -n "${FAKE_OSA_HOLD:-}" ] && [ ! -e "$FAKE_OSA_HOLD" ] && [ "$i" -lt 80 ]; do
+    /bin/sleep 0.1
+    i=$((i + 1))
+  done
 }
 # osascript's own shape for an error thrown by a JXA script.
 osa_error() {
@@ -94,6 +103,7 @@ if [ "$word" = unknown ]; then
 fi
 if [ "$op" = clear ]; then
   log 'clear cleared'
+  hold
   echo cleared
   exit 0
 fi
@@ -117,6 +127,7 @@ fi
 if [ "$op" = clear-if ]; then
   if [ "${AI_ENV_PB_COUNT:-}" = "$count" ]; then result=cleared; else result=kept; fi
   log "clear-if $result"
+  hold
   echo "$result"
   exit 0
 fi

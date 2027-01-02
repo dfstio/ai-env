@@ -127,7 +127,7 @@ pub(crate) fn peer_ok(uid: u32, euid: u32) -> bool {
 }
 
 /// The effective uid of this process.
-fn euid() -> u32 {
+pub(super) fn euid() -> u32 {
     // SAFETY: geteuid(2) has no failure mode and touches no memory.
     unsafe { libc::geteuid() }
 }

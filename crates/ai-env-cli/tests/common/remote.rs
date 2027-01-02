@@ -129,7 +129,7 @@ pub const FIXTURE_MESSAGE: &str = "fixture";
 /// S13 (WM-J1): where a test plants, under the rig's tempdir and before the
 /// rig, the relay client its shims start (a copy of
 /// `tests/fakes/relay-client.sh`) and the MCP config they give a relay
-/// spawn's claude: host paths, as `vm-curl`. Each shim names `relay_v1`
+/// spawn's claude: host paths, as `vm-curl`. Each shim names `relay_v1` and `relay_v2`
 /// (and the fake API's `/health` with it) only when both are files at its
 /// start (`shim::relay::opts_for`); without them nothing changes.
 pub const RELAY_CLIENT: &str = "vm-relay-client";
@@ -361,9 +361,9 @@ impl RemoteRig {
             if ai_env_cli::shim::claudebin::SERVED {
                 s.health_caps.push(ai_env_cli::wire::frame::CAP_CLAUDE_STAGE_V1.to_string());
             }
-            // S13 (WM-J1): `relay_v1` when the shims name it (a test planted RELAY_CLIENT and RELAY_MCP_CONFIG).
+            // S13 (WM-J1): `relay_v1` and `relay_v2` when the shims name them (a test planted RELAY_CLIENT and RELAY_MCP_CONFIG).
             if relay {
-                s.health_caps.push(ai_env_cli::wire::frame::CAP_RELAY_V1.to_string());
+                s.health_caps.extend([ai_env_cli::wire::frame::CAP_RELAY_V1, ai_env_cli::wire::frame::CAP_RELAY_V2].map(str::to_string));
             }
             s.health_detail_at = Some(at);
         });

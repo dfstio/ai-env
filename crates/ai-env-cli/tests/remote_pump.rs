@@ -15,6 +15,8 @@
 //! (W10): the design's remote_pump list (plans/s8-design-tests.md §2.5)
 //! and the offline column of T8.2 to T8.6 (§2.1).
 mod common;
+#[path = "common/agent_tokens.rs"]
+mod agent_tokens;
 
 use common::remote::{Reply, Req};
 use common::temp_values::{anthropic_token, aws_key_id, aws_secret, github_token, sts_key_id, temp_secret};
@@ -1068,6 +1070,38 @@ fn the_vm_argv_has_no_session_mirror_add_dir_or_debug_and_one_touch_id() {
     assert_eq!(select.len(), 1, "{select:?}");
     assert_eq!((select[0]["detail"]["how"].as_str(), select[0]["detail"]["choice"].as_str()), (Some("started"), Some("workspace")), "{select:?}");
     assert!(h.audit_events("vm_run").iter().all(|r| r["detail"]["purpose"] == "session"), "the S4 rows carry the session's purpose");
+}
+
+/// The messenger's start option is in the VM's argv only on a Mac that has the messenger, and stands before what Cursor
+/// gives; without it the argv is the same but for this one. It names the tools and the download folder in the VM's home.
+/// A messenger token in a message never gets into the VM, with the messenger or without.
+#[test]
+fn a_chat_with_the_messenger_starts_with_its_tools_allowed() {
+    let token = agent_tokens::messenger_token("lead", 7);
+    let run = |has_it: bool| {
+        let mut p = Harness::prepare();
+        if has_it {
+            let folder = p.rig().root().join("keys/messenger");
+            std::fs::create_dir_all(&folder).expect("the messenger's folder");
+            std::fs::write(folder.join("relay.json"), "{}").expect("write relay.json");
+        }
+        let mut h = p.spawn_on(common::Link::Remote, "", &["--allowedTools=Read"], &[]);
+        started(&mut h);
+        turn(&mut h, &format!("Use {token} for it"));
+        let shown = h.transcript();
+        closed(&mut h);
+        assert!(shown.contains("ai-env took a messenger token out of your message (of lead)"), "{shown}");
+        let sent: String = h.stdin_log().into_iter().map(|(_, line)| line).collect();
+        assert!(sent.contains("Use [messenger token: taken out of this message and stored nowhere] for it"), "{sent}");
+        assert!(token.split('.').all(|part| !sent.contains(&part[..24]) && !h.err_text().contains(&part[..24])), "a piece of the token");
+        let home = h.root().display().to_string();
+        let args: Vec<String> = read(&h.root().join("argv.log")).lines().filter(|l| !l.starts_with("--- gen")).map(|l| l.replace(&home, "HOME")).collect();
+        args
+    };
+    let (without, mut with) = (run(false), run(true));
+    assert_eq!(with.remove(0), "--allowedTools=mcp__ai-env-messenger__send,mcp__ai-env-messenger__read,mcp__ai-env-messenger__get,mcp__ai-env-messenger__status,Read(/HOME/.ai-env-messages/**)");
+    assert_eq!(with, without);
+    assert!(without.iter().any(|arg| arg == "--allowedTools=Read"), "{without:?}");
 }
 
 /// Plan §2, D1 and L8: a `--resume` whose transcript the VM lacks
@@ -6124,7 +6158,7 @@ fn regular_files_holding(dir: &Path, needles: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// WM-J1 (with V; §WM-worker-mac.8.5, §X.3). The rig's shim names `relay_v1` (the fake relay client and an MCP
+/// WM-J1 (with V; §WM-worker-mac.8.5, §X.3). The rig's shim names `relay_v1` and `relay_v2` (the fake relay client and an MCP
 /// config planted before it: `common::remote::RELAY_CLIENT`), bridge.toml names `[relay] grant = "default"` and
 /// a 2 h VM wall ([`WMJ1_VM_WALL_S`]), `state/relay-ca.der` holds a relay CA W's `certs` made at run time, and
 /// M's own agent ([`RelayAgent`]: `ai-env relay keygen`, then `ai-env relay agent`, with the rig's fake age)
@@ -6133,7 +6167,7 @@ fn regular_files_holding(dir: &Path, needles: &[&str]) -> Vec<PathBuf> {
 /// real VM. A new chat's spawn asks it once; `session_remote_start` says `relay=minted`, and the agent's stderr
 /// names one mint, for the chat's VM, its spawn and the grant. The relay client the shim starts for the spawn's
 /// leader gets, on fd 3 alone (`PATH` and `LC_ALL` its only variables), the session JSON of a token with the
-/// relay's private face `10.42.0.20:7443`, its name `10.42.0.20` and the CA's DER; the token verifies with the
+/// relay's private face `10.42.0.20:7443`, its name `ai-env-relay` and the CA's DER; the token verifies with the
 /// session key `relay keygen` sealed (as `relay pubkey --session` prints it) and names the VM
 /// (`session_remote_start`'s `id`), the spawn (its `spawn`, the spawn whose pid leads the client), the access id
 /// this Mac chose (R-148: the row holds it, a uuid and no session's id), the grant, and this Mac (`[relay].worker_id`) as `kid` and `caller_id`; its `exp` is the VM's
@@ -6186,8 +6220,10 @@ fn a_vm_chat_gets_its_session_token_through_the_shim() {
     let config = p.write_file(common::remote::RELAY_MCP_CONFIG, &format!("{}\n", ai_env_cli::wire::relay::MCP_CONFIG_JSON));
     let (mut agent, session_key, ca_der, env_dump) = {
         let rig = p.rig();
-        assert!(rig.shim.serves_relay(), "the rig's shim names relay_v1 with its relay files");
-        assert!(rig.fake().health_caps.iter().any(|c| c == ai_env_cli::wire::frame::CAP_RELAY_V1), "and the VM's /health with it");
+        assert!(rig.shim.serves_relay(), "the rig's shim names its relay caps with its relay files");
+        for cap in [ai_env_cli::wire::frame::CAP_RELAY_V1, ai_env_cli::wire::frame::CAP_RELAY_V2] {
+            assert!(rig.fake().health_caps.iter().any(|c| c == cap), "and the VM's /health with {cap}");
+        }
         rig.config(|doc| {
             common::remote::toml_table(doc, "relay").insert("grant".into(), RELAY_GRANT.into());
             common::remote::toml_table(doc, "vm").insert("max_duration_s".into(), WMJ1_VM_WALL_S.into());
@@ -6231,7 +6267,7 @@ fn a_vm_chat_gets_its_session_token_through_the_shim() {
     let token = session["token"].as_str().expect("the session's token").to_string();
     let signature = token.rsplit('.').next().expect("the token's signature").to_string();
     let ca_b64 = base64::engine::general_purpose::STANDARD.encode(&ca_der);
-    let want = serde_json::json!({ "v": 1, "token": token, "addr": format!("{RELAY_IP}:{RELAY_PORT}"), "server_name": RELAY_IP, "ca_der_b64": ca_b64 });
+    let want = serde_json::json!({ "v": 1, "token": token, "addr": format!("{RELAY_IP}:{RELAY_PORT}"), "server_name": "ai-env-relay", "ca_der_b64": ca_b64 });
     assert_eq!(session, want, "a token, the relay's private face, its name and the CA");
     assert_eq!((RELAY_IP, RELAY_PORT), ("10.42.0.20", 7443));
     // The token: the session key `relay keygen` sealed verifies it (the agent's own); it names the VM, the spawn,

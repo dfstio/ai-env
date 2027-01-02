@@ -134,6 +134,9 @@ use crate::bridge::creds::{aws_env_state, AwsEnvState};
 use crate::bridge::dataplane::{DataPlane, HttpsEndpoint, MintingTokens, TokenSource};
 use crate::bridge::errors::BridgeError;
 use crate::bridge::lab::VmKnobs;
+use crate::bridge::messenger::chat::offer::allowed_tools;
+use crate::bridge::messenger::paths::Folder;
+use crate::bridge::messenger::vm_place::VmFiles;
 use crate::bridge::pump::Session;
 use crate::bridge::relay::vm_env::{self, EnvChannel, TokenKeeper, VmEnv};
 use crate::bridge::remote::link::{Carried, MoveWhy, SpawnFailure, StartStep, StartWhy};
@@ -328,6 +331,8 @@ pub struct SessionPlan {
     live_session: RefCell<Option<LiveSession>>,
     /// The chat's agent tokens, over its generations and VMs.
     pub(crate) env_tokens: Rc<TokenKeeper>,
+    /// The messenger's way to the chat's files in the VM of its latest spawn (`link::LinkFactory::place`).
+    pub(crate) files: Rc<RefCell<Option<VmFiles>>>,
 }
 
 /// S10 §B: a migration's prepared VM ([`prepare_move`]): its row (its caps
@@ -387,6 +392,11 @@ struct Current {
 }
 
 impl SessionPlan {
+    /// The chat as an agent of the messenger, where this Mac has one. It can have a name when it runs alone in its VM.
+    pub fn messenger(&self) -> Option<crate::bridge::messenger::chat::Chat> {
+        crate::bridge::messenger::chat::Chat::of(crate::bridge::messenger::paths::Folder::of(&self.store), self.access_id.clone(), self.run.sole.is_some())
+    }
+
     /// S11 (A.5, L1): P0's argv with every flag start-up respawns dropped removed, in drop order
     /// (`argv::drop_option`; one that no longer occurs is skipped). Every generation spawns with it.
     #[must_use]
@@ -675,6 +685,7 @@ impl SessionPlan {
             close_by_changed: tokio::sync::Notify::new(),
             live_session: RefCell::new(None),
             env_tokens: Rc::default(),
+            files: Rc::default(),
             cfg,
         }
     }
@@ -1050,6 +1061,7 @@ pub(crate) fn precheck_with(sess: &Session, env: &dyn Fn(&str) -> Option<OsStrin
     let store = Keystore::resolve(env("AI_ENV_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)).map_err(|e| precheck(BridgeError::Cli(e)))?;
     let argv = vm_argv(cfg, &sess.args)?;
     let access_id = access_id_of(&sess.paths, resume.as_deref(), &argv, sess.session.no_session_persistence);
+    let argv = with_messenger(argv, &store, access_id.is_some(), env("HOME"))?;
     let access_foreign = resume.clone().filter(|_| !keeps_chat(&argv));
     let mac_projects = mac_config_dir(env).map(|d| d.join("projects"));
     let registry_slug = resume.as_deref().and_then(|id| crate::bridge::registry::read(&sess.paths, id).ok().flatten()).and_then(|r| r.slug);
@@ -1132,6 +1144,7 @@ pub(crate) fn precheck_with(sess: &Session, env: &dyn Fn(&str) -> Option<OsStrin
         close_by_changed: tokio::sync::Notify::new(),
         live_session: RefCell::new(None),
         env_tokens: Rc::default(),
+        files: Rc::default(),
     })
 }
 
@@ -1439,6 +1452,19 @@ fn vm_argv(cfg: &BridgeConfig, args: &[String]) -> Result<Vec<String>, Failure> 
     Ok(argv)
 }
 
+/// The messenger's start option (`messenger::chat::offer::allowed_tools`) in `argv`, when this Mac has the messenger and the
+/// chat can be an agent of it (`kept`: a row keeps it); otherwise `argv` as it is. It stands first, before whatever the host
+/// says of its own, and a move keeps it ([`move_argv`]). `home` is this Mac's `HOME`: the agent's in the VM is the same path
+/// (Design A, `pump::child_plan`).
+fn with_messenger(mut argv: Vec<String>, store: &Keystore, kept: bool, home: Option<OsString>) -> Result<Vec<String>, Failure> {
+    let home = home.and_then(|h| h.into_string().ok()).filter(|h| h.starts_with('/'));
+    if let Some(home) = home.filter(|_| kept && Folder::of(store).relay().exists()) {
+        argv.insert(1, allowed_tools(&home));
+        argv_fits(&argv)?;
+    }
+    Ok(argv)
+}
+
 /// The VM's argv within `ARGV_MAX_BYTES` (P0's, and S10's moved one), else exit 9.
 fn argv_fits(argv: &[String]) -> Result<(), Failure> {
     let size: usize = argv.iter().map(|a| a.len() + 1).sum();
@@ -1468,8 +1494,8 @@ fn worst_claude_refs() -> Vec<crate::wire::workspace::ClaudeRef> {
     vec![r; crate::wire::workspace::CLAUDE_REFS_MAX]
 }
 
-/// The largest relay session `RelaySpawn::check` passes: a token of `TOKEN_MAX` bytes, the longest private address,
-/// a 253-byte name and a CA of `CA_DER_MAX` bytes.
+/// The largest relay session `RelaySpawn::check` passes: a token of `TOKEN_MAX` bytes, the longest IPv6 address (47
+/// characters with its brackets and port), a 253-byte name and a CA of `CA_DER_MAX` bytes.
 fn worst_relay() -> crate::wire::relay::RelaySpawn {
     use base64::Engine;
     use crate::wire::relay::{CA_DER_MAX, SERVER_NAME_MAX, TOKEN_MAX};
@@ -1478,7 +1504,7 @@ fn worst_relay() -> crate::wire::relay::RelaySpawn {
     server_name.truncate(SERVER_NAME_MAX);
     crate::wire::relay::RelaySpawn {
         token: crate::wire::redact::Secret::new("A".repeat(TOKEN_MAX)),
-        addr: "192.168.255.255:65535".into(),
+        addr: "[3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".into(),
         server_name,
         ca_der_b64: base64::engine::general_purpose::STANDARD.encode(vec![0x30; CA_DER_MAX]),
     }
@@ -2278,6 +2304,8 @@ async fn spawn<A: MicrovmApi + crate::bridge::s3::S3Sign + 'static, E: EndpointC
     if let Some(line) = untold {
         plan.env_tokens.keep_line(line);
     }
+    let files = VmFiles::new(plan.ctx(), Arc::clone(&api), Arc::clone(&ep), row.clone(), vm.clone(), plan.ws.vm_root.clone(), plan.ws.vm_cwd.clone());
+    *plan.files.borrow_mut() = Some(files);
     let relay_word = relay.word();
     let delivery = delivery.with_relay(relay.into_spawn());
     // S11 (A.4): the staged claudes this spawn may name ([`claude_ask`]), and V's fetch into the VM after the CLI's
@@ -4951,6 +4979,7 @@ mod c3_tests {
             dns: DNS_NONE.into(),
             dns_rule: DNS_RULE,
             egress_rule: EGRESS_RULE,
+            relays: vec![crate::bridge::egress::RELAY_IP.into()],
             connector_facts: ConnectorFacts::from_get(&connector_doc()).unwrap(),
             image_created_at: Some(BUILD),
             ..VerifiedRecord::default()
@@ -5869,7 +5898,7 @@ mod tests {
                 crate::bridge::api::FAKE_IMAGE_ARN
             );
             let at = crate::wire::time::rfc3339_utc(crate::wire::time::unix_now() - 60);
-            let record = VerifiedRecord { image_arn: crate::bridge::api::FAKE_IMAGE_ARN.into(), image_version: "1.0".into(), connector: normalize_connector(CONNECTOR), at: at.clone(), dns: DNS_NONE.into(), dns_rule: DNS_RULE, egress_rule: crate::bridge::egress::EGRESS_RULE, ..VerifiedRecord::default() };
+            let record = VerifiedRecord { image_arn: crate::bridge::api::FAKE_IMAGE_ARN.into(), image_version: "1.0".into(), connector: normalize_connector(CONNECTOR), at: at.clone(), dns: DNS_NONE.into(), dns_rule: DNS_RULE, egress_rule: crate::bridge::egress::EGRESS_RULE, relays: vec![crate::bridge::egress::RELAY_IP.into()], ..VerifiedRecord::default() };
             EgressVerified { records: vec![record], ..EgressVerified::default() }.save(&paths).unwrap();
             std::fs::create_dir_all(paths.probes().parent().unwrap()).unwrap();
             std::fs::write(paths.probes(), format!("{}\n", serde_json::json!({ "probe": "dns-path", "verdict": DNS_NONE, "ts": at }))).unwrap();
@@ -5993,6 +6022,36 @@ mod tests {
         assert!(try_lock_exclusive(&active).unwrap().is_some(), "gone with the plan (the process)");
         let audit = crate::bridge::audit::read_rows(&w.paths.audit(), None).unwrap();
         assert!(audit.is_empty() && !w.paths.unseal_lock().exists(), "P0 wrote no audit row and asked for no Touch ID: {audit:?}");
+    }
+
+    /// The messenger's start option is there for a chat that can be an agent, on a Mac with the messenger, and names the
+    /// home that claude has in the VM: beside the host's own `--allowedTools`, before a bare `--`, and after a move too. A
+    /// Mac without the messenger, a chat that no row keeps and a Mac without a `HOME` have the argv they had.
+    #[test]
+    fn only_a_chat_with_the_messenger_gets_its_start_option_and_a_move_keeps_it() {
+        let w = World::new("");
+        let theirs = ["--allowedTools", "Bash(ls)", "--allowedTools=Read", "--", "a word"];
+        let args: Vec<&str> = ARGS.iter().copied().chain(theirs).collect();
+        let quiet: Vec<&str> = ARGS.iter().copied().chain(["--no-session-persistence"]).collect();
+        let argv = |args: &[&str]| precheck_with(&w.session(args), &w.env(&[]), &a_git_repo).unwrap_or_else(|f| panic!("{}", f.line())).argv;
+        let (before, before_quiet) = (argv(&args), argv(&quiet));
+        let store = Keystore::resolve(Some(w.root.join("keys"))).unwrap();
+        // A folder of the messenger that no `ai-env messenger tokens` filled is none yet.
+        std::fs::create_dir_all(Folder::of(&store).agents().parent().unwrap()).unwrap();
+        assert_eq!(argv(&args), before, "no relay.json: as without the messenger");
+        std::fs::write(Folder::of(&store).relay(), "{}").unwrap();
+        let ours = format!("--allowedTools=mcp__ai-env-messenger__send,mcp__ai-env-messenger__read,mcp__ai-env-messenger__get,mcp__ai-env-messenger__status,Read(/{}/.ai-env-messages/**)", w.root.display());
+        let with = argv(&args);
+        assert_eq!(with.iter().filter(|a| **a != ours).cloned().collect::<Vec<_>>(), before, "nothing else changed");
+        assert_eq!(with.iter().position(|a| *a == ours), Some(1), "before every option of the host's, and a bare `--`");
+        for cut in [Cut::None, Cut::Fresh] {
+            let moved = move_argv(&with, Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), &cut);
+            assert_eq!(moved.iter().filter(|a| **a == ours).count(), 1, "{moved:?}");
+            assert!(moved.windows(2).any(|p| p == ["--allowedTools", "Bash(ls)"]), "{moved:?}");
+        }
+        assert_eq!(argv(&quiet), before_quiet, "a chat that no row keeps is no agent");
+        assert_eq!(with_messenger(before.clone(), &store, true, None).unwrap(), before, "no HOME");
+        assert_eq!(with_messenger(before.clone(), &store, true, Some("here".into())).unwrap(), before, "no absolute HOME");
     }
 
     /// D5 at P0 (Mike's retry, 24 Oct): a remote chat's start hands its V to the automatic admission when V is
@@ -6160,7 +6219,7 @@ mod tests {
         let f = precheck_with(&w.session(&ARGS), &w.env(&[]), &a_git_repo).map(drop).unwrap_err();
         assert_eq!((f.word(), f.exit_code()), ("refused", 9), "{}", f.line());
         let line = f.line();
-        let why = "refused before any Touch ID: no credential for a vpc VM of image version 1.0: the recorded `ai-env egress check` passed by an earlier rule (0, now 2): before the relay path's cases";
+        let why = "refused before any Touch ID: no credential for a vpc VM of image version 1.0: the recorded `ai-env egress check` passed by an earlier rule (0, now 3): before the relay path's cases";
         assert!(line.starts_with(why) && line.ends_with('\u{2026}'), "the reason within the cut: {line}");
         let audit = crate::bridge::audit::read_rows(&w.paths.audit(), None).unwrap();
         let gate: Vec<_> = audit.iter().filter(|r| r["event"] == "credential_gate").map(|r| ["condition", "half", "image_version"].map(|k| r["detail"][k].as_str().unwrap_or_default().to_string())).collect();
@@ -8007,6 +8066,7 @@ mod a3_tests {
         assert!(worst.len() == crate::wire::workspace::CLAUDE_REFS_MAX && worst.iter().all(|r| r.check().is_ok()), "refs P4 could send: {worst:?}");
         let relay = worst_relay();
         assert_eq!(relay.check(), Ok(()), "a session P4 could send");
+        assert_eq!(relay.addr.len(), std::net::SocketAddr::from(([0x3fff_u16, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff], u16::MAX)).to_string().len(), "the longest address, an IPv6 one");
         assert_eq!((relay.server_name.len(), relay.token.expose().len()), (crate::wire::relay::SERVER_NAME_MAX, crate::wire::relay::TOKEN_MAX));
         let no_relay = spawn_frame_size(&ctx, &plan.argv, &plan.ws, &plan.env, Vec::new(), None);
         let with_relay = spawn_frame_size(&ctx, &plan.argv, &plan.ws, &plan.env, Vec::new(), Some(relay));

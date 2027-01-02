@@ -28,7 +28,7 @@ use crate::shim::spawn::{SpawnManager, SpawnOpts};
 use crate::shim::state::RunState;
 use crate::shim::sys::{ClockMode, RealSys, SysOps};
 use crate::wire::frame::{Health, HealthDetail, HealthStatus, HookPeerSeen, CAP_CREDENTIAL_CACHE, CAP_GIT_HTTP_V1, CAP_PARK_V1, CAP_TRANSCRIPT_S3_V1, CAP_WORKSPACE_V1, STDOUT_WINDOW_BYTES, WIRE_VERSION};
-use crate::wire::frame::{CAP_CLAUDE_STAGE_V1, CAP_CODEOUT_MANIFEST_V1, CAP_RELAY_V1, CAP_TRANSCRIPT_GZIP_V1, CAP_VIEW_PARENT_V1};
+use crate::wire::frame::{CAP_CLAUDE_STAGE_V1, CAP_CODEOUT_MANIFEST_V1, CAP_RELAY_V1, CAP_RELAY_V2, CAP_TRANSCRIPT_GZIP_V1, CAP_VIEW_PARENT_V1};
 use crate::wire::workspace::{budget, refusal, vm_path_check, PathQuery, SettingsCapture, TranscriptStat, WsRefusal, SETTINGS_ROUTE, TRANSCRIPT_ROUTE};
 use crate::wire::workspace::{TRANSCRIPT_PULL_ROUTE, TRANSCRIPT_PUSH_ROUTE, TRANSCRIPT_TAIL_ROUTE, TRANSCRIPT_VIEW_ROUTE};
 use crate::wire::workspace::{CLAUDE_RELAY_ROUTE, CLAUDE_STAGE_ROUTE};
@@ -360,8 +360,9 @@ impl ShimState {
     /// `s3xfer::GZIP_SERVED`); then, with or without a helper,
     /// `claude_stage_v1` (`claudebin::SERVED` and a cache with a store). An
     /// S10 shim's list is a prefix of an S11 one's. Last, with or without a
-    /// helper, `relay_v1` (`relay::SERVED` and its two files at start, S13).
-    /// An S12 shim's list is a prefix of an S13 one's.
+    /// helper, `relay_v1` (`relay::SERVED` and its two files at start, S13),
+    /// and with it `relay_v2`: this image's client takes an IPv6 address too.
+    /// An S12 shim's list is a prefix of an S13 one's, that one's of this.
     #[must_use]
     pub fn caps(&self) -> Vec<String> {
         let mut caps = vec![CAP_CREDENTIAL_CACHE.to_string()];
@@ -393,6 +394,7 @@ impl ShimState {
         }
         if self.serves_relay() {
             caps.push(CAP_RELAY_V1.to_string());
+            caps.push(CAP_RELAY_V2.to_string());
         }
         caps
     }
@@ -405,7 +407,7 @@ impl ShimState {
         crate::shim::claudebin::SERVED && self.claude_cache.enabled()
     }
 
-    /// S13: whether this shim runs relay sessions (`SpawnOpts.relay` is set): it names `relay_v1` exactly then.
+    /// S13: whether this shim runs relay sessions (`SpawnOpts.relay` is set): it names `relay_v1` and `relay_v2` exactly then.
     #[must_use]
     pub fn serves_relay(&self) -> bool {
         self.spawns.opts().relay.is_some()
@@ -925,10 +927,10 @@ mod tests {
     }
 
     /// S13 (V-R6): with `--fs-root` and both relay files planted as regular files, `caps()` is the S11 list then
-    /// `relay_v1`; with either missing, or a directory in its place, the S11 list alone; without `--fs-root` (and not
-    /// root) the S11 list alone; `serves_relay()` agrees each time.
+    /// `relay_v1` and `relay_v2`; with either missing, or a directory in its place, the S11 list alone; without `--fs-root`
+    /// (and not root) the S11 list alone; `serves_relay()` agrees each time.
     #[test]
-    fn relay_v1_is_named_last_with_its_programs_present() {
+    fn both_relay_caps_are_named_last_with_its_programs_present() {
         let root = tempfile::tempdir().unwrap();
         let (client, config) = (root.path().join("ai-env-relay-client"), root.path().join("relay-mcp.json"));
         std::fs::write(&client, "#!/bin/sh\n").unwrap();
@@ -939,25 +941,25 @@ mod tests {
         };
         let s11 = |s: &ShimState| {
             let mut caps = s.caps();
-            caps.retain(|c| c != CAP_RELAY_V1);
+            caps.retain(|c| c != CAP_RELAY_V1 && c != CAP_RELAY_V2);
             caps
         };
         let both = state(Some(root.path()), &client, &config);
         let caps = both.caps();
-        assert_eq!(caps.last().map(String::as_str), Some(CAP_RELAY_V1), "{caps:?}");
-        assert_eq!(caps[..caps.len() - 1], s11(&both)[..], "the S11 list first");
+        assert_eq!(caps[caps.len() - 2..], [CAP_RELAY_V1, CAP_RELAY_V2], "relay_v2 last: {caps:?}");
+        assert_eq!(caps[..caps.len() - 2], s11(&both)[..], "the S11 list first");
         assert!(both.serves_relay());
         let missing = root.path().join("missing");
         let dir = root.path().join("a-dir");
         std::fs::create_dir(&dir).unwrap();
         for (c, f) in [(&missing, &config), (&client, &missing), (&dir, &config), (&client, &dir)] {
             let s = state(Some(root.path()), c, f);
-            assert!(!s.caps().iter().any(|c| c == CAP_RELAY_V1) && !s.serves_relay(), "{c:?} {f:?}");
+            assert!(!s.caps().iter().any(|c| c.starts_with("relay_")) && !s.serves_relay(), "{c:?} {f:?}");
             assert_eq!(s.caps(), s11(&both), "the S11 list alone");
         }
         if !nix::unistd::geteuid().is_root() {
             let native = state(None, &client, &config);
-            assert!(!native.serves_relay() && !native.caps().iter().any(|c| c == CAP_RELAY_V1), "not root and no fs root");
+            assert!(!native.serves_relay() && !native.caps().iter().any(|c| c.starts_with("relay_")), "not root and no fs root");
         }
     }
 

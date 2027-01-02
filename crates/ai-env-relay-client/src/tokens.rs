@@ -16,7 +16,7 @@ pub const ENV_FILE: &str = ".env";
 /// The most line names a text lists.
 const NAMES_SHOWN: usize = 8;
 /// What the user does for a new token: the end of every text that asks for one.
-const HOW: &str = "The user mints it on their Mac (`ai-env relay token mint SCOPE --agent NAME --ttl 1h|8h|24h`) and puts its AI_ENV_JWT_ line into that file, or pastes the line into this chat.";
+const HOW: &str = "The user mints it on their Mac (`ai-env relay token mint SCOPE --agent NAME --ttl 1h|8h|24h|7d`) and puts its AI_ENV_JWT_ line into that file, or pastes the line into this chat.";
 
 /// The top of the checkout that holds `start`: the nearest directory with a `.git`, which for the shim's spawn directory
 /// is the root the Mac seeded, a chat of a subdirectory included. In a linked worktree it is the main checkout, where
@@ -180,11 +180,11 @@ impl Project {
         Ok(Held { names: good.iter().map(|l| l.name.clone()).collect(), tokens: good.into_iter().map(|l| AgentToken(l.token)).collect(), note: Some(note).filter(|n| !n.is_empty()) })
     }
 
-    /// The text for a call whose token the relay or the worker refused.
+    /// The text for a call whose token the relay or the worker refused: every reason there may be, since neither says which.
     #[must_use]
     pub fn refused(&self, chosen: &Chosen, source: &str, op: &str) -> String {
         format!(
-            "The relay refused the agent token {PREFIX}{} although its time is not over: the user took it back, or signed it with a key that is no longer in use.{} Ask the user for a new one that names {} (now in {}). {HOW}",
+            "The relay refused the agent token {PREFIX}{} although its time is not over: the user took it back, or signed it with a key that is no longer in use, or made it for 7 days, which an older relay or worker does not take.{} Ask the user for a new one that names {} (now in {}). {HOW}",
             chosen.name,
             others(chosen),
             target(source, op),
@@ -196,7 +196,7 @@ impl Project {
     #[must_use]
     pub fn all_refused(&self, held: &Held) -> String {
         let text = format!(
-            "The relay refused every unexpired agent token of this project ({}): the user took them back, or they were made for another relay, or signed with a key that is no longer in use. No source answers without one. Ask the user for a new one (now in {}). {HOW}",
+            "The relay refused every unexpired agent token of this project ({}): the user took them back, or they were made for another relay, or signed with a key that is no longer in use, or made for 7 days, which an older relay does not take. No source answers without one. Ask the user for a new one (now in {}). {HOW}",
             lines_of(&held.names),
             self.file().display()
         );
@@ -249,7 +249,7 @@ pub fn nothing_listed(held: &Held, source: Option<&str>) -> String {
 /// What a catalog's note says of the lines `names`, whose tokens the relay refused while it took others.
 #[must_use]
 pub fn some_refused(names: &[String]) -> String {
-    format!("The relay refused {}, although their time is not over: the user took them back, or they were made for another relay or with a key no longer in use.", lines_of(names))
+    format!("The relay refused {}, although their time is not over: the user took them back, or they were made for another relay or with a key no longer in use, or for 7 days, which an older relay does not take.", lines_of(names))
 }
 
 fn lines_of(names: &[String]) -> String {

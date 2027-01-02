@@ -292,6 +292,14 @@ impl Scope {
         self.entries().any(|(s, ops)| hits(s, ops, source, op))
     }
 
+    /// The one source that every entry of the scope names, in full. None when there are two, or a `*`: whoever holds such a
+    /// token, as a worker does that answers its call, could ask another source with it.
+    pub fn one_source(&self) -> Option<&str> {
+        let mut named = self.entries().map(|(source, _)| source.as_str());
+        let first = named.next().filter(|source| !source.contains('*'))?;
+        named.all(|source| source == first).then_some(first)
+    }
+
     /// What the scope grants of `source`, whose kind on the wire is `kind`: the first entry of the kind's class that names
     /// `source` and `op` decides alone, so a wider entry after it widens nothing. None without one, for `paths` on
     /// anything but an HTTP API, and for a narrowing that the source does not apply (`honors_scope` false).
@@ -479,6 +487,22 @@ mod tests {
         assert_eq!(scope.grant(HTTP, true, "shop-db", "query"), None, "a db entry reaches no HTTP API");
         assert_eq!(scope.rules(), ["prices/*", "shop-*/*", "shop-api/get", "shop-db/query", "shop-logs/tail"]);
         assert!(scope.rules().iter().all(|r| valid_rule(r)));
+    }
+
+    #[test]
+    fn a_scope_of_one_source_names_it_in_full() {
+        let of = |url: Vec<UrlEntry>| Scope { url, ..Scope::default() };
+        let (a, b) = (url("shop-api", &["get"], None), url("shop-api", &["list", "*"], Some(&["/v1/*"])));
+        assert_eq!(of(vec![a.clone()]).one_source(), Some("shop-api"));
+        assert_eq!(Scope { logs: vec![logs("shop-api", &["tail"])], ..of(vec![a.clone(), b]) }.one_source(), Some("shop-api"), "one source, however often");
+        for other in ["shop-db", "shop-*", "*"] {
+            assert_eq!(of(vec![a.clone(), url(other, &["get"], None)]).one_source(), None, "{other}");
+            assert_eq!(Scope { db: vec![db(other, &["query"], None)], ..of(vec![a.clone()]) }.one_source(), None, "{other} of another class");
+        }
+        for glob in ["*", "shop-*", "shop-api*"] {
+            assert_eq!(of(vec![url(glob, &["get"], None)]).one_source(), None, "{glob}");
+        }
+        assert_eq!(Scope::default().one_source(), None);
     }
 
     /// The form a token's claims hold: all three keys, an absent narrowing left out, nothing unknown.

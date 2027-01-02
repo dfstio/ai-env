@@ -1,0 +1,48 @@
+{
+    "NetworkInterfaces": [
+        {
+            "Attachment": {
+                "AttachTime": "2026-10-29T10:00:00+00:00",
+                "AttachmentId": "eni-attach-0bbb00000000000b2",
+                "DeleteOnTermination": true,
+                "DeviceIndex": 0,
+                "NetworkCardIndex": 0,
+                "InstanceId": "i-0123456789abcdef2",
+                "InstanceOwnerId": "123456789012",
+                "Status": "attached"
+            },
+            "AvailabilityZone": "eu-central-1a",
+            "AvailabilityZoneId": "euc1-az1",
+            "Description": "",
+            "Groups": [
+                {
+                    "GroupId": "sg-0ccc9999dddd0000f",
+                    "GroupName": "ai-env-private-relay"
+                }
+            ],
+            "InterfaceType": "interface",
+            "Ipv6Addresses": [
+                {
+                    "Ipv6Address": "2001:db8:1234:1a02::20",
+                    "IsPrimaryIpv6": false
+                }
+            ],
+            "MacAddress": "02:00:00:00:02:20",
+            "NetworkInterfaceId": "eni-0bbb00000000000b2",
+            "OwnerId": "123456789012",
+            "PrivateIpAddress": "10.42.2.20",
+            "PrivateIpAddresses": [
+                {
+                    "Primary": true,
+                    "PrivateIpAddress": "10.42.2.20"
+                }
+            ],
+            "RequesterManaged": false,
+            "SourceDestCheck": true,
+            "Status": "in-use",
+            "SubnetId": "subnet-0eee4444ffff5555a",
+            "TagSet": [],
+            "VpcId": "vpc-0123456789abcdef0"
+        }
+    ]
+}

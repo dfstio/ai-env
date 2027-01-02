@@ -164,6 +164,18 @@ name = "remote_pump"
 path = "tests/remote_pump.rs"
 required-features = ["bridge", "shim"]
 
+# M3: the messenger in a chat whose program runs in a VM, over the same in-process shim and a stand-in relay.
+[[test]]
+name = "messenger_chat"
+path = "tests/messenger_chat.rs"
+required-features = ["bridge", "shim"]
+
+# The messenger's programs, `ai-env msg` and the wrapper of a chat in a VM, against the real relay of ai-env-relay.
+[[test]]
+name = "messenger_joint"
+path = "tests/messenger_joint.rs"
+required-features = ["bridge", "shim"]
+
 # S8 (wave 1, W4): the Mac's workspace data plane (resolve, the WIP, the shallow pack, the scans, box seed and
 # box fetch) against the native shim; the areas will live in tests/workspace/*.rs.
 [[test]]
@@ -256,6 +268,13 @@ name = "agent_signer"
 path = "tests/agent_signer.rs"
 required-features = ["bridge"]
 
+# The messenger's two sides joined: the Mac's client over TLS to the relay as production runs it, with the relay's own test
+# support (crates/ai-env-relay/tests/common) and its stand-ins for S3 and DynamoDB.
+[[test]]
+name = "messenger"
+path = "tests/messenger.rs"
+required-features = ["bridge"]
+
 # Negative fixture for `make lint-negative`: clippy must REJECT it (every clippy.toml
 # disallowed method is called once). Built only with the lint-negative feature.
 [[example]]
@@ -282,6 +301,8 @@ bridge = [
     # S13 (M): the relay's shared formats (keys, session tokens, the lists, the agent's protocol, the
     # certificates); never the worker runtime (`make check-features`, B-11)
     "dep:ai-env-worker",
+    # The messenger's shared formats (names, tokens, limits, the wire, the filter for secrets)
+    "dep:ai-env-messenger",
     "tokio-tungstenite/connect",
     # This feature is the only public way to obtain `Connector::Rustls`; it pulls
     # webpki-roots 0.26 (a re-export of 1.x) which tls.rs never uses —
@@ -327,8 +348,10 @@ aws-config = { workspace = true, optional = true }
 aws-sdk-lambdamicrovms = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true } # built by src/bridge/tls.rs only (`make lint` greps)
 aws-sigv4 = { workspace = true, optional = true } # S7: GetNetworkConnector, the one call the SDK does not model
-# S13 (M): `default-features = false` in the workspace entry: the shared formats, never the runtime
-ai-env-worker = { workspace = true, optional = true }
+# S13 (M): `default-features = false` in the workspace entry: the shared formats, never the runtime; `tls` is the key
+# exchange of the relay's links, which the messenger's client dials with
+ai-env-worker = { workspace = true, optional = true, features = ["tls"] }
+ai-env-messenger = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
@@ -348,3 +371,16 @@ proptest = { workspace = true }
 ai-env-relay = { workspace = true }
 ai-env-relay-client = { workspace = true }
 ai-env-worker = { workspace = true, features = ["runtime"] }
+# The stand-ins of the relay, S3 and DynamoDB in the messenger's tests (src/bridge/messenger/stand_in.rs)
+tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
+# What the relay's own test support needs, which tests/messenger.rs includes; all of it is in the relay's graph already
+ai-env-relay-proto = { workspace = true }
+ai-env-source = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { workspace = true }
+# A clock that a test can stop (`start_paused`), for what waits a minute or for hours
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, features = ["server", "codegen", "channel"] }
+tower = { workspace = true, features = ["util"] }

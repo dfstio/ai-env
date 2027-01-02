@@ -95,7 +95,7 @@ mod program;
 
 use ai_env_cli::wire::chunk::{decode, Chunker};
 use ai_env_cli::wire::frame::{ClientInfo, CredentialErrCode, Deliver, EventKind, ExitInfo, Frame, Health, HealthDetail, HealthStatus, RunHookPayload, Scope, Sig, SpawnErrCode, SpawnId};
-use ai_env_cli::wire::frame::{ParkOwner, ParkRefusal, SpawnDetail, CAP_CLAUDE_STAGE_V1, CAP_PARK_V1, CAP_RELAY_V1};
+use ai_env_cli::wire::frame::{ParkOwner, ParkRefusal, SpawnDetail, CAP_CLAUDE_STAGE_V1, CAP_PARK_V1, CAP_RELAY_V1, CAP_RELAY_V2};
 use ai_env_cli::wire::redact::Secret;
 use ai_env_cli::wire::relay::RelaySpawn;
 use ai_env_cli::wire::workspace::ClaudeRef;
@@ -3398,7 +3398,7 @@ fn relay_cpid(c: &Container, id: &SpawnId, pid: u32) -> u32 {
     line.rsplit_once(" relay=").and_then(|(_, cpid)| cpid.parse().ok()).unwrap_or_else(|| panic!("no relay=<cpid> at the end of {line}"))
 }
 
-/// S13 (V-R8, V-R17 to V-R21, VC-1 to VC-3): the image's shim names `relay_v1`; a relay spawn of `claude` (the
+/// S13 (V-R8, V-R17 to V-R21, VC-1 to VC-3): the image's shim names `relay_v1` and `relay_v2`; a relay spawn of `claude` (the
 /// stand-in) runs as 1000:1000 with `--mcp-config=/etc/ai-env/relay-mcp.json` as its argv[1]; the client runs as
 /// 999:999 in its own session with exactly its argv and `LC_ALL=C`, `PATH=/usr/bin:/bin`; `/run/ai-env` 755 `0:0`,
 /// the socket dir 750 `999:1000`, the socket 666 `999:999`; the agent can read neither the client's environ nor its
@@ -3423,7 +3423,7 @@ fn l2_relay_client_serves_the_session_to_its_claude_alone() {
     let c = &vm.c;
     let mut a = vm.agent();
     // 1. The cap.
-    assert!(a.caps.iter().any(|cap| cap == CAP_RELAY_V1), "the image's shim names {CAP_RELAY_V1}: {:?}", a.caps);
+    assert!(a.caps.ends_with(&[CAP_RELAY_V1.to_string(), CAP_RELAY_V2.to_string()]), "the image's shim names {CAP_RELAY_V1} and {CAP_RELAY_V2}: {:?}", a.caps);
     // 2. The spawn: the config right after argv[0], as the agent.
     let token = format!("relay-l2-{}", SpawnId::new_v7());
     let l = a.launch(&Spec { relay: Some(relay_spawn(&token)), ..Spec::argv(&["claude", "--output-format", "stream-json"]) }).unwrap_or_else(|(code, m)| panic!("spawn_err {code:?}: {m}"));
@@ -3576,7 +3576,7 @@ fn l2_the_pinned_claude_starts_the_relay_mcp_server() {
 
 /// S13 (V-R36, V-R37, V-R39): the relay binaries are root's 0755 and the config root's 0644, the config is
 /// image/relay-mcp.json, both binaries print the workspace's version; `/run/ai-env` is absent before and after
-/// `/validate` (200) and `/run`; an agent's caps name `relay_v1`. Kills M-V26 (the Docker form).
+/// `/validate` (200) and `/run`; an agent's caps name `relay_v1` and `relay_v2`. Kills M-V26 (the Docker form).
 #[test]
 #[ignore = "Docker: make test-docker"]
 fn l2_the_relay_files_are_baked_roots_and_no_session_is() {
@@ -3599,5 +3599,5 @@ fn l2_the_relay_files_are_baked_roots_and_no_session_is() {
     let vm = Vm::started(c, None, 120);
     assert!(absent(&vm.c), "/run made /run/ai-env");
     let a = vm.agent();
-    assert!(a.caps.iter().any(|cap| cap == CAP_RELAY_V1), "{:?}", a.caps);
+    assert!(a.caps.ends_with(&[CAP_RELAY_V1.to_string(), CAP_RELAY_V2.to_string()]), "{:?}", a.caps);
 }

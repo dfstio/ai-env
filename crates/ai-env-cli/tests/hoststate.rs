@@ -1029,3 +1029,464 @@ on_links!(
         h.assert_remote_end(link);
     }
 );
+
+/// The fake's `FAKE_LIFECYCLE=1` against what claude 2.1.358 did with an agent's lines (the lab, 27 and 28 December
+/// 2026): the messenger's tests are worth what this fake is. Each test is one of the lab's steps, the frames in the
+/// order seen there.
+mod lifecycle {
+    use super::T;
+    use serde_json::{json, Value};
+    use std::io::{BufRead as _, Write as _};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{channel, Receiver};
+
+    const OURS: &str = "ai-env-messenger";
+
+    /// The fake alone, no wrapper before it.
+    struct Claude {
+        child: Child,
+        stdin: ChildStdin,
+        lines: Receiver<Value>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Drop for Claude {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// An owner's line and an agent's.
+    fn owner(uuid: &str, text: &str) -> Value {
+        json!({"type": "user", "uuid": uuid, "session_id": "", "parent_tool_use_id": null, "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+    }
+
+    fn agent(uuid: &str, text: &str) -> Value {
+        let mut line = owner(uuid, &json!({"message_from_agent": "lead", "text": text}).to_string());
+        line["isSynthetic"] = json!(true);
+        line["client_composed"] = json!(true);
+        line
+    }
+
+    fn ask(id: &str, request: Value) -> Value {
+        json!({"type": "control_request", "request_id": id, "request": request})
+    }
+
+    fn tool_end() -> Value {
+        json!({"type": "fake_tool_end"})
+    }
+
+    /// What a frame says, in a few words; none for an answer the test gave itself.
+    fn short(v: &Value) -> String {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        match v["type"].as_str().unwrap_or_default() {
+            "command_lifecycle" => format!("{} {}{}", text(&v["state"]), text(&v["command_uuid"]), if v["idle"] == true { " idle" } else { "" }),
+            "system" => text(&v["subtype"]),
+            "user" if v["isReplay"] == true => format!("echo {}{}", text(&v["uuid"]), if v["isSynthetic"] == true { " synthetic" } else { "" }),
+            "user" if v["message"]["content"][0]["type"] == "tool_result" => format!("tool_result{}", if v["message"]["content"][0]["is_error"] == true { " error" } else { "" }),
+            "user" => text(&v["message"]["content"][0]["text"]),
+            "assistant" if v["message"]["content"][0]["type"] == "tool_use" => format!("tool_use {}", text(&v["message"]["content"][0]["name"])),
+            "assistant" => "says".to_string(),
+            "result" => {
+                assert_eq!(v["user_message_uuids"].as_array().and_then(|a| a.last()), v.get("user_message_uuid"), "{v}");
+                let names: Vec<String> = v["user_message_uuids"].as_array().unwrap().iter().map(&text).collect();
+                format!("result {} {}[{}]", text(&v["subtype"]), if v["is_error"] == true { "error " } else { "" }, names.join(" "))
+            }
+            "control_request" if v["request"]["subtype"] == "mcp_message" => format!("asks {} {}", text(&v["request"]["server_name"]), text(&v["request"]["message"]["method"])),
+            "control_request" => format!("asks {}", text(&v["request"]["subtype"])),
+            "control_response" => format!("answer {} {}", text(&v["response"]["request_id"]), v["response"].get("response").or(v["response"].get("error")).unwrap_or(&Value::Null)),
+            other => other.to_string(),
+        }
+    }
+
+    impl Claude {
+        fn start(args: &[&str], envs: &[(&str, &str)]) -> Claude {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("claude");
+            super::common::program::install_fake(super::common::FAKE_V2, &fake);
+            let mut child = Command::new(&fake)
+                .args(args)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.path())
+                .env("CLAUDE_CONFIG_DIR", dir.path().join("config"))
+                .env("FAKE_LIFECYCLE", "1")
+                .envs(envs.iter().copied())
+                .current_dir(dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let out = std::io::BufReader::new(child.stdout.take().unwrap());
+            let (tx, lines) = channel();
+            std::thread::spawn(move || {
+                for line in out.lines().map_while(Result::ok) {
+                    let frame = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+                    if tx.send(frame).is_err() {
+                        return;
+                    }
+                }
+            });
+            Claude { stdin: child.stdin.take().unwrap(), child, lines, dir }
+        }
+
+        fn put(&mut self, lines: &[Value]) {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            self.stdin.write_all(text.as_bytes()).unwrap();
+        }
+
+        fn next(&mut self) -> Value {
+            self.lines.recv_timeout(T).expect("a frame")
+        }
+
+        /// The next frames are these, and nothing between them.
+        fn gives(&mut self, want: &[&str]) {
+            let got: Vec<String> = want.iter().map(|_| short(&self.next())).collect();
+            assert_eq!(got, want);
+        }
+
+        /// Nothing more comes: the answer to a last question is the next frame.
+        fn silent(&mut self) {
+            self.put(&[ask("last", json!({"subtype": "cancel_async_message", "message_uuid": "nobody's"}))]);
+            self.gives(&[r#"answer last {"cancelled":false}"#]);
+        }
+    }
+
+    #[test]
+    fn a_line_that_starts_a_turn_is_completed_after_its_result_and_only_the_owners_is_echoed() {
+        let mut c = Claude::start(&[], &[]);
+        c.put(&[owner("o1", "hello")]);
+        c.gives(&["queued o1", "started o1"]);
+        let init = c.next();
+        assert!(init["subtype"] == "init" && init["capabilities"].as_array().unwrap().contains(&json!("msg_lifecycle_v1")), "{init}");
+        c.gives(&["echo o1", "says", "result success [o1]", "completed o1"]);
+        c.put(&[agent("a2", "hello")]);
+        c.gives(&["queued a2", "started a2", "init", "says", "result success [a2]", "completed a2"]);
+        c.silent();
+    }
+
+    #[test]
+    fn a_line_taken_in_the_middle_is_completed_before_the_result_and_the_result_never_names_an_agents() {
+        let mut c = Claude::start(&[], &[]);
+        c.put(&[agent("a9", "FAKE-TOOL")]);
+        c.gives(&["queued a9", "started a9", "init", "tool_use Bash"]);
+        c.put(&[agent("a9b", "more")]);
+        c.gives(&["queued a9b"]);
+        c.put(&[tool_end()]);
+        c.gives(&["tool_result", "echo a9b synthetic", "started a9b", "says", "completed a9b", "result success [a9]", "completed a9"]);
+
+        // The owner's is named, last; so is it beside an agent's.
+        c.put(&[agent("a8", "FAKE-TOOL")]);
+        c.gives(&["queued a8", "started a8", "init", "tool_use Bash"]);
+        c.put(&[owner("o8", "second"), agent("a8b", "third"), tool_end()]);
+        c.gives(&["queued o8", "queued a8b", "tool_result", "echo o8", "started o8", "echo a8b synthetic", "started a8b"]);
+        c.gives(&["says", "completed o8", "completed a8b", "result success [a8 o8]", "completed a8"]);
+
+        // Taken in the middle, it is completed long before the turn ends.
+        c.put(&[owner("o10", "FAKE-TOOL"), agent("a10", "FAKE-TOOL"), tool_end()]);
+        c.gives(&["queued o10", "started o10", "init", "echo o10", "tool_use Bash", "queued a10", "tool_result", "echo a10 synthetic", "started a10", "tool_use Bash", "completed a10"]);
+        c.silent();
+        c.put(&[tool_end()]);
+        c.gives(&["tool_result", "says", "result success [o10]", "completed o10"]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_turn_and_what_waits_starts_at_once_each_alone() {
+        let mut c = Claude::start(&[], &[]);
+        c.put(&[agent("a13", "FAKE-TOOL"), owner("o13", "third"), agent("a13b", "fourth"), ask("stop3", json!({"subtype": "interrupt"}))]);
+        c.gives(&["queued a13", "started a13", "init", "tool_use Bash", "queued o13", "queued a13b", r#"answer stop3 {"still_queued":["o13","a13b"]}"#]);
+        c.gives(&["tool_result error", "[Request interrupted by user for tool use]", "result error_during_execution error [a13]", "cancelled a13"]);
+        c.gives(&["started o13", "init", "echo o13", "says", "result success [o13]", "completed o13"]);
+        c.gives(&["started a13b", "init", "says", "result success [a13b]", "completed a13b"]);
+
+        // With cancel_queued they do not start.
+        c.put(&[owner("o7", "FAKE-TOOL"), agent("a7", "x"), ask("stop2", json!({"subtype": "interrupt", "cancel_queued": true}))]);
+        c.gives(&["queued o7", "started o7", "init", "echo o7", "tool_use Bash", "queued a7", "cancelled a7", r#"answer stop2 {"cancelled":["a7"],"still_queued":[]}"#]);
+        c.gives(&["tool_result error", "[Request interrupted by user for tool use]", "result error_during_execution error [o7]", "cancelled o7 idle"]);
+        c.silent();
+    }
+
+    #[test]
+    fn a_waiting_line_is_taken_back_also_right_before_the_stop_and_its_uuid_is_used_up() {
+        let mut c = Claude::start(&[], &[]);
+        let cancel = |id: &str, uuid: &str| ask(id, json!({"subtype": "cancel_async_message", "message_uuid": uuid}));
+        c.put(&[agent("a14", "FAKE-TOOL"), agent("a14b", "x"), agent("a14c", "y"), cancel("c1", "a14b"), ask("stop4", json!({"subtype": "interrupt"}))]);
+        c.gives(&["queued a14", "started a14", "init", "tool_use Bash", "queued a14b", "queued a14c", "cancelled a14b", r#"answer c1 {"cancelled":true,"message_uuid":"a14b"}"#]);
+        c.gives(&[r#"answer stop4 {"still_queued":["a14c"]}"#, "tool_result error", "[Request interrupted by user for tool use]", "result error_during_execution error [a14]", "cancelled a14"]);
+        c.gives(&["started a14c", "init", "says", "result success [a14c]", "completed a14c"]);
+        // Taken, or unknown.
+        c.put(&[cancel("c2", "a14c"), cancel("c3", "a14b")]);
+        c.gives(&[r#"answer c2 {"cancelled":false}"#, r#"answer c3 {"cancelled":false}"#]);
+        // The same uuid again is echoed and never carried out; a fresh one is.
+        c.put(&[agent("a14b", "x")]);
+        c.gives(&["echo a14b"]);
+        c.silent();
+        c.put(&[agent("a16", "x")]);
+        c.gives(&["queued a16", "started a16", "init", "says", "result success [a16]", "completed a16"]);
+    }
+
+    /// Answers the fake's question to a server; the fake sends the answer back.
+    fn answers(c: &mut Claude, asked: &Value, result: Value) {
+        let id = asked["request_id"].as_str().unwrap();
+        let rpc = json!({"jsonrpc": "2.0", "id": asked["request"]["message"]["id"], "result": result});
+        c.put(&[json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"mcp_response": rpc}}})]);
+        assert_eq!(short(&c.next()), format!("answer {id} {}", json!({"mcp_response": rpc})), "every answer comes back");
+    }
+
+    #[test]
+    fn a_server_of_the_initialize_is_asked_for_its_tools_and_calls_reach_it_in_the_middle_of_a_turn() {
+        let mut c = Claude::start(&[], &[]);
+        c.put(&[ask("i1", json!({"subtype": "initialize", "sdkMcpServers": ["claude-vscode", OURS]}))]);
+        assert_eq!(short(&c.next()), "asks claude-vscode initialize");
+        let first = c.next();
+        assert_eq!(short(&first), "asks ai-env-messenger initialize");
+        assert!(short(&c.next()).starts_with("answer i1 "));
+        answers(&mut c, &first, json!({"capabilities": {"tools": {}}}));
+        let initialized = c.next();
+        assert_eq!(short(&initialized), "asks ai-env-messenger notifications/initialized");
+        assert!(initialized["request"]["message"].get("id").is_none(), "a notification");
+        c.gives(&["asks ai-env-messenger tools/list"]);
+        answers(&mut c, &initialized, json!({}));
+
+        // A call holds the turn until its answer; the sign of life comes meanwhile.
+        c.put(&[agent("a2", r#"FAKE-CALL ai-env-messenger/send {"to":"lead","text":"done"}"#)]);
+        c.gives(&["queued a2", "started a2", "init", "tool_use mcp__ai-env-messenger__send"]);
+        let call = c.next();
+        assert_eq!(call["request"]["message"]["params"]["name"], "send");
+        assert_eq!(call["request"]["message"]["params"]["arguments"], json!({"to": "lead", "text": "done"}));
+        c.put(&[ask("alive", json!({"subtype": "mcp_status"}))]);
+        let alive = c.next();
+        assert_eq!(alive["response"]["response"]["mcpServers"][1]["name"], OURS, "{alive}");
+        assert_eq!(alive["response"]["response"]["mcpServers"][1]["status"], "connected");
+        answers(&mut c, &call, json!({"content": [{"type": "text", "text": "stored, number 17"}]}));
+        c.gives(&["tool_result", "says", "result success [a2]", "completed a2"]);
+
+        // A call that a Stop ended: its late answer is no other tool's.
+        c.put(&[owner("o3", r#"FAKE-CALL ai-env-messenger/inbox {}"#)]);
+        c.gives(&["queued o3", "started o3", "init", "echo o3", "tool_use mcp__ai-env-messenger__inbox"]);
+        let late = c.next();
+        c.put(&[ask("stop", json!({"subtype": "interrupt"}))]);
+        c.gives(&[r#"answer stop {"still_queued":[]}"#, "tool_result error", "[Request interrupted by user for tool use]", "result error_during_execution error [o3]", "cancelled o3 idle"]);
+        answers(&mut c, &late, json!({"content": []}));
+        c.silent();
+
+        c.put(&[ask("odd", json!({"subtype": "no_such_thing"}))]);
+        c.gives(&[r#"answer odd "Unsupported control request subtype: no_such_thing""#]);
+    }
+
+    #[test]
+    fn a_new_list_of_servers_without_ours_takes_its_tools_away_and_with_it_brings_them_back() {
+        let sdk = |names: &[&str]| -> Value { names.iter().map(|n| ((*n).to_string(), json!({"type": "sdk", "name": n}))).collect::<serde_json::Map<_, _>>().into() };
+        let mut c = Claude::start(&[], &[]);
+        c.put(&[ask("i1", json!({"subtype": "initialize", "sdkMcpServers": [OURS]}))]);
+        assert_eq!(short(&c.next()), "asks ai-env-messenger initialize");
+        c.next();
+        c.put(&[ask("s1", json!({"subtype": "mcp_set_servers", "servers": {}}))]);
+        c.gives(&[r#"answer s1 {"added":[],"errors":{},"removed":["ai-env-messenger"]}"#]);
+        c.put(&[owner("o1", "FAKE-CALL ai-env-messenger/send {}")]);
+        c.gives(&["queued o1", "started o1", "init", "echo o1", "tool_use mcp__ai-env-messenger__send", "tool_result error", "says", "result success [o1]", "completed o1"]);
+        c.put(&[ask("s2", json!({"subtype": "mcp_set_servers", "servers": sdk(&[OURS])}))]);
+        c.gives(&[r#"answer s2 {"added":["ai-env-messenger"],"errors":{},"removed":[]}"#, "asks ai-env-messenger initialize"]);
+    }
+
+    #[test]
+    fn a_question_holds_the_turn_and_a_turn_can_fail_or_meet_the_limit() {
+        let mut c = Claude::start(&[], &[]);
+        c.put(&[agent("a5", "FAKE-ASK")]);
+        c.gives(&["queued a5", "started a5", "init", "tool_use Write"]);
+        let question = c.next();
+        assert_eq!(short(&question), "asks can_use_tool");
+        c.put(&[agent("a5b", "x")]);
+        c.gives(&["queued a5b"]);
+        let answer = json!({"type": "control_response", "response": {"subtype": "success", "request_id": question["request_id"], "response": {"behavior": "allow"}}});
+        c.put(std::slice::from_ref(&answer));
+        assert_eq!(c.next(), answer, "it comes back too");
+        c.gives(&["tool_result", "echo a5b synthetic", "started a5b", "says", "completed a5b", "result success [a5]", "completed a5"]);
+
+        c.put(&[agent("a6", "FAKE-FAIL"), agent("a7", "FAKE-LIMIT")]);
+        c.gives(&["queued a6", "started a6", "init", "says", "result success error [a6]", "cancelled a6 idle"]);
+        c.gives(&["queued a7", "started a7", "init", "says"]);
+        let limit = c.next();
+        assert_eq!((limit["is_error"].as_bool(), limit["api_error_status"].as_u64(), limit["user_message_uuids"].clone()), (Some(true), Some(429), json!(["a7"])), "{limit}");
+        c.gives(&["cancelled a7 idle"]);
+    }
+
+    // ---- the hand-over against this claude ----
+
+    use ai_env_cli::bridge::hoststate::{ChildVerdict, HostState, Swallowed};
+    use ai_env_cli::bridge::messenger::chat::state::{heard, Do, Facts, HandOver, Heard, Input, Now};
+    use ai_env_cli::wire::claude::{classify_child, classify_host};
+    use ai_env_messenger::wire::{Delivery, Kind, State};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// What the pump does with [`HandOver`], and a relay that serves everything at once.
+    struct Chat {
+        c: Claude,
+        /// So much later than the clock says it is for the messages.
+        later: Duration,
+        host: HostState,
+        h: HandOver,
+        texts: BTreeMap<u64, &'static str>,
+        /// `17 handed`, and the texts that claude was given.
+        reports: Vec<String>,
+        given: Vec<String>,
+        cursor: Vec<String>,
+    }
+
+    impl Chat {
+        fn start() -> Chat {
+            let mut n = 0;
+            let fresh = Box::new(move || {
+                n += 1;
+                format!("own-{n}")
+            });
+            Chat { c: Claude::start(&[], &[]), later: Duration::ZERO, host: HostState::new(), h: HandOver::new(fresh), texts: BTreeMap::new(), reports: vec![], given: vec![], cursor: vec![] }
+        }
+
+        fn write(&mut self, line: &[u8]) {
+            self.c.stdin.write_all(&[line, b"\n"].concat()).unwrap();
+        }
+
+        fn cursors(&mut self, line: &Value) {
+            let line = line.to_string();
+            self.host.on_host_frame(&classify_host(line.as_bytes()), line.as_bytes());
+            self.write(line.as_bytes());
+        }
+
+        fn tell(&mut self, input: Input) {
+            let mut inputs = vec![input];
+            while let Some(input) = inputs.pop() {
+                let facts = Facts { running: true, ready: true, question: !self.host.child_requests().is_empty(), lost: false, closing: false, owner_waits: self.host.owner_waits(), account: Some("a") };
+                let now = Now { at: std::time::Instant::now() + self.later, unix: 1_798_000_000 };
+                for what in self.h.on(now, facts, input) {
+                    match what {
+                        Do::Ask { id } => {
+                            let line = self.host.own_status(&id);
+                            self.write(&line);
+                        }
+                        Do::Cancel { id, uuid } => {
+                            let line = self.host.own_cancel(&id, &uuid);
+                            self.write(&line);
+                        }
+                        Do::Give { uuid, line, again } => {
+                            self.host.own_line(&uuid, again);
+                            self.given.push(String::from_utf8(line.to_vec()).unwrap());
+                            self.write(&line);
+                        }
+                        Do::Retire { uuid } => assert!(self.host.retire_own(&uuid)),
+                        Do::Fetch { number } => inputs.push(Input::Fetched {
+                            number,
+                            answer: Ok(Delivery { number, from: "lead".into(), to: vec![], kind: Kind::Text, text: self.texts[&number].into(), reply_to: None, files: vec![], stored_at: 1_798_000_000, state: Some(State::Stored), again: false }),
+                        }),
+                        Do::Report { number, state } => {
+                            self.reports.push(format!("{number} {}", json!(state).as_str().unwrap()));
+                            inputs.push(Input::Reported { number, state, answer: Ok(state) });
+                        }
+                        Do::Note(_) => {}
+                    }
+                }
+            }
+        }
+
+        fn message(&mut self, number: u64, text: &'static str) {
+            self.texts.insert(number, text);
+            self.tell(Input::Head { number, from: "lead".into(), again: false });
+        }
+
+        /// Frames, each as the pump treats it, until `last` was the newest report.
+        fn until_reported(&mut self, last: &str) {
+            while self.reports.last().is_none_or(|r| r != last) {
+                self.frame();
+            }
+        }
+
+        fn frame(&mut self) -> Value {
+            let v = self.c.next();
+            let line = v.to_string();
+            let frame = classify_child(line.as_bytes());
+            let verdict = self.host.on_child_frame(&frame, line.as_bytes());
+            if !matches!(verdict, ChildVerdict::Swallow(_)) {
+                self.cursor.push(short(&v));
+            }
+            let own = verdict == ChildVerdict::Swallow(Swallowed::Own);
+            let heard = heard(&frame, line.as_bytes()).filter(|h| own || !matches!(h, Heard::Answer { .. }));
+            self.tell(heard.map_or(Input::Look, Input::Heard));
+            v
+        }
+
+        fn frames_until(&mut self, last: &str) {
+            while short(&self.frame()) != last {}
+        }
+    }
+
+    #[test]
+    fn a_message_is_confirmed_by_its_own_turn_or_by_the_turn_it_was_taken_into() {
+        let mut chat = Chat::start();
+        chat.message(1, "hello");
+        chat.until_reported("1 confirmed");
+        // Into the owner's turn, whose result does not name it.
+        chat.cursors(&owner("o1", "FAKE-TOOL"));
+        chat.frames_until("tool_use Bash");
+        chat.message(2, "more");
+        chat.until_reported("2 handed");
+        chat.c.put(&[tool_end()]);
+        chat.until_reported("2 confirmed");
+        chat.message(3, "FAKE-FAIL");
+        chat.until_reported("3 failed");
+        chat.message(4, "FAKE-LIMIT");
+        chat.until_reported("4 handed");
+        chat.frames_until("cancelled own-8 idle");
+        assert_eq!(chat.reports, ["1 handed", "1 confirmed", "2 handed", "2 confirmed", "3 handed", "3 failed", "4 handed"], "4 waits for the limit's end");
+        assert!(chat.host.outstanding().is_empty(), "nothing keeps the VM awake");
+        let ours: Vec<&String> = chat.cursor.iter().filter(|f| f.contains("own-") && !f.starts_with("result ")).collect();
+        assert_eq!(ours, [""; 0], "Cursor sees nothing of ours but the results");
+        assert!(["queued o1", "started o1", "echo o1", "result success [o1]", "completed o1"].iter().all(|f| chat.cursor.iter().any(|c| c == f)), "and all of its own: {:?}", chat.cursor);
+    }
+
+    #[test]
+    fn after_a_stop_nothing_of_ours_starts_and_what_was_taken_back_comes_again_later() {
+        let mut chat = Chat::start();
+        chat.message(1, "FAKE-TOOL");
+        chat.frames_until("tool_use Bash");
+        chat.message(2, "second");
+        chat.frames_until("queued own-4");
+        assert_eq!(chat.reports, ["1 handed", "2 handed"]);
+        chat.tell(Input::Stop);
+        chat.cursors(&ask("stop", json!({"subtype": "interrupt"})));
+        chat.frames_until("cancelled own-2 idle");
+        assert_eq!(chat.reports, ["1 handed", "2 handed"], "the chat may be closing");
+        chat.later = Duration::from_secs(2);
+        chat.tell(Input::Look);
+        assert_eq!(chat.reports[2..], ["1 failed"]);
+        assert!(chat.host.outstanding().is_empty() && chat.given.len() == 2);
+        chat.c.silent();
+        chat.tell(Input::OwnerWrote);
+        chat.cursors(&owner("o1", "hello"));
+        chat.until_reported("2 confirmed");
+        let again: Vec<bool> = chat.given.iter().map(|g| g.contains("handed over before")).collect();
+        assert_eq!(again, [false, false, true]);
+    }
+
+    /// The transcript: an entry for each line, whose uuid the chat's next process knows.
+    #[test]
+    fn a_line_that_the_resumed_transcript_holds_is_only_echoed() {
+        let mut c = Claude::start(&[], &[("FAKE_WRITE_TRANSCRIPT", "1"), ("FAKE_SPAWN_COUNT", "count")]);
+        c.put(&[owner("o1", "FAKE-TOOL"), agent("a1", "x"), tool_end()]);
+        c.gives(&["queued o1", "started o1", "init", "echo o1", "tool_use Bash", "queued a1", "tool_result", "echo a1 synthetic", "started a1", "says", "completed a1", "result success [o1]", "completed o1"]);
+        let projects = c.dir.path().join("config/projects");
+        let folder = std::fs::read_dir(&projects).unwrap().next().unwrap().unwrap().path();
+        let file = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
+        let entries: Vec<Value> = std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(entries.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "assistant", "user", "user", "assistant"]);
+        assert!(entries.windows(2).all(|w| w[1]["parentUuid"] == w[0]["uuid"]), "one chain: {entries:#?}");
+        assert_eq!((&entries[0]["uuid"], &entries[3]["uuid"]), (&json!("o1"), &json!("a1")));
+
+        let sid = file.file_stem().unwrap().to_str().unwrap().to_string();
+        let mut again = Claude::start(&["--resume", &sid], &[("CLAUDE_CONFIG_DIR", c.dir.path().join("config").to_str().unwrap()), ("FAKE_CWD", entries[0]["cwd"].as_str().unwrap())]);
+        again.put(&[agent("a1", "x")]);
+        again.gives(&["echo a1"]);
+        again.silent();
+    }
+}

@@ -44,12 +44,22 @@
 //!   ([`HostState::cancel_child_requests`]: the extension dismisses the
 //!   prompt), and a late host answer to one is dropped ([`HostVerdict::Drop`]):
 //!   the re-run asks again under a new id;
-//! * a move's replay sends a pending host `interrupt` again, last
-//!   ([`HostState::replay_move`]), so the re-run turn ends interrupted;
+//! * a move's replay sends a pending host `interrupt` again, in its place
+//!   among the lines ([`HostState::replay_move`]), so the re-run turn ends
+//!   interrupted and what the host wrote after it runs;
 //! * what the swallow rules and a move did is counted ([`DupCounts`]: the
 //!   census's `inits` and `echoes` parts).
 //!
 //! V3: the permission mode a replay sets is the one the CLI named last ([`HostState::follow_mode`]).
+//!
+//! M3: the lines and requests of the wrapper's own that `bridge::messenger::chat::state` asks for:
+//! * an own line stands among the outstanding ones, in send order ([`HostState::own_line`]): a move writes it again, and
+//!   the session is no more idle than with a line of the owner's. Only [`HostState::retire_own`] takes it off: a `result`
+//!   does not always name it, and neither splices the other's lines;
+//! * its echo and its `command_lifecycle` frames are swallowed ([`Swallowed::Own`]): the extension never sent it. The
+//!   results that name it go through as they are;
+//! * an own request ([`HostState::own_status`], [`HostState::own_cancel`]) is no request of the host's: it is not pending,
+//!   it is not replayed, and its answer is swallowed.
 //!
 //! Every line crossing this API is WITHOUT its trailing `\n`.
 use crate::bridge::registry::HostStateSnapshot;
@@ -93,7 +103,56 @@ pub struct UserLine {
     pub line: Bytes,
     /// A `system/init` was forwarded after this line (its turn started).
     pub turn_started: bool,
+    /// M3: the wrapper wrote it, not the host.
+    pub ours: bool,
+    /// M3: its place among all lines and the host's requests about them.
+    at: u64,
 }
+
+/// M3: a request of the host's about its lines: an `interrupt`, or a `cancel_async_message`.
+#[derive(Debug, Clone)]
+struct AboutLines {
+    id: String,
+    at: u64,
+    request: Box<RawValue>,
+    interrupt: bool,
+    send_now: bool,
+    /// The line that it names.
+    line: Option<String>,
+}
+
+/// M3: what claude says became of a user line (`command_lifecycle`, capability `msg_lifecycle_v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Life {
+    /// Read; it waits for the running turn or for one of its own.
+    Queued,
+    /// It started a turn, or went into the running one.
+    Started,
+    /// For a line that went into a running turn this comes at once, long before the turn ends.
+    Completed,
+    Cancelled,
+}
+
+/// M3: the line's uuid and its state in a `command_lifecycle` frame; none for any other frame or state.
+#[must_use]
+pub fn lifecycle(line: &[u8]) -> Option<(String, Life)> {
+    // The frame is short, and most others are not.
+    let text = std::str::from_utf8(line).ok().filter(|t| t.len() <= LIFECYCLE_MAX && t.contains("\"command_lifecycle\""))?;
+    let frame: serde_json::Value = serde_json::from_str(text).ok().filter(|f: &serde_json::Value| f["type"] == "command_lifecycle")?;
+    let state = match frame["state"].as_str()? {
+        "queued" => Life::Queued,
+        "started" => Life::Started,
+        "completed" => Life::Completed,
+        "cancelled" => Life::Cancelled,
+        _ => return None,
+    };
+    Some((frame["command_uuid"].as_str()?.to_string(), state))
+}
+
+/// The longest line that [`lifecycle`] looks into.
+const LIFECYCLE_MAX: usize = 4_096;
+/// The own lines whose late frames are still known. At most 8 are open at a time.
+const OWN_MAX: usize = 64;
 
 /// Why a child frame was hidden from the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +163,8 @@ pub enum Swallowed {
     SecondInit,
     /// The `isReplay` echo of a re-sent user line whose echo the host already saw.
     UserEcho,
+    /// M3: about a line or a request of the wrapper's own.
+    Own,
 }
 
 /// What the pump does with one child frame.
@@ -139,8 +200,10 @@ pub struct DupCounts {
     pub answers_dropped: u32,
 }
 
+/// M3: the subtype with which the host, or the wrapper, takes a line back that claude has not begun with.
+const CANCEL_SUBTYPE: &str = "cancel_async_message";
 /// The subtype of the host request a move's replay sends again ([`HostState::replay_move`]).
-const INTERRUPT_SUBTYPE: &str = "interrupt";
+pub const INTERRUPT_SUBTYPE: &str = "interrupt";
 
 /// The recorder. `HostState::default()` is generation 1 with nothing recorded.
 #[derive(Debug)]
@@ -175,6 +238,13 @@ pub struct HostState {
     child_cancelled: BTreeSet<String>,
     /// S10: the counts but `inits_forwarded` ([`HostState::counts`]).
     counts: DupCounts,
+    /// M3: the uuids of the last own lines, also of those that are off the list; and this generation's own requests
+    /// that have no answer.
+    own_lines: VecDeque<String>,
+    own_requests: BTreeSet<String>,
+    /// M3: the host's requests about its lines that have no answer, in their order; and the next place.
+    about_lines: Vec<AboutLines>,
+    next: u64,
 }
 
 impl Default for HostState {
@@ -197,6 +267,10 @@ impl Default for HostState {
             child_pending: BTreeMap::new(),
             child_cancelled: BTreeSet::new(),
             counts: DupCounts::default(),
+            own_lines: VecDeque::new(),
+            own_requests: BTreeSet::new(),
+            about_lines: Vec::new(),
+            next: 0,
         }
     }
 }
@@ -241,6 +315,13 @@ impl HostState {
                     self.pending.insert(id.to_string(), sub.to_string());
                 }
                 let Some(request) = request else { return HostVerdict::Forward };
+                if let (Some(id), INTERRUPT_SUBTYPE | CANCEL_SUBTYPE) = (request_id, sub) {
+                    let pending = &self.pending;
+                    self.about_lines.retain(|a| pending.contains_key(&a.id));
+                    let (interrupt, send_now) = (sub == INTERRUPT_SUBTYPE, claude::is_send_now(frame));
+                    self.about_lines.push(AboutLines { id: id.to_string(), at: self.next, request: owned(request), interrupt, send_now, line: claude::message_uuid(request) });
+                    self.next += 1;
+                }
                 let rec = Recorded { subtype: sub.to_string(), request_id: request_id.as_deref().unwrap_or("").to_string(), request: owned(request) };
                 if sub == "initialize" {
                     self.initialize = Some(rec);
@@ -258,7 +339,8 @@ impl HostState {
                 self.pending.remove(id.as_ref());
             }
             HostFrame::User { uuid } => {
-                self.outstanding.push_back(UserLine { uuid: uuid.as_deref().map(str::to_string), line: Bytes::copy_from_slice(line), turn_started: false });
+                self.outstanding.push_back(UserLine { uuid: uuid.as_deref().map(str::to_string), line: Bytes::copy_from_slice(line), turn_started: false, ours: false, at: self.next });
+                self.next += 1;
             }
             HostFrame::ControlResponse { request_id: Some(id) } => {
                 if self.child_cancelled.contains(id.as_ref()) {
@@ -325,13 +407,82 @@ impl HostState {
         self.gen = gen;
         self.init_seen_this_gen = false;
         self.resent_as.clear();
+        self.own_requests.clear();
+    }
+
+    /// M3: a line of the wrapper's own is being written to the child. `line`, with the same `uuid`, is what a replay writes.
+    pub fn own_line(&mut self, uuid: &str, line: Bytes) {
+        self.outstanding.push_back(UserLine { uuid: Some(uuid.to_string()), line, turn_started: false, ours: true, at: self.next });
+        self.next += 1;
+        self.own_lines.push_back(uuid.to_string());
+        if self.own_lines.len() > OWN_MAX {
+            self.own_lines.pop_front();
+        }
+    }
+
+    /// M3: the own line `uuid` is at its end, or was taken back: no replay writes it. Whether it was open.
+    pub fn retire_own(&mut self, uuid: &str) -> bool {
+        let before = self.outstanding.len();
+        self.outstanding.retain(|l| !(l.ours && l.uuid.as_deref() == Some(uuid)));
+        self.outstanding.len() < before
+    }
+
+    /// M3: a request that changes nothing: claude's answer says that it is awake.
+    pub fn own_status(&mut self, id: &str) -> Bytes {
+        self.own_request(id, r#"{"subtype":"mcp_status"}"#)
+    }
+
+    /// M3: claude is to take back the own line `uuid`, under the uuid that this generation knows it by.
+    pub fn own_cancel(&mut self, id: &str, uuid: &str) -> Bytes {
+        let known = self.fresh_of(uuid).unwrap_or(uuid);
+        let request = format!(r#"{{"subtype":"{CANCEL_SUBTYPE}","message_uuid":{}}}"#, serde_json::json!(known));
+        self.own_request(id, &request)
+    }
+
+    /// M3: the uuid under which the last move wrote the line `uuid` again.
+    fn fresh_of(&self, uuid: &str) -> Option<&str> {
+        self.resent_as.iter().find(|(_, original)| *original == uuid).map(|(fresh, _)| fresh.as_str())
+    }
+
+    /// M3: the host's `line` as this generation is to read it, when it is a request about a line that a move wrote again: claude
+    /// knows that one by its fresh uuid alone, and does nothing for a uuid that it does not know.
+    #[must_use]
+    pub fn for_child(&self, frame: &HostFrame<'_>, line: &[u8]) -> Option<Bytes> {
+        let HostFrame::ControlRequest { subtype: Some(sub), request: Some(request), .. } = frame else { return None };
+        if self.resent_as.is_empty() || !matches!(sub.as_ref(), INTERRUPT_SUBTYPE | CANCEL_SUBTYPE) {
+            return None;
+        }
+        let named = claude::message_uuid(request)?;
+        claude::swap_json_str(line, &named, self.fresh_of(&named)?, 1)
+    }
+
+    fn own_request(&mut self, id: &str, request: &str) -> Bytes {
+        self.own_requests.insert(id.to_string());
+        Bytes::from(format!(r#"{{"type":"control_request","request_id":{},"request":{request}}}"#, serde_json::json!(id)))
+    }
+
+    /// M3: is a line of the host's open? [`HostState::outstanding`] counts the wrapper's own too.
+    #[must_use]
+    pub fn owner_waits(&self) -> bool {
+        self.outstanding.iter().any(|l| !l.ours)
+    }
+
+    /// M3: is one of the lines still open that the last move wrote again?
+    #[must_use]
+    pub fn resent_waits(&self) -> bool {
+        self.outstanding.iter().any(|l| l.uuid.as_ref().is_some_and(|uuid| self.resent_as.values().any(|original| original == uuid)))
+    }
+
+    fn is_own(&self, uuid: &str) -> bool {
+        self.own_lines.iter().any(|own| own == uuid)
     }
 
     /// Part B (22 Oct): `line` from this generation's CLI with every fresh uuid
     /// a resent line went out under ([`HostState::replay_move`]) put back to its
     /// original, so the echo, the swallow rules, the result that retires the
     /// line and the host all see the host's own uuid; `None` when the line
-    /// names none.
+    /// names none. M3: and without the wrapper's own lines where the answer to
+    /// an interrupt lists what waits.
     pub fn restore_resent(&self, line: &[u8]) -> Option<Bytes> {
         let mut out: Option<Bytes> = None;
         for (fresh, original) in &self.resent_as {
@@ -339,12 +490,49 @@ impl HostState {
                 out = Some(b);
             }
         }
-        out
+        self.without_own(out.as_deref().unwrap_or(line)).or(out)
+    }
+
+    /// M3: claude's answer to an interrupt names the lines that still wait, and those that it dropped for it. The host knows
+    /// nothing of the wrapper's own.
+    fn without_own(&self, line: &[u8]) -> Option<Bytes> {
+        if self.own_lines.is_empty() || !std::str::from_utf8(line).is_ok_and(|l| l.contains(r#""still_queued""#)) {
+            return None;
+        }
+        let mut answer: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let mut found = false;
+        for list in ["still_queued", "cancelled"] {
+            if let Some(uuids) = answer.pointer_mut(&format!("/response/response/{list}")).and_then(serde_json::Value::as_array_mut) {
+                let all = uuids.len();
+                uuids.retain(|uuid| !uuid.as_str().is_some_and(|uuid| self.is_own(uuid)));
+                found |= uuids.len() < all;
+            }
+        }
+        found.then(|| answer.to_string().into())
+    }
+
+    /// M3: claude answered the host's request `id` about its lines. What it took out of its queue for it is open no longer: no
+    /// result will name it, and a move would carry out what the owner removed.
+    fn taken_back(&mut self, id: &str, line: &[u8]) {
+        let Some(at) = self.about_lines.iter().position(|a| a.id == id) else { return };
+        let asked = self.about_lines.remove(at);
+        let Ok(answer) = serde_json::from_slice::<serde_json::Value>(line) else { return };
+        let gone: Vec<&str> = match &answer["response"]["response"]["cancelled"] {
+            serde_json::Value::Bool(true) => asked.line.as_deref().into_iter().collect(),
+            serde_json::Value::Array(uuids) => uuids.iter().filter_map(serde_json::Value::as_str).collect(),
+            _ => return,
+        };
+        for uuid in gone {
+            self.outstanding.retain(|l| l.ours || l.uuid.as_deref() != Some(uuid));
+            self.echoed.remove(uuid);
+            self.swallow_echo.remove(uuid);
+        }
     }
 
     /// V3: the CLI answered the host's request `id`: was the host still waiting for it? A permission mode the CLI
     /// refused is not replayed.
-    fn answered(&mut self, id: &str, refused: bool) -> bool {
+    fn answered(&mut self, id: &str, refused: bool, line: &[u8]) -> bool {
+        self.taken_back(id, line);
         let subtype = self.pending.remove(id);
         if refused && subtype.as_deref() == Some(PERMISSION_MODE_SUBTYPE) {
             self.follow_mode();
@@ -384,11 +572,14 @@ impl HostState {
         match frame {
             ChildFrame::ControlResponse { request_id: Some(id), subtype } => {
                 let id = id.as_ref();
+                if self.own_requests.remove(id) {
+                    return ChildVerdict::Swallow(Swallowed::Own);
+                }
                 let refused = subtype.as_deref() == Some("error");
                 if let Some(original) = self.fresh.remove(id) {
                     self.window.remove(id);
                     return match original {
-                        Some(orig) if self.answered(&orig, refused) => match claude::rewrite_response_id(line, id, &orig) {
+                        Some(orig) if self.answered(&orig, refused, line) => match claude::rewrite_response_id(line, id, &orig) {
                             Some(rewritten) => ChildVerdict::Rewritten(rewritten),
                             None => ChildVerdict::Forward,
                         },
@@ -398,7 +589,7 @@ impl HostState {
                         }
                     };
                 }
-                self.answered(id, refused);
+                self.answered(id, refused, line);
                 ChildVerdict::Forward
             }
             ChildFrame::ControlRequest { request_id: Some(id), subtype } => {
@@ -431,6 +622,8 @@ impl HostState {
                 }
                 ChildVerdict::Forward
             }
+            ChildFrame::User { uuid: Some(u), is_replay: true } if self.is_own(u) => ChildVerdict::Swallow(Swallowed::Own),
+            ChildFrame::Other if !self.own_lines.is_empty() && lifecycle(line).is_some_and(|(uuid, _)| self.is_own(&uuid)) => ChildVerdict::Swallow(Swallowed::Own),
             ChildFrame::User { uuid: Some(u), is_replay: true } => {
                 if self.swallow_echo.remove(u.as_ref()) {
                     self.counts.echoes_swallowed += 1;
@@ -461,18 +654,23 @@ impl HostState {
     /// Retire acknowledged user lines the way the extension does: the
     /// singular uuid splices everything up to and including it, every uuid of
     /// the plural list is removed, and a result carrying neither retires the
-    /// uuid-less lines (they cannot be matched any other way).
+    /// uuid-less lines (they cannot be matched any other way). M3: only the
+    /// host's own lines: a wrapper's own is neither retired here nor does its
+    /// uuid splice what the host sent before it.
     fn retire(&mut self, single: Option<&str>, plural: &[Cow<'_, str>]) {
         let mut gone: Vec<Option<String>> = Vec::new();
         if let Some(u) = single {
-            if let Some(pos) = self.outstanding.iter().position(|l| l.uuid.as_deref() == Some(u)) {
-                gone.extend(self.outstanding.drain(..=pos).map(|l| l.uuid));
+            if let Some(pos) = self.outstanding.iter().position(|l| !l.ours && l.uuid.as_deref() == Some(u)) {
+                let later = self.outstanding.split_off(pos + 1);
+                let (ours, theirs): (Vec<UserLine>, Vec<UserLine>) = std::mem::take(&mut self.outstanding).into_iter().partition(|l| l.ours);
+                gone.extend(theirs.into_iter().map(|l| l.uuid));
+                self.outstanding = ours.into_iter().chain(later).collect();
             }
         }
         if !plural.is_empty() {
             let set: BTreeSet<&str> = plural.iter().map(AsRef::as_ref).collect();
             self.outstanding.retain(|l| {
-                let hit = l.uuid.as_deref().is_some_and(|u| set.contains(u));
+                let hit = !l.ours && l.uuid.as_deref().is_some_and(|u| set.contains(u));
                 if hit {
                     gone.push(l.uuid.clone());
                 }
@@ -513,10 +711,17 @@ impl HostState {
     }
 
     /// A move's replay (S10 L4): [`HostState::replay_lines`], then each
-    /// pending host `interrupt` sent again under a fresh id, last, so the new
-    /// CLI ends the re-run turn as interrupted; the new CLI's answer carries
-    /// the original id back to the host (as a replayed request's does).
+    /// pending host `interrupt` sent again under a fresh id, in its place among
+    /// the lines, so the new CLI ends the re-run turn as interrupted; the new
+    /// CLI's answer carries the original id back to the host (as a replayed
+    /// request's does).
     /// Call [`HostState::begin_gen`] first and [`HostState::fail_in_flight`] after.
+    ///
+    /// M3: what claude 2.1.305 and 2.1.358 make of the lines and interrupts that they find at their start (29 Dec): the
+    /// host's lines that follow one another share a turn, an agent's has one of its own; an interrupt ends the turn of the
+    /// lines before it, and those after it run. A "Send now" ends nothing there: its line shares the turn with the host's
+    /// lines before it (agents' messages are off the list then, [`super::messenger::chat::state`]). A Stop that came
+    /// before it is put before its line, which would else end with what was stopped.
     pub fn replay_move(&mut self, fresh_id: &mut dyn FnMut() -> String) -> Vec<Bytes> {
         let mut out = self.replay_lines(fresh_id);
         // Part B (22 Oct): claude skips a user line whose uuid its session already holds (`skipDuplicate`: an
@@ -531,13 +736,22 @@ impl HostState {
                 self.resent_as.insert(fresh, original.to_string());
             }
         }
-        let interrupts: Vec<String> = self.pending.iter().filter(|(_, sub)| sub.as_str() == INTERRUPT_SUBTYPE).map(|(id, _)| id.clone()).collect();
-        for original in interrupts {
-            let Ok(request) = RawValue::from_string(format!(r#"{{"subtype":"{INTERRUPT_SUBTYPE}"}}"#)) else { continue };
+        let lines = out.split_off(start);
+        let mut interrupts: Vec<(usize, Bytes)> = Vec::new();
+        for (i, a) in self.about_lines.iter().enumerate().filter(|(_, a)| a.interrupt && self.pending.contains_key(&a.id)) {
+            let behind = self.outstanding.iter().position(|l| l.at > a.at).unwrap_or(lines.len());
+            let sent_now = self.about_lines[i..].iter().filter(|later| later.send_now && !a.send_now && self.pending.contains_key(&later.id));
+            let before = sent_now.filter_map(|now| self.outstanding.iter().position(|l| !l.ours && l.uuid.is_some() && l.uuid == now.line)).min();
+            let named = a.line.as_deref().and_then(|line| claude::swap_json_str(a.request.get().as_bytes(), line, self.fresh_of(line)?, 1));
+            let request = named.and_then(|r| RawValue::from_string(String::from_utf8_lossy(&r).into_owned()).ok()).unwrap_or_else(|| a.request.clone());
             let id = fresh_id();
-            out.push(claude::control_request_line(&id, &request));
-            self.fresh.insert(id.clone(), Some(original));
+            interrupts.push((before.map_or(behind, |b| b.min(behind)), claude::control_request_line(&id, &request)));
+            self.fresh.insert(id.clone(), Some(a.id.clone()));
             self.window.insert(id);
+        }
+        for (i, line) in lines.into_iter().map(Some).chain([None]).enumerate() {
+            out.extend(interrupts.iter().filter(|(at, _)| *at == i).map(|(_, interrupt)| interrupt.clone()));
+            out.extend(line);
         }
         out
     }
@@ -1233,5 +1447,317 @@ mod p0_tests {
         assert_eq!(replayed_modes(&mut st), ["default"]);
         assert!(st.fail_in_flight().is_empty(), "the replay stands for it");
         assert!(matches!(child(&mut st, &answer("fresh-1")), ChildVerdict::Rewritten(_)), "the host gets its answer");
+    }
+}
+
+/// M3: the wrapper's own lines and requests beside the host's.
+#[cfg(test)]
+mod own_tests {
+    use super::*;
+    use crate::bridge::park::{verdict, Verdict};
+    use crate::wire::claude::{classify_child, classify_host};
+    use serde_json::{json, Value};
+
+    fn owner(st: &mut HostState, uuid: &str) {
+        let line = json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": "x"}}).to_string();
+        st.on_host_frame(&classify_host(line.as_bytes()), line.as_bytes());
+    }
+
+    fn agent(st: &mut HostState, uuid: &str) {
+        st.own_line(uuid, json!({"type": "user", "uuid": uuid, "isSynthetic": true}).to_string().into());
+    }
+
+    fn child(st: &mut HostState, frame: &Value) -> ChildVerdict {
+        let line = Bytes::from(frame.to_string());
+        let line = st.restore_resent(&line).unwrap_or(line);
+        st.on_child_frame(&classify_child(&line), &line)
+    }
+
+    fn life(uuid: &str, state: &str) -> Value {
+        json!({"type": "command_lifecycle", "command_uuid": uuid, "state": state})
+    }
+
+    fn echo(uuid: &str) -> Value {
+        json!({"type": "user", "uuid": uuid, "isReplay": true})
+    }
+
+    fn result(uuids: &[&str]) -> Value {
+        json!({"type": "result", "subtype": "success", "user_message_uuid": uuids.last(), "user_message_uuids": uuids})
+    }
+
+    fn open(st: &HostState) -> Vec<&str> {
+        st.outstanding().iter().filter_map(|l| l.uuid.as_deref()).collect()
+    }
+
+    const OWN: ChildVerdict = ChildVerdict::Swallow(Swallowed::Own);
+
+    /// Whoever a result names, and in whatever order the lines were sent.
+    #[test]
+    fn a_result_retires_the_hosts_lines_and_only_retire_own_the_wrappers() {
+        let mut st = HostState::new();
+        for uuid in ["o1", "o2", "o3"] {
+            agent(&mut st, &uuid.replace('o', "a"));
+            owner(&mut st, uuid);
+        }
+        assert_eq!(child(&mut st, &result(&["a3"])), ChildVerdict::Forward);
+        assert_eq!(open(&st), ["a1", "o1", "a2", "o2", "a3", "o3"], "an agent's uuid says nothing of the host's lines");
+        child(&mut st, &result(&["a1", "o2"]));
+        assert_eq!(open(&st), ["a1", "a2", "a3", "o3"], "o2 takes o1 with it, as ever, and nothing of the wrapper's");
+        child(&mut st, &json!({"type": "result", "user_message_uuids": ["a2", "o3"]}));
+        assert_eq!(open(&st), ["a1", "a2", "a3"]);
+        assert!(!st.owner_waits() && verdict(&st) == Verdict::Busy, "work is open all the same");
+        child(&mut st, &json!({"type": "result"}));
+        assert!(st.retire_own("a2") && !st.retire_own("a2") && !st.retire_own("o1"));
+        assert_eq!(open(&st), ["a1", "a3"]);
+        owner(&mut st, "o4");
+        assert!(!st.retire_own("o4") && st.owner_waits());
+        assert!(st.retire_own("a1") && st.retire_own("a3"));
+        child(&mut st, &result(&["o4"]));
+        assert_eq!(verdict(&st), Verdict::Idle);
+    }
+
+    #[test]
+    fn the_extension_sees_no_frame_about_a_line_that_it_did_not_write() {
+        let mut st = HostState::new();
+        assert_eq!(child(&mut st, &life("a1", "queued")), ChildVerdict::Forward, "without a line of its own every frame goes on");
+        owner(&mut st, "o1");
+        agent(&mut st, "a1");
+        for state in ["queued", "started", "completed", "cancelled"] {
+            assert_eq!((child(&mut st, &life("a1", state)), child(&mut st, &life("o1", state))), (OWN, ChildVerdict::Forward), "{state}");
+        }
+        let before = st.counts();
+        assert_eq!(child(&mut st, &echo("a1")), OWN);
+        assert_eq!(st.counts(), before, "the counts are of the host's lines");
+        assert_eq!(child(&mut st, &echo("o1")), ChildVerdict::Forward);
+        assert_eq!(child(&mut st, &json!({"type": "stream_event", "text": "a1"})), ChildVerdict::Forward);
+        // `completed` comes after the result, when the line is off the list; the last 64 are known.
+        st.retire_own("a1");
+        assert_eq!(child(&mut st, &life("a1", "completed")), OWN);
+        for n in 0..OWN_MAX {
+            agent(&mut st, &format!("b{n}"));
+        }
+        assert_eq!((child(&mut st, &life("a1", "completed")), child(&mut st, &life("b0", "completed"))), (ChildVerdict::Forward, OWN));
+    }
+
+    #[test]
+    fn a_move_writes_an_own_line_again_under_a_new_uuid_and_its_frames_come_back_under_the_first() {
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        agent(&mut st, "a1");
+        child(&mut st, &json!({"type": "system", "subtype": "init"}));
+        child(&mut st, &echo("a1"));
+        st.begin_gen(2);
+        let mut n = 0;
+        let lines = st.replay_move(&mut || {
+            n += 1;
+            format!("n{n}")
+        });
+        let sent: Vec<Value> = lines.iter().map(|l| serde_json::from_slice(l).unwrap()).collect();
+        assert_eq!((sent[0]["uuid"].as_str(), sent[1]["uuid"].as_str(), &sent[1]["isSynthetic"]), (Some("n1"), Some("n2"), &json!(true)), "in the order they were sent");
+        assert_eq!(st.counts().lines_resent, 2);
+        owner(&mut st, "o2");
+        assert_eq!((child(&mut st, &life("n2", "started")), child(&mut st, &echo("n2"))), (OWN, OWN));
+        // What claude is asked to take back it knows by its new name.
+        let cancel: Value = serde_json::from_slice(&st.own_cancel("c1", "a1")).unwrap();
+        assert_eq!(cancel, json!({"type": "control_request", "request_id": "c1", "request": {"subtype": "cancel_async_message", "message_uuid": "n2"}}));
+        child(&mut st, &result(&["n1"]));
+        assert_eq!(open(&st), ["a1", "o2"]);
+        assert!(st.resent_waits() && st.retire_own("a1"));
+        assert!(!st.resent_waits(), "o2 came after the move");
+        child(&mut st, &result(&["o2"]));
+        st.begin_gen(3);
+        assert!(st.replay_move(&mut || unreachable!("nothing is open")).is_empty());
+    }
+
+    fn put(st: &mut HostState, line: &Value) -> Option<Value> {
+        let line = line.to_string();
+        let frame = classify_host(line.as_bytes());
+        st.on_host_frame(&frame, line.as_bytes());
+        st.for_child(&frame, line.as_bytes()).map(|l| serde_json::from_slice(&l).unwrap())
+    }
+
+    fn stop(id: &str) -> Value {
+        json!({"type": "control_request", "request_id": id, "request": {"subtype": "interrupt"}})
+    }
+
+    fn about(id: &str, subtype: &str, line: &str) -> Value {
+        let mut ask = json!({"type": "control_request", "request_id": id, "request": {"subtype": subtype, "message_uuid": line}});
+        if subtype == "interrupt" {
+            ask["request"]["send_now"] = json!(true);
+        }
+        ask
+    }
+
+    fn answer(id: &str, response: Value) -> Value {
+        json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}})
+    }
+
+    /// A move to generation `gen`: what the new Claude reads, a line as its uuid, a Stop as `stop`, a "Send now" with its line. The
+    /// uuids and ids are `<gen>-1`, `<gen>-2` and so on.
+    fn moved(st: &mut HostState, gen: u32) -> Vec<String> {
+        st.begin_gen(gen);
+        let mut n = 0;
+        let lines = st.replay_move(&mut || {
+            n += 1;
+            format!("{gen}-{n}")
+        });
+        let word = |v: Value| match (v["uuid"].as_str(), v["request"]["message_uuid"].as_str()) {
+            (Some(uuid), _) => uuid.to_string(),
+            (_, Some(line)) => format!("now {line}"),
+            _ => "stop".into(),
+        };
+        lines.iter().map(|l| word(serde_json::from_slice(l).unwrap())).collect()
+    }
+
+    /// "Send now" is pressed and the VM is lost before Claude answers: the new one hears it as what it was, for the same line,
+    /// however often that happens.
+    #[test]
+    fn a_move_repeats_send_now_for_the_line_that_it_names() {
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        owner(&mut st, "o2");
+        put(&mut st, &about("answered", "interrupt", "o1"));
+        child(&mut st, &answer("answered", json!({"send_now": "stopped", "still_queued": []})));
+        put(&mut st, &about("open", "interrupt", "o2"));
+        assert_eq!(moved(&mut st, 2), ["2-1", "2-2", "now 2-2"]);
+        assert!(st.fail_in_flight().is_empty());
+        assert_eq!(moved(&mut st, 3), ["3-1", "3-2", "now 3-2"]);
+        // Its line has ended meanwhile: Claude finds nothing that waits, and ends nothing.
+        child(&mut st, &result(&["3-2"]));
+        assert_eq!(moved(&mut st, 4), ["now o2"]);
+        assert_eq!(put(&mut st, &about("later", "interrupt", "o2")), None, "it is no line of this generation");
+    }
+
+    /// Everything a move writes again keeps its place: the Stop ends what was written before it, and what the owner wrote after it
+    /// runs. A line on which he pressed "Send now" after the Stop runs too.
+    #[test]
+    fn a_stop_ends_only_what_was_written_before_it() {
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        put(&mut st, &stop("s1"));
+        owner(&mut st, "o2");
+        agent(&mut st, "a1");
+        assert_eq!(moved(&mut st, 2), ["2-1", "stop", "2-2", "2-3"]);
+        assert_eq!(moved(&mut st, 3), ["3-1", "stop", "3-2", "3-3"], "again");
+        put(&mut st, &stop("s2"));
+        assert_eq!(moved(&mut st, 4), ["4-1", "stop", "4-2", "4-3", "stop"]);
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        owner(&mut st, "o2");
+        put(&mut st, &stop("s1"));
+        put(&mut st, &about("n1", "interrupt", "o2"));
+        owner(&mut st, "o3");
+        assert_eq!(moved(&mut st, 2), ["2-1", "stop", "2-2", "now 2-2", "2-3"]);
+        // The Stop is the owner's last word.
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        put(&mut st, &about("n1", "interrupt", "o1"));
+        put(&mut st, &stop("s1"));
+        assert_eq!(moved(&mut st, 2), ["2-1", "now 2-1", "stop"]);
+        // Cursor waits for this one no longer.
+        put(&mut st, &json!({"type": "control_cancel_request", "request_id": "s1"}));
+        assert_eq!(moved(&mut st, 3), ["3-1", "now 3-1"]);
+    }
+
+    /// Cursor knows a line by the uuid that it gave it. Claude in the new VM knows it by another one.
+    #[test]
+    fn a_request_about_a_line_that_a_move_wrote_again_reaches_it() {
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        assert_eq!(put(&mut st, &about("n1", "interrupt", "o1")), None, "as it is, before any move");
+        child(&mut st, &answer("n1", json!({"send_now": "nothing_waiting"})));
+        moved(&mut st, 2);
+        owner(&mut st, "o2");
+        assert_eq!(put(&mut st, &about("n2", "interrupt", "o1")), Some(about("n2", "interrupt", "2-1")));
+        assert_eq!(put(&mut st, &about("c1", "cancel_async_message", "o1")), Some(about("c1", "cancel_async_message", "2-1")));
+        assert_eq!(put(&mut st, &about("c2", "cancel_async_message", "o2")), None, "a line of this generation");
+        assert_eq!(put(&mut st, &stop("s1")), None);
+        assert_eq!(put(&mut st, &about("x", "mcp_message", "o1")), None);
+    }
+
+    /// The owner removes a line that waits: no result will ever name it, and a move carries it out no more.
+    #[test]
+    fn a_line_that_the_owner_removed_is_open_no_longer() {
+        let mut st = HostState::new();
+        for uuid in ["o1", "o2", "o3", "o4"] {
+            owner(&mut st, uuid);
+        }
+        let open = |st: &HostState| st.outstanding().iter().filter_map(|l| l.uuid.clone()).collect::<Vec<_>>();
+        put(&mut st, &about("c1", "cancel_async_message", "o1"));
+        child(&mut st, &answer("c1", json!({"cancelled": false})));
+        assert_eq!(open(&st), ["o1", "o2", "o3", "o4"], "Claude had it already");
+        // 2.1.305 does not name the line in its answer, 2.1.358 does.
+        put(&mut st, &about("c2", "cancel_async_message", "o2"));
+        assert_eq!(child(&mut st, &answer("c2", json!({"cancelled": true}))), ChildVerdict::Forward);
+        assert_eq!(moved(&mut st, 2), ["2-1", "2-2", "2-3"]);
+        put(&mut st, &about("c3", "cancel_async_message", "o3"));
+        let said = answer("c3", json!({"cancelled": true, "message_uuid": "2-2"}));
+        child(&mut st, &said);
+        assert_eq!(open(&st), ["o1", "o4"]);
+        put(&mut st, &stop("s1"));
+        child(&mut st, &answer("s1", json!({"still_queued": [], "cancelled": ["2-3"]})));
+        assert_eq!(open(&st), ["o1"], "a Stop that dropped what waited");
+    }
+
+    /// Cursor presses Stop or "Send now" and Claude says what waits: an agent's line is no line that Cursor knows.
+    #[test]
+    fn the_answer_to_an_interrupt_names_no_own_line() {
+        let answer = |lists: Value| json!({"type": "control_response", "response": {"subtype": "success", "request_id": "now", "response": lists}}).to_string();
+        let mut st = HostState::new();
+        owner(&mut st, "o1");
+        assert_eq!(st.restore_resent(answer(json!({"still_queued": ["o1"]})).as_bytes()), None, "no line of its own");
+        agent(&mut st, "a1");
+        for (said, passed) in [
+            (json!({"send_now": "stopped", "still_queued": ["a1", "o1"]}), json!({"send_now": "stopped", "still_queued": ["o1"]})),
+            (json!({"still_queued": ["a1"]}), json!({"still_queued": []})),
+            (json!({"cancelled": ["o1", "a1"], "still_queued": []}), json!({"cancelled": ["o1"], "still_queued": []})),
+        ] {
+            assert_eq!(st.restore_resent(answer(said).as_bytes()).as_deref(), Some(answer(passed).as_bytes()));
+        }
+        for same in [answer(json!({"still_queued": ["o1"]})), answer(json!({"cancelled": true})), json!({"type": "assistant", "message": "\"still_queued\" a1"}).to_string()] {
+            assert_eq!(st.restore_resent(same.as_bytes()), None, "{same}");
+        }
+        // After a move Claude knows it by another name, and one that has ended stays unknown to the host.
+        st.begin_gen(2);
+        let mut n = 0;
+        st.replay_move(&mut || {
+            n += 1;
+            format!("n{n}")
+        });
+        assert_eq!(st.restore_resent(answer(json!({"still_queued": ["n1", "n2"]})).as_bytes()).as_deref(), Some(answer(json!({"still_queued": ["o1"]})).as_bytes()));
+        assert!(st.retire_own("a1"));
+        assert_eq!(st.restore_resent(answer(json!({"still_queued": ["n2", "o3"]})).as_bytes()).as_deref(), Some(answer(json!({"still_queued": ["o3"]})).as_bytes()));
+    }
+
+    /// The first init of a new process belongs to the first line, whoever wrote it.
+    #[test]
+    fn the_init_of_a_turn_is_counted_the_same_for_an_agents_line() {
+        for (seen, verdict) in [(true, ChildVerdict::Swallow(Swallowed::SecondInit)), (false, ChildVerdict::Forward)] {
+            let mut st = HostState::new();
+            agent(&mut st, "a1");
+            let init = json!({"type": "system", "subtype": "init"});
+            if seen {
+                assert_eq!(child(&mut st, &init), ChildVerdict::Forward);
+            }
+            st.begin_gen(2);
+            st.replay_move(&mut || "n".into());
+            assert_eq!(child(&mut st, &init), verdict);
+        }
+    }
+
+    #[test]
+    fn an_own_request_is_none_of_the_hosts() {
+        let mut st = HostState::new();
+        let status: Value = serde_json::from_slice(&st.own_status("s1")).unwrap();
+        assert_eq!(status, json!({"type": "control_request", "request_id": "s1", "request": {"subtype": "mcp_status"}}));
+        st.own_cancel("c1", "a1");
+        assert_eq!((verdict(&st), st.pending_len()), (Verdict::Idle, 0), "it keeps no VM awake");
+        let answer = |id: &str| json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {}}});
+        assert_eq!((child(&mut st, &answer("s1")), child(&mut st, &answer("h1"))), (OWN, ChildVerdict::Forward));
+        assert_eq!(child(&mut st, &answer("s1")), ChildVerdict::Forward, "once");
+        // A new process has no such question, and nothing of it is asked again.
+        st.begin_gen(2);
+        assert!(st.replay_move(&mut || "n".into()).is_empty() && st.fail_in_flight().is_empty());
+        assert_eq!(child(&mut st, &answer("c1")), ChildVerdict::Forward);
     }
 }

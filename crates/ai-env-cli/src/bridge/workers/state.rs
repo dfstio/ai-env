@@ -188,7 +188,7 @@ pub fn cmd_status(id: Option<&str>) -> Result<()> {
 }
 
 /// `id`'s server settings from `state`: `Err` names every output missing (or of another shape) and the command
-/// that records them.
+/// that records them. They are the old relay's: a relay behind the bastion has no address that a server could dial.
 pub fn server_config(state: &InfraState, id: &str) -> std::result::Result<Vec<(&'static str, String)>, String> {
     let account = state.account_id.clone().or_else(|| crate::bridge::awscli::arn_account(&state.image_arn).map(str::to_string)).unwrap_or_default();
     let mut missing = Vec::new();
@@ -231,6 +231,9 @@ pub fn cmd_server_config(id: &str) -> Result<()> {
     let id = checked_id(id)?;
     let paths = Paths::resolve()?;
     let state = read_infra_state(&paths)?.ok_or_else(|| CliError::Msg(format!("worker server-config: {} not found: {HINT}", paths.infra_state().display())))?;
+    if state.entrances().map_err(|e| CliError::Msg(format!("worker server-config: {e}")))?.closed() {
+        return Err(CliError::Msg("worker server-config: this worker needs the tunnel of section Servers in README".to_string()));
+    }
     let lines = server_config(&state, id).map_err(|missing| {
         CliError::Msg(format!("worker server-config: state/infra.toml lacks {id}'s {missing}: add {id} to the stack's WORKERS, deploy it (make deploy), then {HINT}"))
     })?;

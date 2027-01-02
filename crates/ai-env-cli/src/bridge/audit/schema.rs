@@ -176,8 +176,13 @@ pub mod event {
     /// `relay token revoke`, a row an entry: `kind` (`jti`, `kid`), `id`, `outcome` (`revoked`, `unchanged`, `unknown`);
     /// `agent` with `--agent`; `version`, and `pruned`, the ended entries that the write took out.
     pub const AGENT_REVOKE: &str = "agent_revoke";
+    /// `messenger tokens`, a row a token: `outcome` (`signed`, `cancelled`, `timeout`, `failed`), `agent` (its name),
+    /// `jti`, `kid`, `to` (how many names it may write to), `exp`, `batch` (how many tokens the run signs). Never the token.
+    pub const MESSENGER_TOKEN: &str = "messenger_token";
+    /// `messenger on|off|revoke|release|unpause`: `op`, `outcome` (`written`, `failed`), `agents` (the names it is about).
+    pub const MESSENGER_CONTROL: &str = "messenger_control";
     /// Every event above, in the registry's order.
-    pub const ALL: [&str; 59] = [
+    pub const ALL: [&str; 61] = [
         VM_RUN,
         VM_REUSE,
         VM_ADOPT,
@@ -237,6 +242,8 @@ pub mod event {
         AGENT_KEYGEN,
         AGENT_TOKEN,
         AGENT_REVOKE,
+        MESSENGER_TOKEN,
+        MESSENGER_CONTROL,
     ];
 }
 
@@ -273,7 +280,7 @@ use SessionFrom::{Detail, Envelope, None as NoSession};
 /// Every event, in this order: `remote::audit_event::ALL` (37), `accounts::audit_event::ALL` (6), [`event::ALL`] (59).
 pub static EVENTS: &[EventSpec] = &[
     // ---- remote::audit_event (S8 to S10, A1; then S11 part A's six) ----
-    // S13 (WM-R53): `relay`, the spawn's session-token word (`minted`, `no_agent`, …), unless it is `off`.
+    // S13 (WM-R53): `relay`, the spawn's session-token word (`minted`, `no_agent`, `old_image`, …), unless it is `off`.
     ev("session_remote_start", &["id", "spawn", "gen", "why"], &["account", "relay"], &["id"], NoSession, &[always(Effect::SpanOpen)]),
     ev("session_remote_end", &["vm", "spawn", "gen", "exit", "end", "close_ms", "last_acked_seq"], NO, &["vm"], Envelope, &[always(Effect::SpanClose)]),
     ev("session_remote_failed", &["step", "code", "why"], &["gen", "id"], &["id"], NoSession, NONE),
@@ -395,6 +402,9 @@ pub static EVENTS: &[EventSpec] = &[
     ev("agent_keygen", &["op", "kid", "outcome"], &["version", "not_after", "rules", "restricted"], NO, NoSession, NONE),
     ev("agent_token", &["outcome", "jti", "agent", "kid", "ttl", "scope", "scope_fp", "batch", "exp"], &["session"], NO, Detail("session"), NONE),
     ev("agent_revoke", &["kind", "id", "outcome"], &["agent", "version", "pruned"], NO, NoSession, NONE),
+    // The messenger: names, ids, counts and words; never a token.
+    ev("messenger_token", &["outcome", "agent", "jti", "kid", "to", "exp", "batch"], NO, NO, NoSession, NONE),
+    ev("messenger_control", &["op", "outcome"], &["agents"], NO, NoSession, NONE),
 ];
 
 /// The registered event `name`.
@@ -526,7 +536,7 @@ mod tests {
         let modules: Vec<&str> = crate::bridge::remote::audit_event::ALL.iter().chain(crate::bridge::accounts::audit_event::ALL.iter()).chain(event::ALL.iter()).copied().collect();
         let names: Vec<&str> = EVENTS.iter().map(|s| s.name).collect();
         assert_eq!(names, modules, "EVENTS is remote::audit_event::ALL, then accounts::audit_event::ALL, then event::ALL");
-        assert_eq!(EVENTS.len(), 102);
+        assert_eq!(EVENTS.len(), 104);
         let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "unique names");
         for s in EVENTS {

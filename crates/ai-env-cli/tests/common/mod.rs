@@ -97,15 +97,17 @@ pub const SESSION_ARGV: [&str; 16] = [
 /// S13's prompt-hook knob, and extension 2.1.312's
 /// `CLAUDE_CODE_EMIT_USER_PROMPT_SUBMIT_HOOK_EVENTS` and
 /// `CLAUDE_CODE_SDK_READS_STARTUP_MARKS`, which it obeys as the real CLI does;
-/// S14's Remote Control and `analytics_disabled` knobs of the fake claude);
+/// S14's Remote Control and `analytics_disabled` knobs of the fake claude; M3's
+/// life of a line, the fake claude's);
 /// removed from every harness run before the test's own `envs`. Every
 /// `AI_ENV_BRIDGE_*` knob the code reads is here but the bridge root, and
 /// every knob of the harness's fakes (`tests/fakes/claude-v2.sh`, `claude.sh`,
 /// `age.sh`, `git.sh`) but the four logs a spawn sets before this removal
 /// (`tests/infra/image.rs` checks both).
-pub const REMOVED_ENV: [&str; 120] = [
+pub const REMOVED_ENV: [&str; 123] = [
     "AI_ENV_BRIDGE_LOCAL",
     "AI_ENV_BRIDGE_LAB_EXIT",
+    "AI_ENV_BRIDGE_LAB_WAY",
     "AI_ENV_BRIDGE_CONFIG",
     "AI_ENV_BRIDGE_MODE",
     "AI_ENV_BRIDGE_VM",
@@ -227,6 +229,9 @@ pub const REMOVED_ENV: [&str; 120] = [
     "FAKE_RC",
     "FAKE_RC_PHONE",
     "FAKE_ANALYTICS_DISABLED",
+    // M3: the fake claude's life of a line.
+    "FAKE_LIFECYCLE",
+    "FAKE_SILENT_STATUS",
     "GIT_ARGV_LOG",
     "GIT_REAL",
     "FAKE_GIT_FAIL",
@@ -1306,11 +1311,11 @@ impl Harness {
         Some(secs * 1000 + millis)
     }
 
-    /// The fake's stdin log: (generation, line), in order.
+    /// The fake's stdin log: (generation, line), in order. A last line without its end is still being written.
     #[must_use]
     pub fn stdin_log(&self) -> Vec<(u32, String)> {
-        std::fs::read_to_string(self.root().join("stdin.log"))
-            .unwrap_or_default()
+        let log = std::fs::read_to_string(self.root().join("stdin.log")).unwrap_or_default();
+        log[..log.rfind('\n').map_or(0, |end| end + 1)]
             .lines()
             .map(|l| {
                 let (g, line) = l.split_once('\t').unwrap_or_else(|| panic!("stdin log line without a tab: {l:?}"));

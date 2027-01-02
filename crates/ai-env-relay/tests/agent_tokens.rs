@@ -273,7 +273,7 @@ async fn the_agent_lists_fail_closed() {
     rig.poll();
     let not_loaded = (Code::Unavailable, NOT_LOADED.to_string());
     let refused = (Code::Unauthenticated, REFUSED.to_string());
-    for (at, file) in [(6, AGENT_KEY_FILE), (7, AGENT_REVOKED_FILE), (5, ACCESS_FILE)] {
+    for (at, file) in [(5, AGENT_KEY_FILE), (6, AGENT_REVOKED_FILE), (4, ACCESS_FILE)] {
         let good = rig.read(file);
         for state in ["absent", "refused", "empty", "stale"] {
             let what = format!("{file} {state}");

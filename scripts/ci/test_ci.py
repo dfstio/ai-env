@@ -417,7 +417,7 @@ class Workflows(Case):
     def test_every_job_that_builds_checks_the_locks_first(self):
         """Otherwise cargo would resolve anew, and run the build scripts of crates that no check has seen."""
         # These build nothing of the workspace; deny gives cargo-deny --locked. Any other job is held to it, a new one too.
-        building = {name: job for name, job in jobs(".github/workflows/ci.yml").items() if name not in ("toolchain", "hygiene", "deny", "npm", "ci")}
+        building = {name: job for name, job in jobs(".github/workflows/ci.yml").items() if name not in ("toolchain", "hygiene", "deny", "npm", "plans", "ci")}
         self.assertLessEqual({"linux", "linux-test", "mac-build", "mac-test", "mac-lint"}, set(building))
         for name, job in building.items():
             step = next(step for step in re.split(r"(?m)^      - ", job)[1:] if re.search(r"(?m)^(?:        )?run: ", step))
@@ -476,7 +476,7 @@ class NpmJob(Case):
     def test_every_job_checks_the_lock_before_it_installs_from_it(self):
         made = {name: " ".join(re.findall(r"(?m)^        run: make (.+)$", job)).split() for name, job in jobs(".github/workflows/ci.yml").items()}
         installing = {name: targets for name, targets in made.items() if "infra-install" in targets}
-        self.assertEqual(list(installing), ["npm", "mac-test"])
+        self.assertEqual(list(installing), ["npm", "plans", "mac-test"])
         for name, targets in installing.items():
             self.assertIn("npm-check", targets[:targets.index("infra-install")], name)
 

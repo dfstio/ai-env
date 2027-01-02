@@ -232,6 +232,11 @@ pub fn instance(id: &str) -> Result<Value, String> {
     arr(&doc, "Reservations").iter().flat_map(|r| arr(r, "Instances")).find(|i| text(i, "InstanceId") == id).cloned().ok_or_else(|| format!("aws ec2 describe-instances: {id} is not in the answer"))
 }
 
+/// The IPv6 addresses of an instance document ([`instance`]).
+pub fn ipv6_of(instance: &Value) -> Vec<&str> {
+    arr(instance, "NetworkInterfaces").iter().flat_map(|i| arr(i, "Ipv6Addresses")).map(|a| text(a, "Ipv6Address")).filter(|a| !a.is_empty()).collect()
+}
+
 /// `State.Name` of the instance (`pending`, `running`, `stopping`, `stopped`, …).
 pub fn instance_state(id: &str) -> Result<String, String> {
     let i = instance(id)?;

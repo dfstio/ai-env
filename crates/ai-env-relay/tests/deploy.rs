@@ -1,5 +1,19 @@
-//! The relay's units and config on the instance (§R-relay.3, `deploy/`): I's boot script embeds these files
-//! verbatim (Q-R5, LD-R56), so their text is pinned here, line for line.
+//! The relay's units and config on the instance (§R-relay.3, `deploy/`): the boot script embeds these files, so their text is
+//! pinned here, line for line. The boot files around them (infra/relay, infra/relay-spec.ts) are tested in `deploy/render.rs`
+//! as they are rendered and in `deploy/boot.rs` for each network, the program that fetches the lists in `deploy/reload.rs`,
+//! and the proof that the server writes after each start in `deploy/proof.rs`.
+
+#[cfg(target_os = "macos")]
+#[path = "deploy/boot.rs"]
+mod boot;
+#[path = "deploy/proof.rs"]
+mod proof;
+#[cfg(target_os = "macos")]
+#[path = "deploy/reload.rs"]
+mod reload;
+#[cfg(target_os = "macos")]
+#[path = "deploy/render.rs"]
+mod render;
 
 use std::path::{Path, PathBuf};
 
@@ -49,7 +63,7 @@ fn the_relay_unit_is_notify_with_watchdog_and_hardening() {
     let got = unit(&text);
     let want = lines(&[
         ("[", "Unit"),
-        ("Description", "ai-env relay: the worker tunnel (443) and the VMs' private face (@RELAY_IP@:@RELAY_PORT@)"),
+        ("Description", "ai-env relay: the worker tunnel (443, from the bastion) and the VMs' private face (@PRIVATE_ADDR@)"),
         ("Wants", "network-online.target"),
         ("After", "network-online.target ai-env-relay-guard.service"),
         ("Requires", "ai-env-relay-guard.service"),
@@ -102,11 +116,18 @@ fn the_relay_unit_is_notify_with_watchdog_and_hardening() {
         ("UMask", "0077"),
         ("LogsDirectory", "ai-env-relay/requests"),
         ("LogsDirectoryMode", "0750"),
+        // The messenger's log lives in /run, whose pages are memory and never reach the disk but through the encrypted
+        // swap. Kept over a restart of the relay, for the CloudWatch agent to read its end; 0750 lets the agent in,
+        // which has the relay's group.
+        ("RuntimeDirectory", "ai-env-relay"),
+        ("RuntimeDirectoryMode", "0750"),
+        ("RuntimeDirectoryPreserve", "yes"),
         ("StandardOutput", "append:/var/log/ai-env-relay/relay.log"),
         ("StandardError", "append:/var/log/ai-env-relay/relay.log"),
-        ("MemoryMax", "320M"),
-        // LD-R57: past MemoryMax the relay's pages go to the swapfile, and the OOM killer comes only when none is left:
-        // about twice LD-R50's worst overrun (125 MiB), the rest of the 512 MiB for dnf and the agents.
+        // config.rs's memory test counts the worst case, 455 MiB, against this.
+        ("MemoryMax", "512M"),
+        // LD-R57: past MemoryMax the relay's pages go to the swapfile, and the OOM killer comes only when none is left. The
+        // rest of its 512 MiB is for dnf and the agents.
         ("MemorySwapMax", "256M"),
         ("TasksMax", "256"),
         ("LimitNOFILE", "8192"),
@@ -127,6 +148,7 @@ fn the_relay_unit_is_notify_with_watchdog_and_hardening() {
         ("IPAddressDeny", "169.254.0.0/16 fd00:ec2::/32"),
         ("CapabilityBoundingSet", "CAP_NET_BIND_SERVICE"),
         ("ExecReload", "/bin/kill -HUP $MAINPID"),
+        ("MemoryMax", "512M"),
         ("MemorySwapMax", "256M"),
     ] {
         assert_eq!(value(&got, "Service", key), vec![v], "{key}");
@@ -177,8 +199,9 @@ fn the_guard_blocks_the_relay_uid() {
     let guard = unit(&deploy("ai-env-relay-guard.service"));
     assert_eq!(value(&guard, "Service", "Type"), vec!["oneshot"]);
     assert_eq!(value(&guard, "Service", "RemainAfterExit"), vec!["yes"]);
-    assert_eq!(value(&guard, "Service", "ExecStart"), vec!["/usr/sbin/nft -f /etc/ai-env-relay/guard.nft"]);
-    assert_eq!(value(&guard, "Service", "ExecStop"), vec!["/usr/sbin/nft delete table inet ai_env_relay_guard"]);
+    // Both lists, or the unit has failed, and the relay, which requires it, does not start.
+    assert_eq!(value(&guard, "Service", "ExecStart"), vec!["/usr/sbin/nft -f /etc/ai-env-relay/guard.nft", "/usr/sbin/nft -f /etc/ai-env-relay/peers.nft"]);
+    assert_eq!(value(&guard, "Service", "ExecStop"), vec!["/usr/sbin/nft delete table inet ai_env_relay_guard", "/usr/sbin/nft delete table inet ai_env_relay_peers"]);
     assert_eq!(value(&guard, "Unit", "Before"), vec!["ai-env-relay.service"]);
     assert_eq!(value(&guard, "Install", "RequiredBy"), vec!["ai-env-relay.service"]);
     // Q-R18 (phase 0): a later nftables or firewalld start cannot flush the table under a running relay.

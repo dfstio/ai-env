@@ -34,10 +34,14 @@
 //!   entry has none, which reaches every grant. A relay older than wave 4 refuses a list with `grants`, and every token
 //!   then fails: `--grants` is written only after that relay runs (RO-6), which its note says.
 //! - One network, one label (§RS.4.2, R-86): `allow-ip` is an upsert by label, `revoke-ip` a removal by network or
-//!   by label. A prefix under 16 needs `--wide`: a typo such as `/0` must not lift the allowlist (Q-R22). `--mine`
-//!   asks checkip.amazonaws.com for this Mac's address and writes it as the `/32` of the label `mac`.
+//!   by label. A prefix under 16, or under 48 of an IPv6 network, needs `--wide`: a typo such as `/0` must not lift the
+//!   allowlist (Q-R22). `--mine` asks checkip.amazonaws.com for this Mac's address, always an IPv4 one, and writes it as the
+//!   `/32` of the label `mac`.
+//! - The peers list is the old relay's alone, and that relay refuses a list with one IPv6 network in it as a whole and then
+//!   admits no worker. So `allow-ip` refuses every IPv6 network (exit 2), whatever the serving relay has; `revoke-ip` takes
+//!   one, to get it out of a list written by hand. Once nothing dials that relay both commands are [`retired`].
 //! - One chat's access (§RS.13, R-150): `access` names no marker of its own, so no gate: IAM decides, and of the relay's
-//!   lists ops writes this one alone (`WriteRelayAccess`). A Touch ID approves a chat the row of a session on this Mac names, for
+//!   lists ops writes this one alone (`WriteParameters`). A Touch ID approves a chat the row of a session on this Mac names, for
 //!   a grant `[relay].offer` names and `/ai-env/relay/grants` holds; every write prunes the lapsed entries. `state/relay-access.json`
 //!   keeps what was last read for the panel to show (R-152): the relay alone is the gate, and a write that reports failure,
 //!   which may have landed, leaves no cache.
@@ -56,6 +60,7 @@ use crate::bridge::awscli::{aws_cmd_as, CALL_TIMEOUT};
 use crate::bridge::config::{BridgeConfig, Paths, RelayCfg};
 use crate::bridge::doctor::run_capture_cmd;
 use crate::bridge::egress::ops;
+use crate::bridge::infra::read_infra_state;
 use crate::bridge::identity::{self, Operator, Role};
 use crate::bridge::registry::{self, ensure_private_dir, SessionRow};
 use crate::bridge::vm::lock::lock_exclusive;
@@ -70,7 +75,7 @@ use ai_env_worker::keys::{Alg, KeyRef, PublicKey};
 use ai_env_worker::policy::{self, AccessEntry, Grant, PeerEntry, SignerEntry, WorkerEntry, ACCESS, ENTRIES_MAX, GRANTS, PARAMETER_MAX, PEERS, RULES_MAX, SIGNER_GRANTS_MAX, SOURCES_MAX, TOKEN_SIGNERS, WORKERS};
 use serde_json::Value;
 use std::io::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -83,8 +88,11 @@ const NOT_AFTER_DEFAULT_DAYS: u64 = 365;
 const DAY_S: u64 = 86_400;
 /// The label of this Mac's own entry in the peers list (§RS.4.2).
 pub(crate) const MAC_LABEL: &str = "mac";
-/// A network wider than /16 needs `--wide`, and `relay status` warns of it (Q-R22).
-pub(crate) const WIDE_BELOW: u8 = 16;
+/// A network wider than this needs `--wide`, and `relay status` warns of it (Q-R22): /16, and /48 of IPv6, which is what one
+/// site gets.
+pub(crate) fn widest((addr, _): (IpAddr, u8)) -> u8 {
+    if addr.is_ipv4() { 16 } else { 48 }
+}
 /// `--mine`'s `--hours` (§RS.4.2).
 const MINE_HOURS_DEFAULT: u32 = 24;
 const MINE_HOURS_MAX: u32 = 168;
@@ -396,18 +404,28 @@ impl PeerEdit {
     }
 }
 
-/// `a.b.c.d/n`.
-fn network_text((addr, prefix): (Ipv4Addr, u8)) -> String {
+/// `a.b.c.d/n`, or the same of IPv6.
+fn network_text((addr, prefix): (IpAddr, u8)) -> String {
     format!("{addr}/{prefix}")
 }
 
-/// `<CIDR>` (§RS.4.2): `a.b.c.d` (read as `/32`) or `a.b.c.d/n` by R-86's grammar, which `render_peers` alone holds:
-/// the network it would write.
-pub(crate) fn network_of(given: &str) -> Option<(Ipv4Addr, u8)> {
-    let cidr = if given.contains('/') { given.to_string() } else { format!("{given}/32") };
+/// `<CIDR>` (§RS.4.2): `a.b.c.d` (read as `/32`) or `a.b.c.d/n`, or an IPv6 address (read as `/128`) or network, by R-86's
+/// grammar, which `render_peers` alone holds: the network it would write.
+pub(crate) fn network_of(given: &str) -> Option<(IpAddr, u8)> {
+    let cidr = match given {
+        _ if given.contains('/') => given.to_string(),
+        _ if given.contains(':') => format!("{given}/128"),
+        _ => format!("{given}/32"),
+    };
     let probe = PeerEntry { cidr, label: MAC_LABEL.to_string(), not_after: "2000-01-01T00:00:00Z".to_string() };
     policy::render_peers(std::slice::from_ref(&probe)).ok()?;
     Some(probe.network())
+}
+
+/// What `given` is not, when [`network_of`] knows no network in it.
+fn not_a_network(given: &str) -> String {
+    let what = if given.contains(':') { "an IPv6 address or network (n 0 to 128, no zone, no IPv4-mapped address)" } else { "an IPv4 address or network (a.b.c.d or a.b.c.d/n, n 0 to 32)" };
+    format!("{given} is not {what}")
 }
 
 /// `entry` in the peers list (§RS.4.2): a network another label holds is refused (`Err` that label: one network, one
@@ -434,7 +452,7 @@ pub(crate) fn upsert_peer(list: &mut Vec<PeerEntry>, entry: PeerEntry) -> std::r
 /// Which entry a `revoke-ip` names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PeerNamed {
-    Network((Ipv4Addr, u8)),
+    Network((IpAddr, u8)),
     Label(String),
 }
 
@@ -1097,7 +1115,7 @@ enum PeerWanted {
     /// `--mine`: the label `mac`, the address asked for after the gate.
     Mine { hours: u32 },
     /// A network, as given, and its label until the end of a day.
-    Network { given: String, network: (Ipv4Addr, u8), label: String, until: String },
+    Network { given: String, network: (IpAddr, u8), label: String, until: String },
 }
 
 /// One IPv4 address and an optional newline, at most 64 bytes (§RS.4.2).
@@ -1171,10 +1189,25 @@ fn checkip() -> Result<Ipv4Addr> {
     body.as_deref().and_then(checkip_address).ok_or_else(|| CliError::Msg(format!("relay allow-ip --mine: {CHECKIP_HOST} answered no IPv4 address")))
 }
 
+/// Refuse `what` (exit 2) once the relay is reached only through the bastion, which has its own list of networks. First of
+/// all, so that nobody touches a sensor for a command that has no effect any more. Without a stack record the command goes
+/// on, to its own refusal.
+fn retired(what: &str) -> Result<()> {
+    let Some(state) = read_infra_state(&Paths::resolve()?)? else { return Ok(()) };
+    if !state.entrances().map_err(|e| CliError::Msg(format!("relay {what}: {e}")))?.closed() {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "relay {what}: retired: the relay is reached only through the bastion. A server: its key and network go into the bastion's configuration. This Mac: ai-env relay way start; a worker here then dials 127.0.0.1:{}",
+        super::way::WORKER_PORT
+    )))
+}
+
 /// `ai-env relay allow-ip <CIDR> --label <id> [--not-after <YYYY-MM-DD>] [--wide]`, `ai-env relay allow-ip --mine
-/// [--hours <N>]` (§RS.4.2): the arguments (exit 2), the gate (exit 9), the context, the address, the operator, then
+/// [--hours <N>]` (§RS.4.2): whether the relay has such a list still ([`retired`]) and the arguments (exit 2), the gate (exit 9), the context, the address, the operator, then
 /// WM-R42's read-modify-write of `/ai-env/relay/peers`, one audit row (never the address) and the lines.
 pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
+    retired("allow-ip")?;
     let usage = |why: String| CliError::Usage(format!("relay allow-ip: {why}"));
     let wanted = if args.mine {
         let hours = args.hours.unwrap_or(MINE_HOURS_DEFAULT);
@@ -1186,9 +1219,12 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
         let (Some(given), Some(label)) = (args.cidr, args.label) else {
             return Err(usage("a network and --label, or --mine".to_string()));
         };
-        let network = network_of(given).ok_or_else(|| usage(format!("{given} is not an IPv4 address or network (a.b.c.d or a.b.c.d/n, n 0 to 32)")))?;
-        if network.1 < WIDE_BELOW && !args.wide {
-            return Err(usage(format!("{} is wider than /16, which admits much of the internet: pass --wide if that is meant", network_text(network))));
+        let network = network_of(given).ok_or_else(|| usage(not_a_network(given)))?;
+        if network.0.is_ipv6() {
+            return Err(usage(format!("{} is an IPv6 network: the relay refuses a list with one in it as a whole and then admits no worker. Give the IPv4 network", network_text(network))));
+        }
+        if network.1 < widest(network) && !args.wide {
+            return Err(usage(format!("{} is wider than /{}, which admits much of the internet: pass --wide if that is meant", network_text(network), widest(network))));
         }
         if !valid_id(label) {
             return Err(usage(format!("--label {label:?} is not an id ({})", ai_env_worker::ai_env_source::names::NAME_RULE)));
@@ -1210,7 +1246,7 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
         PeerWanted::Mine { hours } => {
             let ip = checkip()?;
             address = Some(ip);
-            PeerEntry { cidr: network_text((ip, 32)), label: MAC_LABEL.to_string(), not_after: rfc3339_utc(unix_now() + u64::from(hours) * 3600) }
+            PeerEntry { cidr: network_text((ip.into(), 32)), label: MAC_LABEL.to_string(), not_after: rfc3339_utc(unix_now() + u64::from(hours) * 3600) }
         }
         PeerWanted::Network { given, network, label, until } => {
             if given.split('/').next() != Some(network.0.to_string().as_str()) {
@@ -1263,7 +1299,7 @@ pub fn cmd_allow_ip(args: &AllowIpArgs<'_>) -> Result<()> {
 
 /// A note for each entry of `list` in force now that still admits all of `network` (`given`, as the line names it): a
 /// `/32` may sit inside another label's `/24` (LD-R40), and whoever cuts an address off must hear it still passes.
-fn note_admitted(list: &[PeerEntry], network: (Ipv4Addr, u8), given: &str) {
+fn note_admitted(list: &[PeerEntry], network: (IpAddr, u8), given: &str) {
     let now = unix_now();
     for p in list.iter().filter(|p| p.network().1 <= network.1 && p.contains(network.0) && now <= p.not_after_unix()) {
         side_note(&format!("{given} stays admitted by peer {} {}", p.label, network_text(p.network())));
@@ -1271,12 +1307,13 @@ fn note_admitted(list: &[PeerEntry], network: (Ipv4Addr, u8), given: &str) {
 }
 
 /// `ai-env relay revoke-ip <CIDR>`, `ai-env relay revoke-ip --label <id>` (§RS.4.2): the entry removed; one not listed
-/// (a missing list too) writes nothing and exits 0.
+/// (a missing list too) writes nothing and exits 0. [`retired`] as `allow-ip`.
 pub fn cmd_revoke_ip(cidr: Option<&str>, label: Option<&str>) -> Result<()> {
+    retired("revoke-ip")?;
     let usage = |why: String| CliError::Usage(format!("relay revoke-ip: {why}"));
     let (named, given, args) = match (cidr, label) {
         (Some(given), None) => {
-            let network = network_of(given).ok_or_else(|| usage(format!("{given} is not an IPv4 address or network (a.b.c.d or a.b.c.d/n, n 0 to 32)")))?;
+            let network = network_of(given).ok_or_else(|| usage(not_a_network(given)))?;
             (PeerNamed::Network(network), given, vec![given.to_string()])
         }
         (None, Some(given)) => {
@@ -1854,12 +1891,12 @@ mod tests {
     fn peer_edits_upsert_by_label_and_remove_by_network_or_label() {
         const T1: &str = "2027-10-29T23:59:59Z";
         const T2: &str = "2027-10-30T23:59:59Z";
-        let net = |a: &str, n: u8| (a.parse::<Ipv4Addr>().unwrap(), n);
+        let net = |a: &str, n: u8| (a.parse::<IpAddr>().unwrap(), n);
         assert_eq!(network_of("198.51.100.7"), Some(net("198.51.100.7", 32)));
         assert_eq!(network_of("198.51.100.7/24"), Some(net("198.51.100.0", 24)));
         assert_eq!(network_of("0.0.0.0/0"), Some(net("0.0.0.0", 0)));
         assert_eq!(network_of("203.0.113.9/0"), Some(net("0.0.0.0", 0)));
-        for bad in ["", "/", "198.51.100.0/33", "198.51.100.0/", "198.51.100/24", "198.051.100.0/24", "198.51.100.0/08", "198.51.100.0/-1", "2001:db8::/32", "2001:db8::1", "example.invalid", "198.51.100.0/24/8", " 198.51.100.0/24"] {
+        for bad in ["", "/", "198.51.100.0/33", "198.51.100.0/", "198.51.100/24", "198.051.100.0/24", "198.51.100.0/08", "198.51.100.0/-1", "example.invalid", "198.51.100.0/24/8", " 198.51.100.0/24"] {
             assert_eq!(network_of(bad), None, "{bad:?}");
         }
         let mut list = Vec::new();
@@ -1878,6 +1915,37 @@ mod tests {
         assert_eq!(remove_peer(&mut list, &PeerNamed::Network(net("203.0.113.9", 32))), Some(peer("203.0.113.9/32", "lab", T1)));
         assert_eq!(remove_peer(&mut list, &PeerNamed::Label("office".to_string())), Some(peer("203.0.113.0/24", "office", T2)));
         assert!(list.is_empty());
+    }
+
+    /// The same of IPv6: an address reads as `/128`, whatever way it is written; the two families never meet, and past /48 a
+    /// network is a wide one, as past /16 of IPv4.
+    #[test]
+    fn peer_edits_take_ipv6_networks() {
+        const T1: &str = "2027-10-29T23:59:59Z";
+        let net = |a: &str, n: u8| (a.parse::<IpAddr>().unwrap(), n);
+        for (given, network) in [
+            ("2001:db8::7", net("2001:db8::7", 128)),
+            ("2001:DB8:0:0::7", net("2001:db8::7", 128)),
+            ("2001:db8:1:2:3::4/64", net("2001:db8:1:2::", 64)),
+            ("2001:db8::/32", net("2001:db8::", 32)),
+            ("::/0", net("::", 0)),
+        ] {
+            assert_eq!(network_of(given), Some(network), "{given}");
+        }
+        for bad in ["2001:db8::/129", "2001:db8::/064", "2001:db8::/", "2001:db8::%en0", "2001:db8::%en0/64", "[2001:db8::7]", "[2001:db8::7]:443", "::ffff:198.51.100.7", "::ffff:0:0/96", "2001:db8::7:", " 2001:db8::7"] {
+            assert_eq!(network_of(bad), None, "{bad:?}");
+            assert_eq!(not_a_network(bad), format!("{bad} is not an IPv6 address or network (n 0 to 128, no zone, no IPv4-mapped address)"));
+        }
+        assert_eq!([net("2001:db8::", 48), net("198.51.0.0", 16)].map(widest), [48, 16]);
+
+        let mut list = vec![peer("198.51.100.7/32", "host", T1)];
+        assert_eq!(upsert_peer(&mut list, peer("2001:db8::7/128", "server", T1)), Ok(PeerEdit::Added));
+        assert_eq!(upsert_peer(&mut list, peer("2001:db8:0::7/128", "server", T1)), Ok(PeerEdit::Unchanged), "the network, not its text");
+        assert_eq!(upsert_peer(&mut list, peer("2001:db8::7/128", "other", T1)), Err("server".to_string()));
+        assert_eq!(upsert_peer(&mut list, peer("2001:db8:1::/64", "server", T1)), Ok(PeerEdit::Replaced { old: Some("2001:db8::7/128".to_string()) }));
+        assert_eq!(remove_peer(&mut list, &PeerNamed::Network(net("2001:db8:1::", 48))), None);
+        assert_eq!(remove_peer(&mut list, &PeerNamed::Network(net("2001:db8:1::", 64))), Some(peer("2001:db8:1::/64", "server", T1)));
+        assert_eq!(list, [peer("198.51.100.7/32", "host", T1)]);
     }
 
     /// R-150's pure edits of the access list. An allow makes an entry, or joins one, its grants sorted, and its end is the

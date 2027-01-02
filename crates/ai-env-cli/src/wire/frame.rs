@@ -22,7 +22,7 @@
 //! only behind `CAP_CLAUDE_STAGE_V1`), and two reply fields a reader may
 //! ignore (`spawned.claude_sha256`, `HealthDetail.claude_cache`).
 //!
-//! S13 (plans/s13-contracts.md §V-vm) adds `relay_v1` ([`CAP_RELAY_V1`]) and a spawn's relay session
+//! S13 (plans/s13-contracts.md §V-vm) adds `relay_v1` ([`CAP_RELAY_V1`]; `relay_v2` with it from the private relay on) and a spawn's relay session
 //! (`spawn.relay`, sent only behind it).
 use crate::wire::redact::Secret;
 use crate::wire::workspace::{ClaudeCacheView, ClaudeRef, WorkspaceView};
@@ -160,6 +160,11 @@ pub const CAP_CLAUDE_STAGE_V1: &str = "claude_stage_v1";
 /// `shim::relay::SERVED` holds and the shim found its client and config at start (`ShimState::serves_relay`). The
 /// Mac sends `spawn.relay` only on a socket whose `hello_ok.caps` names it.
 pub const CAP_RELAY_V1: &str = "relay_v1";
+
+/// The private relay: the relay session's address may be an IPv6 one, which the client of an image naming
+/// [`CAP_RELAY_V1`] alone refuses. The session's form is the same. Named with `relay_v1`, after it; which of the two a
+/// session asks for is `wire::relay::RelaySpawn::cap`'s.
+pub const CAP_RELAY_V2: &str = "relay_v2";
 
 /// The stage whose image first names `cap` (what `BridgeError::NoCapability`
 /// and `remote::Failure::OldImage` say an older image predates):
@@ -559,7 +564,7 @@ pub enum Frame {
         claude: Vec<ClaudeRef>,
         /// S13 (§V-vm): the spawn's relay session. The shim starts the spawn's relay client with it and keeps no
         /// copy; a `claude` argv[0] gets `--mcp-config=<the image's relay config>` as its argv[1]. Sent only to a shim
-        /// naming [`CAP_RELAY_V1`]; left out when `None`, so a spawn without one is written as S12's.
+        /// naming the cap it asks for ([`CAP_RELAY_V1`] or [`CAP_RELAY_V2`]); left out when `None`, so a spawn without one is written as S12's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay: Option<crate::wire::relay::RelaySpawn>,
     },
@@ -1545,14 +1550,15 @@ mod tests {
         assert!(!echoes(&d, &token), "{d}");
     }
 
-    /// S13 (V-R5): `relay_v1`, named by its stage; with S7 to S11's nine, the ten are unique.
+    /// S13 (V-R5): `relay_v1`, named by its stage; with S7 to S11's nine and the private relay's
+    /// `relay_v2`, the eleven are unique.
     #[test]
     fn the_s13_cap_is_named_by_its_stage() {
         assert_eq!(CAP_RELAY_V1, "relay_v1");
         assert_eq!(cap_stage(CAP_RELAY_V1), "S13");
-        let all = [CAP_CREDENTIAL_CACHE, CAP_WORKSPACE_V1, CAP_GIT_HTTP_V1, CAP_TRANSCRIPT_S3_V1, CAP_PARK_V1, CAP_CODEOUT_MANIFEST_V1, CAP_VIEW_PARENT_V1, CAP_TRANSCRIPT_GZIP_V1, CAP_CLAUDE_STAGE_V1, CAP_RELAY_V1];
-        assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), 10, "unique");
-        assert_eq!(cap_stage("relay_v2"), "this ai-env");
+        let all = [CAP_CREDENTIAL_CACHE, CAP_WORKSPACE_V1, CAP_GIT_HTTP_V1, CAP_TRANSCRIPT_S3_V1, CAP_PARK_V1, CAP_CODEOUT_MANIFEST_V1, CAP_VIEW_PARENT_V1, CAP_TRANSCRIPT_GZIP_V1, CAP_CLAUDE_STAGE_V1, CAP_RELAY_V1, CAP_RELAY_V2];
+        assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), 11, "unique");
+        assert_eq!((CAP_RELAY_V2, cap_stage(CAP_RELAY_V2)), ("relay_v2", "this ai-env"));
     }
 
     /// S11 (A §1.5): `spawn.claude` and `spawned.claude_sha256` are

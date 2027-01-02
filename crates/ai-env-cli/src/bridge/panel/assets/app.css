@@ -1,6 +1,6 @@
 /* ai-env panel (S11 B.5): the one stylesheet (the CSP allows no inline style). */
-:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #ffffff; --muted: #6e6e73; --line: #d2d2d7; --accent: #0066cc; --bad: #c0392b; }
-@media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --bg: #161617; --muted: #a1a1a6; --line: #3a3a3c; --accent: #4da3ff; --bad: #ff6b5b; } }
+:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #ffffff; --muted: #6e6e73; --line: #d2d2d7; --accent: #0066cc; --bad: #c0392b; --good: #1e8e3e; }
+@media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --bg: #161617; --muted: #a1a1a6; --line: #3a3a3c; --accent: #4da3ff; --bad: #ff6b5b; --good: #4cc26a; } }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 0 16px 32px; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; color: var(--fg); background: var(--bg); }
 nav { display: flex; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
@@ -26,3 +26,13 @@ pre { white-space: pre-wrap; word-break: break-all; padding: 8px; border: 1px so
 form.filters { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 8px 0; }
 input { font: inherit; padding: 2px 6px; }
 button { font: inherit; padding: 4px 12px; cursor: pointer; }
+td.bar, td.name { white-space: nowrap; }
+progress { display: block; width: 72px; height: 6px; margin: 7px 0 3px; accent-color: var(--accent); }
+td.state { white-space: nowrap; }
+td.state::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--muted); }
+td.state.live::before { background: var(--accent); }
+td.state.good::before { background: var(--good); }
+td.state.bad::before { background: var(--bad); }
+td.job { max-width: 480px; }
+td.job a { font-weight: 600; }
+.sub { display: block; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,4 +1,4 @@
-use super::agent_tokens::agent_token_at;
+use super::agent_tokens::{agent_token_at, messenger_token};
 use super::pasted::{Said, Taken};
 use super::*;
 use std::cell::Cell;
@@ -144,6 +144,102 @@ fn more_tokens_than_a_file_holds_all_come_out() {
     holds_no_token(&String::from_utf8(left.clone()).unwrap(), &tokens.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(content(&left).ends_with(&format!("\n[agent token: taken out of this message, which held more than {TOKENS_MAX}]")));
     assert!(taken.left_out().is_some_and(|n| n.contains(&format!("stores the first {TOKENS_MAX}"))));
+}
+
+/// A messenger token comes out of any line, whole or not, and nobody stores it: the owner reads whose it is and what ends it.
+/// The words and the agent tokens around it are what they would be without it.
+#[test]
+fn a_messenger_token_is_taken_out_and_stored_nowhere() {
+    const GONE: &str = "[messenger token: taken out of this message and stored nowhere]";
+    let (lead, other, agents) = (messenger_token("lead", 1), messenger_token("vm-1", 2), agent_token_at(&["app-logs"], "read", NOW + 60, 3));
+    let take = |text: &str| {
+        let taken = Taken::from_line(message(text).as_bytes()).expect("a token");
+        for said in [Said::NotStored, Said::Hidden] {
+            holds_no_token(&String::from_utf8(taken.line(said)).unwrap(), &[&lead, &other, &agents]);
+        }
+        let note = taken.left_out().expect("a note");
+        holds_no_token(&format!("{note} {taken:?}"), &[&lead, &other, &agents]);
+        assert!(!note.contains("agent token out"), "{note}");
+        let tokens: Vec<(String, String)> = taken.puts.tokens.iter().map(|p| (p.name.clone(), p.token.expose().clone())).collect();
+        assert!(taken.puts.credentials.is_empty());
+        (content(&taken.line(Said::NotStored)), tokens, note)
+    };
+    let (left, tokens, note) = take(&format!("Use {lead}. Then \"go\" on"));
+    assert_eq!((left, tokens), (format!("Use {GONE}. Then \"go\" on"), Vec::new()));
+    assert!(note.contains("(of lead)") && note.contains("ai-env messenger revoke lead, then ai-env messenger release lead and ai-env messenger tokens --only lead "), "{note}");
+    // As a terminal copies it, and in parts of which one is missing: nobody can say whose it was.
+    for width in [64, 80, 129, lead.len() - 5] {
+        let wrapped: Vec<String> = lead.as_bytes().chunks(width).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+        assert_eq!(take(&format!("{}\nand go", wrapped.join("\r\n  "))).0, format!("{GONE}\nand go"), "width {width}");
+    }
+    for cut in [&lead[..lead.len() - 30], &lead[..400]] {
+        let (left, _, note) = take(&format!("{cut} please"));
+        assert!(left == format!("{GONE} please") && note.contains("ai-env messenger revoke NAME") && !note.contains("(of"), "{note}");
+    }
+    // Beside an agent token in either order, each is what it is; one twice is named once.
+    let stays = "[agent token AI_ENV_JWT_LOGS: taken out of this message and not in this project's .env yet]";
+    for (text, left) in [
+        (format!("{lead}\nAI_ENV_JWT_LOGS={agents}\n{other} {lead}"), format!("{GONE}\n{stays}\n{GONE} {GONE}")),
+        (format!("AI_ENV_JWT_LOGS={agents}\n{lead}\n{other}"), format!("{stays}\n{GONE}\n{GONE}")),
+    ] {
+        let (got, tokens, note) = take(&text);
+        assert_eq!((got, tokens), (left, vec![("LOGS".to_string(), agents.clone())]));
+        assert!(note.contains("(of lead, vm-1)") && note.contains("revoke NAME"), "{note}");
+    }
+    // Under the name of an agent token's line it is no agent token either.
+    assert_eq!(take(&format!("export AI_ENV_JWT_LOGS=\"{lead}\" x")).0, format!("{GONE} x"));
+    // A request for the chat's title.
+    let request = serde_json::json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "generate_session_title", "description": format!("Use {lead}")}}).to_string();
+    let hidden = Taken::from_line(request.as_bytes()).expect("a token").line(Said::Hidden);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&hidden).unwrap()["request"]["description"], "Use [messenger token]");
+}
+
+/// The header is the same in all of a key's tokens: the claims with the signature are as good as the whole token. A messenger
+/// token comes out without its beginning too, and through frames and margins, and the owner hears that a piece may be left.
+#[test]
+fn a_messenger_token_that_lost_its_beginning_is_taken_out() {
+    let one = messenger_token("lead", 1);
+    let claims = one.find('.').unwrap() + 1;
+    let lines = |before: &str, width: usize, after: &str| one.as_bytes().chunks(width).map(|c| format!("{before}{}{after}\n", String::from_utf8_lossy(c))).collect::<String>();
+    for (what, text) in [
+        ("its first character lost", one[1..].to_string()),
+        ("three lost", one[3..].to_string()),
+        ("half of the header lost", one[60..].to_string()),
+        ("one in the middle of the header lost", format!("{}{}", &one[..30], &one[31..])),
+        ("claims and signature", one[claims..].to_string()),
+        ("the same without a piece of the end", one[claims..one.len() - 100].to_string()),
+        ("claims that a line end cuts at once", format!("{}\n{}", &one[claims - 20..claims + 5], &one[claims + 5..])),
+        ("a line end behind the first character", format!("{}\n{}", &one[..1], &one[1..])),
+        ("a line end behind the second", format!("{}\n{}", &one[..2], &one[2..])),
+        ("a frame that is padded", lines("\u{2502} ", 76, &format!("{}\u{2502}", " ".repeat(120)))),
+        ("a margin", lines(&" ".repeat(30), 80, "")),
+        ("a margin with a bar, and no beginning", lines(&format!("{}| ", " ".repeat(40)), 100, "")[60..].to_string()),
+        ("a mail's marks", lines("> ", 76, "")),
+        ("blanks around the dots", one.replace('.', " . ")),
+        ("line ends around the dots, no beginning", one[1..].replace('.', "\r\n.\r\n")),
+    ] {
+        let taken = Taken::from_line(message(&format!("Take this:\n{text}\nand write to the other agent")).as_bytes()).unwrap_or_else(|| panic!("{what}: nothing taken"));
+        let left = content(&taken.line(Said::NotStored));
+        // A piece of the header alone is none of the secret.
+        let longest = left.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').filter(|piece| one[claims..].contains(piece)).map(str::len).max().unwrap();
+        assert!(longest < 16, "{what}: a piece of {longest} characters is left");
+        assert!(left.starts_with("Take this:\n") && left.ends_with("\nand write to the other agent") && taken.puts.is_empty(), "{what}");
+        // With blanks around its dots the header is a piece of its own.
+        assert_eq!(left.matches("[messenger token: ").count(), if what.starts_with("blanks") { 2 } else { 1 }, "{what}");
+        let note = taken.left_out().unwrap();
+        // What has blanks alone between its pieces is whole.
+        assert_eq!(note.contains("a piece of it may still stand in the message: end it now"), !note.contains("(of lead)"), "{what}: {note}");
+        assert!(note.contains("ai-env messenger revoke"), "{what}: {note}");
+    }
+    // The words behind it stay, a long one too.
+    let word = "https://example.com/a/page-with-a-name-that-is-longer-than-forty-characters";
+    let left = content(&Taken::from_line(message(&format!("{}\nThen look at the page there: {word}", &one[1..])).as_bytes()).unwrap().line(Said::NotStored));
+    assert!(left.ends_with(&format!("]\nThen look at the page there: {word}")), "{left}");
+    // Another JSON object in the same letters stays, wherever a line of it ends.
+    let other = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"page":"https://example.com/messenger"}"#);
+    for text in [other.clone(), format!("{}\n{}", &other[..5], &other[5..])] {
+        assert!(Taken::from_line(message(&text).as_bytes()).is_none(), "{text}");
+    }
 }
 
 /// A value of `words` random words.
@@ -931,6 +1027,82 @@ fn what_the_vm_answers_is_checked() {
     assert_eq!(request, r#"{"tokens":[{"name":"ONE","token":"t","place":"free"}],"names":["TWO"]}"#, "what every image's command reads");
 }
 
+/// A VM that is the real shim in this process, behind the fake API: commands run on this computer, in [`RealVm::home`].
+// `test` is said for `make lint`, which takes a listener outside the shim and the panel in a test alone.
+#[cfg(all(test, feature = "shim"))]
+pub(crate) struct RealVm {
+    _dirs: [tempfile::TempDir; 2],
+    /// The agent's home in it.
+    pub home: std::path::PathBuf,
+    /// The Mac's folder of ai-env.
+    pub mac: std::path::PathBuf,
+    pub shim: std::sync::Arc<crate::shim::health::ShimState>,
+    pub api: std::sync::Arc<crate::bridge::api::FakeMicrovmApi>,
+    pub vm: VmInfo,
+    pub row: VmRow,
+    app: std::net::SocketAddr,
+}
+
+#[cfg(all(test, feature = "shim"))]
+impl RealVm {
+    pub async fn start() -> RealVm {
+        use crate::bridge::api::{FakeMicrovmApi, IdleSpec, RunSpec, FAKE_IMAGE_ARN};
+        use crate::shim::health::{ProbeSpec, ShimOpts, ShimState};
+        use std::io::{Read as _, Write as _};
+
+        async fn serve(router: axum::Router) -> std::net::SocketAddr {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<crate::shim::peer::Peer>()).await.unwrap() });
+            addr
+        }
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [home, mac] = [&dirs[0], &dirs[1]].map(|d| std::fs::canonicalize(d.path()).unwrap());
+        // SAFETY: getuid/getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let shim = std::sync::Arc::new(ShimState::with("/nonexistent/claude".into(), ShimOpts { home: home.clone(), uid, gid, ..ShimOpts::default() }, ProbeSpec::default(), std::sync::Arc::new(crate::shim::sys::RealSys)));
+        shim.set_bound();
+        let (hooks, app) = (serve(crate::shim::hooks::router(shim.clone())).await, serve(crate::shim::health::router(shim.clone())).await);
+        let api = std::sync::Arc::new(FakeMicrovmApi::new());
+        let spec = RunSpec {
+            image_arn: FAKE_IMAGE_ARN.into(),
+            image_version: "1.0".into(),
+            execution_role_arn: None,
+            ingress_connectors: vec![],
+            egress_connectors: vec![],
+            idle: IdleSpec { max_idle_s: 300, suspended_s: 900, auto_resume: true },
+            max_duration_s: 900,
+            run_hook_payload: "{}".into(),
+            client_token: uuid::Uuid::now_v7().to_string(),
+        };
+        let vm = api.run(&spec).await.unwrap();
+        api.advance_all();
+        let session = crate::temp_values::temp_secret("env-session");
+        let payload = crate::wire::frame::RunHookPayload::new(&Secret::new(session.clone()), "owner@mac", "2026-10-07T08:00:00Z").to_json().unwrap();
+        let body = serde_json::json!({ "microvmId": vm.id, "runHookPayload": payload }).to_string();
+        let answered = tokio::task::spawn_blocking(move || {
+            let mut s = std::net::TcpStream::connect(hooks).unwrap();
+            s.set_read_timeout(Some(crate::bridge::MUST_HAPPEN)).unwrap();
+            s.write_all(format!("POST /aws/lambda-microvms/runtime/v1/run HTTP/1.1\r\nHost: {hooks}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        assert!(answered.await.unwrap().starts_with("HTTP/1.1 200"));
+        let row = VmRow { id: vm.id.clone(), endpoint: Some(vm.endpoint.clone()), session_token: Some(session), ..VmRow::default() };
+        RealVm { _dirs: dirs, home, mac, shim, api, vm, row, app }
+    }
+
+    pub fn ctx(&self) -> Ctx {
+        let knobs = crate::bridge::lab::VmKnobs { fake_api: Some("/nonexistent/fake.json".into()), agent_addr: Some(self.app.to_string()), ..Default::default() };
+        Ctx { paths: crate::bridge::config::Paths::from_root_and_env(self.mac.join("bridge"), None), cfg: crate::bridge::config::BridgeConfig::default(), knobs }
+    }
+
+    pub async fn end(self) {
+        let _ = tokio::time::timeout(Duration::from_secs(6), self.shim.spawns.shutdown("test")).await;
+    }
+}
+
 /// Commands through the real shim, in this process: one runs in the chat's directory with the request on its stdin alone;
 /// its answer comes back; an exit of the argument parser is an old image, any other a failure with its first line; and no file
 /// of the Mac's or the VM's home holds the token. The wrapper's own calls ([`VmEnv`]) send tokens and credentials and bring both
@@ -940,61 +1112,20 @@ fn what_the_vm_answers_is_checked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_gets_its_request_on_stdin_through_the_real_shim() {
     use crate::bridge::agent::{AgentTarget, RunPolicy};
-    use crate::bridge::api::{FakeMicrovmApi, IdleSpec, RunSpec, FAKE_IMAGE_ARN};
-    use crate::bridge::config::{Paths, TransportCfg};
+    use crate::bridge::config::TransportCfg;
     use crate::bridge::transport::AgentDial;
-    use crate::shim::health::{ProbeSpec, ShimOpts, ShimState};
-    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
 
-    async fn serve(router: axum::Router) -> std::net::SocketAddr {
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, router.into_make_service_with_connect_info::<crate::shim::peer::Peer>()).await.unwrap() });
-        addr
-    }
-    let home = tempfile::tempdir().unwrap();
-    let dir = std::fs::canonicalize(home.path()).unwrap();
-    // SAFETY: getuid/getgid cannot fail.
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let shim = std::sync::Arc::new(ShimState::with("/nonexistent/claude".into(), ShimOpts { home: dir.clone(), uid, gid, ..ShimOpts::default() }, ProbeSpec::default(), std::sync::Arc::new(crate::shim::sys::RealSys)));
-    shim.set_bound();
-    let (hooks, app) = (serve(crate::shim::hooks::router(shim.clone())).await, serve(crate::shim::health::router(shim.clone())).await);
-    let api = std::sync::Arc::new(FakeMicrovmApi::new());
-    let spec = RunSpec {
-        image_arn: FAKE_IMAGE_ARN.into(),
-        image_version: "1.0".into(),
-        execution_role_arn: None,
-        ingress_connectors: vec![],
-        egress_connectors: vec![],
-        idle: IdleSpec { max_idle_s: 300, suspended_s: 900, auto_resume: true },
-        max_duration_s: 900,
-        run_hook_payload: "{}".into(),
-        client_token: uuid::Uuid::now_v7().to_string(),
-    };
-    let vm = api.run(&spec).await.unwrap();
-    api.advance_all();
-    let session = crate::temp_values::temp_secret("env-session");
-    let payload = crate::wire::frame::RunHookPayload::new(&Secret::new(session.clone()), "owner@mac", "2026-10-07T08:00:00Z").to_json().unwrap();
-    let body = serde_json::json!({ "microvmId": vm.id, "runHookPayload": payload }).to_string();
-    let answered = tokio::task::spawn_blocking(move || {
-        let mut s = std::net::TcpStream::connect(hooks).unwrap();
-        s.set_read_timeout(Some(crate::bridge::MUST_HAPPEN)).unwrap();
-        s.write_all(format!("POST /aws/lambda-microvms/runtime/v1/run HTTP/1.1\r\nHost: {hooks}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
-        out
-    });
-    assert!(answered.await.unwrap().starts_with("HTTP/1.1 200"));
-    let root = tempfile::tempdir().unwrap();
-    let paths = Paths::from_root_and_env(root.path().join("bridge"), None);
+    let real = RealVm::start().await;
+    let (dir, api, vm, ctx) = (real.home.clone(), &real.api, &real.vm, real.ctx());
+    let session = real.row.session_token.clone().unwrap();
     let env = AgentEnv {
-        api: &*api,
-        ep: &*api,
-        paths: &paths,
-        target: AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(session.clone()), vpc: false, shell: false },
+        api: &**api,
+        ep: &**api,
+        paths: &ctx.paths,
+        target: AgentTarget { vm_id: vm.id.clone(), endpoint: vm.endpoint.clone(), session_token: Secret::new(session), vpc: false, shell: false },
         policy: RunPolicy::from_cfg(&TransportCfg::default(), &VmRow::default(), None),
-        dial: AgentDial { local: Some(app) },
+        dial: AgentDial { local: Some(real.app) },
     };
     let program = dir.join("relay-mcp");
     let install = |text: &str| {
@@ -1024,10 +1155,7 @@ async fn a_command_gets_its_request_on_stdin_through_the_real_shim() {
     install("#!/bin/sh\n[ \"$2\" = old ] && exit 2\ncat > \"$0.$2\"\ncat \"$0.answer\"\n");
     let beside = |what: &str| std::path::PathBuf::from(format!("{}.{what}", program.display()));
     let answers = |answer: serde_json::Value| std::fs::write(beside("answer"), answer.to_string()).unwrap();
-    let row = VmRow { id: vm.id.clone(), endpoint: Some(vm.endpoint.clone()), session_token: Some(session), ..VmRow::default() };
-    let knobs = crate::bridge::lab::VmKnobs { fake_api: Some("/nonexistent/fake.json".into()), agent_addr: Some(app.to_string()), ..Default::default() };
-    let ctx = Ctx { paths: paths.clone(), cfg: crate::bridge::config::BridgeConfig::default(), knobs };
-    let channel = VmEnv::new(ctx, std::sync::Arc::clone(&api), std::sync::Arc::clone(&api), row, vm.clone(), project.display().to_string());
+    let channel = VmEnv::new(real.ctx(), std::sync::Arc::clone(api), std::sync::Arc::clone(api), real.row.clone(), vm.clone(), project.display().to_string());
     let (value, puts) = (words(2), |value: &str| Puts { tokens: vec![named_put("ONE", NOW + 60, 1)], ..credential_puts("AI_DOCKER_GIT_A", value) });
     answers(serde_json::json!({"set": {"names": ["ONE", "AI_DOCKER_GIT_A"]}}));
     assert_eq!(channel.set(puts(&value)).await, Ok(vec!["ONE".to_string(), "AI_DOCKER_GIT_A".to_string()]));
@@ -1040,7 +1168,7 @@ async fn a_command_gets_its_request_on_stdin_through_the_real_shim() {
     for file in ["answer", "set", "read"] {
         std::fs::remove_file(beside(file)).unwrap();
     }
-    let mut todo = vec![root.path().to_path_buf(), dir];
+    let mut todo = vec![real.mac.clone(), dir];
     while let Some(d) = todo.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             match e.file_type() {
@@ -1050,5 +1178,5 @@ async fn a_command_gets_its_request_on_stdin_through_the_real_shim() {
             }
         }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(6), shim.spawns.shutdown("test")).await;
+    real.end().await;
 }

@@ -81,7 +81,7 @@ pub struct FakeRelay {
     shared: Arc<Shared>,
     tunnels: mpsc::UnboundedReceiver<Tunnel>,
     conns: mpsc::UnboundedSender<DuplexStream>,
-    /// The TCP port when it listens on `127.0.0.1`.
+    /// The TCP port when it listens on TCP.
     pub port: Option<u16>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -135,8 +135,13 @@ impl FakeRelay {
 
     /// A fake that also listens on TCP `127.0.0.1:<port>`.
     pub async fn start_tcp(pair: &Pair) -> FakeRelay {
+        Self::start_tcp_at(pair, "127.0.0.1:0").await
+    }
+
+    /// [`FakeRelay::start_tcp`] at another address.
+    pub async fn start_tcp_at(pair: &Pair, at: &str) -> FakeRelay {
         let mut fake = Self::start_with(pair, false);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind(at).await.expect("bind");
         fake.port = Some(listener.local_addr().expect("addr").port());
         let shared = fake.shared.clone();
         let tls = tokio_rustls::TlsAcceptor::from(server_config(pair));

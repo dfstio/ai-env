@@ -6,9 +6,10 @@
 //! - `ai-env relay tls init [--force]` (as ai-env-deployer: no marker, an ops, a root and an ambient marker are
 //!   refused, exit 9, `params::tls_gate`): a new CA, its key sealed with no Touch ID (sealing is public-key only),
 //!   its certificate (public) written to `state/relay-ca.pem` and `state/relay-ca.der`, then a leaf for both names
-//!   a client verifies: DNS `ai-env-relay` (workers) and IP `10.42.0.20` (VMs). An existing CA, on this Mac or
-//!   behind a live `/ai-env/relay/tls` this Mac has no file of, is replaced only with `--force`: a new CA strands every
-//!   worker's pinned `relay_ca` file and client certificate (R-131).
+//!   a client verifies: DNS `ai-env-relay` (workers and VMs, whichever relay they dial: both serve this one certificate)
+//!   and IP `10.42.0.20` (a session minted before VMs were given the name). An existing CA, on this Mac or behind a live
+//!   `/ai-env/relay/tls` this Mac has no file of, is replaced only with `--force`: a new CA strands every worker's pinned
+//!   `relay_ca` file and client certificate (R-131).
 //! - `ai-env relay tls rotate` (as ai-env-deployer): one unseal of the CA key (one Touch ID), the CA rebuilt from
 //!   it and `state/relay-ca.der` (a mismatch is exit 9), a new leaf.
 //! - `ai-env relay allow … --tls-key` ([`client_certificate`], R-131): one unseal of the CA key (one Touch ID), a
@@ -229,6 +230,11 @@ pub(crate) fn client_certificate(store: &Keystore, paths: &Paths, worker_id: &st
 fn ca_certificate(paths: &Paths, what: &str) -> Result<Vec<u8>> {
     let cert = read_der(&ca_der_path(paths)).map_err(|e| CliError::Msg(format!("relay {what}: {e}")))?;
     cert.ok_or_else(|| CliError::AuthUnavailable(format!("relay {what}: state/relay-ca.der does not exist: make the relay CA with ai-env relay tls init")))
+}
+
+/// The CA's certificate as PEM, for the messenger's `relay.json`.
+pub(crate) fn ca_pem(paths: &Paths) -> Result<String> {
+    Ok(certs::pem("CERTIFICATE", &ca_certificate(paths, "ca")?))
 }
 
 /// The CA again, for `relay <what>`: one unseal (one Touch ID), its key and `cert` as one (a mismatch is exit 9).

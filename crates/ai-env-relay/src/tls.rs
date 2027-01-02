@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::limits::{ConnSlot, TokenBucket};
+use crate::limits::{ConnSlot, Refusal, TokenBucket};
 
 /// Every connection's sequence number, process-unique (R-6 keys on it).
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -38,7 +38,7 @@ static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 /// One listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Face {
-    /// 443, `WorkerTunnel`, the internet.
+    /// 443, `WorkerTunnel`, the workers, who all come through the bastion.
     Public,
     /// 7443, `Relay`, the VMs.
     Private,
@@ -69,10 +69,21 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
+    /// The log lines' `cert` ([`cert_word`]).
+    pub(crate) fn cert_word(&self) -> String {
+        cert_word(self.cert_fp)
+    }
+
     /// The tunnel line's `kx`: its group's word, empty without TLS.
     pub(crate) fn kx_word(&self) -> &'static str {
         self.kx.map_or("", |group| kx_kind(group).0)
     }
+}
+
+/// The log lines' `cert`: the first 12 digits of a client certificate's SHA-256, empty without one. Every worker has the
+/// bastion's address, so this tells one from another.
+pub(crate) fn cert_word(cert_fp: Option<[u8; 32]>) -> String {
+    cert_fp.map_or_else(String::new, |fp| hex::encode(&fp[..6]))
 }
 
 /// A group's word, and whether it is hybrid: ML-KEM joined with an elliptic curve. The match is this file's own because
@@ -732,57 +743,46 @@ impl Drop for Metered {
     }
 }
 
-/// Why `accept` refused a connection (R-2, R-102): the peer line's `reason`, and whether it is a fault of the peer's
-/// (on the public face: every `tls_timeout`, and a `tls_failed` once the client sent a byte; a connection its client
-/// closes before sending any, a bare TCP probe, is none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TlsRefused {
-    /// `tls_timeout` or `tls_failed`.
+/// Why `accept` refused a connection (R-2).
+pub(crate) struct Refused {
+    /// The peer line's `reason`: `tls_timeout`, `tls_failed`, or the word of the limit it met.
     pub(crate) reason: &'static str,
-    /// The client sent a byte, or held its slot to the timeout.
-    pub(crate) fault: bool,
+    /// The client's certificate, once the handshake proved that it has the key.
+    pub(crate) cert_fp: Option<[u8; 32]>,
 }
 
 /// R-2's last step: TLS on an admitted connection within `within`, its slot kept for the connection's life, and the
-/// fingerprint of the client's leaf (R-125) and the group of the key exchange in its `PeerInfo`.
+/// fingerprint of the client's leaf (R-125) and the group of the key exchange in its `PeerInfo`. A newer connection can take
+/// its place until the handshake is done, which ends it at once. With the handshake the slot learns the certificate, and
+/// that certificate's own limits decide.
 pub(crate) async fn accept<IO>(
     config: Arc<rustls::ServerConfig>,
     io: IO,
     ip: std::net::IpAddr,
-    slot: ConnSlot,
+    mut slot: ConnSlot,
     within: Duration,
-) -> Result<Peered<tokio_rustls::server::TlsStream<IO>>, TlsRefused>
+) -> Result<Peered<tokio_rustls::server::TlsStream<IO>>, Refused>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(within, handshake(config, io)).await {
-        Err(_) => Err(TlsRefused { reason: "tls_timeout", fault: true }),
-        Ok(Err(sent)) => Err(TlsRefused { reason: "tls_failed", fault: sent }),
-        Ok(Ok(stream)) => {
-            let conn_seq = CONN_SEQ.fetch_add(1, Ordering::SeqCst);
-            let cert_fp = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|leaf| sha256(leaf));
-            let kx = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
-            Ok(Peered { io: stream, info: PeerInfo { ip, conn_seq, cert_fp, kx }, slot: Some(slot), accepted: Instant::now(), cut: None })
-        }
+    let refused = |reason, cert_fp| Err(Refused { reason, cert_fp });
+    let displaced = slot.displaced();
+    let shaken = tokio::select! {
+        shaken = tokio::time::timeout(within, tokio_rustls::TlsAcceptor::from(config).accept(io)) => shaken,
+        () = displaced.cancelled() => return refused(Refusal::TooManyConnections.word(), None),
+    };
+    let stream = match shaken {
+        Err(_) => return refused("tls_timeout", None),
+        Ok(Err(_)) => return refused("tls_failed", None),
+        Ok(Ok(stream)) => stream,
+    };
+    let cert_fp = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|leaf| sha256(leaf));
+    let kx = stream.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
+    if let Err(limit) = slot.proven(cert_fp, Instant::now()) {
+        return refused(limit.word(), cert_fp);
     }
-}
-
-/// TLS on `io` with `config` (R-102): its first byte is read alone, so a client that closes before sending any is
-/// told from a failed handshake, `Err(false)` from `Err(true)`. rustls's `Acceptor` is then fed that byte and reads
-/// the rest of the ClientHello, and the handshake runs on `config` as `TlsAcceptor::accept` runs it.
-async fn handshake<IO>(config: Arc<rustls::ServerConfig>, mut io: IO) -> Result<tokio_rustls::server::TlsStream<IO>, bool>
-where
-    IO: AsyncRead + AsyncWrite + Unpin,
-{
-    use tokio::io::AsyncReadExt as _;
-    let mut first = [0u8; 1];
-    if !matches!(io.read(&mut first).await, Ok(1)) {
-        return Err(false);
-    }
-    let mut acceptor = rustls::server::Acceptor::default();
-    acceptor.read_tls(&mut &first[..]).map_err(|_| true)?;
-    let start = tokio_rustls::LazyConfigAcceptor::new(acceptor, io).await.map_err(|_| true)?;
-    start.into_stream(config).await.map_err(|_| true)
+    let conn_seq = CONN_SEQ.fetch_add(1, Ordering::SeqCst);
+    Ok(Peered { io: stream, info: PeerInfo { ip, conn_seq, cert_fp, kx }, slot: Some(slot), accepted: Instant::now(), cut: None })
 }
 
 /// A certificate's SHA-256.
@@ -795,7 +795,7 @@ fn sha256(der: &[u8]) -> [u8; 32] {
 
 /// The public face's verifier, given a client's leaf alone (R-124, LD-R61). webpki's path search parses every intermediate of
 /// the client's chain at every node it visits, and only a candidate whose subject matches costs it budget, so one
-/// `Certificate` message of 64 KiB from any allowed address, before any signature is looked at (a leaf, nine self-issued
+/// `Certificate` message of 64 KiB from anybody behind the bastion, before any signature is looked at (a leaf, nine self-issued
 /// certificates of its issuer's name, 1968 minimal others), cost 9 s of one core on an M-series Mac, against 0.3 ms
 /// here. rustls runs that inside one poll, so `accept`'s timeout cannot interrupt it, and two of them stop the runtime's
 /// two threads. The CA signs every leaf itself (pathlen:0), so a worker needs no intermediate: `[leaf, CA]` passes, a
@@ -853,24 +853,28 @@ impl rustls::server::danger::ClientCertVerifier for LeafOnly {
     }
 }
 
-/// `tls.pem`'s two server configs, one per face (R-124): `admit` hands `accept` its face's.
+/// `tls.pem`'s server configs: the two faces' (R-124), of which `admit` hands `accept` its face's, and the messenger's.
 pub struct TlsConfigs {
     /// 443: a client certificate under the CA is mandatory.
     pub public: Arc<rustls::ServerConfig>,
-    /// 7443: no client certificate (the VM client has none; the security group, `private_peers` and the token gate it).
+    /// 7443: no client certificate (the VM client has none; the security group, `Callers` and the token gate it).
     pub private: Arc<rustls::ServerConfig>,
+    /// The messenger's port (`messenger::face`): no client certificate, the token alone opens it. Its clients all speak a
+    /// hybrid key exchange, so it takes no other.
+    pub messenger: Arc<rustls::ServerConfig>,
 }
 
 /// R-3 and R-124: both faces TLS 1.3 only on aws-lc-rs, ALPN h2, no resumption, no early data, the one chain and key;
 /// refuses a key that does not match its leaf. The one certificate after the leaf (the CA, WM-R60's order) is the root
 /// of the public face's client certificates, with no CRL and no intermediates (`LeafOnly`); the private face asks for
 /// none. A second is refused: webpki takes any certificate it is given as an anchor, so one more in the parameter would
-/// be a CA of its writer's own, and a refused file keeps the loaded config (`keeping_on_refusal`).
+/// be a CA of its writer's own, and a refused file keeps the loaded config (`keeping_on_refusal`). The messenger's config
+/// has the same chain and key and the same settings, but `relay_provider`'s groups alone, and speaks HTTP/1.1.
 pub fn server_config(pem: &[u8]) -> Result<TlsConfigs, String> {
     server_config_on(ai_env_worker::tls::transition_provider(), pem)
 }
 
-/// `server_config` on `provider`, which both faces and the client verifier share.
+/// `server_config` with `provider` for both faces and the client verifier.
 fn server_config_on(provider: rustls::crypto::CryptoProvider, pem: &[u8]) -> Result<TlsConfigs, String> {
     let chain: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(pem).collect::<Result<_, _>>().map_err(|e| format!("tls.pem: a certificate does not parse ({e})"))?;
@@ -892,16 +896,18 @@ fn server_config_on(provider: rustls::crypto::CryptoProvider, pem: &[u8]) -> Res
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
         .build()
         .map_err(|e| format!("tls.pem: the client verifier: {e}"))?;
-    let tls13 = || rustls::ServerConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| format!("tls: {e}"));
+    let tls13_on = |provider| rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| format!("tls: {e}"));
+    let tls13 = || tls13_on(Arc::clone(&provider));
     let serves = |e: rustls::Error| format!("tls.pem: the key does not serve the chain ({e})");
     let public = tls13()?.with_client_cert_verifier(Arc::new(LeafOnly(verifier))).with_single_cert(chain.clone(), key.clone_key()).map_err(serves)?;
-    let private = tls13()?.with_no_client_auth().with_single_cert(chain, key).map_err(serves)?;
-    Ok(TlsConfigs { public: r3(public), private: r3(private) })
+    let private = tls13()?.with_no_client_auth().with_single_cert(chain.clone(), key.clone_key()).map_err(serves)?;
+    let messenger = tls13_on(Arc::new(ai_env_worker::tls::relay_provider()))?.with_no_client_auth().with_single_cert(chain, key).map_err(serves)?;
+    Ok(TlsConfigs { public: r3(public, b"h2"), private: r3(private, b"h2"), messenger: r3(messenger, b"http/1.1") })
 }
 
-/// R-3's settings on a built config.
-fn r3(mut config: rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
-    config.alpn_protocols = vec![b"h2".to_vec()];
+/// R-3's settings on a built config, which speaks `protocol` alone.
+fn r3(mut config: rustls::ServerConfig, protocol: &[u8]) -> Arc<rustls::ServerConfig> {
+    config.alpn_protocols = vec![protocol.to_vec()];
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -1188,6 +1194,48 @@ mod tests {
         assert!(not_a_ca.starts_with("tls.pem: a CA certificate rustls refuses ("), "{not_a_ca}");
         let third = refused(format!("{cert}{real}{}{key}", pem_block("CERTIFICATE", b"not a certificate"))).expect("refused");
         assert!(third.starts_with("tls.pem: a CA certificate rustls refuses ("), "a block rustls refuses keeps its own text: {third}");
+    }
+
+    /// The messenger's config, from the same `tls.pem`: TLS 1.3 with a hybrid key exchange alone, HTTP/1.1 alone, no client
+    /// certificate asked for, nothing resumed.
+    #[test]
+    fn the_messengers_config_takes_hybrid_clients_alone() {
+        use crate::test_certs::{tls_pem, Ca};
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        use rustls::crypto::CryptoProvider;
+        let ca = Ca::new("test relay CA", seed());
+        let leaf = ca.leaf(1, &["ai-env-relay"], &[[10, 42, 0, 20]], seed());
+        let configs = server_config(tls_pem(&leaf, &ca).as_bytes()).unwrap();
+        let config = &configs.messenger;
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!((config.max_early_data_size, config.send_tls13_tickets, config.session_storage.can_cache()), (0, 0, false));
+
+        let client = |kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, protocol: &[u8]| {
+            let mut client = client_on(CryptoProvider { kx_groups, ..default_provider() }, &ca, Some(&ca.client_leaf(2, "worker-a", seed())));
+            client.alpn_protocols = vec![protocol.to_vec()];
+            client
+        };
+        for group in ai_env_worker::tls::RELAY_KX {
+            let (client, server) = handshaken(config, client(vec![*group], b"http/1.1")).expect("a hybrid group");
+            assert_eq!(client.negotiated_key_exchange_group().unwrap().name(), group.name());
+            assert_eq!(client.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+            assert_eq!(client.alpn_protocol(), Some(&b"http/1.1"[..]));
+            assert_eq!(client.peer_certificates().unwrap()[0].as_ref(), leaf.cert_der, "the faces' certificate");
+            assert!(server.peer_certificates().is_none(), "it asks for none, and the client has one");
+        }
+        for group in [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1] {
+            let refused = handshaken(config, client(vec![group], b"http/1.1")).err();
+            assert_eq!(refused, Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)), "{:?}", group.name());
+        }
+        let refused = handshaken(config, client(ai_env_worker::tls::RELAY_KX.to_vec(), b"h2")).err();
+        assert_eq!(refused, Some(rustls::Error::NoApplicationProtocol));
+
+        // A client of TLS 1.2 (the tests' rustls has it, the relay's has not).
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider())).with_protocol_versions(&[&rustls::version::TLS12]).unwrap();
+        let refused = handshaken(config, builder.with_root_certificates(roots).with_no_client_auth()).err();
+        assert_eq!(refused, Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled)));
     }
 
     /// Unit 45, the public face's verifier (LD-R61): `LeafOnly` reads no intermediate. A chain through a sub-CA, which the verifier

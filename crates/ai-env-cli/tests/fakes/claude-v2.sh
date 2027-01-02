@@ -326,6 +326,42 @@
 #                             or init frame, no transcript entry, no turn counted, nothing read meanwhile
 #   FAKE_ANALYTICS_DISABLED=1 the initialize answer carries "analytics_disabled":true after its pid (without the knob,
 #                             none: {"pid":<pid>} alone, as ever)
+# M3 (the messenger; what claude 2.1.358 did in the lab, 27 and 28 December 2026):
+#   FAKE_LIFECYCLE=1          lines wait, are taken, and end as the real CLI's do; the knobs above that act in a turn
+#                             (FAKE_ASK, FAKE_TURN_MS, FAKE_EDIT and the like) then do nothing but these:
+#                             FAKE_USAGE_LIMIT and its texts, FAKE_WRITE_TRANSCRIPT (one entry a message, no api-request
+#                             lines), FAKE_PERMISSION_LOG, and the prompt hook's and the state frame's variables.
+#                             FAKE_INIT_AT_TURN=1's init, with "mcp_servers" and "capabilities" (msg_lifecycle_v1).
+#                             What a turn does, the texts of its lines say, one word a line, in the order they came:
+#                               FAKE-TOOL   a tool that runs until stdin has {"type":"fake_tool_end"}
+#                               FAKE-ASK    a tool that asks (can_use_tool, perm-<gen>-<turn>-<step>), ended by the answer
+#                               FAKE-CALL <server>/<tool> <arguments, a JSON object with no braces and no quotes in
+#                                           its texts>: a tool of an sdk server, ended by its answer (mcp_message)
+#                               FAKE-FAIL   the turn ends with an error of the service
+#                               FAKE-LIMIT  the turn ends at the account's limit (FAKE_USAGE_LIMIT's result)
+#                             and with none of these it answers at once. While a tool runs, stdin is read: a request is
+#                             answered, a line waits; all that wait are taken when the tool ends.
+#                             - command_lifecycle frames for each user line with a uuid: queued when read; started when
+#                               taken; completed after the turn's result for the line that began it, before the result
+#                               for one taken in the middle; cancelled after Stop, after an error of the
+#                               service or the account's limit, and for a line taken back
+#                             - an owner's line is echoed when taken, an agent's (isSynthetic) only in the middle of a
+#                               turn; the result names the line that began the turn and the owner's taken in the middle,
+#                               never an agent's
+#                             - a uuid that this process or the resumed transcript had is only echoed
+#                             - interrupt: {"still_queued":[<uuids>]}, the turn's result error_during_execution, and what
+#                               still waits starts at once, a turn each; with "cancel_queued":true they are cancelled;
+#                               with "send_now":true it ends a turn only when the line of its message_uuid waits.
+#                               NOT as the real CLI: that one takes the owner's lines that stand in its input at the start
+#                               into one turn, which a later interrupt ends as a whole, and answers "delivering" to a
+#                               "send_now" there; here each line has a turn of its own from the first one on
+#                             - cancel_async_message, mcp_status and mcp_set_servers as the CLI answers them, an unknown
+#                               subtype with an error, and every control_response read comes back on stdout
+#                               (FAKE_SILENT_STATUS=1: mcp_status gets no answer); a resumed chat lists no server
+#                               before its first turn
+#                             - the exit code is 1 when the input ends right after an interrupt that ended a turn
+#                             - each server of initialize's sdkMcpServers is asked initialize (before the answer),
+#                               notifications/initialized and tools/list; again, all of them, when mcp_set_servers adds one
 
 # The remote link's knobs (see above), before anything reads one. S11: a
 # staged copy's embedded FAKE_KNOBS_FILE names the file in place of
@@ -691,6 +727,8 @@ end_stream() {
 }
 
 init_done=0
+# M3: what FAKE_LIFECYCLE=1 adds to an init frame.
+init_more=""
 # S12 (T): the CLI's session_title_changed for $1 (a JSON string's body), its uuid of kind 5000 at this turn.
 title_done=0
 title_frame() {
@@ -701,7 +739,7 @@ emit_init() {
     return
   fi
   init_done=1
-  printf '{"type":"system","subtype":"init","session_id":"%s","cwd":"%s","uuid":"init-%s"}\n' "$sid" "$cwd" "$gen"
+  printf '{"type":"system","subtype":"init","session_id":"%s","cwd":"%s","uuid":"init-%s"%s}\n' "$sid" "$cwd" "$gen" "$init_more"
   if [ "${FAKE_MISS_AFTER_INIT:-0}" = "1" ]; then
     resume_miss
   fi
@@ -1075,7 +1113,7 @@ usage_limited_turn() {
 }
 
 # A1: the refused turn (FAKE_USAGE_LIMIT): FAKE_USAGE_LIMIT_EVENT's event, then the result of
-# tests/fixtures/claude/usage-limit-result-2.1.305.json's shape, its ids this turn's.
+# tests/fixtures/claude/usage-limit-result-2.1.305.json's shape, its ids this turn's: $1 its last line's, $2 all of them.
 usage_limit() {
   if [ -n "${FAKE_USAGE_LIMIT_EVENT:-}" ]; then
     rate_limit_event "$FAKE_USAGE_LIMIT_EVENT"
@@ -1088,7 +1126,7 @@ usage_limit() {
   if [ -n "${FAKE_USAGE_LIMIT_PARAMS:-}" ]; then
     params=",\"api_error_params\":{\"rate_limit_info\":$FAKE_USAGE_LIMIT_PARAMS}"
   fi
-  printf '{"api_error":"usage_limit_reached","api_error_origin":"first_party"%s,"api_error_status":429,"duration_api_ms":0,"duration_ms":1361,"fast_mode_disabled_reason":"unknown","fast_mode_state":"off","is_error":true,"modelUsage":{},"num_turns":1,"permission_denials":[],"queued_turn_count":0,"result":"%s","result_index":0,"safety_stops":0,"session_id":"%s","stop_reason":"stop_sequence","subagent_stats":{"by_type":{},"completed":0,"failed":0,"killed":{"parent":0,"system":0,"user":0},"max_depth":0,"refused":{"budget":0,"concurrency_limit":0,"depth_limit":0},"requested":{"background":0,"foreground":0,"unset":0},"spawned":0,"spawned_by_subagents":0,"started_in_background":0},"subtype":"success","terminal_reason":"api_error","total_cost_usd":0,"type":"result","usage":{"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"fallback_credit":null,"inference_geo":"","input_tokens":0,"iterations":[],"output_tokens":0,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_fetch_requests":0,"web_search_requests":0},"service_tier":"standard","speed":"standard"},"user_message_uuid":"%s","user_message_uuids":["%s"],"uuid":"%s"}\n' "$params" "$(json_text "$limit_text")" "$sid" "$u" "$u" "$au"
+  printf '{"api_error":"usage_limit_reached","api_error_origin":"first_party"%s,"api_error_status":429,"duration_api_ms":0,"duration_ms":1361,"fast_mode_disabled_reason":"unknown","fast_mode_state":"off","is_error":true,"modelUsage":{},"num_turns":1,"permission_denials":[],"queued_turn_count":0,"result":"%s","result_index":0,"safety_stops":0,"session_id":"%s","stop_reason":"stop_sequence","subagent_stats":{"by_type":{},"completed":0,"failed":0,"killed":{"parent":0,"system":0,"user":0},"max_depth":0,"refused":{"budget":0,"concurrency_limit":0,"depth_limit":0},"requested":{"background":0,"foreground":0,"unset":0},"spawned":0,"spawned_by_subagents":0,"started_in_background":0},"subtype":"success","terminal_reason":"api_error","total_cost_usd":0,"type":"result","usage":{"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"fallback_credit":null,"inference_geo":"","input_tokens":0,"iterations":[],"output_tokens":0,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_fetch_requests":0,"web_search_requests":0},"service_tier":"standard","speed":"standard"},"user_message_uuid":"%s","user_message_uuids":["%s"],"uuid":"%s"}\n' "$params" "$(json_text "$limit_text")" "$sid" "$1" "$2" "$au"
 }
 
 # Every stdin line to FAKE_STDIN_LOG, as "<gen><TAB><line>".
@@ -1289,7 +1327,7 @@ on_user() {
   # A1: a turn refused for the account's usage limit ends here: no reply, no effects.
   if usage_limited_turn; then
     outcome=allow
-    usage_limit
+    usage_limit "$u" "$u"
     state_frame idle
     return
   fi
@@ -1368,6 +1406,456 @@ run_queued() {
   done
 }
 
+# M3: FAKE_LIFECYCLE=1, the CLI's life of a line (the header). One stdin line at a time, so that a turn whose tool runs
+# still answers what comes.
+# life_open: what the running turn waits for (tool, ask, call), run while it moves on, empty between turns.
+life_open=""
+# 1 from a turn that an interrupt ended to the next one.
+life_stopped=0
+# The uuids that this process had, and the count of the frames and entries that need a uuid of their own.
+life_had=" "
+life_n=0
+# The sdk servers connected, and the requests to one that wait for an answer (<request id>/<what>/<server>).
+life_servers=""
+life_waiting=""
+
+life_uuid() {
+  printf '%08x-0000-4000-8100-%012x' "$life_n" "$$"
+}
+
+uuid_of() {
+  printf '%s\n' "$1" | sed -n -E 's/.*"uuid":"([^"]*)".*/\1/p'
+}
+
+# A command_lifecycle frame: $1 the line's uuid (none: no frame), $2 its state, $3 what else it says.
+life_says() {
+  if [ -n "$1" ]; then
+    life_n=$((life_n + 1))
+    printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s"%s,"uuid":"%s","session_id":"%s"}\n' "$1" "$2" "${3:-}" "$(life_uuid)" "$sid"
+  fi
+}
+
+# Line $1 as the CLI sends it back.
+life_echo() {
+  back=$(printf '%s\n' "$1" | sed -e "s/\"session_id\":\"[^\"]*\"/\"session_id\":\"$sid\"/" -e 's/"client_composed":true,//')
+  printf '%s,"isReplay":true}\n' "${back%\}}"
+}
+
+# With FAKE_WRITE_TRANSCRIPT=1 an entry of type $1, uuid $2 and content $3, chained to the last one, and its mirror frame.
+life_entry() {
+  if [ "${FAKE_WRITE_TRANSCRIPT:-0}" != "1" ]; then
+    return
+  fi
+  if [ -n "$last_entry" ]; then parent="\"$last_entry\""; else parent=null; fi
+  entry=$(printf '{"parentUuid":%s,"isSidechain":false,"type":"%s","message":{"role":"%s","content":%s},"uuid":"%s","sessionId":"%s","cwd":"%s"}' "$parent" "$1" "$1" "$3" "$2" "$sid" "$cwd")
+  last_entry=$2
+  file=$(transcript)
+  mkdir -p "${file%/*}"
+  fork_history "$file"
+  printf '%s\n' "$entry" >> "$file"
+  if [ "$session_mirror" = "1" ]; then
+    printf '{"type":"transcript_mirror","filePath":"%s","entries":[%s]}\n' "$(shown_transcript)" "$entry"
+  fi
+}
+
+# A message of the turn, type $1 and content $2: its frame, its entry.
+life_message() {
+  life_n=$((life_n + 1))
+  life_own=$(life_uuid)
+  printf '{"type":"%s","message":{"role":"%s","content":%s},"parent_tool_use_id":null,"session_id":"%s","uuid":"%s"}\n' "$1" "$1" "$2" "$sid" "$life_own"
+  life_entry "$1" "$life_own" "$2"
+}
+
+# What the model says, $1; the lines taken since it last spoke are completed then.
+life_assistant() {
+  life_message assistant "$1"
+  for taken in $life_taken; do
+    life_says "$taken" completed
+  done
+  life_taken=""
+}
+
+# A request to sdk server $1: method $2, the rest of the JSON-RPC message $3; what the answer is for, $4.
+life_ask_server() {
+  life_n=$((life_n + 1))
+  life_waiting="$life_waiting mcp-$gen-$life_n/$4/$1"
+  printf '{"type":"control_request","request_id":"mcp-%s-%s","request":{"subtype":"mcp_message","server_name":"%s","message":{"method":"%s","jsonrpc":"2.0"%s}}}\n' "$gen" "$life_n" "$1" "$2" "$3"
+}
+
+life_connect() {
+  for server in $life_servers; do
+    life_ask_server "$server" initialize ',"id":0,"params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.358"}}' initialized
+  done
+}
+
+life_init() {
+  names=""
+  for server in $life_servers; do
+    names="$names,{\"name\":\"$server\",\"status\":\"connected\",\"source\":\"sdk\"}"
+  done
+  init_more=",\"mcp_servers\":[${names#,}],\"capabilities\":[\"interrupt_receipt_v1\",\"interrupt_cancel_queued_v1\",\"interrupt_send_now_v1\",\"interrupt_requeue_taken_v1\",\"msg_lifecycle_v1\"]"
+  if [ "$init_done" = "0" ]; then
+    emit_init
+  else
+    printf '{"type":"system","subtype":"init","session_id":"%s","cwd":"%s","uuid":"init-%s-%s"%s}\n' "$sid" "$cwd" "$gen" "$turns" "$init_more"
+  fi
+}
+
+# Whether this process, or the transcript it resumed, had a line with uuid $1.
+life_knows() {
+  case "$life_had" in
+    *" $1 "*) return 0 ;;
+  esac
+  [ -n "$resume" ] && grep -qF "\"uuid\":\"$1\"" "$config_dir/projects/$slug/$resume.jsonl" 2>/dev/null
+}
+
+life_user() {
+  u=$(uuid_of "$1")
+  if [ -n "$u" ]; then
+    if life_knows "$u"; then
+      life_echo "$(printf '%s\n' "$1" | sed 's/"isSynthetic":true,//')"
+      return
+    fi
+    life_had="$life_had$u "
+  fi
+  queued="$queued$1$nl"
+  life_says "$u" queued
+  life_next
+}
+
+# The lines that wait, each a turn of its own, until one stays open.
+life_next() {
+  while [ -z "$life_open" ] && [ -n "$queued" ]; do
+    next=${queued%%"$nl"*}
+    queued=${queued#*"$nl"}
+    life_turn "$next"
+  done
+}
+
+life_turn() {
+  turns=$((turns + 1))
+  life_open=run
+  life_stopped=0
+  life_step=0
+  life_taken=""
+  au=$(own_uuid a000)
+  # The line that began the turn, and whom its result names: the last one, all of them.
+  life_first=$(uuid_of "$1")
+  life_last=$life_first
+  life_names=$life_first
+  life_says "$life_first" started
+  life_init
+  case "$1" in
+    *'"isSynthetic":true'*) ;;
+    *) life_echo "$1" ;;
+  esac
+  life_entry user "${life_first:-$(own_uuid 9000)}" "\"turn $turns\""
+  state_frame running
+  prompt_hook_frames
+  life_todo="$1$nl"
+  if usage_limited_turn; then
+    life_end limit
+  else
+    life_go
+  fi
+}
+
+# What the lines of the turn still ask for, up to a tool that waits or to the turn's end.
+life_go() {
+  while [ -n "$life_todo" ]; do
+    text=${life_todo%%"$nl"*}
+    life_todo=${life_todo#*"$nl"}
+    case "$text" in
+      *FAKE-FAIL*) life_end fail; return ;;
+      *FAKE-LIMIT*) life_end limit; return ;;
+      *FAKE-TOOL*) life_tool Bash '{"command":"sleep"}'; life_open=tool; return ;;
+      *FAKE-ASK*)
+        life_tool Write '{"file_path":"note.md"}'
+        perm="perm-$gen-$turns-$life_step"
+        life_open=ask
+        state_frame requires_action
+        printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"note.md"},"tool_use_id":"%s","permission_suggestions":[]}}\n' "$perm" "$tid"
+        return
+        ;;
+      *FAKE-CALL*)
+        # The text is a JSON string, an agent's one in another: no backslash is left in the arguments.
+        call=$(printf '%s\n' "$text" | sed -n -E 's/.*FAKE-CALL ([^ /]+)\/([^ ]+) (\{[^}]*\}).*/\1 \2 \3/p' | tr -d '\\')
+        server=${call%% *}
+        call=${call#* }
+        arguments=${call#* }
+        call=${call%% *}
+        life_tool "mcp__${server}__$call" "$arguments"
+        case " $life_servers " in
+          *" $server "*)
+            life_open=call
+            life_call="mcp-$gen-$((life_n + 1))"
+            life_ask_server "$server" tools/call ",\"id\":$((life_n + 2)),\"params\":{\"name\":\"$call\",\"arguments\":$arguments,\"_meta\":{\"claudecode/toolUseId\":\"$tid\"}}" call
+            return
+            ;;
+          *) life_tool_end '"No such tool available"' ',"is_error":true' ;;
+        esac
+        ;;
+    esac
+  done
+  life_end ok
+}
+
+# The model uses tool $1 with input $2.
+life_tool() {
+  life_step=$((life_step + 1))
+  tid="toolu_fake_${gen}_${turns}_$life_step"
+  life_assistant "$(printf '[{"type":"tool_use","id":"%s","name":"%s","input":%s}]' "$tid" "$1" "$2")"
+}
+
+# The tool's result, content $1 and what else it says $2; then the turn takes every line that waits.
+life_tool_end() {
+  life_message user "$(printf '[{"tool_use_id":"%s","type":"tool_result","content":%s%s}]' "$tid" "$1" "$2")"
+  life_open=run
+  while [ -n "$queued" ]; do
+    next=${queued%%"$nl"*}
+    queued=${queued#*"$nl"}
+    life_todo="$life_todo$next$nl"
+    u=$(uuid_of "$next")
+    life_echo "$next"
+    life_says "$u" started
+    if [ -n "$u" ]; then
+      life_entry user "$u" "\"in turn $turns\""
+      life_taken="$life_taken $u"
+      case "$next" in
+        *'"isSynthetic":true'*) ;;
+        *)
+          life_last=$u
+          life_names="${life_names:+$life_names\",\"}$u"
+          ;;
+      esac
+    fi
+  done
+}
+
+# The turn's end, $1: ok, fail, limit or stopped.
+life_end() {
+  names=""
+  if [ -n "$life_names" ]; then
+    names=$(printf ',"user_message_uuid":"%s","user_message_uuids":["%s"]' "$life_last" "$life_names")
+  fi
+  state=completed
+  more=""
+  if [ "$1" != "ok" ]; then
+    state=cancelled
+    if [ -z "$queued" ]; then
+      more=',"idle":true'
+    fi
+  fi
+  case "$1" in
+    ok)
+      life_assistant '[{"type":"text","text":"ok"}]'
+      printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","terminal_reason":"completed","session_id":"%s","uuid":"%s"%s}\n' "$sid" "$au" "$names"
+      ;;
+    fail)
+      life_assistant '[{"type":"text","text":"API Error: 500"}]'
+      printf '{"type":"result","subtype":"success","is_error":true,"num_turns":1,"result":"API Error: 500","terminal_reason":"api_error","session_id":"%s","uuid":"%s"%s}\n' "$sid" "$au" "$names"
+      ;;
+    limit)
+      life_assistant '[{"type":"text","text":"limit"}]'
+      usage_limit "$life_last" "$life_names"
+      ;;
+    stopped)
+      life_stopped=1
+      printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"terminal_reason":"aborted_tools","session_id":"%s","uuid":"%s"%s,"errors":["interrupted"]}\n' "$sid" "$au" "$names"
+      ;;
+  esac
+  life_open=""
+  life_says "$life_first" "$state" "$more"
+  if [ -z "$queued" ]; then
+    state_frame idle
+  fi
+}
+
+# The waiting line with uuid $1 is taken back; fails when none waits.
+life_unqueue() {
+  found=1
+  kept=""
+  while [ -n "$queued" ]; do
+    next=${queued%%"$nl"*}
+    queued=${queued#*"$nl"}
+    if [ "$(uuid_of "$next")" = "$1" ]; then
+      found=0
+    else
+      kept="$kept$next$nl"
+    fi
+  done
+  queued=$kept
+  return "$found"
+}
+
+life_interrupt() {
+  uuids=$(printf '%s' "$queued" | sed -n -E 's/.*"uuid":"([^"]*)".*/"\1"/p' | tr '\n' ',')
+  uuids=${uuids%,}
+  case "$1" in
+    *'"cancel_queued":true'*)
+      for u in $(printf '%s' "$uuids" | tr -d '"' | tr ',' ' '); do
+        life_says "$u" cancelled
+      done
+      queued=""
+      life_ok "{\"still_queued\":[],\"cancelled\":[$uuids]}"
+      ;;
+    *'"send_now":true'*)
+      u=$(printf '%s\n' "$1" | sed -E 's/.*"message_uuid":"([^"]*)".*/\1/')
+      case "$uuids" in
+        *"\"$u\""*) life_ok "{\"send_now\":\"stopped\",\"still_queued\":[$uuids]}" ;;
+        *)
+          life_ok "{\"send_now\":\"nothing_waiting\",\"still_queued\":[$uuids]}"
+          return
+          ;;
+      esac
+      ;;
+    *) life_ok "{\"still_queued\":[$uuids]}" ;;
+  esac
+  if [ -z "$life_open" ]; then
+    return
+  fi
+  if [ "$life_open" = "ask" ]; then
+    printf '{"type":"control_cancel_request","request_id":"%s"}\n' "$perm"
+  fi
+  life_message user "$(printf '[{"tool_use_id":"%s","type":"tool_result","content":"The tool use was rejected","is_error":true}]' "$tid")"
+  life_message user '[{"type":"text","text":"[Request interrupted by user for tool use]"}]'
+  life_end stopped
+  life_next
+}
+
+# The answer $1 to the request whose id is $id.
+life_ok() {
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$1"
+}
+
+life_request() {
+  id=$(printf '%s\n' "$1" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+  subtype=$(printf '%s\n' "$1" | grep -oE '"subtype":"[^"]*"' | sed -n '1s/"subtype":"\(.*\)"/\1/p')
+  case "$subtype" in
+    initialize)
+      life_servers=$(printf '%s\n' "$1" | sed -n 's/.*"sdkMcpServers":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' ' ')
+      life_connect
+      on_control_request "$1"
+      ;;
+    interrupt) life_interrupt "$1" ;;
+    cancel_async_message)
+      u=$(printf '%s\n' "$1" | sed -E 's/.*"message_uuid":"([^"]*)".*/\1/')
+      if life_unqueue "$u"; then
+        life_says "$u" cancelled
+        life_ok "{\"cancelled\":true,\"message_uuid\":\"$u\"}"
+      else
+        life_ok '{"cancelled":false}'
+      fi
+      ;;
+    mcp_status)
+      if [ "${FAKE_SILENT_STATUS:-0}" = "1" ]; then
+        return
+      fi
+      if [ -n "$resume" ] && [ "$turns" = "0" ]; then
+        life_ok '{"mcpServers":[]}'
+        return
+      fi
+      names=""
+      for server in $life_servers; do
+        names="$names,{\"name\":\"$server\",\"status\":\"connected\",\"transport\":\"sdk\",\"scope\":\"dynamic\",\"source\":\"sdk\",\"tools\":[]}"
+      done
+      life_ok "{\"mcpServers\":[${names#,}]}"
+      ;;
+    mcp_set_servers)
+      names=$(printf '%s\n' "$1" | grep -oE '"[^"]*":\{[^{}]*"type":"sdk"[^{}]*\}' | sed 's/^"\([^"]*\)".*/\1/' | tr '\n' ' ')
+      added=""
+      for server in $names; do
+        case " $life_servers " in *" $server "*) ;; *) added="$added,\"$server\"" ;; esac
+      done
+      removed=""
+      for server in $life_servers; do
+        case " $names " in *" $server "*) ;; *) removed="$removed,\"$server\"" ;; esac
+      done
+      life_servers=$names
+      life_ok "{\"added\":[${added#,}],\"removed\":[${removed#,}],\"errors\":{}}"
+      if [ -n "$added" ]; then
+        life_connect
+      fi
+      ;;
+    set_permission_mode|set_model|set_max_thinking_tokens|apply_flag_settings|get_settings|get_context_usage|generate_session_title|remote_control|rewind_files|mcp_reconnect|mcp_toggle|stop_task)
+      on_control_request "$1"
+      ;;
+    *) printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Unsupported control request subtype: %s"}}\n' "$id" "$subtype" ;;
+  esac
+}
+
+# An answer to a request of ours.
+life_answer() {
+  printf '%s\n' "$1"
+  id=$(printf '%s\n' "$1" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+  if [ "$life_open" = "ask" ] && [ "$id" = "$perm" ]; then
+    case "$1" in
+      *'"behavior":"allow"'*) outcome=allow ;;
+      *'"behavior":"deny"'*) outcome=deny ;;
+      *) outcome=error ;;
+    esac
+    if [ -n "${FAKE_PERMISSION_LOG:-}" ]; then
+      printf 'gen %s turn %s %s %s\n' "$gen" "$turns" "$perm" "$outcome" >> "$FAKE_PERMISSION_LOG"
+    fi
+    state_frame running
+    if [ "$outcome" = "allow" ]; then
+      life_tool_end '"ok"' ""
+    else
+      life_tool_end "\"not allowed: $outcome\"" ',"is_error":true'
+    fi
+    life_go
+    life_next
+    return
+  fi
+  still=""
+  for waits in $life_waiting; do
+    case "$waits" in
+      "$id/"*) asked=${waits#*/} ;;
+      *) still="$still $waits" ;;
+    esac
+  done
+  if [ "$still" = "$life_waiting" ]; then
+    return
+  fi
+  life_waiting=$still
+  case "$asked" in
+    initialized/*)
+      life_ask_server "${asked#*/}" notifications/initialized "" none
+      life_ask_server "${asked#*/}" tools/list ',"id":1' none
+      ;;
+    call/*)
+      # A tool that a Stop ended is not waited for.
+      if [ "$life_open" = "call" ] && [ "$id" = "$life_call" ]; then
+        content=$(printf '%s\n' "$1" | sed -n -E 's/.*"content":(\[.*\]).*/\1/p')
+        case "$1" in
+          *'"isError":true'*|*'"error":'*) life_tool_end "${content:-\"error\"}" ',"is_error":true' ;;
+          *) life_tool_end "${content:-\"\"}" "" ;;
+        esac
+        life_go
+        life_next
+      fi
+      ;;
+  esac
+}
+
+life_line() {
+  case "$1" in
+    *'"type":"control_request"'*) life_request "$1" ;;
+    *'"type":"control_response"'*) life_answer "$1" ;;
+    *'"type":"user"'*) life_user "$1" ;;
+    *'"type":"fake_tool_end"'*)
+      if [ "$life_open" = "tool" ]; then
+        life_tool_end '"ok"' ""
+        life_go
+        life_next
+      fi
+      ;;
+  esac
+}
+if [ "${FAKE_LIFECYCLE:-0}" = "1" ]; then
+  FAKE_INIT_AT_TURN=1
+fi
+
 if [ "${FAKE_ONBOARDING:-0}" = "1" ]; then
   printf 'fake claude: onboarding (FAKE_ONBOARDING): waiting for an answer on a terminal; nothing is answered\n' >&2
   while IFS= read -r line || [ -n "$line" ]; do
@@ -1382,6 +1870,11 @@ fi
 startup_mark stdin_listen_started
 while IFS= read -r line || [ -n "$line" ]; do
   log_stdin "$line"
+  if [ "${FAKE_LIFECYCLE:-0}" = "1" ]; then
+    life_line "$line"
+    line=""
+    continue
+  fi
   case "$line" in
     *'"type":"control_request"'*) on_control_request "$line" ;;
     *'"type":"user"'*)
@@ -1416,4 +1909,4 @@ if [ "${FAKE_IGNORE_EOF:-0}" = "1" ]; then
   sleeper=$!
   wait "$sleeper"
 fi
-exit "${FAKE_EXIT:-0}"
+exit "${FAKE_EXIT:-$life_stopped}"

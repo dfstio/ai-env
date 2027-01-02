@@ -42,6 +42,7 @@ pub fn main(store: &Keystore, cmd: RelayCmd) -> Result<()> {
         RelayCmd::Token { cmd } => super::token::main(store, cmd),
         RelayCmd::TokenKey { cmd } => super::token_key::main(store, cmd),
         RelayCmd::Ca { der } => super::tls::cmd_ca(der),
+        RelayCmd::Way { cmd } => super::way::main(&cmd),
     }
 }
 

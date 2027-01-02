@@ -1,9 +1,9 @@
 //! Agent tokens: `ai-env relay token mint|list|revoke`.
 //!
-//! A token opens the info sources that one `[agent_scope.NAME]` of bridge.toml names, for 1, 8 or 24 hours, to whoever
-//! holds it. The owner mints them, at this Mac, with a touch ([`Helper::sign`]); nothing else does, and nothing renews one.
-//! `mint` puts them on stdout as `.env` lines and keeps no copy: [`Record`], what `list` shows and `revoke --agent` reads,
-//! holds their ids, scopes and ends.
+//! A token opens the info sources that one `[agent_scope.NAME]` of bridge.toml names, for 1, 8 or 24 hours or 7 days, to
+//! whoever holds it. The owner mints them, at this Mac, with a touch ([`Helper::sign`]); nothing else does, and nothing
+//! renews one. `mint` puts them on stdout as `.env` lines, or with `--out-dir` into a file for each agent, and keeps no
+//! copy: [`Record`], what `list` shows and `revoke --agent` reads, holds their ids, scopes and ends.
 //!
 //! `revoke` writes `/ai-env/relay/agent-revoked` as ops. The relay reads it once a minute; a worker never does, but a call
 //! reaches it through the relay alone.
@@ -34,13 +34,15 @@ use ai_env_worker::ai_env_source::scope::Scope;
 use ai_env_worker::globs::{valid_id, valid_kid, valid_uuid7};
 use std::collections::BTreeSet;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 
 /// How long a row stays in the record after its token's end.
 const KEEP_S: u64 = 7 * 86_400;
 /// How long an entry stays in the revoked list after its token's end: the relay's clock is not this Mac's.
 const PRUNE_S: u64 = 300;
 /// The longest a token lasts: when the end of one this Mac did not mint is not known.
-const LONGEST_S: u64 = TTLS_S[2];
+const LONGEST_S: u64 = TTLS_S[TTLS_S.len() - 1];
 
 impl TokenTtl {
     pub(crate) fn seconds(self) -> u64 {
@@ -48,6 +50,7 @@ impl TokenTtl {
             TokenTtl::H1 => TTLS_S[0],
             TokenTtl::H8 => TTLS_S[1],
             TokenTtl::H24 => TTLS_S[2],
+            TokenTtl::D7 => TTLS_S[3],
         }
     }
 }
@@ -55,7 +58,7 @@ impl TokenTtl {
 /// `ai-env relay token …`.
 pub fn main(store: &Keystore, cmd: RelayTokenCmd) -> Result<()> {
     match cmd {
-        RelayTokenCmd::Mint { scopes, agent, ttl, chat } => cmd_mint(store, &scopes, &agent, ttl.seconds(), chat.as_deref()),
+        RelayTokenCmd::Mint { scopes, agent, ttl, chat, out_dir } => cmd_mint(store, &scopes, &agent, ttl.seconds(), chat.as_deref(), out_dir.as_deref()),
         RelayTokenCmd::List { json } => cmd_list(store, json),
         RelayTokenCmd::Revoke { jtis, agent, kid } => cmd_revoke(&jtis, agent.as_deref(), kid.as_deref()),
     }
@@ -147,6 +150,14 @@ impl Record {
             "revoked"
         } else {
             "live"
+        }
+    }
+
+    /// Whether the token with `claims` is `live`; one that this Mac did not mint is until its end, or until the list names it.
+    fn live(&self, claims: &AgentClaims, published: &str, now: u64) -> bool {
+        match self.tokens.iter().find(|t| t.jti == claims.jti) {
+            Some(token) => self.state(token, Some(published), now) == "live",
+            None => now < claims.exp && !self.jti_revoked(&claims.jti),
         }
     }
 }
@@ -256,21 +267,164 @@ fn line_names(names: &[String]) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// What mints now: this Mac's active key, and what the relay last got of it. No key is exit 4; a key the relay does not
-/// have, or has revoked, exit 1, and so are `[relay].restricted` ids that changed since.
-fn signing_key<'a>(cfg: &BridgeConfig, keys: &'a AgentKeys, record: &Record) -> Result<(&'a super::token_key::AgentKey, &'a Published)> {
-    const WHAT: &str = "relay token mint";
-    const PUBLISH: &str = "ai-env as deployer -- ai-env relay token-key publish";
-    let key = keys.active.as_ref().ok_or_else(|| CliError::NoKey(format!("{WHAT}: this Mac has no signing key: ai-env relay token-key init, then {PUBLISH}")))?;
-    let refuse = |why: String| Err(CliError::Msg(format!("{WHAT}: {why}")));
+/// `agents`, each an id and named once, with a place for the lines of each: exit 2 otherwise.
+fn check_agents(agents: &[String], scopes: usize, to_chat: bool, to_files: bool) -> Result<()> {
+    let usage = |why: String| Err(CliError::Usage(format!("relay token mint: {why}")));
+    if let Some(agent) = agents.iter().find(|agent| !valid_id(agent)) {
+        return usage(format!("--agent {agent:?} is not an id ({NAME_RULE})"));
+    }
+    if let Some((_, twice)) = agents.iter().enumerate().find(|(at, agent)| agents[..*at].contains(agent)) {
+        return usage(format!("--agent {twice} is named twice"));
+    }
+    if agents.len() < 2 {
+        return Ok(());
+    }
+    if to_chat {
+        return usage(format!("--chat takes the tokens of one --agent, not of {}", agents.len()));
+    }
+    if !to_files {
+        return usage(format!("{} agents need --out-dir DIR, which gets a file for each: DIR/LABEL.env", agents.len()));
+    }
+    if agents.len() * scopes > BATCH_MAX {
+        return usage(format!("{} agents with {} each are {} tokens: at most {BATCH_MAX} at once", agents.len(), counted(scopes, "scope"), agents.len() * scopes));
+    }
+    Ok(())
+}
+
+/// What a mode does not say of a folder or a file.
+#[cfg(target_os = "macos")]
+mod unseen {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    // sys/acl.h, which the libc crate leaves out.
+    const ACL_TYPE_EXTENDED: c_uint = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_ALLOW: c_uint = 1;
+    extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_uint) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, which: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_uint) -> c_int;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+
+    /// Whether the access list of `path` lets anybody do anything. An entry that forbids something, as the folders of a
+    /// home have it, is none of these.
+    pub(super) fn allowed_by_list(path: &Path) -> Result<bool> {
+        let name = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `name` is a C string that outlives the call.
+        let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let e = Error::last_os_error();
+            // No list, or a volume that knows none.
+            return if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTSUP) { Ok(false) } else { Err(e) };
+        }
+        let (mut entry, mut which, mut allows) = (std::ptr::null_mut(), ACL_FIRST_ENTRY, false);
+        // SAFETY: `acl` is the list from above, not freed yet; `entry` points into it, and is read only after a call set it.
+        while !allows && unsafe { acl_get_entry(acl, which, &raw mut entry) } == 0 {
+            let mut tag = 0;
+            // SAFETY: as above. A tag that cannot be read counts as one that allows.
+            allows = unsafe { acl_get_tag_type(entry, &raw mut tag) } != 0 || tag == ACL_EXTENDED_ALLOW;
+            which = ACL_NEXT_ENTRY;
+        }
+        // SAFETY: the list is freed once, and nothing points into it any more.
+        unsafe { acl_free(acl) };
+        Ok(allows)
+    }
+
+    /// Whether a file is locked (`chflags uchg`, Locked in the Finder): then nothing replaces it.
+    pub(super) fn locked(meta: &std::fs::Metadata) -> bool {
+        meta.st_flags() & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND) != 0
+    }
+}
+
+/// `mint` runs on a Mac; elsewhere only the tests ask.
+#[cfg(not(target_os = "macos"))]
+mod unseen {
+    pub(super) fn allowed_by_list(_: &std::path::Path) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    pub(super) fn locked(_: &std::fs::Metadata) -> bool {
+        false
+    }
+}
+
+/// An agent's file, and the ids of the tokens in the one that is there now, which stay valid when it is replaced.
+#[derive(Debug, PartialEq, Eq)]
+struct OutFile {
+    path: PathBuf,
+    held: Vec<String>,
+}
+
+/// The files for the lines of `agents` in `dir`, which is made when it is missing. A `dir` that is not a folder of the user
+/// `me` alone or takes no file is refused, and so is a file's place that holds anything but a regular file that can be read
+/// and replaced. `live` says of a token whether a verifier may still take it.
+fn out_files(dir: &Path, agents: &[String], me: u32, live: impl Fn(&AgentClaims) -> bool) -> Result<Vec<OutFile>> {
+    let refuse = |why: String| CliError::Msg(format!("relay token mint --out-dir: {why}"));
+    // Without a slash at its end, behind which the system follows a symlink.
+    let dir: PathBuf = dir.components().collect();
+    let shown = dir.display();
+    if let Err(e) = std::fs::symlink_metadata(&dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(refuse(format!("{shown}: {e}")));
+        }
+        ensure_private_dir(&dir)?;
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| refuse(format!("{shown}: {e}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(refuse(format!("{shown} is a symlink: name the folder itself")));
+    }
+    if !meta.is_dir() {
+        return Err(refuse(format!("{shown} is not a folder: name another one")));
+    }
+    if meta.uid() != me {
+        return Err(refuse(format!("{shown} is another user's: name a folder of your own, or one that is not there yet")));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        return Err(refuse(format!("{shown} has the mode {:o}, and must be open to you alone: chmod 700 it, once you know who opened it", meta.mode() & 0o777)));
+    }
+    if unseen::allowed_by_list(&dir).map_err(|e| refuse(format!("{shown}: its access list cannot be read: {e}")))? {
+        return Err(refuse(format!("{shown} has an access list (ls -led shows it) that opens it, and must be open to you alone: chmod -N it, once you know who opened it")));
+    }
+    let files = agents
+        .iter()
+        .map(|agent| {
+            let path = dir.join(format!("{agent}.env"));
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(refuse(format!("{} is a symlink: remove it", path.display()))),
+                Ok(meta) if !meta.is_file() => return Err(refuse(format!("{} is no regular file: move it away", path.display()))),
+                Ok(meta) if unseen::locked(&meta) => return Err(refuse(format!("{} is locked: unlock it (chflags nouchg) or move it away", path.display()))),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(refuse(format!("{}: {e}", path.display()))),
+                _ => {}
+            }
+            let text = Secret::new(registry::read_regular_file(&path).map_err(|e| refuse(format!("{e}: move it away")))?.unwrap_or_default());
+            let held = agent_env::read(text.expose()).into_iter().filter(|l| valid_uuid7(&l.claims.jti) && live(&l.claims)).map(|l| l.claims.jti).collect();
+            Ok(OutFile { path, held })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Only a file made there shows that one can be: the volume may be read-only, the folder locked.
+    tempfile::NamedTempFile::new_in(&dir).and_then(tempfile::NamedTempFile::close).map_err(|e| refuse(format!("{shown} takes no file: {e}: name a folder that can be written")))?;
+    Ok(files)
+}
+
+/// What puts the active key's public half and its rules at the relay.
+const PUBLISH: &str = "ai-env as deployer -- ai-env relay token-key publish";
+
+/// What signs tokens now, for the command `what`: this Mac's active key, and what the relay last got of it. No key is exit 4;
+/// a key the relay does not have, or has revoked, exit 1.
+pub(crate) fn signing_key<'a>(what: &str, keys: &'a AgentKeys, record: &Record) -> Result<(&'a super::token_key::AgentKey, &'a Published)> {
+    let key = keys.active.as_ref().ok_or_else(|| CliError::NoKey(format!("{what}: this Mac has no signing key: ai-env relay token-key init, then {PUBLISH}")))?;
+    let refuse = |why: String| Err(CliError::Msg(format!("{what}: {why}")));
     let Some(published) = keys.published.as_ref().filter(|p| p.kid == key.kid) else {
         return refuse(format!("the relay does not have the active key {}: {PUBLISH}", key.kid));
     };
     if record.kid_revoked(&key.kid) {
         return refuse(format!("the active key {} is revoked: ai-env as deployer -- ai-env relay token-key promote", key.kid));
-    }
-    if published.restricted_grants != restricted_ids(cfg) {
-        return refuse(format!("[relay].restricted changed since the key was published, so the relay asks for other approvals than bridge.toml says: {PUBLISH}"));
     }
     Ok((key, published))
 }
@@ -301,18 +455,27 @@ fn plan(cfg: &BridgeConfig, published: &Published, iss: &str, scopes: &[(String,
         .collect()
 }
 
-/// The dialog's text, at most [`REASON_MAX`] characters: as many names as fit.
-fn reason(agent: &str, ttl: u64, names: &[&str]) -> String {
-    let head = format!("sign {} for {agent}, {} h: ", counted(names.len(), "agent token"), ttl / 3_600);
-    let full = format!("{head}{}", names.join(", "));
-    if full.len() <= REASON_MAX {
-        return full;
+/// A lifetime in words: `24 h`, `7 days`.
+fn lasting(ttl: u64) -> String {
+    match ttl / 86_400 {
+        0 | 1 => format!("{} h", ttl / 3_600),
+        days => format!("{days} days"),
     }
-    (0..names.len())
-        .rev()
-        .map(|shown| format!("{head}{} and {} more", names[..shown].join(", "), names.len() - shown))
-        .find(|text| text.len() <= REASON_MAX)
-        .unwrap_or_else(|| format!("sign {}, {} h", counted(names.len(), "agent token"), ttl / 3_600))
+}
+
+/// The dialog's text, at most [`REASON_MAX`] characters: as many agents and scopes as fit, at least one of each.
+fn reason(agents: &[&str], ttl: u64, scopes: &[&str]) -> String {
+    let some = |names: &[&str], shown: usize| match names.len() - shown {
+        0 => names.join(", "),
+        more => format!("{} and {more} more", names[..shown].join(", ")),
+    };
+    let (what, long) = (counted(agents.len() * scopes.len(), "agent token"), lasting(ttl));
+    (1..=agents.len())
+        .flat_map(|a| (1..=scopes.len()).map(move |s| (a, s)))
+        .map(|(a, s)| ((a + s, s), format!("sign {what} for {}, {long}: {}", some(agents, a), some(scopes, s))))
+        .filter(|(_, text)| text.len() <= REASON_MAX)
+        .max_by_key(|(shown, _)| *shown)
+        .map_or_else(|| format!("sign {what}, {long}"), |(_, text)| text)
 }
 
 /// One row a token.
@@ -336,14 +499,13 @@ fn token_rows(paths: &Paths, planned: &[Planned], kid: &str, outcome: &str, chat
     Ok(())
 }
 
-/// `ai-env relay token mint SCOPE... --agent LABEL --ttl 1h|8h|24h [--chat UUID]`. Everything that can be refused is
-/// refused before the dialog. After it each token is verified as a worker would, recorded and audited, and only then do
-/// the lines go to stdout, which holds nothing else; what they are goes to stderr.
-fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Option<&str>) -> Result<()> {
+/// `ai-env relay token mint SCOPE... --agent LABEL... --ttl 1h|8h|24h|7d [--chat UUID | --out-dir DIR]`: a token for each
+/// agent and scope, all with one touch. Everything that can be refused is refused before the dialog. After it each token is
+/// verified as a worker would, recorded and audited, and only then do the lines go to stdout, which holds nothing else, or
+/// into each agent's file; what they are goes to stderr.
+fn cmd_mint(store: &Keystore, names: &[String], agents: &[String], ttl: u64, chat: Option<&str>, out_dir: Option<&Path>) -> Result<()> {
     const WHAT: &str = "relay token mint";
-    if !valid_id(agent) {
-        return Err(CliError::Usage(format!("{WHAT}: --agent {agent:?} is not an id ({NAME_RULE})")));
-    }
+    check_agents(agents, names.len(), chat.is_some(), out_dir.is_some())?;
     let lines = line_names(names)?;
     let paths = Paths::resolve()?;
     let cfg = BridgeConfig::load(&paths)?.unwrap_or_default();
@@ -352,8 +514,13 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
     let now = unix_now();
     let chat = chat.map(|sid| chat_target(&paths, sid, now, false, "relay token mint --chat", "mint without --chat", "open the chat first, or mint without --chat")).transpose()?;
     let keys = AgentKeys::load(store.root())?;
-    let (key, published) = signing_key(&cfg, &keys, &Record::load(&paths)?)?;
-    let planned = plan(&cfg, published, &key.iss, &scopes, agent, ttl, now)?;
+    let record = Record::load(&paths)?;
+    let (key, published) = signing_key(WHAT, &keys, &record)?;
+    if published.restricted_grants != restricted_ids(&cfg) {
+        return Err(CliError::Msg(format!("{WHAT}: [relay].restricted changed since the key was published, so the relay asks for other approvals than bridge.toml says: {PUBLISH}")));
+    }
+    // Agent by agent, so each one's tokens stand together, in the scopes' order.
+    let planned: Vec<Planned> = agents.iter().map(|agent| plan(&cfg, published, &key.iss, &scopes, agent, ttl, now)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     let helper = Helper::find().map_err(|e| e.into_cli(WHAT))?;
     usable(&helper, key, ACTIVE, WHAT)?;
     let into: Vec<String> = planned.iter().map(|p| p.name.clone()).collect();
@@ -362,14 +529,16 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
         // Whether its `.env` takes these lines: what can be refused there is refused before anything is signed.
         vm.set(&SetRequest { names: &into, ..SetRequest::default() })?;
     }
+    let files = out_dir.map(|dir| out_files(dir, agents, super::agent::euid(), |claims| record.live(claims, &key.kid, now))).transpose()?;
 
-    note(&format!("{} for {agent}, until {}:", counted(planned.len(), "agent token"), rfc3339_utc(now + ttl)));
-    for p in &planned {
-        note(&format!("  {}: {}", p.scope, p.claims.scope.rules().join(" ")));
+    note(&format!("{} for {}, until {}:", counted(planned.len(), "agent token"), agents.join(", "), rfc3339_utc(now + ttl)));
+    for (name, _, scope) in &scopes {
+        note(&format!("  {name}: {}", scope.rules().join(" ")));
     }
-    let shown: Vec<&str> = planned.iter().map(|p| p.scope.as_str()).collect();
+    let who: Vec<&str> = agents.iter().map(String::as_str).collect();
+    let shown: Vec<&str> = names.iter().map(String::as_str).collect();
     let inputs: Vec<String> = planned.iter().map(|p| p.input.clone()).collect();
-    let signatures = match helper.sign(&key.blob, &reason(agent, ttl, &shown), &inputs) {
+    let signatures = match helper.sign(&key.blob, &reason(&who, ttl, &shown), &inputs) {
         Ok(signatures) => signatures,
         Err(e) => {
             token_rows(&paths, &planned, &key.kid, e.fault.outcome(), chat.as_ref())?;
@@ -389,20 +558,24 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
     }
     locked_at(&paths, || {
         let mut record = Record::load(&paths)?;
-        record.tokens.extend(planned.iter().map(|p| Minted { jti: p.claims.jti.clone(), agent: agent.to_string(), scope: p.scope.clone(), rules: p.claims.scope.rules(), kid: key.kid.clone(), iat: p.claims.iat, exp: p.claims.exp }));
+        record.tokens.extend(planned.iter().map(|p| Minted { jti: p.claims.jti.clone(), agent: p.claims.sub.clone(), scope: p.scope.clone(), rules: p.claims.scope.rules(), kid: key.kid.clone(), iat: p.claims.iat, exp: p.claims.exp }));
         record.save(&paths, unix_now())
     })?;
     token_rows(&paths, &planned, &key.kid, "minted", chat.as_ref())?;
 
     let ids = planned.iter().map(|p| p.claims.jti.as_str()).collect::<Vec<_>>().join(" ");
-    let sent = match &vm {
-        Some(vm) => vm.set(&SetRequest { tokens: &puts, ..SetRequest::default() }).map(|_| ()),
-        None => print_lines(&puts),
+    let sent = match (&vm, &files) {
+        (Some(vm), _) => vm.set(&SetRequest { tokens: &puts, ..SetRequest::default() }).map(|_| ()),
+        (None, Some(files)) => write_files(files, &puts),
+        (None, None) => print_lines(&puts),
     };
     sent.inspect_err(|_| {
         note(&format!("the tokens are signed and recorded; if they are of no use: ai-env relay token revoke {ids}"));
     })?;
-    for p in &planned {
+    for (at, p) in planned.iter().enumerate() {
+        if let Some(file) = files.as_ref().filter(|_| at % names.len() == 0).and_then(|files| files.get(at / names.len())) {
+            note(&format!("{}:", file.path.display()));
+        }
         note(&format!("{}{}  {}  until {}  jti {}", agent_env::PREFIX, p.name, p.scope, rfc3339_utc(p.claims.exp), p.claims.jti));
         if !p.guarded.is_empty() {
             note(&format!("  the chat needs its approval too for {}: ai-env relay access SESSION --allow GRANT", p.guarded.join(" ")));
@@ -415,6 +588,23 @@ fn cmd_mint(store: &Keystore, names: &[String], agent: &str, ttl: u64, chat: Opt
 fn print_lines(puts: &[Put]) -> Result<()> {
     let mut out = std::io::stdout().lock();
     puts.iter().try_for_each(|p| writeln!(out, "{}", agent_env::line(&p.name, p.token.expose()))).and_then(|()| out.flush()).map_err(|e| CliError::Msg(format!("relay token mint: cannot write to stdout: {e}")))
+}
+
+/// The lines of each agent into its file of `files`, whole and 0600. It stops at the first that cannot be written, and says
+/// which were and which were not. Either way it names the tokens of the files it replaced: those are still good.
+fn write_files(files: &[OutFile], puts: &[Put]) -> Result<()> {
+    let list = |files: &[OutFile]| if files.is_empty() { "none".to_string() } else { files.iter().map(|f| f.path.display().to_string()).collect::<Vec<_>>().join(" ") };
+    let write = |(file, puts): (&OutFile, &[Put])| {
+        let text = Secret::new(puts.iter().map(|p| agent_env::line(&p.name, p.token.expose()) + "\n").collect::<String>());
+        write_atomic_mode(&file.path, text.expose().as_bytes(), 0o600)
+    };
+    let failed = files.iter().zip(puts.chunks(puts.len() / files.len())).map(write).enumerate().find_map(|(at, wrote)| Some((at, wrote.err()?)));
+    let (written, not) = files.split_at(failed.as_ref().map_or(files.len(), |(at, _)| *at));
+    let earlier: Vec<&str> = written.iter().flat_map(|f| &f.held).map(String::as_str).collect();
+    if !earlier.is_empty() {
+        note(&format!("a token stays valid when its file is replaced; to end the earlier ones now: ai-env relay token revoke {}", earlier.join(" ")));
+    }
+    failed.map_or(Ok(()), |(_, e)| Err(CliError::Msg(format!("relay token mint --out-dir: {e}; written: {}; not written: {}", list(written), list(not)))))
 }
 
 // ---- list ---------------------------------------------------------------------------------------
@@ -589,6 +779,9 @@ fn cmd_revoke(jtis: &[String], agent: Option<&str>, kid: Option<&str>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ai_env_worker::ai_env_source::scope::LogsEntry;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
 
     const NOW: u64 = 1_800_000_000;
 
@@ -608,19 +801,171 @@ mod tests {
         RevokedEntry { jti: None, exp: None, kid: Some(kid.into()) }
     }
 
+    /// Each `--ttl` is a lifetime that the verifiers take, and the last one the longest.
+    #[test]
+    fn each_ttl_is_a_lifetime_of_a_token() {
+        use clap::ValueEnum as _;
+        assert_eq!(TokenTtl::value_variants().iter().map(|ttl| ttl.seconds()).collect::<Vec<_>>(), TTLS_S);
+        assert_eq!((TTLS_S.iter().max(), LONGEST_S), (Some(&LONGEST_S), 7 * 86_400));
+        assert_eq!(TTLS_S.map(lasting), ["1 h", "8 h", "24 h", "7 days"]);
+    }
+
     /// The dialog names what it signs, within the helper's 200 characters of printable ASCII, whatever the names' lengths.
     #[test]
     fn the_dialogs_text_names_the_scopes_within_its_limit() {
-        assert_eq!(reason("ci-bot", 3_600, &["app-logs"]), "sign 1 agent token for ci-bot, 1 h: app-logs");
+        assert_eq!(reason(&["ci-bot"], 3_600, &["app-logs"]), "sign 1 agent token for ci-bot, 1 h: app-logs");
         let names: Vec<String> = (0..BATCH_MAX).map(|n| format!("scope-{n:02}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let text = reason("ci-bot", 86_400, &names);
+        let text = reason(&["ci-bot"], 86_400, &names);
         assert!(text.starts_with("sign 32 agent tokens for ci-bot, 24 h: scope-00, scope-01, ") && text.ends_with(" more") && text.len() <= REASON_MAX, "{text}");
         let long = "n".repeat(64);
         for (agent, names) in [(long.as_str(), vec![long.as_str(); 3]), ("a", vec![long.as_str(); 32]), (long.as_str(), vec!["a"])] {
-            let text = reason(agent, 28_800, &names);
+            let text = reason(&[agent], 28_800, &names);
             assert!(!text.is_empty() && text.len() <= REASON_MAX && text.bytes().all(|b| (0x20..0x7f).contains(&b)), "{text}");
         }
+    }
+
+    /// Of several agents too: how many tokens, who gets them, how long they last; as many names as fit, one of each at least.
+    #[test]
+    fn the_dialogs_text_names_the_agents_within_its_limit() {
+        let agents = |n: usize, name: &str| (1..=n).map(|at| format!("{name}-{at:02}")).collect::<Vec<_>>();
+        let of = |agents: &[String], scopes: &[&str]| reason(&agents.iter().map(String::as_str).collect::<Vec<_>>(), 604_800, scopes);
+        assert_eq!(of(&agents(3, "agent"), &["docker"]), "sign 3 agent tokens for agent-01, agent-02, agent-03, 7 days: docker");
+        assert_eq!(of(&agents(2, "agent"), &["docker", "app-logs"]), "sign 4 agent tokens for agent-01, agent-02, 7 days: docker, app-logs");
+        let long = "n".repeat(61);
+        assert_eq!(of(&agents(10, &long), &["docker"]), format!("sign 10 agent tokens for {long}-01, {long}-02 and 8 more, 7 days: docker"));
+        for (count, name, scopes) in [(32, "agent", vec!["docker"]), (16, long.as_str(), vec![long.as_str(); 2]), (2, long.as_str(), vec![long.as_str(); 16]), (4, "agent", vec!["docker"; 8])] {
+            let text = of(&agents(count, name), &scopes);
+            assert!(text.starts_with(&format!("sign {} agent tokens for {name}-01", count * scopes.len())) && text.contains(&format!(", 7 days: {}", scopes[0])) && text.len() <= REASON_MAX, "{text}");
+        }
+    }
+
+    /// An agent once, a place for the lines of each, and no more tokens than one touch signs.
+    #[test]
+    fn several_agents_need_a_file_each() {
+        let names = |v: &[&str]| v.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let refused = |agents: &[&str], scopes: usize, to_chat: bool, to_files: bool| {
+            let e = check_agents(&names(agents), scopes, to_chat, to_files).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            e.to_string()
+        };
+        assert!(refused(&["a", "A B"], 1, false, true).contains("--agent \"A B\" is not an id"));
+        assert!(refused(&["../a"], 1, false, true).contains("is not an id"), "no way out of the folder");
+        assert!(refused(&["a", "b", "a"], 1, false, true).contains("--agent a is named twice"));
+        assert!(refused(&["a", "b"], 1, true, false).contains("--chat takes the tokens of one --agent, not of 2"));
+        assert!(refused(&["a", "b"], 1, false, false).contains("2 agents need --out-dir DIR"));
+        assert!(refused(&["a", "b", "c"], 11, false, true).contains("3 agents with 11 scopes each are 33 tokens: at most 32 at once"));
+        for (agents, scopes, to_chat, to_files) in [(&["a"][..], 1, false, false), (&["a"][..], 1, true, false), (&["a"][..], 1, false, true), (&["a", "b"][..], 16, false, true)] {
+            check_agents(&names(agents), scopes, to_chat, to_files).unwrap();
+        }
+    }
+
+    /// The folder is made 0700; one that is there is the user's alone or refused, and is not changed.
+    #[test]
+    fn the_folder_for_the_files_is_the_users_alone() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let root = tempfile::tempdir().unwrap();
+        let (me, agents) = (crate::bridge::relay::agent::euid(), ["a".to_string(), "b".to_string()]);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let files = |dir: &Path, me: u32| out_files(dir, &agents, me, |_| true).map(|files| files.into_iter().map(|f| f.path).collect::<Vec<_>>());
+        let refused = |dir: &Path, me: u32, says: &str| {
+            let e = files(dir, me).unwrap_err();
+            assert!(e.exit_code() == 1 && e.to_string().starts_with("relay token mint --out-dir: ") && e.to_string().contains(says), "{says}: {e}");
+        };
+        let dir = root.path().join("new").join("tokens");
+        assert_eq!(files(&dir.join(""), me).unwrap(), [dir.join("a.env"), dir.join("b.env")]);
+        assert_eq!((mode(&dir), std::fs::read_dir(&dir).unwrap().count()), (0o700, 0), "made, and nothing in it");
+        refused(&dir, me + 1, "is another user's");
+        for open in [0o750, 0o701, 0o755, 0o500] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(open)).unwrap();
+            refused(&dir, me, &format!("tokens has the mode {open:o}, and must be open to you alone: chmod 700 it"));
+            assert_eq!(mode(&dir), open, "left as it is");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("link");
+        symlink(&dir, &link).unwrap();
+        refused(&link, me, "link is a symlink: name the folder itself");
+        refused(&link.join(""), me, "link is a symlink: name the folder itself");
+        symlink(root.path().join("nothing"), root.path().join("dangling")).unwrap();
+        refused(&root.path().join("dangling"), me, "dangling is a symlink");
+        let file = root.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        refused(&file, me, "file is not a folder");
+        // A regular file is replaced; what else has its name is not.
+        std::fs::write(dir.join("a.env"), "").unwrap();
+        files(&dir, me).unwrap();
+        symlink(&file, dir.join("b.env")).unwrap();
+        refused(&dir, me, "b.env is a symlink: remove it");
+        std::fs::remove_file(dir.join("b.env")).unwrap();
+        std::fs::create_dir(dir.join("b.env")).unwrap();
+        refused(&dir, me, "b.env is no regular file: move it away");
+        std::fs::remove_dir(dir.join("b.env")).unwrap();
+        std::fs::write(dir.join("b.env"), [0xff]).unwrap();
+        refused(&dir, me, "b.env: stream did not contain valid UTF-8: move it away");
+    }
+
+    /// A folder of the mode 700 that an access list opens, that is locked, or that holds a locked file. A list that only
+    /// forbids, as the folders of a home have one, opens nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_a_folders_mode_does_not_show_is_refused_too() {
+        let root = tempfile::tempdir().unwrap();
+        let run = |program: &str, args: &[&str], path: &Path| assert!(std::process::Command::new(program).args(args).arg(path).status().unwrap().success(), "{program} {args:?}");
+        let ask = |dir: &Path| out_files(dir, &["a".to_string()], crate::bridge::relay::agent::euid(), |_| true).map(|_| ()).map_err(|e| e.to_string());
+        let empty = |dir: &Path| std::fs::read_dir(dir).unwrap().count() == 0;
+
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        run("/bin/chmod", &["+a", "everyone allow list,search,read,file_inherit,directory_inherit"], &shared);
+        let dir = shared.join("tokens");
+        for there in [false, true] {
+            assert_eq!(dir.exists(), there);
+            let e = ask(&dir).unwrap_err();
+            assert!(e.contains("tokens has an access list (ls -led shows it) that opens it, and must be open to you alone: chmod -N it") && empty(&dir), "{e}");
+        }
+        run("/bin/chmod", &["-N"], &dir);
+        run("/bin/chmod", &["+a", "everyone deny delete"], &dir);
+        let forbids = ask(&dir);
+        run("/bin/chmod", &["+a", "everyone allow list"], &dir);
+        let both = ask(&dir);
+        run("/bin/chmod", &["-N"], &dir);
+        assert!(forbids.is_ok() && both.is_err_and(|e| e.contains("has an access list")), "{forbids:?}");
+
+        run("/usr/bin/chflags", &["uchg"], &dir);
+        let e = ask(&dir);
+        run("/usr/bin/chflags", &["nouchg"], &dir);
+        assert!(e.as_ref().is_err_and(|e| e.contains("tokens takes no file: ") && e.contains("name a folder that can be written")) && empty(&dir), "{e:?}");
+        let file = dir.join("a.env");
+        std::fs::write(&file, "").unwrap();
+        run("/usr/bin/chflags", &["uchg"], &file);
+        let e = ask(&dir);
+        run("/usr/bin/chflags", &["nouchg"], &file);
+        assert!(e.as_ref().is_err_and(|e| e.contains("a.env is locked: unlock it")), "{e:?}");
+        ask(&dir).unwrap();
+    }
+
+    /// The tokens of a file that is to be replaced: those whose time is not over and that nobody took back, by a real id.
+    #[test]
+    fn a_file_that_is_replaced_names_its_live_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tokens");
+        ensure_private_dir(&dir).unwrap();
+        let (kid, scope) = ("k".repeat(43), Scope { logs: vec![LogsEntry { source: "app-logs".into(), ops: vec!["tail".into()], units: None, lookback_s: None, lines: None }], ..Scope::default() });
+        let claims = |jti: &str, exp: u64| AgentClaims { iss: "mac".into(), sub: "a".into(), aud: "relay-test".into(), iat: exp - 604_800, exp, ttl: 604_800, jti: jti.into(), scope: scope.clone() };
+        let id = |n: u32| minted(n, "a", &kid, NOW).jti;
+        let head = agent_jwt::signing_input(&kid, &claims(&id(0), NOW)).unwrap().split_once('.').unwrap().0.to_string();
+        // A token's shape: nothing here checks the signature, or what the claims say.
+        let line = |name: &str, jti: &str, exp: u64| {
+            let input = format!("{head}.{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims(jti, exp)).unwrap()));
+            agent_env::line(name, &agent_jwt::assemble(&input, &[7; 3_309])) + "\n"
+        };
+        let lines = [("ENDED", id(1), NOW), ("LAST", id(2), NOW + 1), ("BACK", id(3), NOW + 60), ("KEY", id(4), NOW + 60), ("OLD_KEY", id(5), NOW + 60), ("OTHER_MAC", id(6), NOW + 60), ("NO_ID", "x; reboot".to_string(), NOW + 60)];
+        std::fs::write(dir.join("a.env"), format!("X=1\n{}", lines.iter().map(|(name, jti, exp)| line(name, jti, *exp)).collect::<String>())).unwrap();
+        assert_eq!(agent_env::read(&std::fs::read_to_string(dir.join("a.env")).unwrap()).len(), lines.len(), "each is read");
+        let mut record = Record { tokens: vec![minted(2, "a", &kid, NOW + 1), minted(4, "a", "gone", NOW + 60), minted(5, "a", "old", NOW + 60)], ..Record::default() };
+        assert!(keep_seen(&mut record, 1, &[by_jti(3, NOW + 60), by_kid("gone")], 0));
+        let files = out_files(&dir, &["a".to_string(), "b".to_string()], crate::bridge::relay::agent::euid(), |claims| record.live(claims, &kid, NOW)).unwrap();
+        assert_eq!(files, [OutFile { path: dir.join("a.env"), held: vec![id(2), id(6)] }, OutFile { path: dir.join("b.env"), held: Vec::new() }]);
     }
 
     /// A name twice, two names of one line, none, and more than one dialog signs.
@@ -682,14 +1027,14 @@ mod tests {
         assert_eq!(edit.list, [by_jti(2, NOW - PRUNE_S + 1), by_kid("k0"), by_jti(3, NOW + 60)], "an entry that is there keeps its end");
     }
 
-    /// What the arguments name: an agent's tokens that have not ended, an id once, an unknown id until a day from now, no ended one.
+    /// What the arguments name: an agent's tokens that have not ended, an id once, an unknown id for the longest a token lasts, no ended one.
     #[test]
     fn what_a_revoke_names() {
         let record = Record { tokens: vec![minted(1, "a", "k", NOW + 10), minted(2, "a", "k", NOW), minted(3, "b", "k", NOW + 20)], ..Record::default() };
         let ids = |v: &[u32]| v.iter().map(|n| minted(*n, "a", "k", NOW).jti).collect::<Vec<_>>();
         assert_eq!(named(&record, &[], Some("a"), None, NOW).unwrap(), [by_jti(1, NOW + 10)]);
         assert_eq!(named(&record, &[], Some("c"), None, NOW).unwrap_err().exit_code(), 1);
-        assert_eq!(named(&record, &ids(&[3, 3, 2, 9]), None, None, NOW).unwrap(), [by_jti(3, NOW + 20), by_jti(9, NOW + 86_400)]);
+        assert_eq!(named(&record, &ids(&[3, 3, 2, 9]), None, None, NOW).unwrap(), [by_jti(3, NOW + 20), by_jti(9, NOW + 7 * 86_400)]);
         assert_eq!(named(&record, &[], None, Some("k"), NOW).unwrap(), [by_kid("k")]);
         for (jtis, agent, kid) in [(ids(&[1]), Some("A B"), None), (vec!["x".to_string()], None, None), (Vec::new(), None, Some("k"))] {
             assert_eq!(check_named(&jtis, agent, kid).unwrap_err().exit_code(), 2);

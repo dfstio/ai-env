@@ -108,8 +108,6 @@ pub struct TunnelHandle {
     pub last_seen_ms: Arc<AtomicI64>,
     /// When it authenticated, unix seconds.
     pub since_unix: u64,
-    /// Its connection's peer, canonical (`PeerInfo.ip`): every poll judges it against the peers file (R-90).
-    pub peer_ip: std::net::IpAddr,
 }
 
 /// Why a catalog was refused (R-21, R-23).
@@ -636,7 +634,6 @@ pub(crate) mod tests {
             closer: Closer::new(),
             last_seen_ms: Arc::new(AtomicI64::new(0)),
             since_unix: 0,
-            peer_ip: std::net::IpAddr::from([198, 51, 100, 10]),
         }
     }
 

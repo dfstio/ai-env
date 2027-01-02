@@ -38,11 +38,26 @@ mod identity;
 mod handover;
 #[path = "infra/relay.rs"]
 mod relay;
+#[path = "infra/relay_ipv6.rs"]
+mod relay_ipv6;
 #[path = "infra/relay_mac.rs"]
 mod relay_mac;
 #[path = "infra/relay_agent.rs"]
 mod relay_agent;
 #[path = "infra/relay_joint.rs"]
 mod relay_joint;
+#[path = "infra/way.rs"]
+mod way;
 #[path = "infra/workers.rs"]
 mod workers;
+#[path = "infra/messenger.rs"]
+mod messenger;
+#[path = "infra/messenger_mac.rs"]
+mod messenger_mac;
+#[path = "infra/messenger_msg.rs"]
+mod messenger_msg;
+/// The messenger's relay as its unit tests have it; it finds `bridge` and `wire` here.
+#[path = "../src/bridge/messenger/stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
+use ai_env_cli::{bridge, wire};
