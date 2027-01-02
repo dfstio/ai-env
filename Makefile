@@ -96,7 +96,7 @@ BASE_MISSING := baseImage.name or baseImage.version missing from $(IMAGE_CONFIG)
 SUBMAKE       = $(MAKE)
 STAGE        := $(IMAGE_OUT)/stage
 IMAGE_ZIP    := $(IMAGE_OUT)/image.zip
-# `make test-docker` writes the zip's sha256 here; `make deploy` refuses any other zip.
+# `make test-docker` writes the zip's sha256 here; P12 of s3-preflight refuses any other zip.
 DOCKER_STAMP := $(IMAGE_OUT)/test-docker.ok
 LOCAL_IMAGE  ?= ai-env-agent:local
 # s3-preflight P3: free disk inside the Docker VM (KiB) for the image build (the ~240 MB claude download, the layers,
@@ -640,8 +640,9 @@ no-keys: ## The guard's own tests, then make guard
 guard: ## No secret-looking value, private name, unpinned action or second Rust version in the files that git tracks or would add (scripts/ci/guard.py; the names are in AI_ENV_PRIVATE_NAMES or the gitignored data/ci/private-names.txt)
 	python3 -I -B scripts/ci/guard.py
 
-test-scripts: ## The python3 unittests of scripts/ci (test_*.py), no network
+test-scripts: ## The python3 unittests of scripts/ci and infra (test_*.py), no network
 	python3 -I -B -m unittest discover -s scripts/ci -p 'test_*.py'
+	python3 -I -B -m unittest discover -s infra -p 'test_*.py'
 
 coverage: ## Line coverage of src/wire (S0 exit criterion: >= 90 % per file); needs cargo-llvm-cov
 	@command -v cargo-llvm-cov >/dev/null || { echo "cargo install cargo-llvm-cov --locked && rustup component add llvm-tools-preview --toolchain $(TOOLCHAIN)"; exit 1; }
@@ -829,8 +830,8 @@ check-base-image: ## (ops: one Touch ID, none under ai-env as) T3.5: the pinned 
 # P8 (S8 operators): PHASE=b admits only the stack's deployer, or the account root for the bootstrap or with BREAKGLASS=1
 # on the command line (ops.sh identity deployer: its one line is the row; a break-glass row is [-  ], loud but no
 # refusal); PHASE=a only says who this shell's own credentials are (the agent's, in its own account). The operator CLI
-# P9-P11 run is built first, without any key (D18: the preflight runs under ai-env as, deploy's or typed).
-s3-preflight: ## S3/S5 preconditions P1-P16 (PHASE=a: build + read-only checks; PHASE=b: also the deploy ones, P8 the deploy identity: make deploy runs it as the deployer; alone: ai-env as deployer -- make s3-preflight PHASE=b); one row each, exit 1 on any [NO ]
+# P9-P11 run is built first, without any key (D18: the preflight runs under ai-env as, deploy-policies' or typed).
+s3-preflight: ## S3/S5 preconditions P1-P16 (PHASE=a: build + read-only checks; PHASE=b: also the deploy ones, P8 the deploy identity: make deploy-policies runs it as the deployer; alone: ai-env as deployer -- make s3-preflight PHASE=b); one row each, exit 1 on any [NO ]
 	@$(AI_ENV_BUILD)
 	@set -uo pipefail; phase="$(or $(PHASE),a)"; bad=0; \
 	  row() { printf '%s %s\n' "$$1" "$$2"; [ "$$1" = "[NO ]" ] && bad=1; true; }; \
@@ -869,7 +870,7 @@ s3-preflight: ## S3/S5 preconditions P1-P16 (PHASE=a: build + read-only checks; 
 	  elif out=$$($(AI_ENV) infra base-image --name $(BASE_NAME) --version $(BASE_VERSION) 2>&1); then row "[ok ]" "P11 $$(echo "$$out" | tail -1)"; else row "[NO ]" "P11 $$(echo "$$out" | tail -1)"; fi; \
 	  if [ "$$phase" = b ]; then \
 	    zsha=$$(test -f "$(IMAGE_ZIP)" && shasum -a 256 "$(IMAGE_ZIP)" | cut -d' ' -f1); \
-	    if [ "$(call cmdline,EXPECT_BUILD_FAILURE)" = 1 ]; then row "[-  ]" "P12 NOT CHECKED: EXPECT_BUILD_FAILURE=1 on the command line (the T3.4 negative): this zip is deployed whether or not make test-docker passed for it"; \
+	    if [ "$(call cmdline,EXPECT_BUILD_FAILURE)" = 1 ]; then row "[-  ]" "P12 NOT CHECKED: EXPECT_BUILD_FAILURE=1 on the command line (the T3.4 negative): this zip goes on whether or not make test-docker passed for it"; \
 	    elif [ -n "$$zsha" ] && [ "$$(cat "$(DOCKER_STAMP)" 2>/dev/null)" = "$$zsha" ]; then row "[ok ]" "P12 make test-docker passed for this zip"; else row "[NO ]" "P12 make test-docker has not passed for the current $(IMAGE_ZIP)"; fi; fi; \
 	  if out=$$(aws lambda-core list-network-connectors --region $(REGION) --endpoint-url $(LAMBDA_CORE_URL) --output json 2>&1); then row "[ok ]" "P13 aws lambda-core list-network-connectors answers"; \
 	  else case "$$out" in \

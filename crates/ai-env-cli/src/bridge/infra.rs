@@ -264,7 +264,7 @@ pub struct StackOutputs {
     pub bastion_user: Option<String>,
     #[serde(default, deserialize_with = "scalar")]
     pub bastion_port: Option<String>,
-    // The messenger (infra/messenger.ts), in a stack with MESSENGER=on: its table, and its gateway endpoint for DynamoDB
+    // The messenger (infra/messenger.ts), in a stack that has it: its table, and its gateway endpoint for DynamoDB
     // with the canonical hash of that endpoint's policy.
     #[serde(default, deserialize_with = "scalar")]
     pub messenger_table: Option<String>,
@@ -931,7 +931,7 @@ pub struct InfraState {
     pub connector_state_source: Option<String>,
 }
 
-/// Where a stack stands between its two relays (`RELAY_ENTRANCES` in infra/config, output `relayEntrances`): the old one,
+/// Where a stack stands between its two relays (the setting `relay.entrances`, output `relayEntrances`): the old one,
 /// which has a public address, and the private one, which only the bastion and the VMs reach. In this order, one at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Entrances {
@@ -2275,7 +2275,7 @@ pub(crate) mod relays {
     pub(crate) const ADDRESS: &str = "2001:db8:1234:1a02::20";
     pub(crate) const BASTION: &str = "2001:db8:77::10";
 
-    /// The outputs a deploy with `RELAY_ENTRANCES=<word>` exports, `done` being the line left out.
+    /// The outputs a deploy with this `relay.entrances` exports, `done` being the setting left out.
     pub(crate) fn outputs(e: Entrances) -> Vec<(&'static str, Value)> {
         let mut out = vec![
             ("relayEntrances", json!(e.word())),
@@ -2354,7 +2354,7 @@ mod tests {
     }
 
     /// The messenger's table, endpoint and policy hash reach state/infra.toml, where `egress status` reads them; a stack
-    /// without MESSENGER=on has none of the outputs, and the file none of the keys.
+    /// without a messenger has none of the outputs, and the file none of the keys.
     #[test]
     fn the_messengers_outputs_reach_the_infra_state() {
         let base = serde_json::json!({"region": "eu-central-1", "imageArn": "arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent"});

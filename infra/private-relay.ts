@@ -48,7 +48,7 @@ export function createPrivateRelay(
     const cfg = spec.cfg;
     const opts = { provider: providers.aws };
     const v6 = net.ipv6.apply((x) => {
-        if (x === undefined) throw new Error("the VPC has no IPv6 block yet: deploy with RELAY_ENTRANCES=public first");
+        if (x === undefined) throw new Error("the VPC has no IPv6 block yet: deploy with relay.entrances public first");
         return x;
     });
     // Known in a preview as soon as the VPC has its block.

@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # The plan check (scripts/check-plan.ts), the final word on the stack's plan: run by `make preview-scratch` over the
-# scratch preview and by `make deploy` over the real stack's preview before `pulumi up`.
+# scratch preview and by `make plan-gate` and `make deploy-policies` over the real stack's preview.
 #
 #   pulumi preview --json --show-sames --show-reads --stack <stack> \
-#       | infra/scripts/check-plan.sh --mode none|firewall --account-id <12 digits> [--egress-config F] [--image-config F] [--stack-env F]
+#       | infra/scripts/check-plan.sh --mode none|firewall --account-id <12 digits> [--egress-config F] [--image-config F]
 #
 # --account-id is the caller's (`aws sts get-caller-identity --query Account`): the IAM documents are compared with
 # the policies.ts functions' output for it. Pass it as an argument only; never write it to a file.
 #
-# --stack-env is the stack's settings file, config/<stack>.env (ops.sh plan-gate passes it; microvm61b): its WORKERS and
-# RELAY_CA_PEM, read as the program reads them (workers-spec.ts), name the workers whose IAM Roles Anywhere resources the
-# plan must hold. Never a default: without it the stack has no worker, so a plan with one is refused (the offline tests
-# run this with no settings file, whatever this checkout's own config/dev.env says).
+# The stack's settings, ai-env:settings, are in the plan, which carries the config that it was made with: they are read from
+# there, by the program's own rules (settings.ts). A plan without them is refused. relayCaPem is a path from the directory of
+# the egress config.
 #
 # --show-sames is required on an existing stack: its unchanged resources are in the plan only with it, and the plan
 # check counts the whole inventory (without it, it fails closed: "missing from the plan").
@@ -21,7 +20,7 @@
 # to this infra/'s; a later --egress-config or --image-config wins (the scratch preview passes its copy's), and the
 # proxy's SSM documents are read from proxy/documents next to the egress config, as allow.txt from proxy/ (S9: the
 # `allow` value is it, then the transcripts bucket's host). The plan carries the account id: it
-# is never written to a file here. The compile never sees an operator key or the stack's passphrase (D18: `make deploy`
+# is never written to a file here. The compile never sees an operator key or the stack's passphrase (D18: `make plan-gate`
 # runs this under ai-env as deployer, and A39's unseal); only the check itself, which reads stdin, keeps the
 # environment. Exit: 0 ok, 1 the plan does not match, 2 usage.
 set -euo pipefail

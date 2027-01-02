@@ -173,7 +173,7 @@ export interface Artifacts {
 
 /** Private bucket (auto-named `ai-env-artifacts-<random>`), the zip under its hash key, the one log group. */
 export function createArtifacts(cfg: ImageConfig, image: ImageJson, tags: Record<string, string>, provider: aws.Provider): Artifacts {
-    const bucket = new aws.s3.Bucket(BUCKET_PREFIX, { forceDestroy: true, tags }, { provider });
+    const bucket = new aws.s3.Bucket(BUCKET_PREFIX, { forceDestroy: true, tags }, { provider, protect: true });
     const publicAccess = new aws.s3.BucketPublicAccessBlock(BUCKET_PREFIX, {
         bucket: bucket.id, blockPublicAcls: true, blockPublicPolicy: true, ignorePublicAcls: true, restrictPublicBuckets: true,
     }, { provider });

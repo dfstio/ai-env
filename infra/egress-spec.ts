@@ -25,7 +25,7 @@
 // renderer moves here from egress.ts (renderTemplate, embedded: LD-I14), so relay-spec.ts, which renders the relay's
 // boot, stays Pulumi-free.
 //
-// microvm61b: the inventory takes the workers of the stack's WORKERS (workers-spec.ts): their trust anchor, their
+// microvm61b: the inventory takes the stack's workers (workers-spec.ts): their trust anchor, their
 // profile, and each worker's role and inline policy; and neither parameter prefix may reach the workers' configs.
 //
 // The private relay (entrances.ts): the relay has no public address. It sits in a subnet of its own, whose one way to the
@@ -35,7 +35,7 @@
 // are two security groups: SG_KEYS relay (the old one's) and private. relayParts says which parts each setting has, and
 // every layer follows it.
 //
-// The messenger (messenger-spec.ts): with MESSENGER=on the private relay's group takes TCP 8443 from the bastion and from
+// The messenger (messenger-spec.ts): with it the private relay's group takes TCP 8443 from the bastion and from
 // the VMs, the VMs' group and NACL have a way to it, and the inventory the messenger's table, bucket, log group, role and
 // endpoint. The old relay never has it.
 //
@@ -426,7 +426,7 @@ export function sgKeys(spec: EgressSpec): SgKey[] {
 /** A security group of the spec; throws for one it does not have. */
 export function sgSpec(spec: EgressSpec, k: SgKey): SgSpec {
     const s = spec.securityGroups[k];
-    if (s === undefined) throw new Error(`the stack has no ${k} security group (RELAY_ENTRANCES)`);
+    if (s === undefined) throw new Error(`the stack has no ${k} security group (relay.entrances)`);
     return s;
 }
 
@@ -872,9 +872,9 @@ export function assertEgressSpec(spec: EgressSpec, allowText?: string): void {
     if (cfg.relayPort === MESSENGER_PORT) err(`relayPort ${cfg.relayPort} is the messenger's port: the relay's port for the VMs must be another`);
     if (!(VM_NETWORKS as readonly string[]).includes(cfg.vmNetwork)) err(`vmNetwork must be one of ${VM_NETWORKS.join(", ")}, got ${cfg.vmNetwork}`);
     const { way } = spec;
-    if (JSON.stringify(spec.parts) !== JSON.stringify(relayParts(cfg, way))) err("the parts of the two relays are not those of RELAY_ENTRANCES");
-    if (spec.messenger && way.entrances === "public") err("MESSENGER=on with RELAY_ENTRANCES=public: the messenger runs on the private relay alone, which this step does not have");
-    if (way.bastion === undefined && ["both", "moved", "private"].includes(way.entrances)) err(`RELAY_ENTRANCES=${way.entrances} needs the bastion (the BASTION_ lines)`);
+    if (JSON.stringify(spec.parts) !== JSON.stringify(relayParts(cfg, way))) err("the parts of the two relays are not those of relay.entrances");
+    if (spec.messenger && way.entrances === "public") err("messenger true with relay.entrances public: the messenger runs on the private relay alone, which this step does not have");
+    if (way.bastion === undefined && ["both", "moved", "private"].includes(way.entrances)) err(`relay.entrances ${way.entrances} needs the bastion (relay.bastion)`);
     if (way.bastion !== undefined && !isGlobalIpv6(way.bastion.ipv6)) err(`the bastion's address ${way.bastion.ipv6} is not a global IPv6 address`);
 
     if (cfg.resolvers.length === 0) err("resolvers must name at least one DNS server");
@@ -1125,6 +1125,18 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
     "sharedCredentialsFile", "sharedCredentialsFiles", "sharedConfigFiles"];
 
 /**
+ * What Pulumi itself refuses to replace or delete (its option `protect`), as `<type>::<name>`: the network and the subnet of the
+ * MicroVMs, their connector, and every store. The guard and check-plan want the option on exactly these: anywhere else it would
+ * keep a part that has to go with its setting, such as the old relay's. `make destroy` lifts it first.
+ */
+export function protectedResources(cfg: EgressConfig): ReadonlySet<string> {
+    return new Set([
+        `aws:ec2/vpc:Vpc::${NET.vpc}`, `aws:ec2/subnet:Subnet::${NET.vms}`, `aws-native:lambda:NetworkConnector::${cfg.connectorName}`, `aws:dynamodb/table:Table::${MESSENGER_RESOURCE}`,
+        ...[BUCKET_PREFIX, TRANSCRIPTS_RESOURCE, MESSENGER_RESOURCE].map((name) => `aws:s3/bucket:Bucket::${name}`),
+    ]);
+}
+
+/**
  * Every resource of the stack, by type and Pulumi name: S3's (index.ts, image.ts, iam.ts, budget.ts), the egress
  * side's for the configured mode, and S8 operators' (iam.ts: the users ai-env-deployer and ai-env-ops, the policies
  * ai-env-deployer and ai-env-ops, the six user policy attachments; egress.ts: the proxy's three SSM documents). The
@@ -1133,10 +1145,10 @@ export const PROVIDER_INPUTS = ["region", "version", "skipCredentialsValidation"
  * key, a login profile, a group or group membership, a PolicyAttachment or UserPolicyAttachmentsExclusive, an
  * attachment not in USER_POLICY_ATTACHMENTS); check-plan.ts counts the planned resources against it exactly, by its own
  * numbers (stackTotal). A resource added to the program must be added here, or the preview
- * fails. microvm61b: with `workers` (the stack's WORKERS, workers-spec.ts; none by default), their IAM Roles Anywhere
+ * fails. microvm61b: with `workers` (the stack's, workers-spec.ts; none by default), their IAM Roles Anywhere
  * trust anchor and profile ai-env-workers and each worker's role and inline policy ai-env-worker-<id> (workers.ts): 2
- * more, and 2 per worker (workerResourceCount); without WORKERS, none, and the counts above. With `messenger` (the
- * stack's MESSENGER, messenger-spec.ts), MESSENGER_RESOURCES more: the rules for its port, its table, its bucket with the
+ * more, and 2 per worker (workerResourceCount); without workers, none, and the counts above. With `messenger`
+ * (messenger-spec.ts), MESSENGER_RESOURCES more: the rules for its port, its table, its bucket with the
  * six settings the transcripts bucket has, its log group, its role and inline policy, and the DynamoDB gateway endpoint
  * (messenger.ts, egress.ts). `way` (entrances.ts): which of the two relays there are, and the bastion.
  */
@@ -1173,7 +1185,7 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
         // The operator role's is its Deny (policies.ts operatorRolePolicy): an inline policy on the role itself is
         // refused by the guard and the plan check.
         ["aws:iam/rolePolicy:RolePolicy", [BUILD_ROLE_NAME, EXECUTION_ROLE_NAME, cfg.proxyRoleName, cfg.operatorRoleName, RELAY_ROLE_NAME, ...messengerRoles, ...workerRoles]],
-        // microvm61b: the workers' IAM Roles Anywhere trust anchor (the relay CA) and profile, with WORKERS only.
+        // microvm61b: the workers' IAM Roles Anywhere trust anchor (the relay CA) and profile, with workers only.
         ["aws:rolesanywhere/trustAnchor:TrustAnchor", anyWorker],
         ["aws:rolesanywhere/profile:Profile", anyWorker],
         // S8 operators: ai-env-runtime (S3), ai-env-ops and ai-env-deployer; MacRuntimePolicy stays the only inline
@@ -1231,7 +1243,7 @@ export function stackInventory(cfg: EgressConfig, image: ImageNames, workers: Pi
  * none has 98: 75 without any relay and 23 for the private relay (its network 4, its group with 8 rules 9; its instance, two
  * objects, parameter and the VMs' rule to it 5; role, inline policy, SSM attachment, profile and log group 5). The old relay
  * adds 15 (instance, address, association, two objects, parameter, group with 7 rules, the VMs' rule to it), but until
- * RELAY_ENTRANCES=both the private relay's server is missing (5), and from =private on the old one's rule for port 443.
+ * relay.entrances both the private relay's server is missing (5), and from private on the old one's rule for port 443.
  */
 export function stackTotal(cfg: EgressConfig, messenger: boolean, way: RelayWay): number {
     const parts = relayParts(cfg, way);

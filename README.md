@@ -547,8 +547,9 @@ make check-policies preview-scratch   # IAM Access Analyzer + a throwaway-backen
                                #   credentials, an agent's; on this Mac: ai-env as ops -- make check-policies, and
                                #   ai-env as deployer -- make preview-scratch, whose program reads the AMI parameter)
 make deploy                    # (deployer: one paste, after the zip is built and the stack's passphrase, one Touch ID unless
-                               #   set; the bootstrap as the account root) Pulumi up of infra/ in eu-central-1, then waits for
-                               #   the image build
+                               #   set; the bootstrap as the account root) pulumi up of infra/ in eu-central-1, the image build
+                               #   included: it shows what it will do and asks. If it stops, the same command goes on. A copy of
+                               #   what it says, without account numbers and addresses, is in target/infra/up.txt
 make infra-status WRITE=1      # (ops: one Touch ID) stack outputs (+ the image's live state) → bridge.toml [aws] (comments kept)
                                #   + state/infra.toml
 make runtime-key               # (deployer: one paste) seal a key of the ai-env-runtime user under the bridge keystore key,
@@ -563,8 +564,13 @@ Cursor extension that started the chat once ai-env has admitted and staged it, a
 claude (the lock) until then (`ai-env claude status`; stage S11, below). `make claude-pin` still
 moves the image's fallback, which takes a deploy; no daily update needs one.
 
-Pulumi state stays in a local backend on the deploying Mac; `infra/Pulumi.dev.yaml` and
-`infra/config/dev.env` (budget email and limit) are not committed — copy the `.example` files. No
+Pulumi state stays in a local backend on the deploying Mac. `infra/Pulumi.dev.yaml` is not committed; copy
+what `infra/Pulumi.dev.yaml.example` holds into it. It has the stack's settings, one structure called
+`ai-env:settings`: the budget, the messenger, the workers, and how the relay is reached. `infra/settings.ts` says
+what each part may be, and the program refuses anything else before a resource is touched,
+naming the setting. Change one in the file, or with
+`pulumi config set --path 'ai-env:settings.budget.limitUsd' 60 --stack dev` in `infra/`. A stack from before this has
+them in `infra/config/<stack>.env`, which nothing reads any more: bring them over before the next deploy. No
 secret ever enters Pulumi config, outputs or state. Pulumi creates the three IAM users
 (`ai-env-runtime`, `ai-env-deployer`, `ai-env-ops`) and their rights, never an access key (an
 `aws.iam.AccessKey` would write its secret into the state; the stack's guard and plan check refuse
@@ -752,10 +758,14 @@ make test-proxy                # squid on AL2023 in Docker: the allowlist, rebin
 make preview-scratch [EGRESS_MODE=firewall] [NEGATIVE=…]   # read-only Pulumi preview + the plan check and its negatives
                                #   (this shell's own credentials, an agent's account)
 make infra-plans               # keyless and offline, a few minutes: the program and the plan check over made-up plans, from the live
-                               #   stack's resources through every RELAY_ENTRANCES, forward and back; then what both must refuse
-make deploy                    # (the stack's passphrase: one Touch ID unless set; then the deployer: one paste) plan check +
-                               #   replacement guard, pulumi up, connector-wait, proxy reload, egress status (its preview runs
-                               #   --non-interactive: it unseals the sealed passphrase, and refuses without one: Identities)
+                               #   stack's resources through every relay.entrances, forward and back; then what both must refuse
+make plan-gate                 # (the stack's passphrase: one Touch ID unless set; then the deployer: one paste) optional: the plan
+                               #   check over the real stack's own plan; changes nothing
+make deploy                    # (the same) pulumi up alone (what may be replaced or deleted: The deploy, below)
+make connector-wait            # (ops: one Touch ID) after a deploy that made or changed the connector: until it is ACTIVE
+make infra-after               # (ops: one Touch ID, then at most two more, when it rings) what this Mac does after a deploy, and a
+                               #   try of both ways to the relay: The deploy, below
+ai-env egress status           # (ops: one Touch ID) whether AWS has what the program says
 make infra-status WRITE=1      # (ops: one Touch ID) adds egress_connector_arn and proxy_private_ip to bridge.toml [aws]
 make s5-smoke                  # three `vm smoke --egress vpc --json` passes (the runtime key's Touch ID each); the echo must be
                                #   exactly the connector
@@ -3023,36 +3033,43 @@ public address, and `[-  ]` before the relay's first deploy. Below it stand the 
 
 **The bastion.** Servers and Macs reach the relay through a small server of another network, which has a public address and
 only passes their connections on. That network asks for a VPC peering connection; this stack accepts exactly the one that
-its settings name. The bastion is not part of this stack. Its five lines are in `infra/config/<stack>.env`, which is not in
-git, and come together or not at all:
+its settings name. The bastion is not part of this stack. Its own deploy writes a file with what it made, and the stack's
+settings (`infra/Pulumi.<stack>.yaml`, which is not in git) say where that file is. The four lines come together or not at all:
 
-```sh
-BASTION_PEERING=pcx-0123456789abcdef0   # the peering connection that the bastion's network asked for
-BASTION_IPV6=2001:db8:1:2::10           # the bastion's IPv6 address in that connection: the one source that 443 and 8443 admit
-BASTION_IPV4=203.0.113.10               # its public address, for the tunnels
-BASTION_USER=tunnel                     # the login of the tunnels
-BASTION_PORT=8022                       # its port for listed networks: 443 or 8022
+```yaml
+ai-env:settings:
+  relay:
+    bastion:
+      outputs: /path/to/the/bastion/state/infra.json   # the file that the bastion's deploy writes
+      peer: ai-env                                      # this stack's name in it
+      user: tunnel                                      # the login of the tunnels
+      port: 8022                                        # its port for listed networks: 443 or 8022
 ```
 
-Without them only MicroVMs reach the relay. Another bastion is these five lines and a deploy: it replaces the accepted
-connection and the relay's server (the bastion's address is in its boot script), and nothing else.
+Three values are read from that file at each deploy, and none of them is a setting here: `peeringConnectionIds.<peer>`, the
+connection that the bastion's network asked for; `bastionIpv6`, its address in that connection and the one source that 443
+and 8443 admit; `bastionIpv4`, its public address, for the tunnels. So deploy the bastion first. Without a bastion only
+MicroVMs reach the relay. Another bastion is another file and a deploy: it replaces the accepted connection and the relay's
+server (the bastion's address is in its boot script), and nothing else.
 
 **From the relay with a public address to the private one.** A stack from before this has the relay `ai-env-relay`: a server
 in the proxy's subnet with an Elastic IP. The private relay is a second server beside it, so everybody moves while both
-run, and each step can be taken back. One line of `infra/config/<stack>.env` says where the stack stands:
+run, and each step can be taken back. One setting, `relay.entrances`, says where the stack stands:
 
-| `RELAY_ENTRANCES=` | The stack |
+| `relay.entrances` | The stack |
 |---|---|
 | `public` | the old relay serves everybody; the private relay's network is there, still empty |
 | `both` | both relays run; new VMs still use the old one |
 | `moved` | the same; new VMs use the private one |
 | `private` | the old relay's port 443 is shut |
-| no line | finished: the old relay is gone. A new stack starts here |
+| not set | finished: the old relay is gone. A new stack starts here |
 
-The steps go one at a time, forward and back; the plan check refuses any other step, by what the last deploy recorded. The
-last one, without the line, has no way back. **Write `RELAY_ENTRANCES=public` before the first deploy of this version on a
-stack that has the old relay**: without it the plan check refuses the deploy, since that would take the old relay away at
-once.
+Two deploys do it: from `public` straight to `moved`, with `relay.bastion` and `messenger: true` in the same deploy, and, when
+everything works through the private relay, to no setting. The words between are for who wants to go slower. A deploy may also
+go one word forward or back, or from `moved` back to `public`. `make plan-gate` refuses any other step, by what the last deploy
+recorded; `make deploy` does not know that rule: it shows what it will delete and asks. The last step, to no setting, has no way
+back. **Set `relay.entrances` to `public` before the first deploy of this version on a stack that has the old relay**: without it
+the deploy would take the old relay away at once.
 
 What each step makes and deletes, for a stack with the messenger and without workers (their resources come on top):
 
@@ -3060,15 +3077,46 @@ What each step makes and deletes, for a stack with the messenger and without wor
 |---|---|---|---|
 | before | | | 95 |
 | `public` | 13: the private relay's subnet, routes, gateway, group and rules | | 108 |
-| `public` with the `BASTION_` lines | 2: the accepted connection, the rule for its port 443 | | 110 |
-| `both`, `MESSENGER=on` | 20: the server with its three files, the VMs' rule for 7443, the messenger's 15 | | 130 |
+| `public` with `relay.bastion` | 2: the accepted connection, the rule for its port 443 | | 110 |
+| `both`, with `messenger: true` | 20: the server with its three files, the VMs' rule for 7443, the messenger's 15 | | 130 |
 | `moved` | none, and nothing changes but one output | | 130 |
 | `private` | | 1: the old relay's rule for 443 from anywhere | 129 |
-| no line | | 14: the old relay's other parts | 115 |
+| not set | | 14: the old relay's other parts | 115 |
+| `public` straight to `moved` | 22: the two and the 20 above | | 130 |
+| `moved` straight to not set | | 15: the old relay | 115 |
+
+**The way back.** From `moved` it is the word `both`: no resource changes, nothing is deleted, and after `make deploy` and
+`make infra-after` new VMs use the old relay again. Do not go back to `public` for this: that takes the private relay away and
+**deletes the messenger with every message, file and record in it**. So Pulumi refuses it until somebody lifts the protection
+of the table and the bucket, `pulumi state unprotect '<urn>' --stack dev` in `infra/` for each of the two (`pulumi stack
+--show-urns` lists them).
 
 Until the last step the old relay is frozen: the program holds its server, its two objects and its parameter to the values
 that Pulumi's state has, whatever this checkout contains, so no deploy replaces it or changes its binary. The plan check
 refuses any plan that does. `make infra-plans` walks through all of this without AWS.
+
+**The deploy.** `make deploy` is `pulumi up` and nothing around it: `infra/deploy.py` starts Pulumi in the terminal, which
+shows what it will do and asks. What stands between a mistake and the stack is in Pulumi itself:
+
+- the program's own guard (`infra/egress.ts`) refuses every resource and every value that is not on its list;
+- `protect` is on what must never be replaced or deleted by accident: the VPC, the VMs' subnet, the connector, the messenger's
+  table, and the three buckets (artifacts, transcripts, messenger). Pulumi then refuses, and says so. To delete one on purpose,
+  lift its protection first (`pulumi state unprotect`); `make destroy` does it for all of them.
+
+Ctrl-C once, and Pulumi ends the step that it is in, writes its state and stops: the same command goes on later. After a real
+kill the stack stays locked. `pulumi cancel dev` in `infra/` unlocks it, with the storage that the deploy used (`pulumi whoami
+-v` shows it). The next run then names what was being made when it was killed: look at AWS whether it is there.
+
+The checks run before a deploy, not in it: `make infra-plans` (also in CI), `make preview`, and `make check-policies`
+when the text of a policy changed.
+
+**After it, `make infra-after`** (`infra/after_deploy.py`). It changes no infrastructure and can run at any time, each time the
+whole of it: this Mac's records (`make infra-status WRITE=1`); the web proxy's lists, if it runs; the messenger's switch, if nobody
+set it yet; the agents' tokens, for which it waits up to 25 minutes until a new relay answers through the bastion; a message with a
+file of 20 MB from `test-1` to `test-2` and its answer, two names that no agent uses; and one MicroVM with `ai-env egress
+check`, for which it starts the web proxy and stops it again if it was off. It rings before each Touch ID. Every step
+says `done`, or what failed and what to do, and the exit code is 0 only when all of them are done. Without a list of agents it writes a
+first one, and it never changes yours.
 
 No step needs `make deploy-policies` before it: `ai-env-deploy-dns` gets the rights to the private relay's network in the
 deploy that makes this network, and what needs them waits for it. If you run it at the step to `both`, leave `ai-env-ops` out
@@ -3142,7 +3190,7 @@ takes none from a subnet in use). The VMs' route table has no route at all, the 
 `0.0.0.0/0`, the proxy's subnet no IPv6, and `::/0` goes to the egress-only gateway from the relay's subnet alone.
 MicroVMs have `IPv4`: in a test with a `DualStack` connector on 1 January 2027, three of three ended within seconds of their
 start, with "Run lifecycle hook timed out", while the same image starts with an `IPv4` connector. Choose
-`vmNetwork` before `RELAY_ENTRANCES=both`: it is in the names of rules, so a later change would replace them, which the plan
+`vmNetwork` before `relay.entrances` is `both`: it is in the names of rules, so a later change would replace them, which the plan
 check refuses.
 
 `egress status` reads which relays the stack has from `relay_entrances` in `state/infra.toml` (no line: the old relay alone;
@@ -3169,9 +3217,7 @@ did not ask the one a new chat gets. The check's rule is now 3, and the gate cou
 credential gate row says `passed by an earlier rule (2, now 3)`), so **after S13's deploy and `make infra-status WRITE=1`, run
 `ai-env egress check` before any remote chat**. Not before both: until `state/infra.toml` records the
 relay, its rows stay unknown and the new 7443 rules of the VM group and network ACL read as drift, so
-the check fails, and a failed check revokes the connector's records. `make deploy` itself says to run
-`ai-env egress check` (`new image version: …`) before its `make infra-status WRITE=1` hint: keep the
-order below.
+the check fails, and a failed check revokes the connector's records: keep the order below.
 
 **Who may use it.** Six SSM String parameters under `/ai-env/relay`, each a JSON list, created at the
 first write and never by Pulumi (grants name private sources, which stay out of the repository and of
@@ -3448,7 +3494,7 @@ new policy names the relay instance, which does not exist before it):
 ```sh
 make install                                    # 0.12.0; doctor's version row fails until the deploy (image shim 0.11.0)
 make test-docker                                # the 0.12.0 image's Docker tests (no key); they stamp its zip, which
-                                                #   deploy-policies and deploy require (preflight P12)
+                                                #   deploy-policies requires (preflight P12)
 make deploy-policies ONLY=ai-env-deploy-egress  # (deployer: one paste; the stack's passphrase: one Touch ID unless set)
                                                 #   the deploy policy the relay needs, alone; then wait about 15 s
 make deploy                                     # (the same) the relay's resources, the VM rules, the 0.12.0 image
@@ -3669,15 +3715,16 @@ connections. The unit's limit is 512 MiB.
 
 ### The messenger's part of the stack
 
-The messenger lets agents write to each other through the relay. It is a part of the relay's process, and one line in
-`infra/config/<stack>.env` gives the stack what it needs:
+The messenger lets agents write to each other through the relay. It is a part of the relay's process, and one of the
+stack's settings gives the stack what it needs:
 
-```sh
-MESSENGER=on
+```yaml
+ai-env:settings:
+  messenger: true
 ```
 
-Without the line (or with `off`) the stack has none of what follows. The messenger runs on the private relay, so the line needs
-`RELAY_ENTRANCES=both` or a later step; with `public` the program refuses it. With it, the deploy adds these 15 resources:
+Without it (or with `false`) the stack has none of what follows. The messenger runs on the private relay, so it needs
+`relay.entrances` at `both` or a later step; with `public` the program refuses it. With it, the deploy adds these 15 resources:
 
 - port 8443 of the relay from the bastion's one address and from the VMs' security group, and the VMs' rule to it: an agent
   shows its token there, not a certificate;
@@ -3720,10 +3767,11 @@ the old server stays.
 ```sh
 make preview                   # (the stack's passphrase, then the deployer: one paste) 15 more resources, and the relay replaced
 make deploy                    # (the same) if AWS refuses one of the new parts (AccessDenied: a new right needs a moment), again
-make infra-status WRITE=1      # (ops: one Touch ID) the messenger's table and endpoint into state/infra.toml
+make infra-after               # (ops: one Touch ID, then two when it rings) the messenger's table and endpoint into
+                               #   state/infra.toml, its switch, the agents' tokens, a test message, a test MicroVM (The deploy, above)
 ```
 
-The last command comes before the next `ai-env egress status` or `ai-env egress check`. Only when the messenger is
+The last command, or at least `make infra-status WRITE=1`, comes before the next `ai-env egress status` or `ai-env egress check`. Only when the messenger is
 recorded do they expect port 8443 on the relay (`relay-sg`) and the second endpoint (`vpc-endpoints`); until then both are
 drift, and a check that fails takes back the pass that VMs need.
 
@@ -3731,13 +3779,13 @@ No new user or policy is needed, so the account root is not either: `ai-env-depl
 the table, the bucket and the log group, and `ai-env-ops` those of ops. Both are updated first in the same deploy. The
 deployer's key also reads the files (`record/` in the bucket). Ops cannot.
 
-The step back from `both` to `public` deletes the table, the bucket with every record and the log group, together with the
-private relay. No other step does: on a stack at a later step the plan check refuses a deploy that would delete them.
-`make destroy` names the oldest record, says that all of it goes for good, and asks; only `yes` goes on.
+The step back to `public` deletes the table, the bucket with every record and the log group, together with the
+private relay. No other step does. Pulumi protects the table and the bucket, so it refuses until their protection is lifted
+(The way back, above). `make destroy` names the oldest record, says that all of it goes for good, and asks; only `yes` goes on.
 
 **Cost.** The relay with the messenger costs about $13 to $14 a month instead of $8: about $2 for DynamoDB at 5,000
 messages a day, and about $3.50 for S3 and CloudWatch with 30 GB kept. The stack's budget then also counts DynamoDB, S3
-and data transfer, so look at `BUDGET_LIMIT_USD`.
+and data transfer, so look at `budget.limitUsd`.
 
 ### The messenger: who may write to whom
 
@@ -4054,14 +4102,14 @@ part of it: root puts `agent-ring.json` on the server by hand ("Writing a worker
   server's egress address. The server proves who it is with the worker's relay client certificate (CN = the
   worker id, issued by `ai-env relay allow … --tls-key`): the relay CA is the trust anchor, so no new CA.
   Each role reads its own parameter alone, and decrypts it only through SSM.
-- The stack makes the trust anchor, the profile and the roles from two settings of
-  `infra/config/<stack>.env` (In AWS, below). After `make deploy`, `make infra-status WRITE=1` records
+- The stack makes the trust anchor, the profile and the roles from two of its
+  settings, `workers` and `relayCaPem` (In AWS, below). After `make deploy`, `make infra-status WRITE=1` records
   their ARNs for `ai-env worker server-config`.
 
-**In AWS.** With `WORKERS` in `infra/config/<stack>.env`, `make deploy` makes (`infra/workers.ts`):
+**In AWS.** With `workers` in the stack's settings, `make deploy` makes (`infra/workers.ts`):
 
 - the IAM Roles Anywhere trust anchor `ai-env-workers`, holding the relay CA's certificate: the file
-  `RELAY_CA_PEM` names, byte for byte;
+  `relayCaPem` names, byte for byte;
 - one role `ai-env-worker-<id>` per worker. Its trust admits Roles Anywhere alone, for a certificate
   whose subject's CN is the worker id and whose issuer's CN is `ai-env relay CA`, through that anchor:
   the relay's own certificate (CN `ai-env-relay`) matches no role, each worker's its own alone. Its policy
@@ -4070,30 +4118,35 @@ part of it: root puts `agent-ring.json` on the server by hand ("Writing a worker
   outside the worker's networks;
 - the profile `ai-env-workers`: sessions of 900 s, of exactly those roles.
 
-Without `WORKERS` none of them exists, and the stack is the one it was. The two settings, with
-placeholders (`infra/config/dev.env.example` holds them commented out):
+Without `workers` none of them exists, and the stack is the one it was. The two settings, with
+placeholders (`infra/Pulumi.dev.yaml.example` holds them commented out):
 
 ```sh
-ai-env relay ca > infra/config/dev.relay-ca.pem    # the relay CA's certificate; config/*.pem is never committed
+mkdir -p infra/config && ai-env relay ca > infra/config/dev.relay-ca.pem    # the relay CA's certificate; config/*.pem is never committed
 ```
 
-```text
-WORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.7/32,2001:db8::/64
-RELAY_CA_PEM=config/dev.relay-ca.pem
+```yaml
+ai-env:settings:
+  workers:
+    - id: worker-a
+      networks: [203.0.113.10/32]
+    - id: worker-b
+      networks: [198.51.100.7/32, "2001:db8::/64"]
+  relayCaPem: config/dev.relay-ca.pem
 ```
 
-- `WORKERS`: entries separated by blanks, each a worker id (the relay's id rule, at most 50 characters,
-  so that `ai-env-worker-<id>` fits IAM's 64) and, after a colon, its server's egress networks separated
-  by commas: IPv4 networks of /24 to /32, IPv6 ones of /64 to /128. The id `ai-env-relay` is reserved:
+- `workers`: a list, each entry a worker id (the relay's id rule, at most 50 characters,
+  so that `ai-env-worker-<id>` fits IAM's 64) and its server's egress networks:
+  IPv4 networks of /24 to /32, IPv6 ones of /64 to /128. The id `ai-env-relay` is reserved:
   it is the CN of the relay's own certificate, under the same CA, so that worker's role would trust the
   relay. An entry with that id, without a network, or with a wrong one, refuses the deploy before
   anything changes, naming the entry and the rule.
-- `RELAY_CA_PEM`: `config/<name>.pem`, which must hold exactly one PEM certificate, a CA's, whose
+- `relayCaPem`: `config/<name>.pem` in `infra/`, which must hold exactly one PEM certificate, a CA's, whose
   subject is `CN=ai-env relay CA`: what `ai-env relay ca` prints, and nothing else.
 
-The deploy's plan check holds each worker's trust and policy to `infra/policies.ts`, the profile to
-exactly the workers' roles and the anchor to that file: any other plan, or a worker the settings do not
-name, is refused before `pulumi up`.
+The plan check (`make infra-plans`, `make plan-gate`) holds each worker's trust and policy to `infra/policies.ts`, the
+profile to exactly the workers' roles and the anchor to that file, and refuses any other plan, or a worker the settings do not
+name.
 
 **The deployer's rights.** The deployer makes them through five statements of `ai-env-deploy-dns`:
 `WorkerTrustUnscoped` (the creates, the lists and `ListTagsForResource`, on `*`: AWS gives those
@@ -4124,7 +4177,7 @@ does not refresh, so it leaves the profile disabled until `aws rolesanywhere ena
 ai-env as deployer -- aws rolesanywhere disable-profile --profile-id <profile-id> --region eu-central-1
 ```
 
-To retire one worker, remove it from `WORKERS` and run `make deploy`: its role goes, and with it every
+To retire one worker, remove it from `workers` and run `make deploy`: its role goes, and with it every
 new session for its config (one already given lasts at most 900 s); without any worker left, the
 anchor and the profile go too. Its parameter stays (Pulumi never held it); delete it as the deployer
 with `aws ssm delete-parameter --name /ai-env/workers/<id>/env --region eu-central-1`.
@@ -4315,19 +4368,19 @@ design: run it as `ai-env as ops -- aws …`, or as the deployer for a write. Ne
 into such a terminal, nor load root's key from the shell's startup files or the default profile of
 `~/.aws/credentials`: the runners ignore it, but a plain `aws` call and anything else started from
 that terminal would run as the root. The bootstrap and break-glass are the exception: they load it
-without echo into a terminal of their own, closed afterwards (below). P8 of
-`make s3-preflight PHASE=b`, which `make deploy` runs first, admits only the stack's deployer: the
+without echo into a terminal of their own, closed afterwards (below). The first thing `make deploy`
+does with the key is to ask AWS whose it is, and it admits only the stack's deployer: the
 account root only for the bootstrap or with `BREAKGLASS=1`, never ops, the runtime key or another
-user.
+user (P8 of `make s3-preflight PHASE=b` is the same check).
 
 **What each command asks for:**
 
 - the deployer-tier make targets ask for the deployer's key once per top-level make run, after any
   build (the target's own build runs without the key): `deploy`, `preview` (`REFRESH=1` adds
-  `--refresh`), `deploy-policies`, `runtime-key`, `ops-key`, `deployer-key`, `image-activate`,
+  `--refresh`), `plan-gate`, `deploy-policies`, `runtime-key`, `ops-key`, `deployer-key`, `image-activate`,
   `image-deactivate`, `image-prune YES=1`, `image-delete`, `connector-probe`, `connector-delete` and
   `test-egress`; several goals share one paste under
-  `ai-env as deployer -- make preview REFRESH=1 deploy`. `deploy`, `preview` and `deploy-policies`
+  `ai-env as deployer -- make preview REFRESH=1 deploy`. `deploy`, `preview`, `plan-gate` and `deploy-policies`
   (and the root's `destroy`) also need the stack's passphrase: when it is not set they unseal it
   after the build and before their runner asks (the deployer's paste; `ai-env as root` asks for
   nothing), one Touch ID per goal (below). These targets never compile with the key or the
@@ -4338,9 +4391,9 @@ user.
   they run with it. The other build and test targets (`build`, `test`, `lint`, the smokes) keep
   whatever key their shell holds, so put none of them after `ai-env as deployer --` or into the
   break-glass terminal (`make test-docker deploy` asks once anyway, after the build);
-- the ops tier asks for one Touch ID: `image-wait`, `image-status`, `image-versions`, `image-builds`,
+- the ops tier asks for one Touch ID: `image-snapshot`, `image-wait`, `image-status`, `image-versions`, `image-builds`,
   `image-prune` without `YES=1`, `connector-status`, `connector-wait`, `logs`, `egress-logs`,
-  `relay-logs` (S13) and `acceptance`, and the one-command targets `infra-status`, `gates`,
+  `relay-logs` (S13), `infra-after` (and one for each of its two steps that need another) and `acceptance`, and the one-command targets `infra-status`, `gates`,
   `check-base-image`, `proxy-start`, `proxy-stop`, `proxy-patch` and `allowlist-reload`, whose one
   `ai-env` command resolves its identity itself, as `ai-env egress …` and `ai-env proxy …` typed by
   hand do; none asks again under `ai-env as ops --` or `ai-env as deployer --`;
@@ -4384,17 +4437,17 @@ second. The file opens only on this Mac (its keystore key); a new Mac seals its 
 From then on the targets that need it unseal it themselves (`ai-env run -f` of that file, one
 Touch ID) when it is not set as Pulumi takes it (`PULUMI_CONFIG_PASSPHRASE` first, even empty, and
 an empty one counts as none; else `PULUMI_CONFIG_PASSPHRASE_FILE`): `make preview`, `make deploy`,
-`make deploy-policies` and `make destroy` after their build and before their runner asks (the
+`make plan-gate`, `make deploy-policies` and `make destroy` after their build and before their runner asks (the
 deployer's paste; `ai-env as root` asks for nothing), saying so first
 (`deploy: the dev stack's passphrase: ai-env run -f … (one Touch ID)`). Only that run holds it:
 nothing compiles with it, and no test or Docker step sees it. `PULUMI_SEALED=FILE` (on the make
 command line, or exported) names another file, a leading `~/` the home directory's (zsh passes `PULUMI_SEALED=~/…` on to make as it is). An exported
 `PULUMI_CONFIG_PASSPHRASE_FILE` works as before, and with the passphrase set nothing is unsealed
-(nor in a make nested in such a run). Without the file, `make deploy` and `make deploy-policies`
-refuse before anything runs, naming the two lines above: their plan check runs Pulumi's preview `--non-interactive`, which cannot prompt; `make preview`
-and `make destroy` keep Pulumi's own prompt. A sealed value left empty (the first line without
-`ai-env edit`) stops the run right after the Touch ID, before the runner; a wrong one fails at the
-plan check with Pulumi's `incorrect passphrase`, nothing deployed: set it again with `ai-env edit`.
+(nor in a make nested in such a run). Without the file, `make plan-gate` and `make deploy-policies`
+refuse before anything runs, naming the two lines above: their plan check runs Pulumi's preview `--non-interactive`, which cannot prompt; `make preview`,
+`make deploy` and `make destroy` keep Pulumi's own prompt. A sealed value left empty (the first line without
+`ai-env edit`) stops the run right after the Touch ID, before the runner; with a wrong one Pulumi stops at once with
+`incorrect passphrase`, nothing deployed: set it again with `ai-env edit`.
 Never put the passphrase, or its file, on the make command line: make refuses both there
 (`MAKEFLAGS` would hand them to every child, the builds included; exported, they stay out of the
 builds), and `make -p` would print them. Each a command of its own: pasted together, the later
@@ -4418,8 +4471,8 @@ ai-env run -f "$HOME/.config/ai-env/pulumi.env" -- ai-env as deployer -- make pr
 **When the deployer lacks a right.** A deploy that stops on `AccessDenied` names the action. Add it to
 `infra/policies.ts`, then run `ai-env as deployer -- make deploy-policies deploy` (one paste, and
 the passphrase's Touch ID per goal; or one in all under the `ai-env run -f` wrapper of "The stack's
-passphrase", above): the
-deploy's gates, a `pulumi up` of the five stack policies alone, then the deploy. While the stack's
+passphrase", above): the preflight, the policy checks and the plan check, a `pulumi up` of the five stack policies
+alone, then the deploy. While the stack's
 plan holds one of the five documents unknown, as it does whenever the proxy is to be replaced
 (ai-env-ops' document names the instance), deploy-policies refuses before `pulumi up` (exit 1,
 nothing deployed): its targeted `pulumi up` would render that document from the old instance and
@@ -4428,7 +4481,7 @@ applies the new document with the rest. If a step still stops on that `AccessDen
 the policy step had landed), run the deploy again after about 15 s; break-glass is for a policy step
 that is itself refused. The deployer may version its five policies but never create or delete one,
 and may neither detach nor delete itself; the plan check refuses any replace or delete of its user,
-attachments or policies, and any provider replace. G7 of `make gates` proves the split from
+attachments or policies, and any provider replace (`make plan-gate`). G7 of `make gates` proves the split from
 `state/infra.toml`, with no sts call of its own, so its verdict is the same whoever runs it: it
 simulates ai-env-deployer (its four pairs allowed) and ai-env-ops (twenty deploy actions denied), and
 is skipped until `make infra-status WRITE=1` has recorded the two users after the bootstrap.
@@ -4516,11 +4569,13 @@ read -rs 'AWS_ACCESS_KEY_ID?root access key id: '; echo; read -rs 'AWS_SECRET_AC
 Then run the one command needed, with `BREAKGLASS=1` on the make command line (exported, it is
 ignored): for a lost Strongbox entry `make deployer-key ROTATE=1 BREAKGLASS=1`, when self-management
 broke `make deploy BREAKGLASS=1`, for teardown `make destroy CONFIRM=destroy-dev BREAKGLASS=1`. The
-target runs under `ai-env as root`, says so on stderr, and P8 shows `[-  ] P8 BREAK-GLASS: …`; a
+target runs under `ai-env as root` and says so on stderr (P8 of the preflight shows `[-  ] P8 BREAK-GLASS: …`); a
 deploy or a destroy unseals the stack's passphrase first, as without it (one Touch ID, unless set).
 Destroy is the account root's alone, since it deletes the operator users themselves; its checklist
 adds the two users, every `ai-env-*` policy, `credentials/ops.env` and the Strongbox entry, and ends
-with root's key (item 15: unset, this terminal closed, the key deleted when nothing else uses it).
+with root's key (item 15: unset, this terminal closed, the key deleted when nothing else uses it). Before Pulumi destroys
+anything it asks to lift the protection of everything in the stack (`pulumi state unprotect --all`), which changes its state
+alone; if you then refuse the destroy, the next deploy protects the same resources again.
 Afterwards, in the same terminal:
 
 ```sh

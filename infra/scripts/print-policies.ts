@@ -41,16 +41,16 @@
 // stack: --relay-instance-id, else a placeholder of the real shape (not the proxy's). The relay's ARNs the simulations
 // ask are printed (--arn relay-*): its role and profile, a list parameter (`workers`), the TLS pair, the parameter that
 // names its binary, its log group, an artifact object and (LD-R56) a boot object. `--entrances` is the stack's
-// RELAY_ENTRANCES (entrances.ts), which says whose parameters the relay's role and ai-env-ops read; without it `done`, a
+// relay.entrances (entrances.ts), which says whose parameters the relay's role and ai-env-ops read; without it `done`, a
 // stack without the setting.
 //
-// microvm61b: a worker's role (`worker-trust`, `worker`), for a placeholder worker whatever the stack's WORKERS says:
-// worker-a from 203.0.113.10/32 (a documentation address, through workers-spec.ts's parser), through a trust anchor of
+// microvm61b: a worker's role (`worker-trust`, `worker`), for a placeholder worker whatever the stack's settings say:
+// worker-a from 203.0.113.10/32 (a documentation address), through a trust anchor of
 // the real shape with the uuid placeholder's id. Its ARNs are built by check-policies itself (sections 6, 7 and 11),
 // never printed.
 //
 // The messenger: with `--messenger on` its role, its endpoint's policy and its bucket's (which names the S3 endpoint), and the documents of the relay's
-// role, ai-env-ops and the S3 endpoint as a stack with MESSENGER=on has them. Without it, a stack without the messenger.
+// role, ai-env-ops and the S3 endpoint as a stack with the messenger has them. Without it, a stack without the messenger.
 //
 // The account id is passed in by the caller (from `aws sts get-caller-identity`) and only ever printed to stdout.
 import * as fs from "fs";
@@ -62,7 +62,7 @@ import {
     RELAY_TLS, RUNTIME_USER_NAME, SSM_INSTANCE_POLICY_ARN, TRANSCRIPTS_KEY_PREFIX, allPolicies, dnsQueryLogGroupArns, egressLogGroupArns, imageArn, instanceProfileArn,
     internetEgressConnectorArn, logGroupArns, policyArn, proxyParameterArn, relayLogGroupArns, relayParameterArn, roleArn, rolesAnywhereArn, transcriptsBucketName, userArn,
 } from "../policies";
-import { parseWorkers } from "../workers-spec";
+import { WorkerSpec } from "../workers-spec";
 
 function usage(msg: string): never {
     process.stderr.write(`print-policies: ${msg}\nusage: print-policies --account-id <12 digits> --image-config <file> --egress-config <file> [--bucket NAME] [--vm-subnet-id ID] [--vm-security-group-id ID] [--connector-arn ARN] [--proxy-instance-id ID] [--s3-endpoint-id ID] [--relay-instance-id ID] [--messenger on|off] [--entrances ${[...ENTRANCES, "done"].join("|")}] [--name NAME | --arn KIND]\n`);
@@ -111,9 +111,9 @@ const names: Names = {
     s3EndpointId: args.get("s3-endpoint-id") ?? "vpce-0123456789abcdef0",
     messenger: messenger === "on",
 };
-// microvm61b: the placeholder worker, parsed as WORKERS is, and an anchor id of the real shape (the uuid placeholder:
+// microvm61b: the placeholder worker, and an anchor id of the real shape (the uuid placeholder:
 // an all-zero one ends in twelve digits, which the repository's scan reads as an account id).
-const [placeholder] = parseWorkers("worker-a:203.0.113.10/32");
+const placeholder: WorkerSpec = { id: "worker-a", cidrs: ["203.0.113.10/32"] };
 const policies = allPolicies(names, { ...placeholder, anchorArn: rolesAnywhereArn(names, "trust-anchor", "0199a1b2-0000-7000-8000-0000000000a1") });
 
 const name = args.get("name");

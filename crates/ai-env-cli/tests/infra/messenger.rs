@@ -1,5 +1,5 @@
 //! The messenger's part of the stack, offline (infra/messenger-spec.ts, messenger.ts, relay/messenger-aws.py and what the
-//! other files add with MESSENGER=on): the switch, the IAM documents, the inventory, the relay's boot text, the root unit
+//! other files add with it): the switch, the IAM documents, the inventory, the relay's boot text, the root unit
 //! that makes the encrypted swap, opens the guard and renews the keys, the egress guard and the plan check. The TypeScript
 //! is compiled and run as tests/infra/relay.rs does it, whose helpers these tests use; the resources are the ones that
 //! relay.ts makes under the Pulumi SDK's mocks. messenger-aws.py runs in a planted tree ([`Server`]) with fakes for every
@@ -39,19 +39,12 @@ fn added(name: &str) -> Vec<Value> {
 
 // ---- the switch, the documents, the inventory ----
 
-/// One line of the stack's settings turns the messenger on; none, an empty one and `off` leave it out, and a misspelled
-/// one is refused rather than read as off.
+/// One of the stack's settings turns the messenger on; without it, or with false, the stack has none. (Any other value is
+/// refused: relay.rs, the settings as a whole.)
 #[test]
-fn one_line_of_the_settings_turns_the_messenger_on() {
-    let r = node(
-        "const ms = require(path.join(out, 'messenger-spec.js'));\n\
-         const read = (env) => { try { return ms.messengerOn(env, 'config/dev.env'); } catch (e) { return e.message; } };\n\
-         console.log(JSON.stringify([{}, { MESSENGER: '' }, { MESSENGER: 'off' }, { MESSENGER: 'on' }, { MESSENGER: 'yes' }, { MESSENGER: 'On' }].map(read)));",
-        &[],
-    );
-    assert_eq!(r, json!([false, false, false, true, "config/dev.env: MESSENGER=yes is neither on nor off", "config/dev.env: MESSENGER=On is neither on nor off"]));
-    let example = text(&infra().join("config/dev.env.example"));
-    assert!(example.lines().any(|l| l == "#MESSENGER=on") && !example.lines().any(|l| l.starts_with("MESSENGER")), "off in the example settings");
+fn one_setting_turns_the_messenger_on() {
+    let r = settings_read(&[json!({}), json!({"messenger": false}), json!({"messenger": true})].map(settings_with), &infra());
+    assert_eq!(r.iter().map(|s| s["messenger"].as_bool()).collect::<Vec<_>>(), [Some(false), Some(false), Some(true)]);
 }
 
 /// The messenger's role: taken by the relay's role alone; its table and the two folders of its bucket, and no delete, list
@@ -758,7 +751,7 @@ fn the_relay_instance_waits_for_every_part_of_the_messenger() {
 }
 
 /// The egress guard takes every part as the program makes it, and refuses each one changed as below. In a stack without
-/// MESSENGER=on every part is outside the inventory.
+/// the messenger every part is outside the inventory.
 #[test]
 fn the_guard_holds_the_messengers_parts() {
     let parts: Vec<Value> = program().into_iter().filter(of_the_messenger).collect();
@@ -836,31 +829,31 @@ run([
     }
 }
 
-/// The plan check with MESSENGER=on in the stack's settings: the parts as the program makes them print no line, each change
-/// below prints its own, and the same plan is refused for a stack without that line.
+/// The plan check with the messenger in the plan's settings: the parts as the program makes them print no line, each change
+/// below prints its own, and the same plan is refused for a stack without that setting.
 #[test]
 fn the_plan_check_holds_the_messengers_parts() {
     let t = tempfile::tempdir().unwrap();
-    let config = t.path().join("infra/config");
-    std::fs::create_dir_all(&config).unwrap();
-    let (on, off, wrong) = (config.join("on.env"), config.join("off.env"), config.join("wrong.env"));
-    let bastion: Value = serde_json::from_str(BASTION).unwrap();
-    let of = |k: &str| bastion[k].to_string().trim_matches('"').to_string();
-    let settings = format!(
-        "BUDGET_EMAIL=you@example.com\nBASTION_PEERING={}\nBASTION_IPV6={}\nBASTION_IPV4={}\nBASTION_USER={}\nBASTION_PORT={}\n",
-        of("peering"), of("ipv6"), of("ipv4"), of("user"), of("port")
-    );
-    std::fs::write(&on, format!("{settings}MESSENGER=on\n")).unwrap();
-    std::fs::write(&off, &settings).unwrap();
-    std::fs::write(&wrong, format!("{settings}MESSENGER=yes\n")).unwrap();
-    let inventory = node(
+    let at = infra_in(t.path());
+    let b: Value = serde_json::from_str(BASTION).unwrap();
+    std::fs::write(at.join("bastion.json"), json!({"peeringConnectionIds": {"ai-env": b["peering"]}, "bastionIpv6": b["ipv6"], "bastionIpv4": b["ipv4"]}).to_string()).unwrap();
+    let relay = json!({"bastion": {"outputs": "bastion.json", "peer": "ai-env", "user": b["user"], "port": b["port"]}});
+    let off = settings_with(json!({"relay": relay}));
+    let [on, wrong] = [json!(true), json!("yes")].map(|m| settings_with(json!({"messenger": m, "relay": relay})));
+    let made = node(
         "const image = JSON.parse(fs.readFileSync(path.join(infra, 'image-config.json'), 'utf-8'));\n\
-         console.log(JSON.stringify([...spec.stackInventory(cfg, { imageName: String(image.imageName), logGroup: String(image.logGroup) }, { workers: [] }, true, { entrances: 'done', bastion: JSON.parse(process.env.RT_BASTION) })]));",
+         const inventory = spec.stackInventory(cfg, { imageName: String(image.imageName), logGroup: String(image.logGroup) }, { workers: [] }, true, { entrances: 'done', bastion: JSON.parse(process.env.RT_BASTION) });\n\
+         console.log(JSON.stringify({ inventory: [...inventory], kept: [...spec.protectedResources(cfg)] }));",
         &[("RT_BASTION", BASTION)],
     );
     let mut base: Vec<Value> = vec![];
-    for entry in inventory.as_array().unwrap() {
+    for entry in made["inventory"].as_array().unwrap() {
         base.extend(list(&entry[1]).iter().map(|n| create(entry[0].as_str().unwrap(), n)));
+    }
+    // Pulumi's `protect`, as the program sets it (that it does: infra/scripts/plans-test.ts).
+    for key in list(&made["kept"]) {
+        let (ty, name) = key.split_once("::").unwrap();
+        step(&mut base, ty, name)["protect"] = json!(true);
     }
     base.push(json!({"op": "create", "urn": STACK_URN, "newState": {"urn": STACK_URN, "type": "pulumi:pulumi:Stack", "custom": false}}));
     fn step<'a>(steps: &'a mut [Value], ty: &str, name: &str) -> &'a mut Value {
@@ -933,11 +926,11 @@ fn the_plan_check_holds_the_messengers_parts() {
         ),
     ];
     let lines = |o: &std::process::Output| -> Vec<String> {
-        let words = ["messenger", "MESSENGER", "DynamoDB", "8443", "- budget ", "not in the stack inventory", "missing from the plan", "resources, expected", "the stack inventory holds"];
+        let words = ["messenger", "ai-env:settings", "DynamoDB", "8443", "- budget ", "not in the stack inventory", "missing from the plan", "resources, expected", "the stack inventory holds"];
         stderr(o).lines().filter(|l| words.iter().any(|w| l.contains(w))).map(str::to_string).collect()
     };
     let compile = t.path().join("out");
-    let o = worker_plan_compiling(&base, &on, &compile);
+    let o = plan_check_compiling(&base, &on, &at, &compile);
     assert_eq!(o.status.code(), Some(1), "the plan's other inputs are empty: {}", all(&o));
     assert_eq!(lines(&o), Vec::<String>::new(), "{}", all(&o));
     let counted = list(&step(&mut base, BUDGET, "ai-env-monthly")["inputs"]["costFilters"][0]["values"]);
@@ -945,13 +938,13 @@ fn the_plan_check_holds_the_messengers_parts() {
     for (want, edit) in &cases {
         let mut steps = base.clone();
         edit(&mut steps);
-        let o = worker_plan_again(&steps, Some(&on), &compile);
+        let o = plan_check_again(&steps, Some(&on), &at, &compile);
         assert!(o.status.code() == Some(1) && stderr(&o).contains(want), "want {want}: {}", lines(&o).join("\n"));
     }
-    let o = worker_plan_again(&base, Some(&off), &compile);
+    let o = plan_check_again(&base, Some(&off), &at, &compile);
     for want in ["aws:dynamodb/table:Table: not in the stack inventory: ai-env-messenger", "not in the stack inventory: ai-env-private-relay-from-ai-env-vm-egress-tcp-8443, ai-env-private-relay-from-bastion-tcp-8443"] {
         assert!(stderr(&o).contains(want), "want {want}: {}", lines(&o).join("\n"));
     }
-    let o = worker_plan_again(&base, Some(&wrong), &compile);
-    assert!(o.status.code() == Some(1) && stderr(&o).contains("MESSENGER=yes is neither on nor off"), "{}", all(&o));
+    let o = plan_check_again(&base, Some(&wrong), &at, &compile);
+    assert!(o.status.code() == Some(1) && stderr(&o).contains("ai-env:settings.messenger: \"yes\" is neither true nor false"), "{}", all(&o));
 }

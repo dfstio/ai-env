@@ -9,35 +9,32 @@
 // (transcripts.ts) and the S3 gateway endpoint (egress.ts), with five outputs. S13 (plans/s13-contracts.md §I-infra) adds
 // the relay: an always-on instance without a public address in a subnet of its own (private-relay.ts), reached through a
 // bastion, with its role, log group, hash-pinned binary and the parameter that names it; and, until everybody has moved to
-// it, the one before it, which has a public address (relay.ts). RELAY_ENTRANCES and the BASTION_ lines of
-// config/<stack>.env say where the stack stands (entrances.ts).
-// microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own (workers.ts): with WORKERS in
-// config/<stack>.env (workers-spec.ts), an IAM Roles Anywhere trust anchor holding the relay CA's certificate, a profile
-// and one role per worker, and four outputs; without it, nothing. The messenger of the relay (messenger.ts), with
-// MESSENGER=on in the same file (messenger-spec.ts): its table, bucket, log group, role, endpoint and port, and seven
-// outputs; without it, nothing.
+// it, the one before it, which has a public address (relay.ts). The settings' relay.entrances and relay.bastion say where
+// the stack stands (entrances.ts).
+// microvm61b (plans/go-live-plan.md W2) adds the workers on servers of your own (workers.ts): with workers in the
+// settings (workers-spec.ts), an IAM Roles Anywhere trust anchor holding the relay CA's certificate, a profile and one
+// role per worker, and four outputs; without any, nothing. The messenger of the relay (messenger.ts), with messenger true
+// in the settings (messenger-spec.ts): its table, bucket, log group, role, endpoint and port, and seven outputs; without
+// it, nothing.
 //
 // Why it looks like this: the MicroVM API exists in one region only, so both providers are explicit objects with
 // the region from a constant and the program refuses a stack whose aws:region or aws-native:region says otherwise
 // (a default provider would follow the CLI's default region). No secret exists in config, outputs or state (D17,
-// D23); per-stack settings come from config/<stack>.env. Outputs feed `ai-env infra status`
-// (bridge.toml [aws] and state/infra.toml).
-import * as path from "path";
+// D23); what differs between stacks is the one config value ai-env:settings (settings.ts). Outputs feed `ai-env infra
+// status` (bridge.toml [aws] and state/infra.toml).
 import * as pulumi from "@pulumi/pulumi";
 import * as aws from "@pulumi/aws";
 import * as awsnative from "@pulumi/aws-native";
-import { budgetSettings, createBudget } from "./budget";
+import { createBudget } from "./budget";
 import { createEgress, guardEgress } from "./egress";
 import { assertEgressSpec, assertProxyDocuments, egressSpec, loadEgressConfig, readAllowText, readProxyDocuments, relayVmAddress as vmAddress, stackEgressNames } from "./egress-spec";
-import { relayWay } from "./entrances";
 import { createDeployDnsPolicy, createIam } from "./iam";
 import { createArtifacts, createImage, loadImageConfig, loadImageJson } from "./image";
-import { messengerOn } from "./messenger-spec";
 import { Names, PROJECT, REGION, WORKER_PARAMETER_PREFIX, canonicalPolicySha256, transcriptsBucketName } from "./policies";
 import { createRelay, loadRelayJson } from "./relay";
+import { readSettings } from "./settings";
 import { createTranscripts } from "./transcripts";
 import { createWorkers } from "./workers";
-import { loadEnvConfig, workersSpec } from "./workers-spec";
 
 const stack = pulumi.getStack();
 
@@ -49,12 +46,9 @@ for (const pkg of ["aws", "aws-native"]) {
     }
 }
 
-// The stack's settings (config/<stack>.env, workers-spec.ts loadEnvConfig), first of all the messenger and the way of the
-// relay, which the egress spec, the policies and the relay's boot script follow.
-const envFile = path.join(__dirname, "config", `${stack}.env`);
-const stackEnv = loadEnvConfig(envFile);
-const messenger = messengerOn(stackEnv, envFile);
-const way = relayWay(stackEnv, envFile);
+// The stack's settings (settings.ts), all of them judged here, before the guard and before any resource is registered: the
+// budget, the messenger, the workers (microvm61b) and the way of the relay.
+const { budget, messenger, workers: workerSpec, way } = readSettings(new pulumi.Config().getObject("settings"), __dirname);
 
 // The egress spec (S5): refused before any resource is registered, then guarded: the transform checks every resource
 // registered after this line against the stack inventory, wherever in the program it comes from, and later
@@ -70,12 +64,8 @@ assertEgressSpec(egress, allowText); // scratch:assert
 const documents = readProxyDocuments();
 assertProxyDocuments(documents); // scratch:assert-documents
 const imageConfig = loadImageConfig();
-// microvm61b: the stack's workers (WORKERS and RELAY_CA_PEM) are judged before the guard, whose inventory holds their
-// resources; none without WORKERS.
-const workerSpec = workersSpec(stackEnv, envFile);
 const guard = guardEgress(egress, imageConfig, documents, workerSpec);
 
-const budget = budgetSettings(stackEnv, envFile);
 const imageJson = loadImageJson();
 // S13: the private relay's binary (make relay-artifact), hashed again like the image zip. The old relay keeps its own.
 const relayJson = egress.parts.server ? loadRelayJson() : undefined;
@@ -119,7 +109,7 @@ const opsNames: pulumi.Output<Names> = pulumi.all([names, net.instance.id, relay
 const iam = createIam(names, deployNames, runtimeNames, opsNames, deployDnsPolicy, tags, awsProvider);
 const image = createImage(imageConfig, REGION, tags, { buildRole: iam.buildRole, buildPolicy: iam.buildPolicy, artifacts }, nativeProvider);
 const monthly = createBudget(budget, REGION, tags, awsProvider, messenger);
-// microvm61b: the workers' trust anchor, roles and profile (none without WORKERS), after the policies that allow them.
+// microvm61b: the workers' trust anchor, roles and profile (none without workers), after the policies that allow them.
 const workers = createWorkers(workerSpec, accountId, iam, guard, tags, awsProvider);
 
 // Consumed by `ai-env infra status` (camelCase; none of them is secret).
@@ -181,7 +171,7 @@ export const s3EndpointPolicySha256 = net.s3EndpointPolicy.apply(canonicalPolicy
 export const transcriptsBucketPolicySha256 = transcripts.policyDocument.apply(canonicalPolicySha256);
 export const proxyRouteTableId = net.proxyRouteTable.id;
 // S13 (plans/s13-contracts.md §I; `ai-env infra status` records them in state/infra.toml): the relay, names, ids,
-// addresses and its binary's hash only. From RELAY_ENTRANCES=both on they are the private relay's, before that the old one's.
+// addresses and its binary's hash only. From relay.entrances both on they are the private relay's, before that the old one's.
 export const relayInstanceId = relay.instance.id;
 export const relayPrivateIp = relay.instance.privateIp;
 export const relaySecurityGroupId = relay.securityGroup.id;
@@ -207,7 +197,7 @@ export const relayOldInstanceId = egress.parts.server ? relay.old?.instance.id :
 export const relayPublicIp = relay.old?.eip.publicIp;
 // The messenger: names, ids and the canonical hashes of its two resource policies. `ai-env infra status` records the table,
 // the endpoint and its policy's hash in state/infra.toml: with them `ai-env egress status` expects the messenger's port on
-// the relay and its endpoint. Absent without MESSENGER=on.
+// the relay and its endpoint. Absent without the messenger.
 export const messengerTable = relay.messenger?.table.name;
 export const messengerBucket = relay.messenger?.bucket.bucket;
 export const messengerBucketPolicySha256 = relay.messenger?.bucketPolicy.apply(canonicalPolicySha256);
@@ -217,7 +207,7 @@ export const dynamodbEndpointId = relay.messenger?.endpoint.id;
 export const dynamodbEndpointPolicySha256 = relay.messenger?.endpointPolicy.apply(canonicalPolicySha256);
 // microvm61b (bridge/infra.rs check_workers; `ai-env infra status` records them in state/infra.toml, and `ai-env worker
 // server-config` prints them for a server): the workers' trust anchor and profile, each worker's role by its id, and
-// their parameters' prefix; ARNs and names only. Absent without WORKERS.
+// their parameters' prefix; ARNs and names only. Absent without workers.
 export const workerTrustAnchorArn = workers?.anchor.arn;
 export const workerProfileArn = workers?.profile.arn;
 export const workerRoleArns = workers === undefined ? undefined : pulumi.all(Object.fromEntries([...workers.roles].map(([id, role]) => [id, role.arn])));

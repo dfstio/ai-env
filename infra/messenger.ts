@@ -11,8 +11,9 @@
 // Why the endpoint: DynamoDB is then reached without the internet, and its policy admits this role and this table alone.
 // The VMs' route table has no route, as before, and their security group allows no rule to it: no VM reaches the table.
 //
-// forceDestroy and no deletion protection: `make destroy` deletes the table and the bucket, after ops.sh named the oldest
-// record and asked.
+// The table and the bucket hold what the agents wrote, so both have Pulumi's protect: no deploy deletes or replaces them, one
+// without the messenger neither. They have forceDestroy and no deletion protection of AWS: `make destroy` deletes them, after
+// ops.sh named the oldest record and asked.
 import * as pulumi from "@pulumi/pulumi";
 import * as aws from "@pulumi/aws";
 import { Egress, EgressGuard } from "./egress";
@@ -57,9 +58,9 @@ export function createMessenger(
         attributes: [{ name: MESSENGER_TABLE.hashKey, type: "S" }, { name: MESSENGER_TABLE.rangeKey, type: "S" }],
         ttl: { enabled: true, attributeName: MESSENGER_TABLE.ttl },
         tags,
-    }, opts);
+    }, { ...opts, protect: true });
 
-    const bucket = new aws.s3.Bucket(MESSENGER_RESOURCE, { bucket: accountId.apply(messengerBucketName), forceDestroy: true, tags }, opts);
+    const bucket = new aws.s3.Bucket(MESSENGER_RESOURCE, { bucket: accountId.apply(messengerBucketName), forceDestroy: true, tags }, { ...opts, protect: true });
     guard.track("messenger", bucket.id);
     const versioning = new aws.s3.BucketVersioning(MESSENGER_RESOURCE, { bucket: bucket.id, versioningConfiguration: { status: "Enabled" } }, { provider });
     const encryption = new aws.s3.BucketServerSideEncryptionConfiguration(MESSENGER_RESOURCE, {

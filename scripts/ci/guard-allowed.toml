@@ -163,7 +163,7 @@ reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in c
 path = "infra/workers-spec.ts"
 rule = "pem-block"
 line_sha256 = "24dd1a5f05354eec18a012632597566c8601c00f90f890bd5f76dcbf99ab5c02"
-reason = "The pattern that RELAY_CA_PEM must match, not a certificate."
+reason = "The pattern that the relay CA's certificate must match, not a certificate."
 
 [[allow]]
 path = "templates/worker/secrets/fetch-worker-env"

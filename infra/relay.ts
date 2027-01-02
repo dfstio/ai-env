@@ -97,7 +97,7 @@ export interface Relay extends RelayIdentity {
     version: pulumi.Output<string>;
     /** The old relay, until the last step. */
     old?: OldRelay;
-    /** The private relay, from RELAY_ENTRANCES=both on. */
+    /** The private relay, from relay.entrances both on. */
     own?: PrivateRelay;
     messenger?: Messenger;
 }

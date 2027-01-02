@@ -96,7 +96,7 @@ import { BUCKET_PREFIX, MESSENGER_LOG_GROUP, MESSENGER_ROLE_NAME, RELAY_KEY_PREF
  * repositories answer) and `ssm` (the agent holds a connection over IPv6, by which sessions come). One line for each into
  * proof.log, which goes to the log group as the others do, and `end` after them.
  *
- * The messenger (MESSENGER=on) adds to this, and nothing of it can stop the relay:
+ * The messenger adds to this, and nothing of it can stop the relay:
  * - its settings in relay.env, written with the others since the relay may start right after. A setting the relay does not
  *   know or cannot use leaves the messenger off;
  * - two entries in the CloudWatch agent's file: the messenger's own log, which the relay writes in /run, in a log group of

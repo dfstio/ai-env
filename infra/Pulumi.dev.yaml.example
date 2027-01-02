@@ -1,11 +1,47 @@
 # Stack config for `dev` (D17). The real Pulumi.dev.yaml is NOT committed: `pulumi stack init dev` writes it with
-# the stack's encryptionsalt and the repo is public. Nothing here is secret, and nothing ever should be.
+# the stack's encryptionsalt, it holds your settings, and the repo is public. Nothing here is secret, and nothing ever should be.
 #
 #   cd infra && pulumi stack init dev          # local backend, a passphrase dedicated to this stack
-#   pulumi config set --path 'pulumi:disable-default-providers[0]' '*' --stack dev
+#
+# then copy the config below into the file. One value is changed in the file, or with a command such as
+#
+#   pulumi config set --path 'ai-env:settings.budget.limitUsd' 60 --stack dev
 #
 # Do not set aws:region or aws-native:region: both providers are explicit and pinned to eu-central-1 in code, and
-# the program refuses any other value. Budget email and limit live in config/dev.env (see config/dev.env.example).
+# the program refuses any other value.
 config:
   pulumi:disable-default-providers:
     - "*"
+  # The stack's settings (settings.ts). A key that is none of these is refused.
+  ai-env:settings:
+    # Budget ai-env-monthly (AWS Lambda in eu-central-1): emails at 80 % and 100 % of actual monthly spend.
+    budget:
+      email: you@example.com
+      limitUsd: 40
+    # The messenger for agents, inside the relay (README "The messenger's part of the stack"): its table, bucket, log group,
+    # role, endpoint and the relay's port 8443. Turning it on replaces the relay's server.
+    messenger: false
+    # Workers on servers of your own (README "Workers on your own servers"; leave both out for none): each worker's id with its
+    # server's egress networks (IPv4 /24 to /32, IPv6 /64 to /128), and the relay CA's certificate, which
+    # `ai-env relay ca > infra/config/dev.relay-ca.pem` writes (config/*.pem is not committed).
+    #workers:
+    #  - id: worker-a
+    #    networks: [203.0.113.10/32]
+    #  - id: worker-b
+    #    networks: [198.51.100.7/32, "2001:db8::/64"]
+    #relayCaPem: config/dev.relay-ca.pem
+    #relay:
+      # The bastion through which workers and agents reach the relay, which has no public address (README "The private relay").
+      # Without it only MicroVMs reach the relay. `outputs` is the file that the bastion's deploy writes: this stack's peering
+      # connection, by its name there, and the bastion's two addresses are read from it. `user` is the login of the tunnels,
+      # `port` the one for listed networks, 443 or 8022.
+      #bastion:
+      #  outputs: /path/to/the/bastion/state/infra.json
+      #  peer: ai-env
+      #  user: tunnel
+      #  port: 8022
+      # Only while a stack from before the private relay changes over (README "The private relay"): public, then moved (or the
+      # smaller steps both, moved, private). Without it the change is finished and the relay with a public address is gone. A new
+      # stack never has it. The way back from moved is both, which deletes nothing. From moved to public deletes the messenger with
+      # all its messages and files.
+      #entrances: public

@@ -10,11 +10,11 @@
 // allowlist. Every network resource is built from the spec in egress-spec.ts after assertEgressSpec accepted it.
 // guardEgress registers a resource transform before any resource exists: an allowlist of the stack inventory that
 // checks every resource the program registers, anywhere, and the network resources input by input, then seals
-// transform registration. The final word is scripts/check-plan.ts over `pulumi preview --json` (the engine does
-// not order stack transforms, and a preview cannot compare unknown ids). No Pulumi `protect` (it would make `make
-// destroy` refuse), no `retainOnDelete` and no `deletedWith` anywhere (destroy, the account root's alone, removes the
-// operator identities too): the guard refuses all three; `make deploy`'s replacement guard covers the VPC, subnets, SGs and
-// connector, and check-plan refuses replacing or deleting the deployer's identity. The proxy configuration lives in
+// transform registration. scripts/check-plan.ts judges the same over `pulumi preview --json` (the engine does
+// not order stack transforms, and a preview cannot compare unknown ids): over made-up plans in CI, and over the real one with
+// `make plan-gate`. Pulumi's `protect` is on exactly the resources of protectedResources (egress-spec.ts), which a deploy must
+// never replace or delete; `retainOnDelete` and `deletedWith` are nowhere (destroy, the account root's alone, removes the
+// operator identities too). The guard holds the program to all three. The proxy configuration lives in
 // SSM Parameter Store, never in user-data (a user-data change replaces the instance).
 //
 // S9 (plans/s9-contracts.md §7.1, §7.7): the S3 gateway endpoint ai-env-s3 on the route tables of the proxy and of the
@@ -33,7 +33,7 @@
 // (relay.ts) are frozen: the guard holds each frozen input to FROZEN and to its place in `ignoreChanges`.
 //
 // microvm61b: the guard takes the stack's workers (workers-spec.ts, index.ts passes them): their trust anchor and profile
-// join the inventory and its cases (the anchor exactly the RELAY_CA_PEM certificate, the profile exactly the workers'
+// join the inventory and its cases (the anchor exactly the relayCaPem certificate, the profile exactly the workers'
 // roles), their roles and inline policies the IAM cases every role has.
 //
 // The messenger (messenger.ts, with EgressSpec.messenger only): the guard checks its bucket and its DynamoDB endpoint with
@@ -53,7 +53,7 @@ import {
     AMI_PARAMETER, ANYWHERE6, DOCUMENT_ROLES, DocumentRole, EgressConfig, EgressSpec, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY,
     FROZEN, ImageNames, Ipv6Plan, NET, NaclRuleSpec, OLD_RELAY_FROZEN, PARAMETER_MAX_BYTES, PROVIDER_INPUTS, PROXY_PARAMETERS, ProxyDocuments, ProxyParameter, RELAY6, RouteSpec, RouteTarget,
     RtKey, RuleSpec, SG_DESCRIPTIONS, SG_KEYS, SgKey, allowValue, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, cidrOf, dnsQueryLogGroup, documentFile, documentNames,
-    embedded, inInventory, inIpv6Block, ipv6Plan, renderTemplate, ruleCount, ruleName, ruleOwner, sgKeys, sgName, sgSpec, stackInventory, toPort,
+    embedded, inInventory, inIpv6Block, ipv6Plan, protectedResources, renderTemplate, ruleCount, ruleName, ruleOwner, sgKeys, sgName, sgSpec, stackInventory, toPort,
 } from "./egress-spec";
 import { inForce } from "./iam";
 import { MESSENGER_LIFECYCLE, MESSENGER_TABLE } from "./messenger-spec";
@@ -285,7 +285,7 @@ function sealTransforms(): void {
  * update. In a preview of new resources the references (vpcId, subnet and SG ids) are unknown: check-plan.ts checks
  * them by URN; during an update the guard compares them with the ids the egress resources got. `documents` are the
  * proxy's SSM documents as index.ts read them (readProxyDocuments): each Document resource must carry exactly its file.
- * microvm61b: `workers` are the stack's WORKERS and RELAY_CA_PEM as index.ts read them (workers-spec.ts; none by
+ * microvm61b: `workers` are the stack's workers and relayCaPem as index.ts read them (settings.ts; none by
  * default): the inventory holds their resources, the trust anchor must carry exactly that certificate and the profile
  * exactly their roles (by the ARNs workers.ts tracks); their roles' documents are check-plan.ts's to compare, as every
  * role's.
@@ -294,6 +294,7 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
     const cfg = spec.cfg;
     const { way, parts } = spec;
     const inventory = stackInventory(cfg, image, workers, spec.messenger, way);
+    const kept = protectedResources(cfg);
     const ids = new Map<IdKey, Promise<string>>();
     // Whether each tracked id is known: false for a create a targeted run skips (`ref`).
     const known = new Map<IdKey, Promise<boolean>>();
@@ -323,10 +324,12 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
         const bad = (msg: string) => problems.push(msg);
         if (!custom) return [`component resources are refused (the stack has none): ${type} ${name}`];
         if (!inInventory(inventory, type, name)) return [`not in the stack inventory (infra/egress-spec.ts stackInventory): ${type} ${name}`];
-        // No resource keeps itself out of `make destroy`, or out of its own deletion (contracts §1.1). deletedWith does
-        // the same: when the named resource goes in the same run, Pulumi never calls this one's Delete (it would leave
-        // ai-env-deployer, its key and its policies behind a `make destroy` that reports success).
-        if (opts.protect === true) bad("protect is refused (make destroy must work)");
+        // `protect` on exactly the resources that must outlive a wrong plan. Beside that no resource keeps itself out of `make
+        // destroy`, or out of its own deletion (contracts §1.1). deletedWith does the same: when the named resource goes in the
+        // same run, Pulumi never calls this one's Delete (it would leave ai-env-deployer, its key and its policies behind a
+        // `make destroy` that reports success).
+        if (opts.protect !== true && kept.has(`${type}::${name}`)) bad("protect is missing (egress-spec.ts protectedResources: Pulumi must refuse to replace or delete it)");
+        if (opts.protect === true && !kept.has(`${type}::${name}`)) bad("protect is refused (egress-spec.ts protectedResources does not have it: it must go when its setting goes)");
         if (opts.retainOnDelete === true) bad("retainOnDelete is refused (make destroy removes every resource of the stack, the operator identities included)");
         if (opts.deletedWith !== undefined && opts.deletedWith !== null) bad("deletedWith is refused (make destroy deletes every resource of the stack itself, the operator identities included)");
         // Only these inputs may be set; any other is outside the spec.
@@ -441,7 +444,7 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             only("vpcId", "tags", "region");
             ref("vpcId", "vpc", props.vpcId);
             break;
-        // Our side of the connection that the bastion's network asked for: exactly the one of BASTION_PEERING.
+        // Our side of the connection that the bastion's network asked for: exactly the one of relay.bastion.
         case T.peering:
             only("vpcPeeringConnectionId", "autoAccept", "tags", "region");
             eq("vpcPeeringConnectionId", way.bastion?.peering);
@@ -835,7 +838,7 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             if (ttl.enabled !== true || ttl.attributeName !== MESSENGER_TABLE.ttl) bad(`ttl must be on for the attribute ${MESSENGER_TABLE.ttl}, got ${show(props.ttl)}`);
             break;
         }
-        // microvm61b: the workers' trust anchor: the relay CA's certificate bundle, exactly the RELAY_CA_PEM file (a
+        // microvm61b: the workers' trust anchor: the relay CA's certificate bundle, exactly the relayCaPem file (a
         // literal, never computed), enabled; no notification settings but AWS's own.
         case T.trustAnchor: {
             only("name", "enabled", "source", "tags");
@@ -846,10 +849,10 @@ export function guardEgress(spec: EgressSpec, image: ImageNames, documents: Prox
             for (const k of Object.keys(source)) if (isSet(source[k]) && k !== "sourceType" && k !== "sourceData") bad(`source.${k} is outside the stack spec`);
             for (const k of Object.keys(data)) if (isSet(data[k]) && k !== "x509CertificateData") bad(`source.sourceData.${k} is outside the stack spec (the relay CA's certificate alone)`);
             if (source.sourceType !== "CERTIFICATE_BUNDLE") bad(`source.sourceType must be "CERTIFICATE_BUNDLE", got ${show(source.sourceType)}`);
-            if (data.x509CertificateData !== workers.relayCaPem) bad(`source.sourceData.x509CertificateData is not ${workers.relayCaPemFile} (RELAY_CA_PEM): the anchor is the relay CA, the issuer of the workers' certificates`);
+            if (data.x509CertificateData !== workers.relayCaPem) bad(`source.sourceData.x509CertificateData is not ${workers.relayCaPemFile} (relayCaPem): the anchor is the relay CA, the issuer of the workers' certificates`);
             break;
         }
-        // microvm61b: the workers' profile: 900 s sessions of exactly the workers' roles, in WORKERS' order (each
+        // microvm61b: the workers' profile: 900 s sessions of exactly the workers' roles, in the settings' order (each
         // element a reference to the role's ARN: unknown while that role is a create, as `ref` takes it); no session
         // policy, managed policy or instance property of its own.
         case T.workersProfile: {
@@ -985,14 +988,14 @@ export function createEgress(
         enableDnsSupport: spec.vpc.enableDnsSupport, // scratch:dns
         enableDnsHostnames: spec.vpc.enableDnsHostnames,
         tags: named(spec.vpc.name),
-    }, { ...opts, dependsOn: inForce(deployDnsPolicy) });
+    }, { ...opts, protect: true, dependsOn: inForce(deployDnsPolicy) });
     guard.track("vpc", vpc.id);
     // Undefined while the VPC has no block: in a targeted `pulumi up` that leaves the VPC as it was (make deploy-policies before
     // the first deploy with IPv6), which leaves everything made from the block alone too.
     const bastion = spec.way.bastion;
     const v6 = vpc.ipv6CidrBlock.apply((block) => {
         if (!block) return undefined;
-        if (bastion !== undefined && inIpv6Block(block, bastion.ipv6)) throw new Error(`BASTION_IPV6=${bastion.ipv6} is inside this VPC's own block ${block}: it is the bastion's address in the bastion's network`);
+        if (bastion !== undefined && inIpv6Block(block, bastion.ipv6)) throw new Error(`the bastion's IPv6 address ${bastion.ipv6} is inside this VPC's own block ${block}: it is the bastion's address in the bastion's network`);
         return ipv6Plan(block);
     });
     guard.track("ipv6:vms", v6.apply((x) => x?.vms ?? ""));
@@ -1024,7 +1027,7 @@ export function createEgress(
             // The VMs' too, whatever their connector: AWS takes no network from a subnet whose interfaces still use it, so a way
             // back that took it along with the connector's IPv6 would stop half-way. Nothing has an address of it without DualStack.
             ...(t === "proxy" ? {} : { ipv6CidrBlock: v6.apply((x) => x?.[t] as string) }), // scratch:subnet-ipv6
-        }, { ...opts, ...(t === "proxy" ? {} : { dependsOn: inForce(deployDnsPolicy) }) });
+        }, { ...opts, protect: t === "vms", ...(t === "proxy" ? {} : { dependsOn: inForce(deployDnsPolicy) }) });
         guard.track(`subnet:${t}`, r.id);
         return r;
     };
@@ -1033,7 +1036,7 @@ export function createEgress(
     const relaySubnet = subnet("relay");
     // Inline, explicit route lists. `pulumi up` does not refresh, so a route (or NACL entry, or default-SG rule) added
     // out of band persists and no preview shows it, the plan check's included (it sees the program's inputs only).
-    // The drift check is `ai-env egress status`, which `make deploy` runs at the end.
+    // The drift check is `ai-env egress status`.
     // The association, and the route table itself (S9: the gateway endpoints sit on the proxy's and the relay's).
     const targets: Record<RouteTarget, pulumi.Input<string> | undefined> = { igw: igw.id, eigw: eigw.id, peering: peering?.id };
     const table = (t: RtKey, s: aws.ec2.Subnet) => {
@@ -1215,6 +1218,7 @@ export function createEgress(
         tags: Object.entries(tags).map(([key, value]) => ({ key, value })),
     }, {
         provider: providers.native,
+        protect: true,
         deleteBeforeReplace: true,
         // The ENIs come up in a subnet that already has its route table, NACL, rule and DNS settings, and through an
         // operator role whose Deny exists.

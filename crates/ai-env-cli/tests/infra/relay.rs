@@ -48,7 +48,7 @@ pub(super) fn executable(p: &Path, body: &str) {
 
 // ---- the TypeScript spec and documents (§I-infra.6.1) ----
 
-/// The tsc output of scripts/print-policies.ts and relay-spec.ts, compiled once per test run with check-policies.sh's
+/// The tsc output of scripts/print-policies.ts, relay-spec.ts and settings.ts, compiled once per test run with check-policies.sh's
 /// flags into a directory of this process under cargo's test tmpdir.
 pub(super) fn compiled() -> &'static Path {
     static OUT: OnceLock<PathBuf> = OnceLock::new();
@@ -61,7 +61,7 @@ pub(super) fn compiled() -> &'static Path {
         let mut cmd = Command::new(&tsc);
         cmd.args(["--strict", "--target", "es2022", "--module", "commonjs", "--moduleResolution", "node", "--types", "node", "--rootDir", ".", "--outDir"])
             .arg(&out)
-            .args(["scripts/print-policies.ts", "relay-spec.ts"])
+            .args(["scripts/print-policies.ts", "relay-spec.ts", "settings.ts"])
             .current_dir(&infra)
             .stdin(Stdio::null());
         let o = bounded(&mut cmd, "tsc");
@@ -660,10 +660,12 @@ for (const k of ['ipv6:subnet', 'ipv6:relay']) guard.track(k, pulumi.output(''))
 const tags = { Project: 'ai-env' };
 const BOOT_TEXT = '#!/bin/bash\necho a boot script\n';
 const BOOT_OBJECT = (bucket) => ({ bucket, key: require(path.join(out, 'relay-spec.js')).relayBootPin(BOOT_TEXT).bootKey, content: BOOT_TEXT, contentType: 'text/x-shellscript', tags });
+// `protect` is as the program sets it (that it does: infra/scripts/plans-test.ts).
+const kept = spec.protectedResources(cfg);
 const run = async (cases) => {
   const r = {};
   for (const [what, type, name, props] of cases) {
-    try { await transform({ type, name, custom: true, props, opts: {} }); r[what] = ''; } catch (e) { r[what] = e.message; }
+    try { await transform({ type, name, custom: true, props, opts: { protect: kept.has(type + '::' + name) } }); r[what] = ''; } catch (e) { r[what] = e.message; }
   }
   console.log(JSON.stringify(r));
   process.exit(0);
@@ -1142,104 +1144,241 @@ console.log(JSON.stringify(JSON.parse(process.env.RT_CASES).map(([k, v]) => refu
     }
 }
 
-/// microvm61b: WORKERS is read as the README writes it (entries separated by blanks, each `<id>:<cidr>[,<cidr>]`, an
-/// IPv6 network in RFC 5952's form); each wrong entry is refused naming it and the rule it breaks, never taken in part:
-/// the id's grammar and length, the relay's own certificate's CN `ai-env-relay` as an id (its role would trust the
-/// relay's certificate; an id that merely starts with it passes), a worker twice, no network, a network wider than an
-/// IPv4 /24 or an IPv6 /64, host bits, no prefix length, a dotted IPv6 tail, a network twice, a comment on the line.
+/// Each of `values` as `ai-env:settings` for the program in `at` (settings.ts readSettings): what the program works with,
+/// or the refusal.
+pub(super) fn settings_read(values: &[Value], at: &Path) -> Vec<Value> {
+    let r = node(
+        "const { readSettings } = require(path.join(out, 'settings.js'));\n\
+         const read = (v) => { try { return readSettings(v, process.env.RT_AT); } catch (e) { return e.message; } };\n\
+         console.log(JSON.stringify(JSON.parse(process.env.RT_VALUES).map(read)));",
+        &[("RT_AT", at.to_str().unwrap()), ("RT_VALUES", json!(values).to_string().as_str())],
+    );
+    r.as_array().unwrap().clone()
+}
+
+/// `more` beside a budget, the one setting that every stack has.
+pub(super) fn settings_with(more: Value) -> Value {
+    let mut s = json!({"budget": {"email": "you@example.com"}});
+    s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    s
+}
+
+/// The stack's settings as a whole (settings.ts): what the smallest ones mean, what every part gives the program, and each
+/// wrong kind of value, unknown key and missing part refused with the path of the setting. An email address is not shown. A
+/// plan's config holds the structure as its JSON text, by the same rules, and a plan without it is refused.
+#[test]
+fn the_settings_are_judged_as_a_whole_and_a_refusal_names_the_path() {
+    let t = tempfile::tempdir().unwrap();
+    let (pem, _ca) = relay_ca_pem();
+    std::fs::create_dir(t.path().join("config")).unwrap();
+    std::fs::write(t.path().join("config/t.relay-ca.pem"), &pem).unwrap();
+    std::fs::write(
+        t.path().join("bastion.json"),
+        json!({"bastionIpv6": "2001:db8:77::10", "bastionIpv4": "198.51.100.7", "peeringConnectionIds": {"this-stack": "pcx-0123456789abcdef0"}, "subnetIpv6Cidr": "2001:db8:77::/64"}).to_string(),
+    )
+    .unwrap();
+    let all_of_them = json!({
+        "budget": {"email": "you@example.com", "limitUsd": 60},
+        "messenger": true,
+        "workers": [{"id": "worker-a", "networks": ["203.0.113.10/32"]}],
+        "relayCaPem": "config/t.relay-ca.pem",
+        "relay": {"entrances": "moved", "bastion": {"outputs": "bastion.json", "peer": "this-stack", "user": "tunnel", "port": 443}},
+    });
+    let none = json!({"workers": [], "relayCaPem": "", "relayCaPemFile": ""});
+    let good = [
+        (settings_with(json!({})), json!({"budget": {"email": "you@example.com", "limitUsd": "40"}, "messenger": false, "workers": none, "way": {"entrances": "done"}})),
+        (
+            all_of_them.clone(),
+            json!({
+                "budget": {"email": "you@example.com", "limitUsd": "60"},
+                "messenger": true,
+                "workers": {"workers": [{"id": "worker-a", "cidrs": ["203.0.113.10/32"]}], "relayCaPem": pem, "relayCaPemFile": "config/t.relay-ca.pem"},
+                "way": {"entrances": "moved", "bastion": {"peering": "pcx-0123456789abcdef0", "ipv6": "2001:db8:77::10", "ipv4": "198.51.100.7", "user": "tunnel", "port": 443}},
+            }),
+        ),
+    ];
+    let read = settings_read(&good.clone().map(|(v, _)| v), t.path());
+    for (i, (value, want)) in good.iter().enumerate() {
+        assert_eq!(&read[i], want, "{value}");
+    }
+    // `pulumi config set` stores 40.5 as a text.
+    let limits = settings_read(&[json!(40.5), json!("40.50"), json!("7")].map(|l| json!({"budget": {"email": "you@example.com", "limitUsd": l}})), t.path());
+    assert_eq!(limits.iter().map(|r| r["budget"]["limitUsd"].as_str().unwrap()).collect::<Vec<_>>(), ["40.5", "40.50", "7"]);
+
+    let budget = |email: Value, limit: Value| json!({"budget": {"email": email, "limitUsd": limit}});
+    let bad: Vec<(Value, &str)> = vec![
+        (json!(null), ": is not a structure of budget, messenger, workers, relayCaPem, relay"),
+        (json!([]), ": is not a structure of"),
+        (json!("messenger"), ": is not a structure of"),
+        (json!({}), ".budget.email: is missing or not an email address"),
+        (json!({"budget": null}), ".budget: is not a structure of email, limitUsd"),
+        (budget(json!("you at example.com"), json!(40)), ".budget.email: is missing or not an email address"),
+        (budget(json!("you@example.com"), json!(0)), ".budget.limitUsd: 0 is not a positive amount in USD"),
+        (budget(json!("you@example.com"), json!(-1)), ".budget.limitUsd: -1 is not"),
+        (budget(json!("you@example.com"), json!(40.555)), ".budget.limitUsd: 40.555 is not"),
+        (budget(json!("you@example.com"), json!("$40")), ".budget.limitUsd: \"$40\" is not"),
+        (budget(json!("you@example.com"), json!(null)), ".budget.limitUsd: null is not"),
+        (settings_with(json!({"messenger": "on"})), ".messenger: \"on\" is neither true nor false"),
+        (settings_with(json!({"messenger": null})), ".messenger: null is neither true nor false"),
+        (settings_with(json!({"Messenger": true})), ".Messenger: no such setting: here are budget, messenger, workers, relayCaPem, relay"),
+        (settings_with(json!({"workers": {"id": "worker-a"}})), ".workers: is not a list"),
+        (settings_with(json!({"workers": ["worker-a:203.0.113.10/32"]})), ".workers[0]: is not a structure of id, networks"),
+        (settings_with(json!({"workers": [{"id": "worker-a", "networks": ["203.0.113.10/32"], "cidrs": []}]})), ".workers[0].cidrs: no such setting: here are id, networks"),
+        (settings_with(json!({"relayCaPem": 1})), ".relayCaPem: 1 is not a text"),
+        (settings_with(json!({"relay": null})), ".relay: is not a structure of entrances, bastion"),
+        (settings_with(json!({"relay": {"entrance": "both"}})), ".relay.entrance: no such setting: here are entrances, bastion"),
+        (settings_with(json!({"relay": {"entrances": "open"}})), ".relay.entrances: \"open\" is none of public, both, moved, private (without this setting, the change is finished)"),
+        (settings_with(json!({"relay": {"entrances": "both"}})), ".relay.bastion: is missing, and ai-env:settings.relay.entrances \"both\" needs it"),
+        (settings_with(json!({"relay": {"bastion": {"outputs": "bastion.json"}}})), ".relay.bastion: peer, user, port missing: outputs, peer, user, port come together"),
+    ];
+    let read = settings_read(&bad.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(), t.path());
+    for (i, (value, want)) in bad.iter().enumerate() {
+        let said = read[i].as_str().unwrap_or_else(|| panic!("taken: {value}"));
+        assert!(said.starts_with(&format!("ai-env:settings{want}")), "{value}: {said}");
+        assert!(!said.contains("example.com"), "{said}");
+    }
+
+    let plans = node(
+        "const { planSettings, readSettings } = require(path.join(out, 'settings.js'));\n\
+         const say = (f) => { try { return f(); } catch (e) { return e.message; } };\n\
+         const at = process.env.RT_AT, held = process.env.RT_ALL;\n\
+         const plans = [undefined, null, {}, { 'aws:region': 'x' }, { 'ai-env:settings': '[secret]' }, { 'ai-env:settings': '{\"budget\":1}' }].map((c) => say(() => planSettings(c, at)));\n\
+         const same = JSON.stringify(planSettings({ 'ai-env:settings': held }, at)) === JSON.stringify(readSettings(JSON.parse(held), at));\n\
+         console.log(JSON.stringify({ unset: say(() => readSettings(undefined, at)), plans, same }));",
+        &[("RT_AT", t.path().to_str().unwrap()), ("RT_ALL", all_of_them.to_string().as_str())],
+    );
+    let missing = "ai-env:settings: the plan's config does not have it";
+    assert_eq!(
+        plans,
+        json!({
+            "unset": "ai-env:settings: the stack's config does not have it: infra/Pulumi.dev.yaml.example shows what it holds",
+            "plans": [missing, missing, missing, missing, "ai-env:settings: the plan's config has it, but not as a structure (is it stored as a secret?)", "ai-env:settings.budget: is not a structure of email, limitUsd"],
+            "same": true,
+        })
+    );
+}
+
+/// Pulumi.dev.yaml.example: what it sets is a stack without workers, messenger and bastion; and with its commented settings
+/// too it has every setting there is, in a form that the program takes.
+#[test]
+fn the_example_shows_every_setting() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir(t.path().join("config")).unwrap();
+    std::fs::write(t.path().join("config/dev.relay-ca.pem"), relay_ca_pem().0).unwrap();
+    std::fs::write(t.path().join("bastion.json"), json!({"bastionIpv6": "2001:db8:77::10", "bastionIpv4": "198.51.100.7", "peeringConnectionIds": {"ai-env": "pcx-0123456789abcdef0"}}).to_string()).unwrap();
+    let r = node(
+        "const yaml = require('js-yaml'), { readSettings } = require(path.join(out, 'settings.js'));\n\
+         const example = fs.readFileSync(path.join(infra, 'Pulumi.dev.yaml.example'), 'utf-8');\n\
+         const held = (t) => yaml.load(t).config['ai-env:settings'];\n\
+         // A comment in words starts with one blank; a setting that is commented out has none, or those of its place.\n\
+         const whole = held(example.replace(/^( {4,})#(?! [^ ])/gm, '$1').replace('/path/to/the/bastion/state/infra.json', 'bastion.json'));\n\
+         console.log(JSON.stringify({ set: readSettings(held(example), process.env.RT_AT), keys: [Object.keys(whole), Object.keys(whole.relay)], whole: readSettings(whole, process.env.RT_AT) }));",
+        &[("RT_AT", t.path().to_str().unwrap()), ("NODE_PATH", infra().join("node_modules").to_str().unwrap())],
+    );
+    assert_eq!(r["set"], json!({"budget": {"email": "you@example.com", "limitUsd": "40"}, "messenger": false, "workers": {"workers": [], "relayCaPem": "", "relayCaPemFile": ""}, "way": {"entrances": "done"}}));
+    assert_eq!(r["keys"], json!([["budget", "messenger", "workers", "relayCaPem", "relay"], ["bastion", "entrances"]]));
+    assert_eq!(r["whole"]["workers"]["workers"], json!([{"id": "worker-a", "cidrs": ["203.0.113.10/32"]}, {"id": "worker-b", "cidrs": ["198.51.100.7/32", "2001:db8::/64"]}]));
+    assert_eq!((r["whole"]["way"]["entrances"].as_str(), r["whole"]["way"]["bastion"]["peering"].as_str()), (Some("public"), Some("pcx-0123456789abcdef0")));
+}
+
+/// microvm61b: the workers are read as the settings list them (an IPv6 network in RFC 5952's form); each wrong entry is
+/// refused naming its place and the rule it breaks, never taken in part: the id's grammar and length, the relay's own
+/// certificate's CN `ai-env-relay` as an id (its role would trust the relay's certificate; an id that merely starts with it
+/// passes), a worker twice, no network, a network wider than an IPv4 /24 or an IPv6 /64, host bits, no prefix length, a
+/// dotted IPv6 tail, a network twice.
 #[test]
 fn workers_are_read_as_written_and_each_wrong_entry_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir(t.path().join("config")).unwrap();
+    std::fs::write(t.path().join("config/t.relay-ca.pem"), relay_ca_pem().0).unwrap();
+    let workers = |w: Value| settings_with(json!({"workers": w, "relayCaPem": "config/t.relay-ca.pem"}));
+    let one = |id: &str, networks: &[&str]| workers(json!([{"id": id, "networks": networks}]));
     let long = "a".repeat(51);
-    let id_rule = |id: &str, entry: &str| {
-        format!("WORKERS entry \"{entry}\": worker id \"{id}\": 1 to 50 of a-z, 0-9, ., _ and -, starting with a letter or a digit (its role ai-env-worker-<id> must fit IAM's 64 characters)")
-    };
-    let network = |entry: &str, cidr: &str, why: &str| format!("WORKERS entry \"{entry}\": \"{cidr}\" {why}");
-    let bad: Vec<(String, String)> = vec![
-        ("worker-a".into(), "WORKERS entry \"worker-a\" is not <worker-id>:<cidr>[,<cidr>]".into()),
-        ("Worker-A:203.0.113.10/32".into(), id_rule("Worker-A", "Worker-A:203.0.113.10/32")),
-        ("-a:203.0.113.10/32".into(), id_rule("-a", "-a:203.0.113.10/32")),
-        (format!("{long}:203.0.113.10/32"), id_rule(&long, &format!("{long}:203.0.113.10/32"))),
+    let id_rule = |id: &str| format!("[0].id: \"{id}\": 1 to 50 of a-z, 0-9, ., _ and -, starting with a letter or a digit (its role ai-env-worker-<id> must fit IAM's 64 characters)");
+    let network = |cidr: &str, why: &str| (one("worker-a", &[cidr]), format!("[0].networks[0]: \"{cidr}\" {why}"));
+    let nowhere = "[0].networks: no network (its role would read its config from anywhere)";
+    let bad: Vec<(Value, String)> = vec![
+        (workers(json!([{"networks": ["203.0.113.10/32"]}])), "[0].id: is missing".into()),
+        (one("Worker-A", &["203.0.113.10/32"]), id_rule("Worker-A")),
+        (one("-a", &["203.0.113.10/32"]), id_rule("-a")),
+        (one(&long, &["203.0.113.10/32"]), id_rule(&long)),
         (
-            "worker-a:203.0.113.10/32 ai-env-relay:198.51.100.7/32".into(),
-            "WORKERS entry \"ai-env-relay:198.51.100.7/32\": worker id \"ai-env-relay\" is the CN of the relay's own certificate (its role would trust the relay's certificate, issued by the same CA): give the worker another id".into(),
+            workers(json!([{"id": "worker-a", "networks": ["203.0.113.10/32"]}, {"id": "ai-env-relay", "networks": ["198.51.100.7/32"]}])),
+            "[1].id: \"ai-env-relay\" is the CN of the relay's own certificate (its role would trust the relay's certificate, issued by the same CA): give the worker another id".into(),
         ),
-        ("worker-a:203.0.113.10/32 worker-a:198.51.100.7/32".into(), "WORKERS names the worker worker-a twice: one entry per worker, its networks separated by commas".into()),
-        ("worker-a:".into(), "WORKERS entry \"worker-a:\": no egress network (its role would read its config from anywhere): <worker-id>:<cidr>[,<cidr>]".into()),
-        ("worker-a:198.51.100.0/23".into(), network("worker-a:198.51.100.0/23", "198.51.100.0/23", "is wider than an IPv4 /24")),
-        ("worker-a:0.0.0.0/0".into(), network("worker-a:0.0.0.0/0", "0.0.0.0/0", "is wider than an IPv4 /24")),
-        ("worker-a:203.0.113.10/24".into(), network("worker-a:203.0.113.10/24", "203.0.113.10/24", "is not an IPv4 network (a.b.c.d/n, no leading zero, its host bits zero)")),
-        ("worker-a:2001:db8::/48".into(), network("worker-a:2001:db8::/48", "2001:db8::/48", "is wider than an IPv6 /64")),
-        ("worker-a:2001:db8::1/64".into(), network("worker-a:2001:db8::1/64", "2001:db8::1/64", "has host bits set (write the network's own address)")),
-        ("worker-a:203.0.113.10".into(), network("worker-a:203.0.113.10", "203.0.113.10", "is not <address>/<prefix length>")),
         (
-            "worker-a:::ffff:203.0.113.10/128".into(),
-            network("worker-a:::ffff:203.0.113.10/128", "::ffff:203.0.113.10/128", "is not an IPv6 network (hex groups and one ::, no zone, no dotted IPv4 tail)"),
+            workers(json!([{"id": "worker-a", "networks": ["203.0.113.10/32"]}, {"id": "worker-a", "networks": ["198.51.100.7/32"]}])),
+            "[1].id: \"worker-a\" twice: one entry for each worker, with all its networks".into(),
         ),
-        ("worker-a:203.0.113.10/32,203.0.113.10/32".into(), "WORKERS entry \"worker-a:203.0.113.10/32,203.0.113.10/32\": 203.0.113.10/32 twice".into()),
-        ("worker-a:2001:db8::/64,2001:DB8:0::/64".into(), "WORKERS entry \"worker-a:2001:db8::/64,2001:DB8:0::/64\": 2001:db8::/64 twice".into()),
-        ("worker-a:203.0.113.10/32 # its server".into(), "WORKERS entry \"#\" is not <worker-id>:<cidr>[,<cidr>]".into()),
+        (workers(json!([{"id": "worker-a"}])), nowhere.into()),
+        (one("worker-a", &[]), nowhere.into()),
+        (workers(json!([{"id": "worker-a", "networks": "203.0.113.10/32"}])), "[0].networks: is not a list".into()),
+        network("198.51.100.0/23", "is wider than an IPv4 /24"),
+        network("0.0.0.0/0", "is wider than an IPv4 /24"),
+        network("203.0.113.10/24", "is not an IPv4 network (a.b.c.d/n, no leading zero, its host bits zero)"),
+        network("2001:db8::/48", "is wider than an IPv6 /64"),
+        network("2001:db8::1/64", "has host bits set (write the network's own address)"),
+        network("203.0.113.10", "is not <address>/<prefix length>"),
+        network("::ffff:203.0.113.10/128", "is not an IPv6 network (hex groups and one ::, no zone, no dotted IPv4 tail)"),
+        (one("worker-a", &["203.0.113.10/32", "203.0.113.10/32"]), "[0].networks[1]: 203.0.113.10/32 twice".into()),
+        (one("worker-a", &["2001:db8::/64", "2001:DB8:0::/64"]), "[0].networks[1]: 2001:db8::/64 twice".into()),
     ];
-    let entries = serde_json::to_string(&bad.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>()).unwrap();
-    let r = node(
-        r#"const ws = require(path.join(out, 'workers-spec.js'));
-const parse = (v) => { try { return ws.parseWorkers(v); } catch (e) { return e.message; } };
-console.log(JSON.stringify({ good: parse(process.env.RT_GOOD), empty: parse(' \t '), bad: JSON.parse(process.env.RT_BAD).map(parse) }));"#,
-        &[("RT_GOOD", "  worker-a:203.0.113.10/32\tworker.b_2:198.51.100.0/24,2001:DB8:0:0:0:0:0:0/64,2001:db8::1/128 ai-env-relay-c:203.0.113.11/32  "), ("RT_BAD", entries.as_str())],
-    );
+    let good = workers(json!([
+        {"id": "worker-a", "networks": ["203.0.113.10/32"]},
+        {"id": "worker.b_2", "networks": ["198.51.100.0/24", "2001:DB8:0:0:0:0:0:0/64", "2001:db8::1/128"]},
+        {"id": "ai-env-relay-c", "networks": ["203.0.113.11/32"]}
+    ]));
+    let values: Vec<Value> = [good, workers(json!([]))].into_iter().chain(bad.iter().map(|(v, _)| v.clone())).collect();
+    let read = settings_read(&values, t.path());
     assert_eq!(
-        r["good"],
+        read[0]["workers"]["workers"],
         json!([
             {"id": "worker-a", "cidrs": ["203.0.113.10/32"]},
             {"id": "worker.b_2", "cidrs": ["198.51.100.0/24", "2001:db8::/64", "2001:db8::1/128"]},
             {"id": "ai-env-relay-c", "cidrs": ["203.0.113.11/32"]}
         ])
     );
-    assert_eq!(r["empty"], json!([]), "no entry, no worker");
-    for (i, (entry, want)) in bad.iter().enumerate() {
-        assert_eq!(r["bad"][i], want.as_str(), "{entry}");
+    assert_eq!(read[1]["workers"]["workers"], json!([]), "no entry, no worker");
+    for (i, (value, want)) in bad.iter().enumerate() {
+        assert_eq!(read[i + 2], format!("ai-env:settings.workers{want}"), "{value}");
     }
 }
 
-/// microvm61b: RELAY_CA_PEM is the relay CA's certificate as `ai-env relay ca` prints it, in infra/config, read with
-/// WORKERS alone (none without it, whatever RELAY_CA_PEM says); every other file is refused naming the settings file,
-/// the path and why: no RELAY_CA_PEM, a path outside config/, a missing file, a symlink, two certificates, a key beside
-/// it, CRLF line ends, a body that is no certificate, the relay's own leaf (no CA). The loader takes a quoted value, and a
-/// missing settings file is refused naming the example.
+/// microvm61b: relayCaPem is the relay CA's certificate as `ai-env relay ca` prints it, in infra/config, read with workers
+/// alone (none without any, whatever relayCaPem says); every other file is refused naming the setting, the path and why: no
+/// relayCaPem, a path outside config/, a missing file, a symlink, two certificates, a key beside it, CRLF line ends, a body
+/// that is no certificate, the relay's own leaf (no CA).
 #[test]
 fn the_anchor_is_the_relay_cas_certificate_alone() {
     let (pem, ca) = relay_ca_pem();
     let leaf = ai_env_worker::certs::pem("CERTIFICATE", &ai_env_worker::certs::relay_leaf(&ca, std::net::Ipv4Addr::new(203, 0, 113, 10), now()).unwrap().cert_der);
     let t = tempfile::tempdir().unwrap();
-    let config = t.path().join("infra/config");
-    std::fs::create_dir_all(&config).unwrap();
-    let (env, file) = (config.join("t.env"), config.join("t.relay-ca.pem"));
-    let spec_of = |lines: &str, body: Option<&str>| -> Value {
-        std::fs::write(&env, lines).unwrap();
+    std::fs::create_dir(t.path().join("config")).unwrap();
+    let file = t.path().join("config/t.relay-ca.pem");
+    let spec_of = |settings: &Value, body: Option<&str>| -> Value {
         let _ = std::fs::remove_file(&file);
         if let Some(b) = body {
             std::fs::write(&file, b).unwrap();
         }
-        node(
-            "const ws = require(path.join(out, 'workers-spec.js'));\n\
-             try { console.log(JSON.stringify(ws.loadWorkersSpec(process.env.RT_ENV))); } catch (e) { console.log(JSON.stringify(e.message)); }",
-            &[("RT_ENV", env.to_str().unwrap())],
-        )
+        settings_read(std::slice::from_ref(settings), t.path()).remove(0)
     };
-    let workers = "BUDGET_EMAIL=you@example.com\nWORKERS=\"worker-a:203.0.113.10/32 worker-b:198.51.100.7/32\"\nRELAY_CA_PEM=config/t.relay-ca.pem\n";
-    let good = spec_of(workers, Some(pem.as_str()));
+    let two = json!([{"id": "worker-a", "networks": ["203.0.113.10/32"]}, {"id": "worker-b", "networks": ["198.51.100.7/32"]}]);
+    let workers = settings_with(json!({"workers": two, "relayCaPem": "config/t.relay-ca.pem"}));
+    let good = spec_of(&workers, Some(pem.as_str()))["workers"].clone();
     assert_eq!(good["relayCaPem"], pem.as_str());
     assert_eq!((good["relayCaPemFile"].as_str(), good["workers"].as_array().map(Vec::len)), (Some("config/t.relay-ca.pem"), Some(2)));
     let none = json!({"workers": [], "relayCaPem": "", "relayCaPemFile": ""});
-    assert_eq!(spec_of("BUDGET_EMAIL=you@example.com\nRELAY_CA_PEM=../nowhere.pem\n", None), none, "no WORKERS: none, RELAY_CA_PEM unread");
-    assert_eq!(spec_of("WORKERS=\nRELAY_CA_PEM=config/t.relay-ca.pem\n", None), none, "an empty WORKERS: none");
+    assert_eq!(spec_of(&settings_with(json!({"relayCaPem": "../nowhere.pem"})), None)["workers"], none, "no workers: none, relayCaPem unread");
+    assert_eq!(spec_of(&settings_with(json!({"workers": [], "relayCaPem": "config/t.relay-ca.pem"})), None)["workers"], none, "an empty list: none");
     let refused = |v: &Value, want: &str| {
         let text = v.as_str().unwrap_or_else(|| panic!("taken: {v}"));
-        assert!(text.starts_with(&format!("{}: ", env.display())) && text.contains(want), "want {want}: {text}");
+        assert!(text.starts_with("ai-env:settings.relayCaPem: ") && text.contains(want), "want {want}: {text}");
     };
-    refused(&spec_of("WORKERS=worker-a:203.0.113.10/32\n", Some(pem.as_str())), "WORKERS is set but RELAY_CA_PEM is not: ai-env relay ca > infra/config/<stack>.relay-ca.pem");
+    refused(&spec_of(&settings_with(json!({"workers": two})), Some(pem.as_str())), "is missing, and there are workers: ai-env relay ca > infra/config/<stack>.relay-ca.pem");
     for path in ["../t.relay-ca.pem", "config/sub/t.relay-ca.pem", "config/t.relay-ca.crt", "t.relay-ca.pem"] {
-        refused(&spec_of(&format!("WORKERS=worker-a:203.0.113.10/32\nRELAY_CA_PEM={path}\n"), Some(pem.as_str())), &format!("RELAY_CA_PEM={path} is not config/<name>.pem"));
+        refused(&spec_of(&settings_with(json!({"workers": two, "relayCaPem": path})), Some(pem.as_str())), &format!("\"{path}\" is not config/<name>.pem"));
     }
+    let workers = &workers;
     refused(&spec_of(workers, None), "not found: ai-env relay ca >");
     let one = "is not exactly one PEM CERTIFICATE";
     refused(&spec_of(workers, Some(format!("{pem}{pem}").as_str())), one);
@@ -1267,25 +1406,12 @@ fn the_anchor_is_the_relay_cas_certificate_alone() {
     // A symlink, even to the right file.
     let elsewhere = t.path().join("relay-ca.pem");
     std::fs::write(&elsewhere, &pem).unwrap();
-    std::fs::write(&env, workers).unwrap();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
-    let linked = node(
-        "const ws = require(path.join(out, 'workers-spec.js'));\n\
-         try { console.log(JSON.stringify(ws.loadWorkersSpec(process.env.RT_ENV))); } catch (e) { console.log(JSON.stringify(e.message)); }",
-        &[("RT_ENV", env.to_str().unwrap())],
-    );
-    refused(&linked, "is not a regular file (a symlink is not followed)");
-    std::fs::remove_file(&file).unwrap();
-    let gone = node(
-        "const ws = require(path.join(out, 'workers-spec.js'));\n\
-         try { ws.loadWorkersSpec(process.env.RT_ENV); console.log('null'); } catch (e) { console.log(JSON.stringify(e.message)); }",
-        &[("RT_ENV", config.join("gone.env").to_str().unwrap())],
-    );
-    assert!(gone.as_str().is_some_and(|m| m.ends_with("gone.env not found: copy config/dev.env.example to it and set BUDGET_EMAIL")), "{gone}");
+    refused(&settings_read(std::slice::from_ref(workers), t.path())[0], "is not a regular file (a symlink is not followed)");
 }
 
-/// microvm61b: with WORKERS the inventory holds the workers' trust anchor and profile and each worker's role and inline
+/// microvm61b: with workers the inventory holds the workers' trust anchor and profile and each worker's role and inline
 /// policy: 2 and 2 per worker more in every mode (workerResourceCount); without (the two-argument call), I-T7's counts.
 #[test]
 fn the_inventory_takes_two_and_two_per_worker() {
@@ -1366,7 +1492,7 @@ fn worker_guard_results(cases: &str, preview: bool, roles: &str) -> serde_json::
     r.as_object().unwrap().clone()
 }
 
-/// microvm61b: the guard holds the workers' trust anchor to the RELAY_CA_PEM certificate (a bundle, enabled, nothing
+/// microvm61b: the guard holds the workers' trust anchor to the relayCaPem certificate (a bundle, enabled, nothing
 /// else set) and their profile to 900 s sessions of exactly the workers' roles in WORKERS' order (each by the ARN the
 /// role got: unknown in a preview of a create, and in an update only while that role is a create a targeted run skips);
 /// their roles and inline policies pass as every role's, a role of a worker WORKERS does not name is outside the
@@ -1400,7 +1526,7 @@ run([
     for ok in ["anchor", "profile", "role", "role policy"] {
         assert_eq!(preview[ok], "", "{ok}");
     }
-    let pem_rule = "source.sourceData.x509CertificateData is not config/t.relay-ca.pem (RELAY_CA_PEM): the anchor is the relay CA, the issuer of the workers' certificates";
+    let pem_rule = "source.sourceData.x509CertificateData is not config/t.relay-ca.pem (relayCaPem): the anchor is the relay CA, the issuer of the workers' certificates";
     assert_eq!(preview["anchor of another CA"], refused(TRUST_ANCHOR, pem_rule));
     assert_eq!(
         preview["anchor of a private CA"],
@@ -1484,44 +1610,54 @@ run([
     );
 }
 
-/// [`check_plan_compiling`] with `--stack-env env`, as ops.sh plan-gate runs it: its compile in `out`.
-pub(super) fn worker_plan_compiling(steps: &[Value], env: &Path, out: &Path) -> Output {
+/// An infra/ of its own in `t`, as the plan check knows one by its egress config: the files that it reads are this
+/// checkout's, and config/, where the relay CA's certificate belongs, is the test's.
+pub(super) fn infra_in(t: &Path) -> PathBuf {
+    let dir = t.join("infra");
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    for name in ["egress-config.json", "image-config.json", "proxy"] {
+        std::os::unix::fs::symlink(infra().join(name), dir.join(name)).unwrap();
+    }
+    dir
+}
+
+/// `steps` as `pulumi preview --json` prints a plan, with the config that it was made with: `settings`, if the stack has any.
+fn plan_file(t: &Path, steps: &[Value], settings: Option<&Value>) -> std::fs::File {
+    let file = t.join("plan.json");
+    let config = settings.map_or(json!({}), |s| json!({"ai-env:settings": s.to_string()}));
+    std::fs::write(&file, json!({"config": config, "steps": steps, "diagnostics": []}).to_string()).unwrap();
+    std::fs::File::open(&file).unwrap()
+}
+
+/// The plan check, as ops.sh plan-gate runs it, over a plan made with `settings` in `at` ([`infra_in`]): its compile in `out`.
+pub(super) fn plan_check_compiling(steps: &[Value], settings: &Value, at: &Path, out: &Path) -> Output {
     let t = tempfile::tempdir().unwrap();
-    let file = t.path().join("plan.json");
-    std::fs::write(&file, json!({"steps": steps, "diagnostics": []}).to_string()).unwrap();
     let mut cmd = Command::new("/bin/bash");
     isolate(&mut cmd, t.path());
     cmd.arg(infra().join("scripts/check-plan.sh"))
-        .args(["--mode", "none", "--account-id", ACCOUNT, "--stack-env"])
-        .arg(env)
+        .args(["--mode", "none", "--account-id", ACCOUNT, "--egress-config"])
+        .arg(at.join("egress-config.json"))
         .env("PLAN_CHECK_OUT", out)
-        .stdin(std::fs::File::open(&file).unwrap());
+        .stdin(plan_file(t.path(), steps, Some(settings)));
     bounded(&mut cmd, "check-plan.sh")
 }
 
-/// A later plan over [`worker_plan_compiling`]'s compile in `out`, as [`check_plan_again`] runs one, `--stack-env env`
-/// added when given.
-pub(super) fn worker_plan_again(steps: &[Value], env: Option<&Path>, out: &Path) -> Output {
+/// A later plan over [`plan_check_compiling`]'s compile in `out`.
+pub(super) fn plan_check_again(steps: &[Value], settings: Option<&Value>, at: &Path, out: &Path) -> Output {
     let t = tempfile::tempdir().unwrap();
-    let file = t.path().join("plan.json");
-    std::fs::write(&file, json!({"steps": steps, "diagnostics": []}).to_string()).unwrap();
     let mut cmd = Command::new("node");
     isolate(&mut cmd, t.path());
     cmd.arg(out.join("scripts/check-plan.js"))
         .arg("--egress-config")
-        .arg(infra().join("egress-config.json"))
+        .arg(at.join("egress-config.json"))
         .arg("--image-config")
-        .arg(infra().join("image-config.json"))
-        .args(["--mode", "none", "--account-id", ACCOUNT]);
-    if let Some(env) = env {
-        cmd.arg("--stack-env").arg(env);
-    }
-    cmd.stdin(std::fs::File::open(&file).unwrap());
+        .arg(at.join("image-config.json"))
+        .args(["--mode", "none", "--account-id", ACCOUNT])
+        .stdin(plan_file(t.path(), steps, settings));
     bounded(&mut cmd, "check-plan.js")
 }
 
-/// microvm61b: the plan check reads the workers from --stack-env (a settings file and its RELAY_CA_PEM, as ops.sh
-/// plan-gate passes config/<stack>.env) and holds their resources over I-T11's plan (its other inputs empty, refused for
+/// microvm61b: the plan check reads the workers from the plan's own settings and holds their resources over I-T11's plan (its other inputs empty, refused for
 /// their own reasons): a fresh stack's workers (each trust unknown while the anchor is created, each policy compared,
 /// the roles' ARNs unknown while they are created) and an existing stack's (every document and ARN compared, the
 /// anchor's ARN its id's) print no worker line; each change below prints its own.
@@ -1530,13 +1666,11 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
     let (pem, _ca) = relay_ca_pem();
     let (other, _other_ca) = relay_ca_pem();
     let t = tempfile::tempdir().unwrap();
-    let config = t.path().join("infra/config");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("t.relay-ca.pem"), &pem).unwrap();
-    let env = config.join("t.env");
-    std::fs::write(&env, "BUDGET_EMAIL=you@example.com\nWORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.0/24,2001:db8::/64\nRELAY_CA_PEM=config/t.relay-ca.pem\n").unwrap();
-    let no_workers = config.join("none.env");
-    std::fs::write(&no_workers, "BUDGET_EMAIL=you@example.com\n").unwrap();
+    let at = infra_in(t.path());
+    std::fs::write(at.join("config/t.relay-ca.pem"), &pem).unwrap();
+    let two = json!([{"id": "worker-a", "networks": ["203.0.113.10/32"]}, {"id": "worker-b", "networks": ["198.51.100.0/24", "2001:db8::/64"]}]);
+    let settings = settings_with(json!({"workers": two, "relayCaPem": "config/t.relay-ca.pem"}));
+    let no_workers = settings_with(json!({}));
 
     let (role_ty, policy_ty) = ("aws:iam/role:Role", "aws:iam/rolePolicy:RolePolicy");
     let role = |id: &str| format!("ai-env-worker-{id}");
@@ -1608,15 +1742,15 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
     };
     // The workers' lines, and the inventory's own (its pin counts the workers too).
     let worker_lines = |o: &Output| -> Vec<String> {
-        let words = ["ai-env-worker", "stack-env", "trust anchor", "workers profile", "not in the stack inventory", "missing from the plan", "resources, expected", "the stack inventory holds"];
+        let words = ["ai-env-worker", "ai-env:settings", "trust anchor", "workers profile", "not in the stack inventory", "missing from the plan", "resources, expected", "the stack inventory holds"];
         stderr(o).lines().filter(|l| words.iter().any(|w| l.contains(w))).map(str::to_string).collect()
     };
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
-    let o = worker_plan_compiling(&fresh, &env, &out);
+    let o = plan_check_compiling(&fresh, &settings, &at, &out);
     assert_eq!(o.status.code(), Some(1), "the plan's other inputs are empty: {}", all(&o));
     assert_eq!(worker_lines(&o), Vec::<String>::new(), "a fresh stack's workers: {}", all(&o));
-    let o = worker_plan_again(&existing, Some(env.as_path()), &out);
+    let o = plan_check_again(&existing, Some(&settings), &at, &out);
     assert_eq!(worker_lines(&o), Vec::<String>::new(), "an existing stack's workers: {}", all(&o));
 
     let doc_without = |id: &str, f: &dyn Fn(&mut Value)| {
@@ -1625,7 +1759,7 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
         json!(d.to_string())
     };
     let swapped = format!("aws:rolesanywhere/profile:Profile ai-env-workers: roleArns[0] {} is not {}", role_arn("worker-b"), role_arn("worker-a"));
-    let mut cases: Vec<(Vec<&str>, Vec<Value>, Option<&Path>)> = vec![];
+    let mut cases: Vec<(Vec<&str>, Vec<Value>, Option<&Value>)> = vec![];
     // The trust: without its subject's CN, through any anchor, unknown while the anchor exists, or known while it is
     // created (and so built from no anchor).
     let no_cn = doc_without("worker-a", &|d| {
@@ -1634,18 +1768,18 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
     cases.push((
         vec!["aws:iam/role:Role ai-env-worker-worker-a: assumeRolePolicy is not policies.ts workerTrustPolicy(); a statement differs"],
         edit(&existing, role_ty, &role("worker-a"), &|s| s["newState"]["inputs"]["assumeRolePolicy"] = no_cn.clone()),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     let any_anchor = doc_without("worker-b", &|d| d["Statement"][0]["Condition"]["ArnEquals"]["aws:SourceArn"] = json!(format!("arn:aws:rolesanywhere:eu-central-1:{ACCOUNT}:trust-anchor/*")));
     cases.push((
         vec!["aws:iam/role:Role ai-env-worker-worker-b: assumeRolePolicy is not policies.ts workerTrustPolicy(); a statement differs"],
         edit(&existing, role_ty, &role("worker-b"), &|s| s["newState"]["inputs"]["assumeRolePolicy"] = any_anchor.clone()),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:iam/role:Role ai-env-worker-worker-a: assumeRolePolicy is unknown on a same step whose inputs all exist: cannot prove it is workerTrustPolicy()"],
         edit(&existing, role_ty, &role("worker-a"), &|s| s["newState"]["inputs"]["assumeRolePolicy"] = json!(UNKNOWN)),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     let literal = json!(worker_trust("*", "worker-a").to_string());
     cases.push((
@@ -1657,20 +1791,20 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
             s["newState"]["inputs"]["assumeRolePolicy"] = literal.clone();
             s["newState"]["propertyDependencies"] = json!({});
         }),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     // The inline policy: widened to every worker's config, without its address Deny, or on the other worker's role.
     let widened = json!(worker_policy("*", &cidrs("worker-b")).to_string());
     cases.push((
         vec!["aws:iam/rolePolicy:RolePolicy ai-env-worker-worker-b: policy is not policies.ts workerRolePolicy(); a statement differs"],
         edit(&fresh, policy_ty, &role("worker-b"), &|s| s["newState"]["inputs"]["policy"] = widened.clone()),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     let anywhere = json!(worker_policy("worker-a", &[]).to_string());
     cases.push((
         vec!["aws:iam/rolePolicy:RolePolicy ai-env-worker-worker-a: policy is not policies.ts workerRolePolicy(); missing OnlyFromTheHost"],
         edit(&existing, policy_ty, &role("worker-a"), &|s| s["newState"]["inputs"]["policy"] = anywhere.clone()),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:iam/rolePolicy:RolePolicy ai-env-worker-worker-a: role depends on aws:iam/role:Role::ai-env-worker-worker-b, expected aws:iam/role:Role::ai-env-worker-worker-a"],
@@ -1678,7 +1812,7 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
             s["newState"]["inputs"]["role"] = json!(role("worker-b"));
             s["newState"]["propertyDependencies"] = json!({"role": [urn(role_ty, &role("worker-b"))]});
         }),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     // The profile: another role beside the workers', the workers' swapped, its list unknown with no role created, by URN
     // another role, an hour, a session policy.
@@ -1686,40 +1820,40 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
     cases.push((
         vec!["aws:rolesanywhere/profile:Profile ai-env-workers: roleArns ", "is not exactly the workers' roles"],
         edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["roleArns"] = json!([role_arn("worker-a"), role_arn("worker-b"), relay_arn])),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec![swapped.as_str()],
         edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["roleArns"] = json!([role_arn("worker-b"), role_arn("worker-a")])),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:rolesanywhere/profile:Profile ai-env-workers: roleArns is unknown while no worker role is created or replaced"],
         edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["roleArns"] = json!(UNKNOWN)),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:rolesanywhere/profile:Profile ai-env-workers: roleArns depends on aws:iam/role:Role::ai-env-relay, aws:iam/role:Role::ai-env-worker-worker-a, aws:iam/role:Role::ai-env-worker-worker-b, expected"],
         edit(&fresh, WORKERS_PROFILE, "ai-env-workers", &|s| {
             s["newState"]["propertyDependencies"]["roleArns"].as_array_mut().unwrap().push(json!(urn(role_ty, "ai-env-relay")));
         }),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["workers profile durationSeconds: 3600, expected 900"],
         edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["durationSeconds"] = json!(3600)),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:rolesanywhere/profile:Profile ai-env-workers: input sessionPolicy must be unset"],
         edit(&existing, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["inputs"]["sessionPolicy"] = json!("{}")),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     // The anchor: another CA's certificate, a private CA, disabled, with notification settings, an id not AWS's.
     cases.push((
-        vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/t.relay-ca.pem (RELAY_CA_PEM), the relay CA's certificate"],
+        vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/t.relay-ca.pem (relayCaPem), the relay CA's certificate"],
         edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["source"]["sourceData"]["x509CertificateData"] = json!(other)),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec![
@@ -1729,41 +1863,49 @@ fn the_plan_check_holds_the_workers_to_their_documents() {
         edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| {
             s["newState"]["inputs"]["source"] = json!({"sourceType": "AWS_ACM_PCA", "sourceData": {"acmPcaArn": "arn:aws:acm-pca:eu-central-1:123456789012:certificate-authority/x"}});
         }),
-        Some(env.as_path()),
+        Some(&settings),
     ));
-    cases.push((vec!["workers trust anchor enabled: false, expected true"], edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["enabled"] = json!(false)), Some(env.as_path())));
+    cases.push((vec!["workers trust anchor enabled: false, expected true"], edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["enabled"] = json!(false)), Some(&settings)));
     cases.push((
         vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: input notificationSettings must be unset"],
         edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["inputs"]["notificationSettings"] = json!([{"event": "CA_CERTIFICATE_EXPIRY", "threshold": 1}])),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: its id \"anchor-1\" is not a trust anchor id"],
         edit(&existing, TRUST_ANCHOR, "ai-env-workers", &|s| s["oldState"]["id"] = json!("anchor-1")),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     // Their order: created before the policies that let the deployer make them and ops push the configs.
     cases.push((
         vec!["aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: a create step that does not depend on aws:iam/policy:Policy::ai-env-deploy-dns"],
         edit(&fresh, TRUST_ANCHOR, "ai-env-workers", &|s| s["newState"]["dependencies"] = json!([urn("aws:iam/policy:Policy", "ai-env-ops")])),
-        Some(env.as_path()),
+        Some(&settings),
     ));
     cases.push((
         vec!["aws:rolesanywhere/profile:Profile ai-env-workers: a create step that does not depend on aws:iam/policy:Policy::ai-env-deploy-dns, aws:iam/policy:Policy::ai-env-ops"],
         edit(&fresh, WORKERS_PROFILE, "ai-env-workers", &|s| s["newState"]["dependencies"] = json!([urn(role_ty, &role("worker-a")), urn(role_ty, &role("worker-b"))])),
-        Some(env.as_path()),
+        Some(&settings),
     ));
-    // A worker WORKERS does not name; the workers with no settings file, one without WORKERS, or one that is not there.
+    // A worker that the settings do not name; the workers in a plan without settings, with none in them, or with wrong ones.
     let mut third = existing.clone();
     third.push(create(role_ty, &role("worker-c")));
-    cases.push((vec!["aws:iam/role:Role: not in the stack inventory: ai-env-worker-worker-c"], third, Some(env.as_path())));
-    cases.push((vec!["aws:rolesanywhere/trustAnchor:TrustAnchor: not in the stack inventory: ai-env-workers", "aws:rolesanywhere/profile:Profile: not in the stack inventory: ai-env-workers"], existing.clone(), None));
-    cases.push((vec!["aws:iam/role:Role: not in the stack inventory: ai-env-worker-worker-a, ai-env-worker-worker-b"], existing.clone(), Some(no_workers.as_path())));
-    let gone = config.join("gone.env");
-    cases.push((vec!["--stack-env: ", "gone.env not found: copy config/dev.env.example to it"], existing.clone(), Some(gone.as_path())));
+    cases.push((vec!["aws:iam/role:Role: not in the stack inventory: ai-env-worker-worker-c"], third, Some(&settings)));
+    cases.push((
+        vec![
+            "ai-env:settings: the plan's config does not have it",
+            "aws:rolesanywhere/trustAnchor:TrustAnchor: not in the stack inventory: ai-env-workers",
+            "aws:rolesanywhere/profile:Profile: not in the stack inventory: ai-env-workers",
+        ],
+        existing.clone(),
+        None,
+    ));
+    cases.push((vec!["aws:iam/role:Role: not in the stack inventory: ai-env-worker-worker-a, ai-env-worker-worker-b"], existing.clone(), Some(&no_workers)));
+    let gone = settings_with(json!({"workers": two, "relayCaPem": "config/gone.pem"}));
+    cases.push((vec!["ai-env:settings.relayCaPem: ", "gone.pem not found: ai-env relay ca >"], existing.clone(), Some(&gone)));
 
-    for (wants, steps, stack_env) in &cases {
-        let o = worker_plan_again(steps, *stack_env, &out);
+    for (wants, steps, stack) in &cases {
+        let o = plan_check_again(steps, *stack, &at, &out);
         assert_eq!(o.status.code(), Some(1), "{wants:?}: {}", all(&o));
         for want in wants {
             assert!(stderr(&o).contains(want), "want {want}: {}", worker_lines(&o).join("\n"));

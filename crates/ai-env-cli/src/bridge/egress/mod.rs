@@ -146,7 +146,7 @@ pub const VM_NETWORK: &str = "IPv4";
 pub const VMS_HAVE_IPV6: bool = matches!(VM_NETWORK.as_bytes(), b"DualStack");
 /// S13: the relay's private port: the VM security group's second egress rule.
 pub const RELAY_PORT: u16 = 7443;
-/// The messenger's port on the private relay in a stack with MESSENGER=on (infra/egress-spec.ts `MESSENGER_PORT`; a test
+/// The messenger's port on the private relay in a stack that has it (infra/egress-spec.ts `MESSENGER_PORT`; a test
 /// keeps both in step), open to the bastion and to the VMs.
 pub const MESSENGER_PORT: u16 = 8443;
 /// S13: the relay's SSM parameters `<prefix>/<name>` (`ai-env relay` writes them as the deployer; the relay's reload unit reads them).

@@ -6,21 +6,22 @@
 // `ignoreChanges`), gives it a step (same, update, replace, create), deletes what the program no longer registers, and answers
 // with outputs that are unknown in a preview where the provider's would be. So a run gives a plan as `pulumi preview --json
 // --show-sames` prints it, or, as `up`, the next state. The program's own guard (egress.ts guardEgress) judges every resource
-// on the way, and check-plan.ts every plan. What the mocks cannot show is what AWS and the providers do: FORCES_NEW below is
-// written by hand from the providers' documentation, and only a real preview proves it.
+// on the way, and check-plan.ts every plan. What the mocks cannot show is what AWS and the providers do: FORCES_NEW below and
+// what a provider's Check adds to the inputs are written by hand, and only a run with the real providers proves them.
 //
-// The test (`test` below) starts from the live stack, walks through the five settings of RELAY_ENTRANCES forward and back, and
-// then breaks one thing at a time: in a resource for the guard, in a plan for the plan check, in the spec for
+// The test (`test` below) starts from the live stack, walks through the five settings of relay.entrances forward and back, one
+// at a time and by the direct steps, and then breaks one thing at a time: in a resource for the guard, in a plan for the plan check, in the spec for
 // assertEgressSpec. Every address here is made up (the documentation's ranges, and the private ones of egress-config.json).
 import { spawnSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { EgressConfig, EgressSpec, RELAY6, assertEgressSpec, egressSpec, ipv6Plan, loadEgressConfig, stackEgressNames } from "../egress-spec";
-import { ENTRANCES, Entrances, RelayWay, relayWay } from "../entrances";
+import { ENTRANCES, Entrances, RelayWay, WAY, isStep } from "../entrances";
 import {
     Names, PolicyDocument, REGION, RELAY_KEY_PREFIX, ZIP_KEY_PREFIX, deployDnsPolicy, deployEgressPolicy, deployPolicy, deployerPolicy, opsPolicy, relayRolePolicy, transcriptsBucketName,
 } from "../policies";
+import { SETTINGS, readSettings } from "../settings";
 
 /** How a preview spells a value it does not know yet. */
 const UNKNOWN = "04da6b54-80e4-46f7-96ec-b56ff0331ba9";
@@ -37,6 +38,7 @@ interface State {
     id?: string;
     parent: string;
     provider: string;
+    protect: boolean;
     dependencies: string[];
     propertyDependencies: Record<string, string[]>;
     inputs: Props;
@@ -53,20 +55,21 @@ interface Plan {
     diagnostics: unknown[];
 }
 /**
- * What the guard shall judge beside the program's own resources: the one of them called `key` with some inputs (null: left out) or
- * its frozen inputs changed, or, if the program has none, a resource with these inputs alone; and what it has to say.
+ * What the guard shall judge beside the program's own resources: the one of them called `key` with some inputs (null: left out),
+ * its frozen inputs or its `protect` changed, or, if the program has none, a resource with these inputs alone; and what it has to say.
  */
 interface GuardCase {
     what: string;
     key: string;
     change: Props;
     ignoreChanges?: string[];
+    protect?: boolean;
     says: string;
 }
 interface Run {
     plan: Plan;
     state: State[];
-    /** What the guard refused, of the program's own resources and of the cases. */
+    /** What the guard refused, of the program's own resources and of the cases, and what the engine refuses. */
     refused: string[];
     cases: Record<string, string>;
 }
@@ -133,7 +136,7 @@ function made(type: string, name: string, inputs: Props, times: number): { id: s
  * Runs the program of `args.program` against the state of `args.state` and writes a Run. `up`: the deploy, whose state is the
  * next one, with `args.targets` a targeted one (`pulumi up --target`). Otherwise a preview, whose plan is what counts.
  */
-async function program(args: { program: string; state: string; out: string; up: boolean; targets?: string[]; cases: GuardCase[]; ami: string }): Promise<void> {
+async function program(args: { program: string; config: Record<string, string>; state: string; out: string; up: boolean; targets?: string[]; cases: GuardCase[]; ami: string }): Promise<void> {
     /* eslint-disable @typescript-eslint/no-explicit-any */
     const pulumi = require("@pulumi/pulumi"), rpc = require("@pulumi/pulumi/runtime/rpc");
     const struct = require("google-protobuf/google/protobuf/struct_pb"), resproto = require("@pulumi/pulumi/proto/resource_pb");
@@ -146,11 +149,12 @@ async function program(args: { program: string; state: string; out: string; up: 
         newResource: () => { throw new Error("the monitor below answers"); },
         call: (a: any) => (a.token.includes("getParameter") ? { insecureValue: args.ami, name: a.inputs.name } : a.token.includes("getCallerIdentity") ? { accountId: ACCOUNT } : a.inputs),
     }, "ai-env", "dev", !args.up);
+    pulumi.runtime.setAllConfig(args.config);
     const monitor = pulumi.runtime.getMonitor();
-    const judge = async (type: string, name: string, props: Props, ignoreChanges: string[]): Promise<string> => {
+    const judge = async (type: string, name: string, props: Props, ignoreChanges: string[], protect: boolean): Promise<string> => {
         if (transform === undefined || type.startsWith("pulumi:pulumi:")) return "";
         try {
-            await transform({ type, name, custom: true, props, opts: { ignoreChanges } });
+            await transform({ type, name, custom: true, props, opts: { ignoreChanges, protect } });
             return "";
         } catch (e) {
             return (e as Error).message;
@@ -168,15 +172,18 @@ async function program(args: { program: string; state: string; out: string; up: 
         const before = old.get(urn);
         const custom = req.getCustom() as boolean;
         const inputs: Props = Object.fromEntries(Object.entries(req.getObject()?.toJavaScript() ?? {}).map(([k, v]) => [k, withHash(v)]));
-        const ignore = req.getIgnorechangesList() as string[];
-        const no = await judge(type, name, rpc.deserializeProperties(req.getObject() ?? struct.Struct.fromJavaScript({})), ignore);
+        // The provider's Check.
+        if (type.startsWith("aws:") && inputs.tags !== undefined) inputs.tagsAll = inputs.tags;
+        if (type === "aws:dynamodb/table:Table") inputs.tableClass = "STANDARD";
+        const ignore = req.getIgnorechangesList() as string[], protect = req.getProtect() === true;
+        const no = await judge(type, name, rpc.deserializeProperties(req.getObject() ?? struct.Struct.fromJavaScript({})), ignore, protect);
         if (no !== "") refused.push(no);
         requests.set(`${type}::${name}`, req);
         // The engine: an ignored input keeps the state's value, or is left out if that has none.
         if (before !== undefined) for (const k of ignore) { if (before.inputs[k] === undefined) delete inputs[k]; else inputs[k] = before.inputs[k]; }
         const propertyDependencies: Record<string, string[]> = {};
         req.getPropertydependenciesMap().forEach((v: any, k: string) => { if (v.getUrnsList().length > 0) propertyDependencies[k] = v.getUrnsList(); });
-        const state: State = { urn, type, custom, parent: req.getParent(), provider: req.getProvider(), dependencies: req.getDependenciesList(), propertyDependencies, inputs };
+        const state: State = { urn, type, custom, parent: req.getParent(), provider: req.getProvider(), protect, dependencies: req.getDependenciesList(), propertyDependencies, inputs };
         const response = new resproto.RegisterResourceResponse();
         response.setUrn(urn);
         const answer = (id: string | undefined, outputs: Props) => {
@@ -207,6 +214,7 @@ async function program(args: { program: string; state: string; out: string; up: 
         const op = before === undefined ? "create" : changed.length === 0 ? "same" : forced.length === 0 ? "update" : "replace";
         const birth = made(type, name, inputs, times + 1);
         if (op === "replace") {
+            if (before!.protect) refused.push(`the engine: ${keyOf(state)} is protected and would be replaced`);
             // delete-before-replace: the old one goes first.
             const [gone, fresh, replaced] = [{ op: "delete-replaced", urn, oldState: before }, { op: "create-replacement", urn, oldState: before, newState: state }, { op: "replace", urn, oldState: before, newState: state }];
             steps.push(...(req.getDeletebeforereplace() ? [gone, replaced, fresh] : [fresh, replaced, gone]));
@@ -231,9 +239,12 @@ async function program(args: { program: string; state: string; out: string; up: 
         const at = c.key.lastIndexOf("::"), req = requests.get(c.key);
         const props = { ...(req === undefined ? {} : rpc.deserializeProperties(req.getObject())), ...c.change };
         for (const k of Object.keys(c.change)) if (c.change[k] === null) delete props[k];
-        cases[c.what] = await judge(c.key.slice(0, at), c.key.slice(at + 2), props, c.ignoreChanges ?? req?.getIgnorechangesList() ?? []);
+        cases[c.what] = await judge(c.key.slice(0, at), c.key.slice(at + 2), props, c.ignoreChanges ?? req?.getIgnorechangesList() ?? [], c.protect ?? req?.getProtect() === true);
     }
-    if (args.targets === undefined) for (const [urn, s] of old) if (!next.has(urn)) steps.push({ op: "delete", urn, oldState: s });
+    if (args.targets === undefined) for (const [urn, s] of old) if (!next.has(urn)) {
+        if (s.protect) refused.push(`the engine: ${keyOf(s)} is protected and would be deleted`);
+        steps.push({ op: "delete", urn, oldState: s });
+    }
     if (args.targets !== undefined) for (const [urn, s] of old) if (!next.has(urn)) next.set(urn, s);
     const run: Run = { plan: { steps, diagnostics: [] }, state: [...next.values()], refused, cases };
     fs.writeFileSync(args.out, JSON.stringify(run));
@@ -242,13 +253,13 @@ async function program(args: { program: string; state: string; out: string; up: 
 // ---- the test ----
 
 const PEERING = "pcx-0123456789abcdef0";
-/** The bastion's lines of a settings file. */
-const BASTION: Readonly<Record<string, string>> = { BASTION_PEERING: PEERING, BASTION_IPV6: "2001:db8:1:2::10", BASTION_IPV4: "203.0.113.10", BASTION_USER: "tunnel", BASTION_PORT: "8022" };
+/** What the bastion's deploy writes down: its connections by the peer's name, its two addresses, and more that ai-env does not read. */
+const BASTION = { bastionIpv6: "2001:db8:1:2::10", bastionIpv4: "203.0.113.10", peeringConnectionIds: { "ai-env": PEERING, other: "pcx-0a1b2c3d" }, subnetIpv6Cidr: "2001:db8:1:2::/64" };
 const POLICIES = ["ai-env-deploy", "ai-env-deploy-egress", "ai-env-deploy-dns", "ai-env-deployer", "ai-env-ops"];
 
 interface Settings {
     entrances: Entrances;
-    bastion?: Readonly<Record<string, string>>;
+    bastion?: Readonly<Props>;
     messenger?: boolean;
 }
 /** A copy of the program with its artifacts: `build` changes the relay's binary and unit, as new code does. */
@@ -334,15 +345,17 @@ class Test {
         return file;
     }
 
-    settings(s: Settings): string {
-        return ["BUDGET_EMAIL=you@example.com", ...(s.messenger ? ["MESSENGER=on"] : []), ...Object.entries(s.bastion ?? {}).map(([k, v]) => `${k}=${v}`), ...(s.entrances === "done" ? [] : [`RELAY_ENTRANCES=${s.entrances}`])].join("\n") + "\n";
+    /** The stack's config with these settings, as the engine hands it to a program and writes it into a plan. */
+    config(s: Settings): Record<string, string> {
+        const bastion = s.bastion === undefined ? {} : { bastion: { outputs: this.write("bastion.json", JSON.stringify(s.bastion)), peer: "ai-env", user: "tunnel", port: 8022 } };
+        const relay = { ...(s.entrances === "done" ? {} : { entrances: s.entrances }), ...bastion };
+        return { [SETTINGS]: JSON.stringify({ budget: { email: "you@example.com" }, ...(s.messenger ? { messenger: true } : {}), relay }) };
     }
 
     run(what: string, at: Checkout, state: State[], s: Settings, more: { up?: boolean; targets?: string[]; cases?: GuardCase[]; ami?: string } = {}): Run {
-        fs.writeFileSync(path.join(at.dir, "config", "dev.env"), this.settings(s));
         const out = path.join(this.out, "run.json");
         fs.rmSync(out, { force: true });
-        const args = this.write("args.json", JSON.stringify({ program: at.dir, state: this.write("state.json", JSON.stringify(state)), out, up: false, cases: [], ami: "ami-1", ...more }));
+        const args = this.write("args.json", JSON.stringify({ program: at.dir, config: this.config(s), state: this.write("state.json", JSON.stringify(state)), out, up: false, cases: [], ami: "ami-1", ...more }));
         const r = node(this.out, [path.join(this.out, "today/scripts/plans-test.js"), "program", args], { AI_ENV_REPO_ROOT: at.root, HOME: this.out });
         if (r.status !== 0 || !fs.existsSync(out)) throw new Error(`${what}: the program ended with ${String(r.status)}: ${r.text.slice(0, 3000)}`);
         return JSON.parse(fs.readFileSync(out, "utf-8")) as Run;
@@ -350,9 +363,8 @@ class Test {
 
     /** What check-plan.ts says of a plan: "" when it takes it. */
     judge(plan: Plan, s: Settings, dir = path.join(this.out, "today")): string {
-        const file = this.write("judge.env", this.settings(s));
         const r = node(this.out, [path.join(this.out, "today/scripts/check-plan.js"), "--mode", "none", "--account-id", ACCOUNT, "--egress-config", path.join(dir, "egress-config.json"),
-            "--image-config", path.join(dir, "image-config.json"), "--stack-env", file], {}, this.write("judged.json", JSON.stringify(plan)));
+            "--image-config", path.join(dir, "image-config.json")], {}, this.write("judged.json", JSON.stringify({ ...plan, config: this.config(s) })));
         if (r.status !== 0 && r.status !== 1) return `check-plan ended with ${String(r.status)}: ${r.text}`;
         return r.status === 0 ? "" : r.text.slice(r.text.indexOf("check-plan: the plan does not match"));
     }
@@ -406,7 +418,12 @@ const MESSENGER_PARTS = [
 ].map((type) => `${type}::${M}`).concat("aws:cloudwatch/logGroup:LogGroup::messenger-log-group", "aws:iam/role:Role::ai-env-relay-messenger", "aws:iam/rolePolicy:RolePolicy::ai-env-relay-messenger",
     MESSENGER_IN, `${T_INGRESS}::${OWN}-from-ai-env-vm-egress-tcp-8443`);
 
-/** A word of data/tools/private-relay.sh: a new setting, planned, judged and deployed. */
+/** What Pulumi must refuse to replace or delete, written out by hand. */
+const PROTECTED = [
+    "aws:ec2/vpc:Vpc::ai-env-egress", VM_SUBNET, CONNECTOR, `aws:dynamodb/table:Table::${M}`, ...["ai-env-artifacts", "ai-env-transcripts", M].map((name) => `aws:s3/bucket:Bucket::${name}`),
+];
+
+/** A new setting, planned, judged and deployed. */
 interface Word {
     plan: Plan;
     state: State[];
@@ -440,6 +457,9 @@ function word(t: Test, name: string, at: Checkout, from: State[], settings: Sett
     equal(`${name}: refused by the guard in the deploy`, up.refused, []);
     return { plan, state: up.state, settings };
 }
+
+/** A state after `pulumi state unprotect --all`. */
+const unprotected = (state: State[]): State[] => state.map((s) => ({ ...s, protect: false }));
 
 /** The outputs that differ between two states, by name. */
 const changedOutputs = (a: State[], b: State[]) => list([...new Set([...Object.keys(outputs(a)), ...Object.keys(outputs(b))])].filter((k) => !same(outputs(a)[k], outputs(b)[k])));
@@ -502,6 +522,9 @@ const WRONG: Wrong[] = [
         : { what: "the VMs' rule to another address of the relay's network", key: VM_RULE, change: () => ({ cidrIpv4: "10.42.2.21/32" }), guard: "VM security group allows exactly", plan: "VM security group allows exactly" },
     { what: "the peering connection of another id", key: ACCEPTER, change: () => ({ vpcPeeringConnectionId: "pcx-0fedcba9876543210" }), guard: "vpcPeeringConnectionId must be", plan: "the bastion's connection vpcPeeringConnectionId" },
     { what: "another setting of the peering connection", key: ACCEPTER, change: () => ({ accepter: { allowRemoteVpcDnsResolution: true } }), guard: "input accepter is outside", plan: "input accepter must be unset" },
+    { what: "another tag of the provider's on the peering connection", key: ACCEPTER, change: (i) => ({ tagsAll: { ...(i.tagsAll as Props), Owner: "other" } }), plan: "is not its tags" },
+    { what: "another tag of the provider's on the messenger's table", key: `aws:dynamodb/table:Table::${M}`, change: (i) => ({ tagsAll: { ...(i.tagsAll as Props), Owner: "other" } }), plan: "is not its tags" },
+    { what: "the messenger's table with a stream", key: `aws:dynamodb/table:Table::${M}`, change: () => ({ streamEnabled: true }), guard: "input streamEnabled is outside", plan: "input streamEnabled must be unset" },
     { what: "IPv6 for the proxy's subnet", key: `${T_SUBNET}::ai-env-egress-proxy`, change: () => ({ ipv6CidrBlock: "2001:db8:1234:5600::/64" }), guard: "input ipv6CidrBlock is outside", plan: "input ipv6CidrBlock must be unset" },
     { what: "the relay's network for the VMs' subnet", key: VM_SUBNET, change: () => ({ ipv6CidrBlock: RELAY_64 }), guard: "is not the egress ipv6:vms", plan: `is not ${VMS_64}` },
     { what: "public addresses in the relay's subnet", key: `${T_SUBNET}::ai-env-egress-relay`, change: () => ({ mapPublicIpOnLaunch: true }), guard: "mapPublicIpOnLaunch must be false", plan: "subnet ai-env-egress-relay mapPublicIpOnLaunch" },
@@ -536,6 +559,8 @@ function guardCases(t: Test, at: Checkout, both: Word, network: Word, wanted: (w
     for (const [part, key] of [["instance", `${T_INSTANCE}::ai-env-relay`], ["boot script", `${T_OBJECT}::relay-boot`], ["binary", `${T_OBJECT}::relay-artifact`], ["parameter", `${T_PARAMETER}::ai-env-relay-artifact`]]) {
         cases.push({ what: `the old relay's ${part} not frozen`, key, change: {}, ignoreChanges: [], says: "ignoreChanges must be exactly" });
     }
+    for (const key of PROTECTED) cases.push({ what: `unprotected: ${key}`, key, change: {}, protect: false, says: "protect is missing" });
+    for (const key of [`${T_INSTANCE}::ai-env-relay`, `${T_EIP}::ai-env-relay`, PRIVATE_INSTANCE, `${T_SUBNET}::ai-env-egress-relay`]) cases.push({ what: `protected: ${key}`, key, change: {}, protect: true, says: "protect is refused" });
     cases.push({ what: "the private relay frozen", key: PRIVATE_INSTANCE, change: {}, ignoreChanges: ["ami", "userData"], says: "ignoreChanges must be exactly [ami]" });
     cases.push({ what: "the private relay's binary frozen", key: BINARY_PARAMETER, change: {}, ignoreChanges: ["insecureValue"], says: "ignoreChanges must be exactly []" });
     // What a stack does not have at a step: there the inventory refuses it.
@@ -550,7 +575,7 @@ function guardCases(t: Test, at: Checkout, both: Word, network: Word, wanted: (w
 }
 
 /** Each wrong thing in a plan, and the plans that no program makes by itself: a step skipped, an old part touched, a delete too many. */
-function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering" | "relay" | "vms" | "close" | "clean" | "fresh", Word>, wanted: (what: string) => boolean): void {
+function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering" | "relay" | "vms" | "close" | "clean" | "move" | "finish" | "fresh", Word>, wanted: (what: string) => boolean): void {
     const cases: PlanCase[] = WRONG.filter((x) => x.plan !== undefined).map((x) => ({
         what: x.what, plan: w.vms.plan, settings: w.vms.settings, says: x.plan!,
         change: (p) => {
@@ -563,18 +588,17 @@ function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering"
     const setting = (p: Plan, v: string | undefined) => { const s = p.steps.find((x) => x.newState?.type === STACK)!.oldState!; s.outputs = { ...s.outputs, relayEntrances: v }; if (v === undefined) delete s.outputs.relayEntrances; };
     const gone = (key: string, from: Word): Step => ({ op: "delete", urn: `urn:pulumi:dev::ai-env::${key}`, oldState: from.state.find((s) => keyOf(s) === key) ?? ({ type: key.slice(0, key.lastIndexOf("::")) } as State) });
     // The order of the settings, from the output of the last deploy.
-    add("private straight from both", w.close, "goes from both to private: one step", (p) => setting(p, "both"));
-    add("done straight from moved", w.clean, "goes from moved to done: one step", (p) => setting(p, "moved"));
-    add("back from private to both", w.vms, "goes from private to both: one step", (p) => setting(p, "private"), { ...w.vms.settings, entrances: "both" });
-    add("back from moved to public", w.peering, "goes from moved to public: one step", (p) => setting(p, "moved"));
+    add("private straight from both", w.close, "goes from both to private, which is no step", (p) => setting(p, "both"));
+    add("private straight from public", w.close, "goes from public to private, which is no step", (p) => setting(p, "public"));
+    add("finished straight from public", w.clean, "goes from public to done, which is no step", (p) => setting(p, "public"));
+    add("finished straight from both", w.clean, "goes from both to done, which is no step", (p) => setting(p, "both"));
+    add("back from private to both", w.vms, "goes from private to both, which is no step", (p) => setting(p, "private"), { ...w.vms.settings, entrances: "both" });
     add("back from done to private", w.close, "there is no way back", (p) => { setting(p, "done"); p.steps = p.steps.filter((s) => s !== stepOf(p, `${T_EIP}::ai-env-relay`)); });
-    add("moved on a stack from before the setting", w.vms, "goes from public to moved: one step", (p) => setting(p, undefined));
     add("a setting that is none", w.vms, "none of public, both", (p) => setting(p, "open"));
     add("a new stack with the old relay", { ...w.network, plan: { steps: w.network.plan.steps.map((s) => ({ op: "create", urn: s.urn, newState: s.newState })), diagnostics: [] } }, "this stack never had the old relay", () => undefined);
     // What a step needs, whatever the output says.
     add("private without the private relay's instance", w.close, "does not have the private relay's instance", (p) => { const s = stepOf(p, PRIVATE_INSTANCE); s.op = "create"; delete s.oldState; });
     add("both without the old relay's instance", w.relay, "does not have the old relay's instance", (p) => { const s = stepOf(p, `${T_INSTANCE}::ai-env-relay`); s.op = "create"; delete s.oldState; });
-    add("finished while the public way in is open", w.clean, "shut the old relay's public way in first", (p) => p.steps.push(gone(OLD_DOOR, w.vms)));
     // The old relay's parts.
     for (const key of [...OLD_PARTS, OLD_DOOR]) {
         add(`an old part updated: ${key}`, w.vms, `${key.replace("::", " ")}: a update step on a part of the old relay`, (p) => { stepOf(p, key).op = "update"; });
@@ -588,9 +612,11 @@ function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering"
     });
     add("the old relay's parameter with another name in SSM", w.network, "a replace step on a part of the old relay", (p) => { const s = stepOf(p, `${T_PARAMETER}::ai-env-relay-artifact`); s.op = "replace"; s.newState!.inputs.name = "/ai-env/relay/other"; });
     // Deletes and replacements outside the step.
-    add("the old instance deleted before the last step", w.close, "a delete step, which is none of RELAY_ENTRANCES=private", (p) => { stepOf(p, `${T_INSTANCE}::ai-env-relay`).op = "delete"; });
+    add("the old instance deleted before the last step", w.close, "a delete step, which is none of relay.entrances private", (p) => { stepOf(p, `${T_INSTANCE}::ai-env-relay`).op = "delete"; });
     add("the proxy deleted", w.clean, "a delete step, which is none of a stack without", (p) => { stepOf(p, `${T_INSTANCE}::ai-env-egress-proxy`).op = "delete"; });
     add("the messenger turned off on a finished stack", w.clean, "a delete step, which is none of a stack without", (p) => p.steps.push(gone(`aws:dynamodb/table:Table::${M}`, w.clean)));
+    for (const key of PROTECTED) add(`not protected: ${key}`, w.fresh, `${key.replace("::", " ")}: not protected`, (p) => { stepOf(p, key).newState!.protect = false; });
+    add("the old relay protected", w.vms, "aws:ec2/eip:Eip ai-env-relay: protected (it must go", (p) => { stepOf(p, `${T_EIP}::ai-env-relay`).newState!.protect = true; });
     add("a resource that the stack must not have", w.vms, "not in the stack inventory: ai-env-other", (p) => {
         const s = stepOf(p, VM_RULE), urn = s.urn.replace(nameOf(VM_RULE), "ai-env-other");
         p.steps.push({ op: "create", urn, newState: { ...s.newState!, urn } });
@@ -625,10 +651,10 @@ function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering"
         const line = said.split("\n").find((l) => l.includes(c.says));
         check(`the plan check: ${c.what}`, line !== undefined, () => `expected ${JSON.stringify(c.says)}\ngot      ${JSON.stringify(said.slice(0, 900))}`);
     }
-    // A worker that left WORKERS takes its role along: a documented step that is no part of the way.
+    // A worker that left the settings takes its role along: a documented step that is no part of the way.
     const p = copyOf(w.vms.plan);
     for (const type of ["aws:iam/role:Role", "aws:iam/rolePolicy:RolePolicy"]) p.steps.push(gone(`${type}::ai-env-worker-a`, w.vms));
-    if (wanted("a worker that left")) equal("the plan check: a worker that left WORKERS", t.judge(p, w.vms.settings), "");
+    if (wanted("a worker that left")) equal("the plan check: a worker that left the settings", t.judge(p, w.vms.settings), "");
     // An interrupted step is done again, or undone.
     const again = copyOf(w.close.plan);
     again.steps = again.steps.filter((s) => s.op !== "delete");
@@ -637,16 +663,26 @@ function planCases(t: Test, w: { start: State[] } & Record<"network" | "peering"
     const [stay, last] = [copyOf(again), copyOf(w.clean.plan)];
     for (const q of [stay, last]) setting(q, "done");
     if (wanted("the last step not made yet")) equal("the plan check: back after deploy-policies of the last step", [t.judge(stay, w.close.settings), t.judge(last, w.clean.settings)], ["", ""]);
+    // The same of the two direct steps: the output says where the stack shall stand, and nothing is made or gone yet.
+    const [move, finish] = [copyOf(w.move.plan), copyOf(w.finish.plan)];
+    setting(move, "moved");
+    setting(finish, "done");
+    if (wanted("a direct step not made yet")) equal("the plan check: a direct step after its deploy-policies", [t.judge(move, w.move.settings), t.judge(finish, w.finish.settings)], ["", ""]);
     console.log(`the plan check: ${chosen.length} wrong plans`);
 }
 
-/** The spec and the settings, before any resource exists: each wrong thing that assertEgressSpec, relayWay and ipv6Plan have to refuse. */
+/** The spec and the settings, before any resource exists: each wrong thing that assertEgressSpec, readSettings and ipv6Plan have to refuse. */
 function specCases(out: string, wanted: (what: string) => boolean): void {
     const cfg = loadEgressConfig(path.join(out, "today", "egress-config.json"));
     const refusal = (f: () => unknown): string => { try { f(); return ""; } catch (e) { return (e as Error).message; } };
-    const file = "dev.env";
-    const settings = (e: Record<string, string>) => relayWay(e, file);
-    const both = settings({ ...BASTION, RELAY_ENTRANCES: "both" });
+    const outputs = path.join(out, "bastion.json");
+    const TUNNEL = { outputs, peer: "ai-env", user: "tunnel", port: 8022 };
+    /** The way of a stack with this `relay`, after a deploy of the bastion that wrote `wrote`. */
+    const settings = (relay: unknown, wrote: unknown = BASTION) => {
+        fs.writeFileSync(outputs, JSON.stringify(wrote));
+        return readSettings({ budget: { email: "you@example.com" }, relay }, out).way;
+    };
+    const both = settings({ entrances: "both", bastion: TUNNEL });
     const refused = (what: string, says: string, f: () => unknown) => {
         if (!wanted(what)) return;
         const said = refusal(f);
@@ -663,6 +699,8 @@ function specCases(out: string, wanted: (what: string) => boolean): void {
             for (const vmNetwork of ["DualStack", "IPv4"] as const) equal(`the spec: ${entrances}, ${vmNetwork}, messenger ${String(messenger)}`, refusal(() => assertEgressSpec(egressSpec({ ...cfg, vmNetwork }, messenger, { ...both, entrances }))), "");
         }
     }
+    equal("the steps that one deploy may take", WAY.flatMap((a) => WAY.filter((b) => a !== b && isStep(a, b)).map((b) => `${a}>${b}`)),
+        ["public>both", "public>moved", "both>public", "both>moved", "moved>public", "moved>both", "moved>private", "moved>done", "private>moved", "private>done", "done>private"]);
     const tcp = (direction: "ingress" | "egress", port: number, cidr: string) => ({ direction, protocol: "tcp" as const, port, peer: { cidr }, description: "x" });
     spec("a third way into the private relay", "takes nothing from anywhere", (s) => s.securityGroups.private.rules.push(tcp("ingress", 7443, "::/0")));
     spec("the VMs to the private relay's network", "one address", (s) => s.securityGroups.vm.rules.push(tcp("egress", 7443, "10.42.2.0/24")));
@@ -672,12 +710,12 @@ function specCases(out: string, wanted: (what: string) => boolean): void {
     spec("a route for the VMs", "the VM route table must have no route", (s) => s.routeTables.vms.routes.push({ cidr: "::/0", target: "eigw" }));
     spec("a rule of the private relay left out", "must have exactly", (s) => { s.securityGroups.private.rules.pop(); });
     spec("a rule of the VMs' group twice", "lists a rule twice", (s) => { s.securityGroups.vm.rules.push(s.securityGroups.vm.rules[0]); });
-    spec("the parts of another step", "are not those of RELAY_ENTRANCES", (s) => { s.parts = { ...s.parts, oldDoor: false }; });
+    spec("the parts of another step", "are not those of relay.entrances", (s) => { s.parts = { ...s.parts, oldDoor: false }; });
     spec("no old relay's group while it runs", "exactly while the old relay is", (s) => { delete s.securityGroups.relay; });
     spec("a bastion inside a private network", "is not a global IPv6 address", () => undefined, { entrances: "both", bastion: { ...both.bastion!, ipv6: "fd00::1" } });
     spec("both relays without a bastion", "needs the bastion", () => undefined, { entrances: "both" });
     spec("a wider network ACL", "network ACL must allow exactly", (s) => s.nacl.egress.push({ ruleNo: 130, protocol: "tcp", action: "allow", cidr: "::/0", fromPort: 443, toPort: 443 }));
-    refused("the messenger on the old relay", "MESSENGER", () => assertEgressSpec(egressSpec(cfg, true, { ...both, entrances: "public" })));
+    refused("the messenger on the old relay", "messenger true with relay.entrances public", () => assertEgressSpec(egressSpec(cfg, true, { ...both, entrances: "public" })));
     config("the relay's address in another subnet", "relayPrivateIp 10.42.1.20 is not inside relaySubnetCidr", { relayPrivateIp: "10.42.1.20" });
     config("an address of the relay's that AWS keeps", "is reserved by AWS", { relayPrivateIp: "10.42.2.3" });
     config("the messenger's port for the relay", "is the messenger's port", { relayPort: 8443 });
@@ -686,19 +724,29 @@ function specCases(out: string, wanted: (what: string) => boolean): void {
     config("a resolver that is no IPv6 address", "relayResolvers6 1.1.1.1 is not a global IPv6 address", { relayResolvers6: ["2606:4700:4700::1111", "1.1.1.1"] });
     config("a third kind of VM network", "vmNetwork", { vmNetwork: "IPv6" as never });
 
-    const bastion = (change: Record<string, string>) => () => settings({ ...BASTION, RELAY_ENTRANCES: "both", ...change });
-    equal("the settings: finished without a line", settings({}), { entrances: "done" });
-    refused("a misspelled setting", "RELAY_ENTRANCES=Both is none of", bastion({ RELAY_ENTRANCES: "Both" }));
-    refused("an empty setting", "RELAY_ENTRANCES= is none of", bastion({ RELAY_ENTRANCES: "" }));
-    refused("both without a bastion", "needs the bastion", () => settings({ RELAY_ENTRANCES: "both" }));
-    refused("four of the bastion's five lines", "BASTION_PORT missing", () => settings(Object.fromEntries(Object.entries(BASTION).filter(([k]) => k !== "BASTION_PORT"))));
-    refused("a bastion's network", "BASTION_IPV6", bastion({ BASTION_IPV6: "2001:db8:1:2::/64" }));
-    refused("a private address for the bastion", "BASTION_IPV6", bastion({ BASTION_IPV6: "fd00::1" }));
-    refused("a long form of the bastion's address", "BASTION_IPV6", bastion({ BASTION_IPV6: "2001:db8:1:2:0::10" }));
-    refused("a private IPv4 address for the bastion", "BASTION_IPV4", bastion({ BASTION_IPV4: "10.0.0.1" }));
-    refused("no peering connection", "BASTION_PEERING", bastion({ BASTION_PEERING: "vpc-0123456789abcdef0" }));
-    refused("a login with a blank", "BASTION_USER", bastion({ BASTION_USER: "a b" }));
-    refused("another port of the bastion", "BASTION_PORT", bastion({ BASTION_PORT: "22" }));
+    const bastion = (change: Props, wrote: Props = {}) => () => settings({ entrances: "both", bastion: { ...TUNNEL, ...change } }, { ...BASTION, ...wrote });
+    equal("the settings: the bastion, as its deploy wrote it down", both, { entrances: "both", bastion: { peering: PEERING, ipv6: "2001:db8:1:2::10", ipv4: "203.0.113.10", user: "tunnel", port: 8022 } });
+    equal("the settings: finished without relay.entrances", [settings({}), settings(undefined)], [{ entrances: "done" }, { entrances: "done" }]);
+    const ENTRANCES_AT = `${SETTINGS}.relay.entrances: `, BASTION_AT = `${SETTINGS}.relay.bastion`, OUTPUTS_AT = `${BASTION_AT}.outputs: ${outputs}`;
+    refused("a misspelled setting", `${ENTRANCES_AT}"Both" is none of`, () => settings({ entrances: "Both", bastion: TUNNEL }));
+    refused("an empty setting", `${ENTRANCES_AT}"" is none of`, () => settings({ entrances: "", bastion: TUNNEL }));
+    refused("a setting without its value", `${ENTRANCES_AT}null is none of`, () => settings({ entrances: null, bastion: TUNNEL }));
+    refused("the word for finished", `${ENTRANCES_AT}"done" is none of`, () => settings({ entrances: "done", bastion: TUNNEL }));
+    refused("both without a bastion", `${BASTION_AT}: is missing, and ${SETTINGS}.relay.entrances "both" needs it`, () => settings({ entrances: "both" }));
+    refused("three of the bastion's four settings", `${BASTION_AT}: port missing`, bastion({ port: undefined }));
+    refused("an address of the bastion as a setting", `${BASTION_AT}.ipv6: no such setting`, bastion({ ipv6: "2001:db8:1:2::10" }));
+    refused("a login with a blank", `${BASTION_AT}.user: "a b" is not a login name`, bastion({ user: "a b" }));
+    refused("another port of the bastion", `${BASTION_AT}.port: 22 is neither 443 nor 8022`, bastion({ port: 22 }));
+    refused("a port as a text", `${BASTION_AT}.port: "8022" is neither`, bastion({ port: "8022" }));
+    refused("outputs that are not there", `${BASTION_AT}.outputs: ${path.join(out, "gone.json")} cannot be read`, bastion({ outputs: "gone.json" }));
+    refused("a peer that the bastion does not know", `${OUTPUTS_AT} has no peeringConnectionIds.aienv: deploy the bastion first`, bastion({ peer: "aienv" }));
+    refused("a peer that only looks like one", `${OUTPUTS_AT} has no peeringConnectionIds.constructor`, bastion({ peer: "constructor" }));
+    refused("a bastion without an address yet", `${OUTPUTS_AT} has no bastionIpv6: deploy the bastion first`, bastion({}, { bastionIpv6: null }));
+    refused("a bastion's network", `${OUTPUTS_AT}: bastionIpv6`, bastion({}, { bastionIpv6: "2001:db8:1:2::/64" }));
+    refused("a private address for the bastion", `${OUTPUTS_AT}: bastionIpv6`, bastion({}, { bastionIpv6: "fd00::1" }));
+    refused("a long form of the bastion's address", `${OUTPUTS_AT}: bastionIpv6`, bastion({}, { bastionIpv6: "2001:db8:1:2:0::10" }));
+    refused("a private IPv4 address for the bastion", `${OUTPUTS_AT}: bastionIpv4`, bastion({}, { bastionIpv4: "10.0.0.1" }));
+    refused("no peering connection", `${OUTPUTS_AT}: peeringConnectionIds.ai-env "vpc-0123456789abcdef0" is not`, bastion({}, { peeringConnectionIds: { "ai-env": "vpc-0123456789abcdef0" } }));
     equal("the plan of the VPC's block", ipv6Plan(BLOCK), { vms: VMS_64, relay: RELAY_64, address: "2001:db8:1234:5602::20" });
     for (const block of ["2001:db8:1234:5600::/64", "2001:db8:1234:5601::/56", "2001:db8:1234:5600::", "10.42.0.0/16"]) refused(`the block ${block}`, "is not an IPv6 /56", () => ipv6Plan(block));
 
@@ -735,6 +783,9 @@ function test(out: string, repo: string, only: string[]): void {
     const bastion = BASTION, on = { bastion, messenger: true };
     const [address, publicIp] = ["2001:db8:1234:5602::20", "198.51.100.20"];
 
+    // That program reads its settings from a file.
+    fs.writeFileSync(path.join(live.dir, "config", "dev.env"), "BUDGET_EMAIL=you@example.com\n");
+
     console.log("the words, forward:");
     const start = t.run("live", live, [], { entrances: "done" }, { up: true });
     equal("live: resources", start.state.length, 95);
@@ -764,7 +815,7 @@ function test(out: string, repo: string, only: string[]): void {
     equal("close: only one output changes", changedOutputs(vms.state, close.state), ["relayEntrances"]);
     const spoken = ["relayEntrances", "relayAddress", "relayVmAddress", "relayInstanceId", "relayPrivateIp", "relayOldInstanceId", "relayPublicIp", "bastionIpv6", "bastionPort"];
     const [oldId, newId] = ["Instance-ai-env-relay-1", "Instance-ai-env-private-relay-1"];
-    const door6 = [BASTION.BASTION_IPV6, 8022];
+    const door6 = [BASTION.bastionIpv6, 8022];
     equal("network: outputs", pick(network.state, ...spoken), ["public", address, null, oldId, "10.42.0.20", null, publicIp, null, null]);
     equal("peering: outputs", pick(peering.state, ...spoken), ["public", address, null, oldId, "10.42.0.20", null, publicIp, ...door6]);
     equal("relay: outputs", pick(relay.state, ...spoken), ["both", address, "10.42.0.20:7443", newId, "10.42.2.20", oldId, publicIp, ...door6]);
@@ -781,9 +832,22 @@ function test(out: string, repo: string, only: string[]): void {
     const back = word(t, "back, from private to moved", today, close.state, { entrances: "moved", ...on }, { create: [OLD_DOOR], total: 130 }, OLD_PARTS);
     const back2 = word(t, "back, from moved to both", today, back.state, { entrances: "both", ...on }, { total: 130 }, old);
     equal("back, from moved to both: only two outputs change", changedOutputs(back.state, back2.state), ["relayEntrances", "relayVmAddress"]);
-    word(t, "back, from both to public", today, back2.state, { entrances: "public", bastion }, {
-        delete: [...SERVER_PARTS, ...VMS.rules, ...MESSENGER_PARTS], update: bothUpdates, total: 110,
+    const withdrawn = { delete: [...SERVER_PARTS, ...VMS.rules, ...MESSENGER_PARTS], update: bothUpdates, total: 110 };
+    word(t, "back, from both to public", today, unprotected(back2.state), { entrances: "public", bastion }, withdrawn, old);
+
+    console.log("in two deploys:");
+    const move = word(t, "public to moved", today, network.state, { entrances: "moved", ...on }, {
+        create: [ACCEPTER, HTTPS_IN, ...SERVER_PARTS, ...VMS.rules, ...MESSENGER_PARTS], update: [RELAY_ROUTES, ...bothUpdates], total: 130,
     }, old);
+    word(t, "the same again", today, move.state, move.settings, { total: 130 }, old);
+    equal("public to moved: the same stack as by single steps", move.state, vms.state);
+    const finish = word(t, "moved to finished", today, move.state, { entrances: "done", ...on }, { update: [VM_NACL, RELAY_ROLE_POLICY, OPS], delete: old, total: 115 }, []);
+    word(t, "the same again", today, finish.state, finish.settings, { total: 115 }, []);
+    equal("moved to finished: the same stack as by single steps", finish.state, clean.state);
+    // What the messenger holds does not go by a setting: Pulumi refuses, until somebody lifts the protection of these two.
+    const stores = [`aws:dynamodb/table:Table::${M}`, `aws:s3/bucket:Bucket::${M}`];
+    equal("moved to public: refused by Pulumi", t.run("moved to public", today, move.state, { entrances: "public", bastion }).refused.sort(), stores.map((k) => `the engine: ${k} is protected and would be deleted`).sort());
+    word(t, "moved to public", today, unprotected(move.state), { entrances: "public", bastion }, withdrawn, old);
 
     console.log("a finished stack:");
     // New code: another binary, another unit in the boot script. The image that AWS now offers is another one too, and changes nothing.
@@ -795,7 +859,7 @@ function test(out: string, repo: string, only: string[]): void {
     const addresses = (state: State[]) => state.filter((s) => keyOf(s) === PRIVATE_INSTANCE).map((s) => [s.inputs.privateIp, s.inputs.ipv6Addresses, s.inputs.ami]);
     equal("new code: both addresses and the image are the same", [addresses(fresh.state), addresses(clean.state)], Array(2).fill([["10.42.2.20", [address], "ami-1"]]));
     equal("new code: another instance", pick(fresh.state, "relayInstanceId"), ["Instance-ai-env-private-relay-2"]);
-    const elsewhere = { ...BASTION, BASTION_PEERING: "pcx-0fedcba9876543210", BASTION_IPV6: "2001:db8:9:2::10", BASTION_IPV4: "203.0.113.20" };
+    const elsewhere = { bastionIpv6: "2001:db8:9:2::10", bastionIpv4: "203.0.113.20", peeringConnectionIds: { "ai-env": "pcx-0fedcba9876543210" } };
     word(t, "another bastion", today, clean.state, { entrances: "done", bastion: elsewhere, messenger: true }, {
         replace: [ACCEPTER, PRIVATE_INSTANCE, BOOT], update: [RELAY_ROUTES, HTTPS_IN, MESSENGER_IN, OPS], total: 115,
     }, []);
@@ -813,7 +877,7 @@ function test(out: string, repo: string, only: string[]): void {
     equal("vms with the other network: outputs", pick(vms2.state, "relayVmAddress", "relayAddress"), [two.endpoint, address]);
 
     guardCases(t, today, relay, network, wanted);
-    planCases(t, { start: start.state, network, peering, relay, vms, close, clean, fresh }, wanted);
+    planCases(t, { start: start.state, network, peering, relay, vms, close, clean, move, finish, fresh }, wanted);
     specCases(out, wanted);
 
     console.log(`infra-plans: ${passed} checks passed, ${failures} failed`);

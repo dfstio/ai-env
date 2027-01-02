@@ -483,11 +483,10 @@ fn make_n_of_the_part_b_targets_executes_nothing() {
     assert_eq!(read(&log), "", "make -n ran a tool");
     assert!(!t.path().join("out").exists(), "make -n wrote into IMAGE_OUT");
     let text = stdout(&out);
-    for want in ["pulumi up --stack dev", "creds aws-set --check", "pulumi destroy --stack dev", "infra pin --manifest", "--expect-version \"2.1.283\""] {
+    for want in ["python3 -I deploy.py up --stack dev", "creds aws-set --check", "pulumi destroy --stack dev", "infra pin --manifest", "--expect-version \"2.1.283\""] {
         assert!(text.contains(want), "{want} missing from the dry run: {text}");
     }
-    // runtime-key's lines alone, up to destroy's CONFIRM check: the whole dry run names `encrypt -k` (its first line,
-    // deploy's passphrase check).
+    // runtime-key's lines alone, up to destroy's CONFIRM check.
     let rk = text.lines().skip_while(|l| !l.ends_with("creds aws-set --check")).take_while(|l| !l.contains("= \"destroy-dev\"")).collect::<Vec<_>>().join("\n");
     assert!(!rk.is_empty() && !rk.contains(" -k "), "runtime-key names no keystore key (ai-env run picks the container's): {rk}");
 }
@@ -862,9 +861,9 @@ fn s3_preflight_p12_is_skipped_only_by_a_command_line_expect_build_failure() {
     let (_, env) = preflight(t.path(), &["PHASE=b"], &[("EXPECT_BUILD_FAILURE", "1")]);
     assert_eq!(env, base, "the switch exported in the environment is ignored");
 
-    // `make deploy EXPECT_BUILD_FAILURE=1`: the preflight sub-make inherits it (a dry run).
+    // `make deploy-policies EXPECT_BUILD_FAILURE=1`: the preflight sub-make inherits it (a dry run).
     let bin = bin_with(t.path(), &[]);
-    let dry = |args: &[&str], envs: &[(&str, &str)]| stdout(&make(t.path(), &bin, &["-n", "deploy"]).args(args).envs(envs.iter().copied()).bounded());
+    let dry = |args: &[&str], envs: &[(&str, &str)]| stdout(&make(t.path(), &bin, &["-n", "deploy-policies"]).args(args).envs(envs.iter().copied()).bounded());
     assert!(dry(&["EXPECT_BUILD_FAILURE=1"], &[]).contains("if [ \"1\" = 1 ]; then row \"[-  ]\" \"P12 NOT CHECKED"));
     assert!(dry(&[], &[("EXPECT_BUILD_FAILURE", "1")]).contains("if [ \"\" = 1 ]; then row \"[-  ]\" \"P12 NOT CHECKED"));
 }
@@ -1746,7 +1745,7 @@ fn ops5(t: &Path, bin: &Path, args: &[&str]) -> Command {
 /// passphrase's unseal) and image/Dockerfile.
 fn planted_repo(tmp: &Path, egress_config: bool) -> PathBuf {
     let w = tmp.join("w");
-    let mut files = vec!["Makefile", "infra/infra.mk", "infra/package.json", "infra/image-config.json", "infra/scripts/ops.sh", "infra/scripts/pass-exec.sh", "image/Dockerfile"];
+    let mut files = vec!["Makefile", "infra/infra.mk", "infra/package.json", "infra/image-config.json", "infra/scripts/ops.sh", "infra/scripts/pass-exec.sh", "infra/deploy.py", "image/Dockerfile"];
     if egress_config {
         files.push("infra/egress-config.json");
     }
@@ -1789,12 +1788,6 @@ fn seed_connector(t: &Path, name: &str, states: &str) -> PathBuf {
     d
 }
 
-/// The proxy instance of the stateful aws.
-fn seed_proxy(t: &Path, state: &str) {
-    std::fs::create_dir_all(t.join("aws/proxy")).unwrap();
-    std::fs::write(t.join("aws/proxy/state"), state).unwrap();
-}
-
 /// What `pulumi stack output --json` prints for an S5 stack (fake ids; the hashes made up).
 fn outputs() -> Value {
     json!({
@@ -1829,37 +1822,6 @@ fn with_operators(mut o: Value) -> Value {
     o["deployerUserName"] = json!("ai-env-deployer");
     o["opsUserName"] = json!("ai-env-ops");
     o
-}
-
-/// `o` as an S9 stack exports it: the transcripts bucket, the proxy's S3 gateway endpoint and route table, and the
-/// canonical hashes of the endpoint's and the bucket's policies (fake ids; the hashes made up), which `ai-env infra
-/// status` records and `ai-env egress status` compares with the live store.
-fn with_s9(mut o: Value) -> Value {
-    o["transcriptsBucket"] = json!("ai-env-transcripts-123456789012");
-    o["s3EndpointId"] = json!("vpce-0123456789abcdef0");
-    o["s3EndpointPolicySha256"] = json!("e1".repeat(32));
-    o["transcriptsBucketPolicySha256"] = json!("b1".repeat(32));
-    o["proxyRouteTableId"] = json!("rtb-0a1b2c3d4e5f60002");
-    o
-}
-
-/// state/infra.toml as the real `ai-env infra status --write` renders `o`
-/// (its live reads answered, or refused, by the stateful aws): ops.sh
-/// compares the stack outputs with exactly this format.
-fn write_infra_state(t: &Path, bin_dir: &Path, o: &Value) {
-    let input = t.join("status-in.json");
-    std::fs::write(&input, o.to_string()).unwrap();
-    let mut cmd = Command::new(bin());
-    isolate(&mut cmd, t).env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display())).env("FAKE_AWS_STATE", t.join("aws"));
-    let out = cmd.args(["infra", "status", "--write", "--stack", "dev", "--json-in"]).arg(&input).bounded();
-    assert!(out.status.success() && t.join("bridge/state/infra.toml").is_file(), "{}", all(&out));
-}
-
-/// A state/vms row (only the keys ops.sh reads, as the registry writes them).
-fn vm_row(t: &Path, stem: &str, body: &str) {
-    let dir = t.join("bridge/state/vms");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(format!("{stem}.toml")), body).unwrap();
 }
 
 /// A `pulumi preview --json` plan: one step per (op, type, name), the state a
@@ -1972,29 +1934,16 @@ fn make_n_of_the_s5_targets_names_their_commands_and_runs_nothing() {
     assert!(dry(&["test-aws", "CRED=1"], &[]).contains(&format!("AI_ENV_CREDENTIAL_TESTS=1 {}", cargo("test -p ai-env-cli --features bridge --test aws -- --ignored"))));
     assert!(!dry(&["test-aws"], &[("CRED", "1")]).contains("AI_ENV_CREDENTIAL_TESTS"), "CRED=1 in the environment is ignored");
 
-    // deploy: check-policies, one preview, the gate, then everything that was there, then the S5 steps.
+    // deploy: Pulumi alone. The plan check's one preview is plan-gate's.
     let text = dry(&["deploy"], &[]);
-    let order = [
-        "P16 AWSServiceRoleForLambda",
-        "/bin/bash infra/scripts/check-policies.sh",
-        "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev)",
-        "/bin/bash infra/scripts/ops.sh plan-gate",
-        "/bin/bash infra/scripts/ops.sh snapshot pre-deploy",
-        "pulumi up --stack dev)",
-        "/bin/bash infra/scripts/ops.sh wait",
-        "if [ $st -eq 0 ]; then REGION=eu-central-1",
-        "/bin/bash infra/scripts/ops.sh connector-wait || st=$?; fi;",
-        "if [ $st -eq 0 ]; then after=\"\"; else after=--after-failure; fi;",
-        &format!("{probe_cli} REGION=eu-central-1"),
-        "/bin/bash infra/scripts/ops.sh post-deploy $after; p=$?;",
-        "exit $(( st ? st : p ))",
-    ];
-    let mut last = 0;
-    for want in order {
-        let i = text[last..].find(want).unwrap_or_else(|| panic!("{want} missing (or out of order) in the deploy dry run: {text}")) + last;
-        last = i;
+    let order = ["ops.sh identity deployer deploy", "ops.sh old-relay-file || echo ", "python3 -I deploy.py up --stack dev\n"].map(|want| text.find(want).unwrap_or_else(|| panic!("{want} missing in the deploy dry run: {text}")));
+    assert!(order.is_sorted(), "{text}");
+    for gone in ["P16 AWSServiceRoleForLambda", "check-policies.sh", "pulumi preview", "ops.sh plan-gate", "ops.sh snapshot", "ops.sh wait", "connector-wait", "--yes", "--show-secrets"] {
+        assert!(!text.contains(gone), "{gone} in the deploy dry run: {text}");
     }
-    assert_eq!(text.matches("pulumi preview --json --show-sames").count(), 1, "one preview: {text}");
+    let text = dry(&["plan-gate"], &[]);
+    let order = ["ops.sh old-relay-file || exit 1;", "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev)", "ops.sh plan-gate\n"].map(|want| text.find(want).unwrap_or_else(|| panic!("{want} missing in the plan-gate dry run: {text}")));
+    assert!(order.is_sorted() && text.matches("pulumi preview --json --show-sames").count() == 1, "one preview: {text}");
     assert!(!text.contains("--yes") && !text.contains("--show-secrets"), "{text}");
     assert!(text.contains("printf '%s' \"$plan\" |") && !text.contains("tee") && !text.contains("> \"$plan") && !text.contains("<<<\"$plan\""), "the plan stays in a variable and goes through pipes: {text}");
     assert_eq!(read(&log), "", "make -n ran a tool");
@@ -2161,7 +2110,8 @@ fn the_replacement_guard_names_a_new_relay_and_refuses_a_new_relay_address() {
 
 /// The private relay, N2: while the old relay stands its binary is frozen in the program, so Pulumi reads the file that the
 /// state names, and a checkout without it cannot preview. `ops.sh old-relay-file` brings it back from the artifacts bucket,
-/// only when it is that very binary, and is quiet when nothing is missing; `make deploy` and `make preview` ask it first.
+/// only when it is that very binary, and is quiet when nothing is missing; `make deploy` and `make preview` ask it first, and go on
+/// whatever it says.
 #[test]
 fn the_old_relays_binary_comes_back_before_a_preview() {
     use sha2::{Digest, Sha256};
@@ -2592,7 +2542,7 @@ fn connector_delete_runs_vm_guard_first_waits_until_gone_and_names_the_state_fix
     let text = all(&out);
     assert!(out.status.success() && text.contains("connector-delete: ai-env-egress is gone after"), "{text}");
     assert!(text.contains("connector-delete: identity user/ai-env-deployer (the deployer of stack dev)"), "as the deployer: {text}");
-    assert!(text.contains("cd infra && pulumi state delete '<that urn>' --stack dev"), "{text}");
+    assert!(text.contains("cd infra && pulumi state delete '<that urn>' --force --stack dev"), "{text}");
     let verified = format!("state/egress-verified.toml ({}/state/egress-verified.toml): its records are bound to the deleted connector's Id and no longer admit anything; remove it", t.path().join("bridge").display());
     assert!(text.contains(&verified), "{text}");
     let c = calls(t.path());
@@ -2672,306 +2622,6 @@ fn connector_status_shows_the_connector_the_others_and_the_managed_enis_of_the_v
     std::fs::remove_dir_all(t.path().join("aws/connectors").join(CONNECTOR)).unwrap();
     let out = ops5(t.path(), &bin, &["connector-status"]).bounded();
     assert!(out.status.success() && all(&out).contains("connector-status: no connector ai-env-egress") && all(&out).contains("2 ENI(s) in the VM subnet"), "{}", all(&out));
-}
-
-/// A post-deploy world: the outputs, state/infra.toml rendered from
-/// `recorded` (none: no file), the proxy in `proxy`, the D29 snapshots with
-/// active versions `pre` and `post`, and four state/vms rows.
-fn post_deploy_tree(recorded: Option<&Value>, proxy: &str, pre: &str, post: &str) -> (tempfile::TempDir, PathBuf) {
-    let t = tempfile::tempdir().unwrap();
-    let bin = s5_bin(t.path());
-    write_outputs(t.path(), &outputs());
-    if let Some(r) = recorded {
-        write_infra_state(t.path(), &bin, r);
-    }
-    seed_proxy(t.path(), proxy);
-    std::fs::create_dir_all(t.path().join("out")).unwrap();
-    std::fs::write(t.path().join("out/pre-deploy-image.json"), json!({"state": "UPDATED", "latestActiveImageVersion": pre}).to_string()).unwrap();
-    std::fs::write(t.path().join("out/post-deploy-image.json"), json!({"state": "UPDATED", "latestActiveImageVersion": post}).to_string()).unwrap();
-    vm_row(t.path(), "mvm-a", "v = 1\nstatus = \"running\"\nid = \"mvm-a\"\negress = \"vpc\"\n");
-    vm_row(t.path(), "mvm-b", "v = 1\nstatus = \"running\"\nid = \"mvm-b\"\negress = \"internet\"\n");
-    vm_row(t.path(), "mvm-c", "not a row\n");
-    vm_row(t.path(), "mvm-d", "v = 1\nstatus = \"terminated\"\nid = \"mvm-d\"\negress = \"vpc\"\n");
-    (t, bin)
-}
-
-#[test]
-fn post_deploy_reloads_a_running_proxy_warns_and_checks_drift_in_order() {
-    let (t, bin) = post_deploy_tree(Some(&outputs()), "running", "2", "3");
-    let out = ops5(t.path(), &bin, &["post-deploy"]).bounded();
-    let text = stdout(&out);
-    assert!(out.status.success(), "{}", all(&out));
-    let c = calls(t.path());
-    let order = [
-        at(&c, "pulumi stack output --json --stack dev --cwd "),
-        at(&c, &format!("ec2 describe-instances --instance-ids {PROXY_ID} --region eu-central-1 --endpoint-url https://ec2.eu-central-1.amazonaws.com")),
-        at(&c, "egress reload --if-changed [AI_ENV=unset]"),
-        at(&c, "egress status [AI_ENV=unset]"),
-    ];
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "{c:#?}");
-    let lines = [
-        &format!("deploy: ai-env egress reload --if-changed (the proxy instance {PROXY_ID} runs)") as &str,
-        "deploy: warning: state/vms rows that may still run a vpc VM: mvm-a mvm-c (unreadable);",
-        "new image version: run `ai-env egress check` (active version 2 -> 3: the credential gate admits an image version only with its own passing egress check record) and re-run `make test-egress`",
-        "deploy: ai-env egress status (the out-of-band drift check: pulumi up does not refresh)",
-    ];
-    let mut last = 0;
-    for want in lines {
-        last = text[last..].find(want).unwrap_or_else(|| panic!("{want} missing or out of order: {text}")) + last;
-    }
-    // The same image version: no re-test line.
-    let (t, bin) = post_deploy_tree(Some(&outputs()), "running", "3", "3");
-    let out = ops5(t.path(), &bin, &["post-deploy"]).bounded();
-    assert!(out.status.success() && !all(&out).contains("new image version"), "{}", all(&out));
-}
-
-#[test]
-fn post_deploy_skips_what_a_stale_state_or_a_stopped_proxy_cannot_do() {
-    let mut replaced = outputs();
-    replaced["proxyInstanceId"] = json!("i-0fedcba9876543210");
-    let mut new_allow = outputs();
-    new_allow["allowSha256"] = json!("ef".repeat(32));
-    type Case<'a> = (&'a str, Option<&'a Value>, &'a str, &'a [(&'a str, &'a str)], bool, bool, bool, &'a str);
-    // (what, recorded state, proxy, envs, exit 0, reload called, status called, a line)
-    let cases: &[Case] = &[
-        ("a replaced proxy", Some(&replaced), "running", &[], true, false, false, "predates this deploy (proxy_instance_id differ from the stack outputs)"),
-        ("no state/infra.toml", None, "running", &[], true, false, false, "state/infra.toml: make infra-status WRITE=1, then make proxy-start (it waits for a new proxy's first boot: SSM online, squid serving the parameters), then ai-env egress status"),
-        ("a new allowlist", Some(&new_allow), "running", &[], true, true, false, "(allow_sha256 differ from the stack outputs): make infra-status WRITE=1"),
-        ("a stopped proxy", Some(&outputs()), "stopped", &[], true, false, true, "is stopped: it reads its parameters when it starts (make proxy-start); egress reload skipped"),
-        ("a failed reload", Some(&outputs()), "running", &[("FAKE_AIENV_RELOAD_RC", "7")], false, true, true, "deploy: egress reload failed (exit 7, above)"),
-        ("drift", Some(&outputs()), "running", &[("FAKE_AIENV_STATUS_RC", "1"), ("FAKE_AIENV_DRIFT", "vm-route-table, sg-vm")], false, true, true, "deploy: DRIFT: ai-env egress status found drift in vm-route-table, sg-vm: something changed outside Pulumi; every other step ran, the deploy fails"),
-        ("an unverified check", Some(&outputs()), "running", &[("FAKE_AIENV_STATUS_RC", "7")], true, true, true, "deploy: warning: ai-env egress status exit 7 (above; 7: a check could not be verified)"),
-        ("an unreadable proxy", Some(&outputs()), "running", &[("FAKE_AWS_FAIL_OP", "ec2 describe-instances")], false, false, true, "cannot read the state of the proxy instance"),
-    ];
-    for (what, recorded, proxy, envs, ok, reload, status, want) in cases {
-        let (t, bin) = post_deploy_tree(*recorded, proxy, "2", "2");
-        let out = ops5(t.path(), &bin, &["post-deploy"]).envs(envs.iter().copied()).bounded();
-        let text = all(&out);
-        assert_eq!(out.status.success(), *ok, "{what}: {text}");
-        assert!(text.contains(want), "{what}: want {want}: {text}");
-        let c = calls(t.path());
-        assert_eq!(c.iter().any(|l| l.starts_with("egress reload")), *reload, "{what}: {c:#?}");
-        assert_eq!(c.iter().any(|l| l.starts_with("egress status")), *status, "{what}: {c:#?}");
-        if *reload && *status {
-            assert!(at(&c, "egress reload") < at(&c, "egress status"), "{what}");
-        }
-    }
-}
-
-/// S9: post-deploy's lag check covers the transcript store. A deploy that only changes the S3 endpoint's policy (an
-/// AL2023_REPO_BUCKET fix) leaves state/infra.toml one hash behind: post-deploy names that key and runs no egress
-/// status, which would judge the live endpoint by the old hash and fail the deploy on DRIFT before make infra-status
-/// WRITE=1 could record the new one. The same for the store's other keys, and for a state from before the S9 deploy
-/// (all five); a current state still runs egress status, and its drift fails the deploy.
-#[test]
-fn post_deploy_names_a_transcript_store_change_as_lag_never_drift() {
-    let deployed = with_s9(outputs());
-    let before = |changes: &[(&str, String)]| {
-        let mut o = deployed.clone();
-        for (k, v) in changes {
-            o[*k] = json!(v);
-        }
-        o
-    };
-    // (what, the recorded state, the lag post-deploy names; none: egress status runs)
-    let cases = [
-        ("the endpoint's policy alone", before(&[("s3EndpointPolicySha256", "e0".repeat(32))]), "s3_endpoint_policy_sha256"),
-        ("the bucket's policy alone", before(&[("transcriptsBucketPolicySha256", "b0".repeat(32))]), "transcripts_bucket_policy_sha256"),
-        ("a replaced endpoint (the bucket policy names it)", before(&[("s3EndpointId", "vpce-0fedcba9876543210".into()), ("transcriptsBucketPolicySha256", "b0".repeat(32))]), "s3_endpoint_id transcripts_bucket_policy_sha256"),
-        ("a state from before the S9 deploy", outputs(), "transcripts_bucket s3_endpoint_id s3_endpoint_policy_sha256 transcripts_bucket_policy_sha256 proxy_route_table_id"),
-        ("a current state", deployed.clone(), ""),
-    ];
-    for (what, recorded, lag) in &cases {
-        let (t, bin) = post_deploy_tree(Some(recorded), "running", "2", "2");
-        write_outputs(t.path(), &deployed);
-        // What the real egress status finds against an old store: the live endpoint is not the recorded one.
-        let out = ops5(t.path(), &bin, &["post-deploy"]).env("FAKE_AIENV_STATUS_RC", "1").env("FAKE_AIENV_DRIFT", "vpc-endpoints").bounded();
-        let text = all(&out);
-        let c = calls(t.path());
-        assert!(c.iter().any(|l| l.starts_with("egress reload --if-changed")), "{what}: the same proxy instance is still reloaded: {c:#?}");
-        if lag.is_empty() {
-            assert!(!out.status.success() && text.contains("deploy: DRIFT: ai-env egress status found drift in vpc-endpoints"), "{what}: {text}");
-            continue;
-        }
-        assert!(out.status.success(), "{what}: {text}");
-        assert!(text.contains(&format!("predates this deploy ({lag} differ from the stack outputs): make infra-status WRITE=1")), "{what}: {text}");
-        assert!(!text.contains("DRIFT") && !c.iter().any(|l| l.starts_with("egress status")), "{what}: no egress status against the old state: {text}");
-    }
-}
-
-/// S13 (I-T46): post-deploy's lag check covers the relay: outputs naming another relay instance than the recorded
-/// state (the deploy that replaced it), or a state from before the S13 deploy, name the relay's keys and run no egress
-/// status (its relay rows would judge the new relay by the old ids); a current state runs it.
-#[test]
-fn post_deploy_names_the_relays_lag_and_skips_egress_status() {
-    let relay = |id: &str| {
-        let mut o = outputs();
-        o["relayInstanceId"] = json!(id);
-        o["relayPrivateIp"] = json!("10.42.0.20");
-        o["relayPublicIp"] = json!("203.0.113.20");
-        o["relaySecurityGroupId"] = json!("sg-0ccc9999dddd0000e");
-        o
-    };
-    let deployed = relay("i-0123456789abcdef1");
-    let cases = [
-        ("a replaced relay", relay("i-0fedcba9876543211"), "relay_instance_id"),
-        ("a state from before the S13 deploy", outputs(), "relay_instance_id relay_private_ip relay_public_ip relay_security_group_id"),
-        ("a current state", deployed.clone(), ""),
-    ];
-    for (what, recorded, lag) in &cases {
-        let (t, bin) = post_deploy_tree(Some(recorded), "running", "2", "2");
-        write_outputs(t.path(), &deployed);
-        let out = ops5(t.path(), &bin, &["post-deploy"]).bounded();
-        let text = all(&out);
-        assert!(out.status.success(), "{what}: {text}");
-        let c = calls(t.path());
-        if lag.is_empty() {
-            assert!(c.iter().any(|l| l.starts_with("egress status")), "{what}: a current state runs egress status: {c:#?}");
-            continue;
-        }
-        assert!(text.contains(&format!("predates this deploy ({lag} differ from the stack outputs): make infra-status WRITE=1")), "{what}: {text}");
-        assert!(!c.iter().any(|l| l.starts_with("egress status")), "{what}: no egress status against the old state: {c:#?}");
-    }
-}
-
-/// The lag check covers the messenger: the deploy that turns it on, or off, or changes its endpoint's policy leaves
-/// state/infra.toml behind, by which egress status would call the relay's port or the endpoint drift. post-deploy names
-/// the keys and runs no egress status; a current state, with the messenger or without, runs it.
-#[test]
-fn post_deploy_names_the_messengers_lag_and_skips_egress_status() {
-    let off = with_s9(outputs());
-    let on = |policy: &str| {
-        let mut o = off.clone();
-        o["messengerTable"] = json!("ai-env-messenger");
-        o["dynamodbEndpointId"] = json!("vpce-0fedcba9876543210");
-        o["dynamodbEndpointPolicySha256"] = json!(policy.repeat(32));
-        o
-    };
-    let all_three = "messenger_table dynamodb_endpoint_id dynamodb_endpoint_policy_sha256";
-    for (what, recorded, deployed, lag) in [
-        ("turned on", &off, &on("d1"), all_three),
-        ("turned off", &on("d1"), &off, all_three),
-        ("another policy", &on("d0"), &on("d1"), "dynamodb_endpoint_policy_sha256"),
-        ("a current state with it", &on("d1"), &on("d1"), ""),
-        ("a current state without it", &off, &off, ""),
-    ] {
-        let (t, bin) = post_deploy_tree(Some(recorded), "running", "2", "2");
-        write_outputs(t.path(), deployed);
-        let out = ops5(t.path(), &bin, &["post-deploy"]).bounded();
-        let text = all(&out);
-        assert!(out.status.success(), "{what}: {text}");
-        assert_eq!(text.contains(&format!("predates this deploy ({lag} differ from the stack outputs): make infra-status WRITE=1")), !lag.is_empty(), "{what}: {text}");
-        assert_eq!(calls(t.path()).iter().any(|l| l.starts_with("egress status")), lag.is_empty(), "{what}: {text}");
-    }
-}
-
-/// `o` with the proxy documents' names an S8 operators stack exports, as this ai-env sends them.
-fn with_documents(mut o: Value) -> Value {
-    o["proxyReloadDocument"] = json!("ai-env-proxy-reload");
-    o["proxyStatusDocument"] = json!("ai-env-proxy-status");
-    o["proxyPatchDocument"] = json!("ai-env-proxy-patch");
-    o
-}
-
-/// S10 (F2): post-deploy's lag check covers the connector and the proxy documents' names. egress status judges the
-/// connector by the ARN state/infra.toml records, and every egress command refuses a state naming other documents than
-/// the ones it sends (exit 1, which post-deploy reads as drift): a deploy that replaced the connector or renamed a
-/// document leaves the state behind, so post-deploy names those keys and runs no egress status; a state from before the
-/// documents' outputs names all three. A state that names a document the stack no longer exports is refused by the
-/// reload too, so post-deploy skips it, saying so (a good deploy never fails on it); a state that names none (from
-/// before the documents' outputs) passes the CLI's check, and its reload runs. The connector is compared as egress
-/// status compares connectors, a final `:N` version dropped (the state holds the live read's ARN): the same connector
-/// with and without one is no lag. A current state still runs egress status, and its drift fails the deploy.
-#[test]
-fn post_deploy_names_a_replaced_connector_or_renamed_documents_as_lag_never_drift() {
-    let deployed = with_documents(with_s9(outputs()));
-    let with = |o: &Value, changes: &[(&str, &str)]| {
-        let mut o = o.clone();
-        for (k, v) in changes {
-            o[*k] = json!(v);
-        }
-        o
-    };
-    let versioned = format!("{CONNECTOR_ARN}:1");
-    // (what, the recorded state, the deployed outputs, the lag post-deploy names; none: egress status runs)
-    let cases = [
-        ("a replaced connector", deployed.clone(), with(&deployed, &[("connectorArn", "arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-0fedcba9876543210")]), "connector_arn"),
-        ("a renamed document", deployed.clone(), with(&deployed, &[("proxyPatchDocument", "ai-env-proxy-patch-v2")]), "proxy_patch_document"),
-        ("a state from before the documents' outputs", with_s9(outputs()), deployed.clone(), "proxy_reload_document proxy_status_document proxy_patch_document"),
-        ("a replaced connector and a renamed document", deployed.clone(), with(&deployed, &[("connectorArn", "arn:aws:lambda:eu-central-1:123456789012:network-connector:nc-0fedcba9876543210"), ("proxyReloadDocument", "ai-env-proxy-reload-v2")]), "connector_arn proxy_reload_document"),
-        ("the same connector, a version recorded", with(&deployed, &[("connectorArn", versioned.as_str())]), deployed.clone(), ""),
-        ("the same connector, a version deployed", deployed.clone(), with(&deployed, &[("connectorArn", versioned.as_str())]), ""),
-        ("a current state", deployed.clone(), deployed.clone(), ""),
-    ];
-    for (what, recorded, now, lag) in &cases {
-        let (t, bin) = post_deploy_tree(Some(recorded), "running", "2", "2");
-        if recorded["connectorArn"] != now["connectorArn"] {
-            assert!(read(&t.path().join("bridge/state/infra.toml")).contains(&format!("connector_arn = {}\n", recorded["connectorArn"])), "{what}: the state records the connector it was written with");
-        }
-        write_outputs(t.path(), now);
-        // What the real egress status finds against an old state: the recorded connector is not the live one.
-        let out = ops5(t.path(), &bin, &["post-deploy"]).env("FAKE_AIENV_STATUS_RC", "1").env("FAKE_AIENV_DRIFT", "connector").bounded();
-        let text = all(&out);
-        let c = calls(t.path());
-        // The documents the state names that the stack no longer exports: the reload would be refused (exit 1).
-        let renamed: Vec<&str> = ["proxyReloadDocument", "proxyStatusDocument", "proxyPatchDocument"].into_iter().filter(|k| recorded.get(*k).is_some_and(|v| v.is_string()) && recorded[*k] != now[*k]).collect();
-        if renamed.is_empty() {
-            assert!(c.iter().any(|l| l.starts_with("egress reload --if-changed")), "{what}: the same proxy instance is still reloaded: {c:#?}");
-        } else {
-            assert!(!c.iter().any(|l| l.starts_with("egress reload")), "{what}: no reload the CLI would refuse: {c:#?}");
-            assert!(text.contains("names other proxy documents than this deploy's (") && text.contains("every egress command refuses it): egress reload skipped; make infra-status WRITE=1, then make allowlist-reload"), "{what}: {text}");
-        }
-        if lag.is_empty() {
-            assert!(!out.status.success() && text.contains("deploy: DRIFT: ai-env egress status found drift in connector"), "{what}: {text}");
-            assert!(!text.contains("predates this deploy"), "{what}: {text}");
-            continue;
-        }
-        assert!(out.status.success(), "{what}: {text}");
-        assert!(text.contains(&format!("predates this deploy ({lag} differ from the stack outputs): make infra-status WRITE=1")), "{what}: {text}");
-        assert!(!text.contains("DRIFT") && !c.iter().any(|l| l.starts_with("egress status")), "{what}: no egress status against the old state: {text}");
-    }
-}
-
-#[test]
-fn post_deploy_after_a_failure_still_reloads_and_warns_but_checks_no_drift() {
-    let mut replaced = outputs();
-    replaced["proxyInstanceId"] = json!("i-0fedcba9876543210");
-    let missing = "/nonexistent/outputs.json";
-    type Case<'a> = (&'a str, &'a Value, &'a str, &'a [(&'a str, &'a str)], bool, bool, bool);
-    // (what, recorded state, proxy, envs, exit 0, reload called, the loud not-reloaded line)
-    let cases: &[Case] = &[
-        ("a running proxy", &outputs(), "running", &[], true, true, false),
-        ("a stale state/infra.toml", &replaced, "running", &[], true, false, true),
-        ("a failed reload", &outputs(), "running", &[("FAKE_AIENV_RELOAD_RC", "7")], false, true, true),
-        ("a stopped proxy", &outputs(), "stopped", &[], true, false, false),
-        ("no stack outputs (a failed first pulumi up)", &outputs(), "running", &[("FAKE_PULUMI_OUTPUTS", missing)], true, false, true),
-    ];
-    let loud = "deploy: THE DEPLOY FAILED AFTER pulumi up STARTED, AND THE PROXY WAS NOT RELOADED: it may still serve the pre-deploy parameters: make allowlist-reload";
-    for (what, recorded, proxy, envs, ok, reload, warned) in cases {
-        let (t, bin) = post_deploy_tree(Some(recorded), proxy, "2", "3");
-        let out = ops5(t.path(), &bin, &["post-deploy", "--after-failure"]).envs(envs.iter().copied()).bounded();
-        let text = all(&out);
-        assert_eq!(out.status.success(), *ok, "{what}: {text}");
-        let c = calls(t.path());
-        assert_eq!(c.iter().any(|l| l.starts_with("egress reload --if-changed")), *reload, "{what}: {c:#?}");
-        assert_eq!(text.contains(loud), *warned, "{what}: {text}");
-        assert!(text.contains("deploy: warning: state/vms rows that may still run a vpc VM: mvm-a mvm-c (unreadable);"), "{what}: the VM warning: {text}");
-        assert!(text.contains("new image version: run `ai-env egress check`"), "{what}: {text}");
-        assert!(text.contains("deploy: egress status skipped: the deploy failed") && !c.iter().any(|l| l.starts_with("egress status")), "{what}: no drift check on a half-applied stack: {text}");
-    }
-    // The first S5 pulumi up failed: the outputs are still S4's and name no proxy. Nothing served anything before, so
-    // no reload is asked for (it would only loop on make infra-status WRITE=1).
-    let mut s4 = outputs();
-    s4.as_object_mut().unwrap().retain(|k, _| !["proxyInstanceId", "proxyPrivateIp", "connectorArn", "connectorName", "egressVpcId", "vmSubnetId"].contains(&k.as_str()));
-    let (t, bin) = post_deploy_tree(None, "running", "2", "2");
-    write_outputs(t.path(), &s4);
-    let out = ops5(t.path(), &bin, &["post-deploy", "--after-failure"]).bounded();
-    let text = all(&out);
-    assert!(out.status.success() && !text.contains(loud), "{text}");
-    assert!(text.contains("deploy: stack dev exports no proxyInstanceId: egress reload skipped") && text.contains("deploy: the stack outputs name no proxy yet (no S5 pulumi up has completed): nothing can be reloaded now"), "{text}");
-    let (t, bin) = post_deploy_tree(Some(&outputs()), "running", "2", "2");
-    let out = ops5(t.path(), &bin, &["post-deploy", "--bogus"]).bounded();
-    assert!(!out.status.success() && all(&out).contains("usage: ops.sh post-deploy [--after-failure]"), "{}", all(&out));
 }
 
 #[test]
@@ -3411,7 +3061,7 @@ fn the_destroy_checklist_names_the_egress_leftovers() {
         " 14. NoSuchEntity for each:\n",
         "\n     aws iam get-role --role-name ai-env-relay --region eu-central-1; aws iam get-instance-profile --instance-profile-name ai-env-relay --region eu-central-1\n",
         // The messenger, where the stack had one.
-        " 15. of the messenger (MESSENGER=on), ResourceNotFoundException for its table, no bucket, no log group, and NoSuchEntity for its role:\n     aws dynamodb describe-table --table-name ai-env-messenger --region eu-central-1\n",
+        " 15. of the messenger (messenger true in the settings), ResourceNotFoundException for its table, no bucket, no log group, and NoSuchEntity for its role:\n     aws dynamodb describe-table --table-name ai-env-messenger --region eu-central-1\n",
         "\n     aws s3api list-buckets --query \"Buckets[?starts_with(Name, 'ai-env-messenger-')].Name\" --region eu-central-1\n",
         "\n     aws logs describe-log-groups --log-group-name-prefix /ai-env/messenger --region eu-central-1 --endpoint-url https://logs.eu-central-1.amazonaws.com\n     aws iam get-role --role-name ai-env-relay-messenger --region eu-central-1\n",
         " 18. the account root ran this destroy (BREAKGLASS=1)",
@@ -3516,18 +3166,15 @@ fn destroy_names_the_messengers_oldest_record_and_asks() {
     }
     let run = read(&Path::new(REPO).join("infra/infra.mk"));
     let recipe = &run[run.find("\ndestroy-run:").unwrap()..];
-    let order = ["$(OPS) vm-guard", "$(OPS) messenger-guard", "pulumi destroy"].map(|step| recipe.find(step).unwrap_or_else(|| panic!("destroy-run without {step}")));
+    let order = ["$(OPS) vm-guard", "$(OPS) messenger-guard", "pulumi state unprotect --all", "pulumi destroy"].map(|step| recipe.find(step).unwrap_or_else(|| panic!("destroy-run without {step}")));
     assert!(order.is_sorted(), "asked before anything is deleted: {order:?}");
 }
 
-/// A planted repo `make deploy` runs whole in, every outside tool a fake:
-/// cargo-lambda, rustup and llvm (vm-build), the stand-in as AI_ENV (scan,
-/// pin, base image, versions-diff, egress), docker and curl (preflight),
-/// pulumi, the stateful aws. P12 is waived (EXPECT_BUILD_FAILURE=1: the zip
-/// is built in the same run); the account holds the image (active version
-/// 2), the stack's connector, the running proxy and a vpc VM row, and
-/// state/infra.toml is current. `pulumi up` (FAKE_PULUMI_ON_UP) makes image
-/// version 3 and a connector that is PENDING once more. The stack's
+/// A planted repo `make deploy` and its kin run whole in, every outside tool a
+/// fake: cargo-lambda, rustup and llvm (vm-build), the stand-in as AI_ENV
+/// (scan, pin, base image), docker and curl (preflight), pulumi, the stateful
+/// aws. P12 is waived (EXPECT_BUILD_FAILURE=1: the zip is built in the same
+/// run); the account holds the image and the stack's connector. The stack's
 /// passphrase is sealed where make looks for it (A39), so the deploy unseals
 /// it (the stand-in's one Touch ID) before the deployer's paste.
 struct DeployTree {
@@ -3560,15 +3207,8 @@ impl DeployTree {
         // The stack's deployer exists (S8 operators): make deploy runs as it.
         write_outputs(t.path(), &with_operators(outputs()));
         seal_passphrase(&sealed_path(t.path()), "");
-        write_infra_state(t.path(), &bin, &outputs());
         set_image(t.path(), "UPDATED", "2", "", "2026-09-29T10:00:00.123000+00:00");
         seed_connector(t.path(), CONNECTOR, "ACTIVE");
-        seed_proxy(t.path(), "running");
-        vm_row(t.path(), "mvm-a", "v = 1\nstatus = \"running\"\nid = \"mvm-a\"\negress = \"vpc\"\n");
-        script(
-            &t.path().join("on-up.sh"),
-            "printf 3 > \"$FAKE_AWS_STATE/image/active\"\nprintf 2026-09-29T11:00:00.456000+00:00 > \"$FAKE_AWS_STATE/image/updated\"\necho 'PENDING ACTIVE' > \"$FAKE_AWS_STATE/connectors/ai-env-egress/states\"",
-        );
         DeployTree { t, w, bin }
     }
 
@@ -3597,7 +3237,6 @@ impl DeployTree {
             .env("FAKE_DOCKER_FREE_KB", "50125004")
             .env("FAKE_PULUMI_PREVIEW", t.join("plan.json"))
             .env("FAKE_PULUMI_ALLOW", "up")
-            .env("FAKE_PULUMI_ON_UP", t.join("on-up.sh"))
             .env("FAKE_LOG", t.join("tools.log"))
             .envs(envs.iter().copied())
             .bounded()
@@ -3638,197 +3277,113 @@ fn deploy_plan(extra: &[(&str, &str, &str)]) -> Value {
     p
 }
 
+/// make deploy and make preview are Pulumi alone: the zip and the relay built without a key, the passphrase (one Touch
+/// ID), the deployer's key (one paste), whose key it is, the old relay's file, and deploy.py, which starts `pulumi up --diff`
+/// or `pulumi preview --diff` in a terminal. No preflight, no policy or plan check, no wait and no egress step: README "The
+/// deploy" says where these are. A copy of what Pulumi says stays in target/infra, without the account id. Pulumi's exit is
+/// the target's, and what old-relay-file cannot do stops nothing: Pulumi decides.
 #[test]
-fn deploy_runs_the_plan_gate_first_and_the_egress_steps_last() {
+fn deploy_and_preview_are_pulumi_alone_as_the_deployer() {
     let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[]), &[]);
-    let text = stdout(&out);
-    assert!(out.status.success(), "{}", all(&out));
-    let c = calls(d.t.path());
-    let order = [
-        "lambda-core list-network-connectors",
-        "check-policies eu-central-1",
-        "pulumi stack export --stack dev --cwd ",
-        "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev",
-        "check-plan --mode none",
-        "lambda-microvms list-microvm-images",
-        "pulumi up --stack dev",
-        "lambda-microvms get-microvm-image --image-identifier arn:aws:lambda:eu-central-1:123456789012:microvm-image:ai-env-agent --region eu-central-1 --query",
-        "infra versions-diff --before",
-        "lambda-core get-network-connector --identifier ai-env-egress",
-        "pulumi stack output --json --stack dev --cwd ",
-        &format!("ec2 describe-instances --instance-ids {PROXY_ID}"),
-        "egress reload --if-changed [AI_ENV=unset]",
-        "egress status [AI_ENV=unset]",
-    ];
-    let mut last = 0;
-    for want in order {
-        let i = c[last..].iter().position(|l| l.contains(want)).unwrap_or_else(|| panic!("{want} missing or out of order: {c:#?}")) + last;
-        last = i;
-    }
-    assert_eq!(c.iter().filter(|l| l.starts_with("pulumi preview")).count(), 1, "one preview: {c:#?}");
-    assert!(!c.iter().any(|l| l.contains("FORBIDDEN")), "{c:#?}");
-    // S8 operators: the zip was built before the runner, which asked once; everything after it ran as the deployer. A39:
-    // the stack's passphrase, unsealed (the stand-in's `run -f` of the sealed file) right before the runner, is in the
-    // runner's environment and X-run's, never a build's.
-    let runner = format!("as deployer -- {} --no-print-directory deploy-run [AI_ENV=unset] [PASS]", make_path());
-    assert_eq!(c.iter().filter(|l| l.starts_with("as ")).cloned().collect::<Vec<_>>(), ["as --check deployer [AI_ENV=unset]".to_string(), runner.clone()], "one runner: {c:#?}");
-    let r = at(&c, &runner);
-    let sealed = sealed_path(d.t.path());
-    let unsealed = format!("run -f {} -- /bin/bash infra/scripts/pass-exec.sh deploy {} {} as deployer -- {} --no-print-directory deploy-run [AI_ENV=unset]", sealed.display(), sealed.display(), d.bin.join("ai-env-stand-in").display(), make_path());
-    assert_eq!(c[r - 1], unsealed, "the passphrase's unseal right before the runner: {c:#?}");
-    assert!(at(&c, "infra scan ") < r, "the zip's scan before the runner: {c:#?}");
-    assert_eq!(c.iter().filter(|l| l.starts_with("infra scan ")).count(), 1, "the zip is built once, in the wrapper; deploy-run never builds it again: {c:#?}");
-    let asked = at(&c, "as --check deployer");
-    assert!(c[asked - 1] == BUILT && c[..asked].iter().filter(|l| *l == BUILT).count() == 2, "the zip's version read, then TIER's keyless build of the CLI (D18), before it asks: {c:#?}");
-    for (i, l) in c.iter().enumerate().filter(|(_, l)| l.contains("[AI_ENV=") && !l.starts_with("as ")) {
-        if l.starts_with("--version ") || l.starts_with("infra scan ") {
-            // The zip's scan and version read, and every keyless build (TIER's, s3-preflight's, ops.sh post-deploy's).
-            assert!(!l.contains("[AS=") && !l.contains("[PASS]"), "a build or version read under the marker or the passphrase: {l}: {c:#?}");
-            continue;
+    for (target, ran, said) in [("deploy", "up", "fake pulumi: up"), ("preview", "preview", "ai-env-egress-operator")] {
+        std::fs::remove_file(d.t.path().join("calls.log")).ok();
+        let out = d.run(target, &deploy_plan(&[]), &[]);
+        let text = stdout(&out);
+        assert!(out.status.success() && text.contains(said), "{target}: {}", all(&out));
+        assert!(text.contains(&format!("{target}: identity user/ai-env-deployer (the deployer of stack dev)")) && text.contains(&format!("target/infra/{ran}.txt has a copy of this")), "{target}: {text}");
+        let c = calls(d.t.path());
+        // S8 operators: the zip was built before the runner, which asked once; everything after it ran as the deployer. A39:
+        // the stack's passphrase, unsealed (the stand-in's `run -f` of the sealed file) right before the runner, is in the
+        // runner's environment and X-run's, never a build's.
+        let runner = format!("as deployer -- {} --no-print-directory {target}-run [AI_ENV=unset] [PASS]", make_path());
+        assert_eq!(c.iter().filter(|l| l.starts_with("as ")).cloned().collect::<Vec<_>>(), ["as --check deployer [AI_ENV=unset]".to_string(), runner.clone()], "{target}: one runner: {c:#?}");
+        let r = at(&c, &runner);
+        let sealed = sealed_path(d.t.path());
+        let unsealed = format!("run -f {} -- /bin/bash infra/scripts/pass-exec.sh {target} {} {} as deployer -- {} --no-print-directory {target}-run [AI_ENV=unset]", sealed.display(), sealed.display(), d.bin.join("ai-env-stand-in").display(), make_path());
+        assert_eq!(c[r - 1], unsealed, "{target}: the passphrase's unseal right before the runner: {c:#?}");
+        assert!(at(&c, "infra scan ") < r && c.iter().filter(|l| l.starts_with("infra scan ")).count() == 1, "{target}: the zip built and scanned once, before the runner: {c:#?}");
+        let asked = at(&c, "as --check deployer");
+        assert!(c[asked - 1] == BUILT && c[..asked].iter().filter(|l| *l == BUILT).count() == 2, "{target}: the zip's version read, then TIER's keyless build of the CLI (D18), before it asks: {c:#?}");
+        assert!(c[..r - 1].iter().all(|l| !l.contains("[PASS]")), "{target}: nothing before the unseal holds the passphrase: {c:#?}");
+        let after: Vec<&str> = c[r + 1..].iter().map(|l| l.split(" --").next().unwrap()).collect();
+        assert_eq!(after, ["sts get-caller-identity", "pulumi stack output", "pulumi stack export", &format!("pulumi {ran}")], "{target}: whose key it is, the old relay's file, Pulumi, and nothing else: {c:#?}");
+        assert_eq!(c.last().unwrap(), &format!("pulumi {ran} --diff --stack dev [PASS]"), "{target}");
+        // The account id, which the plan carries, is in no file.
+        let copy = read(&d.w.join(format!("target/infra/{ran}.txt")));
+        assert!(copy.contains(said) && copy.contains("arn:aws:iam::<account>:role/") == (target == "preview"), "{copy}");
+        for f in d.files() {
+            assert!(!String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("123456789012"), "{target}: {} holds the account id", f.display());
         }
-        assert_eq!(l.contains(" [AS=deployer:9001]"), i > r, "the stand-in's calls after the runner, and only those, as the deployer: {l}: {c:#?}");
-        assert_eq!(l.ends_with(" [PASS]"), i > r, "the stand-in's calls after the runner, and only those, under the passphrase: {l}: {c:#?}");
     }
-    assert!(c[..r - 1].iter().all(|l| !l.contains("[PASS]")), "nothing before the unseal holds the passphrase: {c:#?}");
-    for pulumi in ["pulumi preview --json --show-sames --show-reads --non-interactive --stack dev [PASS]", "pulumi up --stack dev [PASS]"] {
-        assert!(c.iter().any(|l| l == pulumi), "{pulumi}: {c:#?}");
-    }
-    assert!(text.contains("deploy: identity user/ai-env-deployer (the deployer of stack dev)") && text.contains("[ok ] P8 deploy identity user/ai-env-deployer (the deployer of stack dev)"), "{text}");
-    let lines = [
-        "replacement guard: aws:ec2/instance:Instance ai-env-egress-proxy will be replaced",
-        "fake pulumi: up",
-        "image-wait: UPDATED after",
-        "connector-wait: PENDING (",
-        "connector-wait: ai-env-egress ACTIVE after",
-        "deploy: ai-env egress reload --if-changed",
-        "deploy: warning: state/vms rows that may still run a vpc VM: mvm-a;",
-        "new image version: run `ai-env egress check` (active version 2 -> 3: the credential gate admits an image version only with its own passing egress check record) and re-run `make test-egress`",
-        "deploy: ai-env egress status",
-    ];
-    let mut last = 0;
-    for want in lines {
-        last = text[last..].find(want).unwrap_or_else(|| panic!("{want} missing or out of order: {text}")) + last;
-    }
-    assert!(!text.contains("THE DEPLOY FAILED") && !all(&out).contains("DRIFT"), "{text}");
-    assert_eq!(assert_pinned(&c), 7, "P13-P15, connector-wait's listing and two reads, the proxy's state: {c:#?}");
-    // The plan (it carries the account id) was never written anywhere in the tree.
-    for f in d.files() {
-        let bytes = std::fs::read(&f).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("123456789012"), "{} holds the account id", f.display());
-    }
+    let out = d.deploy(&deploy_plan(&[]), &[("FAKE_PULUMI_UP_RC", "255"), ("FAKE_PULUMI_EXPORT_RC", "255")]);
+    let text = all(&out);
+    assert!(text.contains("old-relay-file: the state of stack dev cannot be read") && text.contains("Pulumi goes on, and says itself if it needs that file"), "{text}");
+    assert!(!out.status.success() && text.contains("fake pulumi: up") && text.contains("*** [deploy-run] Error 255"), "{text}");
 }
 
 #[test]
-fn deploy_runs_the_reload_and_the_warnings_on_every_exit_after_pulumi_up_and_fails_on_drift_at_the_end() {
-    // The image build fails after `pulumi up` (a new failed version): no connector-wait, no drift check, but the
-    // reload, the VM warning and the deploy's failure.
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    script(
-        &d.t.path().join("on-up.sh"),
-        "printf UPDATE_FAILED > \"$FAKE_AWS_STATE/image/state\"\nprintf 3 > \"$FAKE_AWS_STATE/image/failed\"\nprintf 2026-09-29T11:00:00.456000+00:00 > \"$FAKE_AWS_STATE/image/updated\"",
-    );
-    let out = d.deploy(&deploy_plan(&[]), &[]);
-    let text = all(&out);
-    assert!(!out.status.success() && text.contains("image-wait: UPDATE_FAILED"), "{text}");
-    let c = calls(d.t.path());
-    assert!(at(&c, "pulumi up --stack dev") < at(&c, "egress reload --if-changed [AI_ENV=unset]"), "{c:#?}");
-    assert!(!c.iter().any(|l| l.starts_with("lambda-core get-network-connector") || l.starts_with("egress status")), "no connector-wait, no drift check: {c:#?}");
-    assert!(text.contains("deploy: warning: state/vms rows that may still run a vpc VM: mvm-a;") && text.contains("deploy: egress status skipped: the deploy failed"), "{text}");
-    assert!(text.contains("*** [deploy-run] Error 1") && text.contains("make: *** [deploy] Error 2"), "the image-wait's failure is the deploy's: {text}");
-
-    // `pulumi up` itself fails: the same egress steps, its exit status.
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[]), &[("FAKE_PULUMI_UP_RC", "255")]);
-    let text = all(&out);
-    assert!(!out.status.success() && text.contains("*** [deploy-run] Error 255") && text.contains("deploy: egress status skipped: the deploy failed"), "{text}");
-    assert!(calls(d.t.path()).iter().any(|l| l.starts_with("egress reload --if-changed")), "{:?}", calls(d.t.path()));
-
-    // A connector that never turns ACTIVE: the egress steps all the same.
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    script(&d.t.path().join("on-up.sh"), "printf 3 > \"$FAKE_AWS_STATE/image/active\"\necho 'PENDING FAILED' > \"$FAKE_AWS_STATE/connectors/ai-env-egress/states\"");
-    let out = d.deploy(&deploy_plan(&[]), &[]);
-    let text = all(&out);
-    assert!(!out.status.success() && text.contains("connector-wait: ai-env-egress is FAILED after") && text.contains("deploy: egress status skipped: the deploy failed"), "{text}");
-    assert!(calls(d.t.path()).iter().any(|l| l.starts_with("egress reload --if-changed")), "{:?}", calls(d.t.path()));
-
-    // Drift: every step ran, then the deploy fails naming it; an unverified check stays a warning.
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[]), &[("FAKE_AIENV_STATUS_RC", "1"), ("FAKE_AIENV_DRIFT", "sg-proxy")]);
-    let text = all(&out);
-    assert!(!out.status.success() && text.contains("deploy: DRIFT: ai-env egress status found drift in sg-proxy") && text.contains("new image version"), "{text}");
-    assert_eq!(calls(d.t.path()).last().map(String::as_str), Some("egress status [AI_ENV=unset] [AS=deployer:9001] [PASS]"), "the drift check is the last step, as the deployer");
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[]), &[("FAKE_AIENV_STATUS_RC", "7")]);
-    assert!(out.status.success() && all(&out).contains("deploy: warning: ai-env egress status exit 7"), "{}", all(&out));
-}
-
-#[test]
-fn deploy_stops_before_pulumi_up_when_the_plan_check_refuses() {
+fn the_plan_gate_refuses_what_the_plan_check_refuses() {
     // The real plan check (scripts/check-plan.sh compiles check-plan.ts) over a plan that is not the stack's.
     let real = format!("exec '{}/infra/scripts/check-plan.sh' \"$@\"", REPO);
     let d = DeployTree::new(&real);
-    let out = d.deploy(&deploy_plan(&[]), &[("PLAN_CHECK_OUT", d.t.path().join("plan-check").to_str().unwrap())]);
+    let out = d.run("plan-gate", &deploy_plan(&[]), &[("PLAN_CHECK_OUT", d.t.path().join("plan-check").to_str().unwrap())]);
     let text = all(&out);
     assert!(!out.status.success(), "{text}");
     assert!(text.contains("check-plan: the plan does not match the stack inventory and the egress spec (dnsMode none)"), "the real check refused: {text}");
     assert!(text.contains("deploy: the plan check refused the plan (exit 1, above)") && text.contains("deploy: refused before pulumi up: nothing deployed"), "{text}");
     assert!(text.contains("will be replaced"), "the guard's verdict is shown too: {text}");
-    let c = calls(d.t.path());
-    assert!(c.iter().any(|l| l.starts_with("pulumi preview")) && !c.iter().any(|l| l.starts_with("pulumi up")), "{c:#?}");
-    assert!(!c.iter().any(|l| l.starts_with("lambda-microvms list-microvm-images")), "nothing recorded either (no snapshot): {c:#?}");
-    assert!(!d.w.join("target/image/pre-deploy-image.json").exists());
-
-    // The fake check refusing works the same (the wiring, without tsc).
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[]), &[("FAKE_CHECK_PLAN_RC", "1")]);
-    assert!(!out.status.success() && all(&out).contains("deploy: the plan check refused the plan (exit 1, above)"), "{}", all(&out));
-    assert!(!calls(d.t.path()).iter().any(|l| l.starts_with("pulumi up")));
+    // The fake check, which passes and refuses: the one preview, the check and the guard, and never `pulumi up`.
+    for (rc, want) in [("0", true), ("1", false)] {
+        let d = DeployTree::new(CHECK_PLAN_FAKE);
+        let out = d.run("plan-gate", &deploy_plan(&[]), &[("FAKE_CHECK_PLAN_RC", rc)]);
+        let text = all(&out);
+        assert!(out.status.success() == want && text.contains("deploy: the plan check refused the plan (exit 1, above)") != want, "{text}");
+        let c = calls(d.t.path());
+        let order = ["as deployer -- ", "pulumi stack export --stack dev --cwd ", "pulumi preview --json --show-sames --show-reads --non-interactive --stack dev [PASS]", "check-plan --mode none"].map(|want| at(&c, want));
+        assert!(order.is_sorted(), "{c:#?}");
+        assert!(c.iter().filter(|l| l.starts_with("pulumi preview")).count() == 1 && !c.iter().any(|l| l.contains("FORBIDDEN") || l.starts_with("pulumi up") || l.starts_with("check-policies")), "one preview: {c:#?}");
+        // The plan (it carries the account id) was never written anywhere in the tree.
+        for f in d.files() {
+            assert!(!String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("123456789012"), "{} holds the account id", f.display());
+        }
+    }
 }
 
 #[test]
-fn deploy_stops_before_pulumi_up_when_the_replacement_guard_refuses_or_the_preview_fails() {
+fn the_plan_gate_refuses_when_the_replacement_guard_refuses_or_the_preview_fails() {
     let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[("replace", "aws:ec2/securityGroup:SecurityGroup", "ai-env-vm-egress")]), &[]);
+    let out = d.run("plan-gate", &deploy_plan(&[("replace", "aws:ec2/securityGroup:SecurityGroup", "ai-env-vm-egress")]), &[]);
     let text = all(&out);
     assert!(!out.status.success() && text.contains(&format!("aws:ec2/securityGroup:SecurityGroup ai-env-vm-egress {REFUSAL}")) && text.contains("deploy: refused before pulumi up"), "{text}");
-    let c = calls(d.t.path());
-    assert!(at(&c, "check-plan --mode none") > 0 && !c.iter().any(|l| l.starts_with("pulumi up")), "{c:#?}");
+    assert!(at(&calls(d.t.path()), "check-plan --mode none") > 0);
 
-    // check-policies refusing stops the deploy before the preview.
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&deploy_plan(&[]), &[("FAKE_CHECK_POLICIES_RC", "1")]);
-    assert!(!out.status.success(), "{}", all(&out));
-    let c = calls(d.t.path());
-    assert!(c.iter().any(|l| l.starts_with("check-policies")) && !c.iter().any(|l| l.starts_with("pulumi preview") || l.starts_with("pulumi up")), "{c:#?}");
-
-    // A failed preview: its error diagnostics shown, nothing checked or deployed.
+    // A failed preview: its error diagnostics shown, nothing checked.
     let d = DeployTree::new(CHECK_PLAN_FAKE);
     let failed = json!({"steps": [], "diagnostics": [{"severity": "error", "message": "error: the program threw: egress guard refused something\n  at index.ts"}]});
-    let out = d.deploy(&failed, &[("FAKE_PULUMI_PREVIEW_RC", "255")]);
+    let out = d.run("plan-gate", &failed, &[("FAKE_PULUMI_PREVIEW_RC", "255")]);
     let text = all(&out);
-    assert!(!out.status.success() && text.contains("deploy: pulumi preview --json failed (exit 255): nothing deployed") && text.contains("the program threw: egress guard refused something"), "{text}");
+    assert!(!out.status.success() && text.contains("plan-gate: pulumi preview --json failed (exit 255): nothing deployed") && text.contains("the program threw: egress guard refused something"), "{text}");
     // A39: the failure names where the passphrase comes from and how a wrong or empty sealed one is set again.
     let edit = format!(
-        "nothing deployed (Pulumi's error above; its incorrect passphrase: the value in effect is wrong or empty, the sealed one set with ai-env edit {}, which make deploy unseals unless PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE is set (README \"Identities\"))",
+        "nothing deployed (Pulumi's error above; its incorrect passphrase: the value in effect is wrong or empty, the sealed one set with ai-env edit {}, which make plan-gate unseals unless PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE is set (README \"Identities\"))",
         sealed_path(d.t.path()).display()
     );
     assert!(text.contains(&edit), "{text}");
-    let c = calls(d.t.path());
-    assert!(!c.iter().any(|l| l.starts_with("check-plan") || l.starts_with("pulumi up")), "{c:#?}");
+    assert!(!calls(d.t.path()).iter().any(|l| l.starts_with("check-plan")), "{:#?}", calls(d.t.path()));
 
-    // A wrong passphrase in the environment (nothing is unsealed then): Pulumi's own error at the plan check, the same
-    // text after it; nothing checked or deployed.
-    let d = DeployTree::new(CHECK_PLAN_FAKE);
+    // A wrong passphrase in the environment (nothing is unsealed then): Pulumi's own error, from the plan check and from
+    // the deploy alike; nothing checked or deployed, and the value is never shown.
     let wrong = temp_secret("wrong");
-    let out = d.deploy(&deploy_plan(&[]), &[("PULUMI_CONFIG_PASSPHRASE", &wrong)]);
-    let text = all(&out);
-    assert!(!out.status.success() && text.contains("error: getting stack configuration: get stack secrets manager: incorrect passphrase"), "{text}");
-    assert!(text.contains("deploy: pulumi preview --json failed (exit 1): nothing deployed (Pulumi's error above; its incorrect passphrase: the value in effect is wrong or empty"), "{text}");
-    assert!(text.contains(&format!("the sealed one set with ai-env edit {}, which make deploy unseals", sealed_path(d.t.path()).display())), "{text}");
-    let c = calls(d.t.path());
-    assert!(!c.iter().any(|l| l.starts_with("run ") || l.starts_with("check-plan") || l.starts_with("pulumi up")), "set: nothing unsealed, nothing deployed: {c:#?}");
-    assert!(!text.contains(&wrong) && c.iter().all(|l| !l.contains(&wrong)), "the value is never shown");
+    for (target, edit) in [("plan-gate", true), ("deploy", false)] {
+        let d = DeployTree::new(CHECK_PLAN_FAKE);
+        let out = d.run(target, &deploy_plan(&[]), &[("PULUMI_CONFIG_PASSPHRASE", &wrong)]);
+        let text = all(&out);
+        assert!(!out.status.success() && text.contains("error: getting stack configuration: get stack secrets manager: incorrect passphrase"), "{text}");
+        assert_eq!(text.contains("plan-gate: pulumi preview --json failed (exit 1): nothing deployed (Pulumi's error above; its incorrect passphrase: the value in effect is wrong or empty"), edit, "{text}");
+        let c = calls(d.t.path());
+        assert!(!c.iter().any(|l| l.starts_with("run ") || l.starts_with("check-plan")) && !text.contains("fake pulumi: up"), "set: nothing unsealed, nothing deployed: {c:#?}");
+        assert!(!text.contains(&wrong) && c.iter().all(|l| !l.contains(&wrong)), "the value is never shown");
+    }
 }
 
 /// `make claude-update` is retired (S11, A.7): VMs follow the Cursor extension's claude with no deploy. The target
@@ -3871,6 +3426,7 @@ fn claude_update_is_retired_naming_ai_env_claude_update() {
 const TIERED: &[(&str, &str, &[&str])] = &[
     ("deploy", "deployer", &[]),
     ("preview", "deployer", &[]),
+    ("plan-gate", "deployer", &[]),
     ("deploy-policies", "deployer", &[]),
     ("runtime-key", "deployer", &[]),
     ("ops-key", "deployer", &[]),
@@ -3882,6 +3438,9 @@ const TIERED: &[(&str, &str, &[&str])] = &[
     ("connector-probe", "deployer", &["CONFIRM=create-probe-connector"]),
     ("connector-delete", "deployer", &["CONFIRM=delete-connector"]),
     ("test-egress", "deployer", &[]),
+    // Its first check, that ai-env is installed, met.
+    ("infra-after", "ops", &["AI_ENV_BIN=/bin/sh"]),
+    ("image-snapshot", "ops", &[]),
     ("image-wait", "ops", &[]),
     ("image-status", "ops", &[]),
     ("image-versions", "ops", &[]),
@@ -3896,6 +3455,9 @@ const TIERED: &[(&str, &str, &[&str])] = &[
     ("operator-keys", "root", &[]),
     ("destroy", "root", &["CONFIRM=destroy-dev", "BREAKGLASS=1"]),
 ];
+
+/// A39: the targets whose X-run runs pulumi preview, up or destroy of the real stack (PASS_TARGETS).
+const PASSED: [&str; 5] = ["preview", "deploy", "plan-gate", "deploy-policies", "destroy"];
 
 /// The tiered targets as runs: TIERED, and image-prune with YES=1.
 fn tiered_runs() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
@@ -3963,7 +3525,7 @@ fn pairs(v: &[(String, String)]) -> Vec<(&str, &str)> {
 /// Each tiered target, run for real with its prechecks met: exactly one runner, `ai-env as <tier> -- $(MAKE)
 /// --no-print-directory X-run`, after `ai-env as --check <tier>` (and the root's, for the root tier), its X-run then
 /// under that identity's key and marker; the deployer's wrappers that build the image zip (and test-egress, its tests)
-/// build first, with no key and no marker. A39: with the stack's passphrase sealed and not set, the four that run pulumi
+/// build first, with no key and no marker. A39: with the stack's passphrase sealed and not set, the five that run pulumi
 /// preview, up or destroy of the real stack, and only they, unseal it once, right before the runner (said once on
 /// stderr), so the runner and X-run hold it; no other target ever does.
 #[test]
@@ -3990,7 +3552,7 @@ fn every_tiered_target_runs_exactly_one_runner_line() {
         assert!(out.status.success(), "{what}: {text}");
         let c = calls(tmp.path());
         let fake_make = bin.join("fake-make");
-        let passed = ["preview", "deploy", "deploy-policies", "destroy"].contains(target);
+        let passed = PASSED.contains(target);
         let pass = if passed { " [PASS]" } else { "" };
         let runners: Vec<&String> = c.iter().filter(|l| l.starts_with("as ") && !l.starts_with("as --check ")).collect();
         assert_eq!(runners, [&format!("as {tier} -- {} --no-print-directory {target}-run [AI_ENV=unset]{pass}", fake_make.display())], "{what}: exactly one runner: {c:#?}");
@@ -4019,7 +3581,7 @@ fn every_tiered_target_runs_exactly_one_runner_line() {
         let key = if *tier == "root" { "" } else { " [KEY]" };
         let run = format!("make --no-print-directory {target}-run [AS={}]{key}{pass}", marker_of(tier));
         let built: Vec<String> = match *target {
-            "deploy" | "preview" | "deploy-policies" => vec!["make --no-print-directory image-zip relay-artifact".to_string()],
+            "deploy" | "preview" | "plan-gate" | "deploy-policies" => vec!["make --no-print-directory image-zip relay-artifact".to_string()],
             "test-egress" => vec![cargo("test -p ai-env-cli --features bridge --test aws --no-run")],
             _ => vec![],
         };
@@ -4041,7 +3603,7 @@ fn every_tiered_target_runs_exactly_one_runner_line() {
 /// `make -n` (and --dry-run, --just-print, -s -n, an outer make's MAKEFLAGS=n, -t and -q) of every tiered target
 /// asks nothing and runs nothing: no runner, no tool, not even ops.sh's read of the outputs; the -n forms print the
 /// runner (`: <ai-env> as <tier> --;`, the root's under BREAKGLASS=1) and X-run's recipe. In a copy of the make files,
-/// which none of the forms changes. A39: with the stack's passphrase sealed and not set, the four targets that would
+/// which none of the forms changes. A39: with the stack's passphrase sealed and not set, the five targets that would
 /// unseal it show the unseal before the runner (`: <ai-env> run -f "<file>" -- <ai-env> as <tier> --;`) and unseal
 /// nothing. It is shown exactly where TIER would unseal: never with the passphrase set as Pulumi takes it (its file
 /// exported, or the passphrase itself, whose value is never shown), but with an empty one beside its file (Pulumi takes
@@ -4080,7 +3642,7 @@ fn make_n_and_the_other_dry_forms_never_run_the_runner_or_a_tool() {
                 let stand_in = bin.join("ai-env-stand-in");
                 let dry_tier = if args.contains(&"BREAKGLASS=1") { "root" } else { *tier };
                 let sealed = seal_passphrase(&sealed_path(t), "");
-                let passed = ["preview", "deploy", "deploy-policies", "destroy"].contains(target);
+                let passed = PASSED.contains(target);
                 for (form, flags, envs) in forms {
                     let what = format!("{form} {target} {}", args.join(" "));
                     let out = make_in(t, &bin, &w, flags)
@@ -4451,7 +4013,7 @@ fn operator_keys_issues_the_first_keys_as_the_root_and_a_rerun_resumes() {
 /// make destroy deletes the operator users themselves: the account root's alone, with BREAKGLASS=1 on the command line
 /// after CONFIRM, checked before the runner asks (and again in destroy-run, which is never typed, and whose identity
 /// line, the break-glass tier, admits the account root under its runner alone); then, as the root, vm-guard, pulumi
-/// destroy and the checklist.
+/// state unprotect, which asks before it lifts the protection, pulumi destroy and the checklist.
 #[test]
 fn destroy_is_the_account_roots_with_breakglass_only() {
     let refusal = "destroy: it deletes the operator users themselves: as the account root only: make destroy CONFIRM=destroy-dev BREAKGLASS=1 (README \"Break-glass\")";
@@ -4487,12 +4049,12 @@ fn destroy_is_the_account_roots_with_breakglass_only() {
 
     // The real thing, as the root: the identity, vm-guard, pulumi destroy (its own confirmation), the checklist. A39: the
     // stack's sealed passphrase unsealed first (pulumi destroy needs it), then the root's runner.
-    let out = tier_make(t, &bin, &["destroy", "CONFIRM=destroy-dev", "BREAKGLASS=1"], false, &[("FAKE_AWS_CALLER", "root"), ("FAKE_PULUMI_ALLOW", "destroy")]);
+    let out = tier_make(t, &bin, &["destroy", "CONFIRM=destroy-dev", "BREAKGLASS=1"], false, &[("FAKE_AWS_CALLER", "root"), ("FAKE_PULUMI_ALLOW", "state destroy")]);
     let text = all(&out);
     assert!(out.status.success(), "{text}");
     let said = stdout(&out);
     let mut last = 0;
-    for want in ["destroy: BREAK-GLASS: root, with BREAKGLASS=1 on the make command line", "vm-guard: no network connector but the stack's ai-env-egress", "fake pulumi: destroy --stack dev", "Post-destroy checklist", "aws iam get-user --user-name ai-env-deployer"] {
+    for want in ["destroy: BREAK-GLASS: root, with BREAKGLASS=1 on the make command line", "vm-guard: no network connector but the stack's ai-env-egress", "fake pulumi: state unprotect --all --stack dev", "fake pulumi: destroy --stack dev", "Post-destroy checklist", "aws iam get-user --user-name ai-env-deployer"] {
         last = said[last..].find(want).unwrap_or_else(|| panic!("{want} missing or out of order: {text}")) + last;
     }
     let c = calls(t);
@@ -4503,9 +4065,9 @@ fn destroy_is_the_account_roots_with_breakglass_only() {
     assert!(c.contains(&"pulumi destroy --stack dev [PASS]".to_string()) && !c.iter().any(|l| l.contains("FORBIDDEN")), "no --yes: {c:#?}");
 }
 
-/// deploy-policies: the zip first (no key), then as the deployer the identity, deploy's gates (s3-preflight PHASE=b,
+/// deploy-policies: the zip first (no key), then as the deployer the identity, the gates (s3-preflight PHASE=b,
 /// check-policies, the plan gate over the whole stack), then `pulumi up` of exactly the five stack policies (each by
-/// its URN), and its note; nothing else of deploy (no snapshot, no wait, no egress step). preview's REFRESH=1 counts
+/// its URN), and its note; no snapshot, no wait, no egress step. preview's REFRESH=1 counts
 /// only on the command line.
 #[test]
 fn deploy_policies_updates_the_five_stack_policies_only_and_preview_refreshes_on_request() {
@@ -4541,7 +4103,11 @@ fn deploy_policies_updates_the_five_stack_policies_only_and_preview_refreshes_on
     let asked = at(&c, "as --check deployer");
     assert!(c[asked - 1] == BUILT && c[..asked].iter().filter(|l| *l == BUILT).count() == 2, "the zip's version read, then TIER's keyless build of the CLI (D18), before it asks: {c:#?}");
     assert!(text.contains("deploy-policies: identity user/ai-env-deployer (the deployer of stack dev)") && stdout(&out).ends_with("deploy-policies: done: wait about 15 s for IAM, then make deploy\n"), "{text}");
-    // Its plan gate refuses like deploy's: nothing updated.
+    // The policy check refusing stops it before the preview, and the plan gate before anything is updated.
+    let d = DeployTree::new(CHECK_PLAN_FAKE);
+    let out = d.run("deploy-policies", &policies_plan("", ""), &[("FAKE_CHECK_POLICIES_RC", "1")]);
+    let c = calls(d.t.path());
+    assert!(!out.status.success() && c.iter().any(|l| l.starts_with("check-policies")) && !c.iter().any(|l| l.starts_with("pulumi preview") || l.starts_with("pulumi up")), "{c:#?}");
     let d = DeployTree::new(CHECK_PLAN_FAKE);
     let out = d.run("deploy-policies", &policies_plan("", ""), &[("FAKE_CHECK_PLAN_RC", "1")]);
     assert!(!out.status.success() && all(&out).contains("deploy: the plan check refused the plan (exit 1, above)"), "{}", all(&out));
@@ -4560,7 +4126,7 @@ fn deploy_policies_updates_the_five_stack_policies_only_and_preview_refreshes_on
         assert!(!calls(d.t.path()).iter().any(|l| l.starts_with("pulumi up")), "{what}");
     }
     let d = DeployTree::new(CHECK_PLAN_FAKE);
-    let out = d.deploy(&policies_plan("ai-env-ops", ""), &[]);
+    let out = d.run("plan-gate", &policies_plan("ai-env-ops", ""), &[]);
     assert!(out.status.success() && !all(&out).contains("deploy-policies:"), "{}", all(&out));
 
     // S13 (I-T50, LD-I8): ONLY=<policy>... on the command line: the gate's known documents and the targeted up are
@@ -4588,8 +4154,8 @@ fn deploy_policies_updates_the_five_stack_policies_only_and_preview_refreshes_on
     let fakes: Vec<(&str, &str)> = MUST_NOT_RUN.iter().map(|n| ("logged.sh", *n)).collect();
     let bin = bin_with(tmp.path(), &fakes);
     let dry = |args: &[&str], envs: &[(&str, &str)]| stdout(&make(tmp.path(), &bin, &["-n", "preview"]).args(args).envs(envs.iter().copied()).bounded());
-    assert!(dry(&["REFRESH=1"], &[]).contains("pulumi preview --diff --stack dev --refresh\n"));
-    assert!(dry(&[], &[("REFRESH", "1")]).contains("pulumi preview --diff --stack dev\n"), "REFRESH=1 in the environment is ignored");
+    assert!(dry(&["REFRESH=1"], &[]).contains("python3 -I deploy.py preview --stack dev --refresh\n"));
+    assert!(dry(&[], &[("REFRESH", "1")]).contains("python3 -I deploy.py preview --stack dev\n"), "REFRESH=1 in the environment is ignored");
     assert_eq!(read(&tmp.path().join("tools.log")), "");
 }
 
@@ -4611,7 +4177,7 @@ fn make_help_lists_the_new_targets_and_every_make_line_is_a_sub_make_or_a_tier_l
         })
         .collect();
     let text_of = |target: &str| help.iter().find(|(n, _)| n == target).map(|(_, t)| t.clone()).unwrap_or_else(|| panic!("{target} not in make help: {help:#?}"));
-    for target in ["deploy-policies", "ops-key", "deployer-key", "operator-keys"] {
+    for target in ["infra-after", "plan-gate", "deploy-policies", "ops-key", "deployer-key", "operator-keys"] {
         text_of(target);
     }
     for (target, tier, _) in TIERED {
@@ -4702,18 +4268,18 @@ fn make_help_lists_the_new_targets_and_every_make_line_is_a_sub_make_or_a_tier_l
     }
     // D18: the wrappers' compiles carry $(NO_KEY), first, and NO_KEY unsets all six (the key, its secret, a session
     // token, the marker, and the stack's passphrase either way: A39); so does the keyless build of the operator CLI, and
-    // ops.sh's NO_KEY_ENV. A39: deploy and deploy-policies, whose plan check cannot prompt, check the passphrase first,
-    // before the build (preview and destroy keep Pulumi's prompt); exactly the four targets that run pulumi preview, up
-    // or destroy of the real stack unseal it, and no other wrapper checks it.
-    for target in ["deploy", "preview", "deploy-policies"] {
-        let zip = usize::from(target != "preview");
+    // ops.sh's NO_KEY_ENV. A39: plan-gate and deploy-policies, whose plan check cannot prompt, check the passphrase first,
+    // before the build (deploy, preview and destroy keep Pulumi's prompt); exactly the five targets that run pulumi preview,
+    // up or destroy of the real stack unseal it, and no other wrapper checks it.
+    for target in ["deploy", "preview", "plan-gate", "deploy-policies"] {
+        let zip = usize::from(["plan-gate", "deploy-policies"].contains(&target));
         assert_eq!(recipe(target)[zip], "$(NO_KEY) $(MAKE) --no-print-directory image-zip relay-artifact", "{target}: the zip and (S13) the relay's binary built first, without a key");
     }
-    for target in ["deploy", "deploy-policies"] {
+    for target in ["plan-gate", "deploy-policies"] {
         assert_eq!(recipe(target)[0], format!("@$(call PASS_CHECK,{target})"), "{target}: the passphrase checked first");
     }
     let checks: Vec<&str> = mk.lines().filter(|l| l.contains("$(call PASS_CHECK,")).collect();
-    assert_eq!(checks, ["\t@$(call PASS_CHECK,deploy)", "\t@$(call PASS_CHECK,deploy-policies)"], "no other wrapper checks the passphrase");
+    assert_eq!(checks, ["\t@$(call PASS_CHECK,plan-gate)", "\t@$(call PASS_CHECK,deploy-policies)"], "no other wrapper checks the passphrase");
     // A39 (D17): the passphrase is never expanded into a command line (a recipe shell's argv, make -n's output, a log):
     // the make files and the scripts name the two variables only to test whether one is set (the shell's `${NAME:+x}`
     // and `${NAME+x}`, `$${…}` in make), to unset them, in $(origin) and in text; never make's $(NAME), ${NAME} or
@@ -4761,7 +4327,7 @@ fn make_help_lists_the_new_targets_and_every_make_line_is_a_sub_make_or_a_tier_l
     for target in ["image-wait", "runtime-key", "ops-key", "operator-keys", "test-egress"] {
         let run = recipe(&format!("{target}-run"));
         let built = run.iter().position(|l| *l == "@$(AI_ENV_BUILD)").unwrap_or_else(|| panic!("{target}-run builds no CLI: {run:#?}"));
-        let call = run.iter().position(|l| l.contains("$(AI_ENV) ") || l.contains("$(IMAGE_WAIT_SH)")).unwrap_or_else(|| panic!("{target}-run calls no CLI: {run:#?}"));
+        let call = run.iter().position(|l| l.contains("$(AI_ENV) ")).unwrap_or_else(|| panic!("{target}-run calls no CLI: {run:#?}"));
         assert!(built < call, "{target}-run: built before its first call: {run:#?}");
     }
     let run = recipe("test-egress-run");
@@ -4771,10 +4337,10 @@ fn make_help_lists_the_new_targets_and_every_make_line_is_a_sub_make_or_a_tier_l
     assert_eq!(vars["NO_KEY"], NO_KEY);
     assert_eq!(vars["AI_ENV_BUILD"], "$(NO_KEY) $(LAB_UNSET) $(AI_ENV) --version >/dev/null");
     assert!(vars["TIER_SH"].starts_with("tier() { t=$$1; x=$$2; shift 2; $(AI_ENV_BUILD) || return $$?; $(PASS_SH) "), "TIER builds first, then decides the unseal: {}", vars["TIER_SH"]);
-    assert_eq!(vars["PASS_TARGETS"], "preview deploy deploy-policies destroy", "the targets whose X-run runs pulumi preview, up or destroy");
+    assert_eq!(vars["PASS_TARGETS"], "preview deploy plan-gate deploy-policies destroy", "the targets whose X-run runs pulumi preview, up or destroy");
     let ops = read(&Path::new(REPO).join("infra/scripts/ops.sh"));
     assert!(ops.contains(&format!("\nNO_KEY_ENV=({NO_KEY})\n")), "ops.sh's NO_KEY_ENV is $(NO_KEY)");
-    // The two tsc compiles inside deploy-run (the plan check's and check-policies') run under the same six.
+    // The two tsc compiles inside deploy-policies-run (the plan check's and check-policies') run under the same six.
     for script in ["check-plan.sh", "check-policies.sh"] {
         assert!(read(&Path::new(REPO).join("infra/scripts").join(script)).contains(&format!("(cd \"$infra\" && {NO_KEY} \\\n")), "{script}: its tsc under $(NO_KEY)'s six");
     }
@@ -4810,10 +4376,10 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
     ];
     // (the make arguments, the environment, a logging MAKE, the `cargo` and `make` calls in order; <bin> the fakes)
     type Case = (Vec<&'static str>, Vec<(String, String)>, bool, Vec<String>);
-    // A39: the tier world seals the stack's passphrase, not set here, so deploy, preview and deploy-policies unseal it
+    // A39: the tier world seals the stack's passphrase, not set here, so deploy, preview, plan-gate and deploy-policies unseal it
     // under the covering runner (`ai-env run -f`, then X-run at once), after every compile; <t> the HOME of the run.
     let unseal = |x: &str| cli(&format!("run -f <t>/.config/ai-env/pulumi.env -- /bin/bash infra/scripts/pass-exec.sh {x} <t>/.config/ai-env/pulumi.env <bin>/fake-make --no-print-directory {x}-run")) + d;
-    let mut cases: Vec<Case> = ["deploy", "preview", "deploy-policies"]
+    let mut cases: Vec<Case> = ["deploy", "preview", "plan-gate", "deploy-policies"]
         .into_iter()
         .map(|x| (vec![x], deployer.clone(), true, vec![s("make --no-print-directory image-zip relay-artifact"), build.clone(), cli("as --check deployer") + d, unseal(x), format!("make --no-print-directory {x}-run{d} [PASS]")]))
         .collect();
@@ -4914,7 +4480,7 @@ fn a_make_under_a_runner_compiles_nothing_with_the_key() {
         assert!(!all(out).contains(&passphrase) && !read(&tmp.path().join("calls.log")).contains(&passphrase), "{what}: the passphrase's value shown");
     }
 
-    // ops.sh's own calls of the CLI (key-issue, post-deploy, connector-probe: need_ai_env): the CLI
+    // ops.sh's own calls of the CLI (key-issue, connector-probe: need_ai_env): the CLI
     // built without the key first.
     let (t, bin) = rk_tree(0);
     script(&bin.join("cargo"), CARGO_RUN);
@@ -5056,7 +4622,7 @@ fn the_debug_paste_knob_never_reaches_a_runner() {
 /// `ai-env run -f` of make's default file (under HOME), said on stderr first, after the zip's build (its scan and
 /// version read) and TIER's keyless build, after `as --check` and the stack-deployer read, and right before the
 /// deployer's runner: the Touch ID before the paste. Nothing before it holds the passphrase; the runner, X-run and
-/// Pulumi's preview and up do. Its value is never in the output, a fake's log or a file of the tree. A dismissed Touch
+/// Pulumi do. Its value is never in the output, a fake's log or a file of the tree. A dismissed Touch
 /// ID, or a file that is no container (still plaintext), stops it there: no paste, nothing of X-run; a sealed value
 /// left empty (or none) stops right after the unseal (pass-exec.sh), before the paste, naming ai-env edit; a cancelled
 /// paste stops after the unseal.
@@ -5078,9 +4644,7 @@ fn deploy_unseals_the_stack_passphrase_once_after_the_build_and_before_the_paste
     assert!(scan < checked && checked < outputs_read && outputs_read < u, "after the zip's build, the check and the stack-deployer read: {c:#?}");
     assert_eq!(c[..u].iter().filter(|l| *l == BUILT).count(), 2, "the zip's version read and TIER's keyless build before it: {c:#?}");
     assert!(c[..u].iter().all(|l| !l.contains("[PASS]")), "nothing before the unseal holds the passphrase: {c:#?}");
-    for pulumi in ["pulumi preview --json --show-sames --show-reads --non-interactive --stack dev [PASS]", "pulumi up --stack dev [PASS]"] {
-        assert!(c.iter().any(|l| l == pulumi), "{pulumi}: {c:#?}");
-    }
+    assert!(c.contains(&"pulumi up --diff --stack dev [PASS]".to_string()), "{c:#?}");
     let note = format!("deploy: the dev stack's passphrase: ai-env run -f {sealed} (one Touch ID)");
     assert_eq!(stderr(&out).matches(&note).count(), 1, "said once: {text}");
     // The value nowhere: the output, the fakes' logs, any file of the tree.
@@ -5098,7 +4662,7 @@ fn deploy_unseals_the_stack_passphrase_once_after_the_build_and_before_the_paste
     let text = all(&out);
     let c = calls(d.t.path());
     assert!(!out.status.success() && text.contains("ai-env: cancelled") && text.contains("make: *** [deploy] Error 3"), "{text}");
-    assert!(c.last().is_some_and(|l| l.starts_with("run -f ")) && !c.iter().any(|l| l.starts_with("as deployer -- ") || l.starts_with("check-policies")), "nothing after the unseal: {c:#?}");
+    assert!(c.last().is_some_and(|l| l.starts_with("run -f ")) && !c.iter().any(|l| l.starts_with("as deployer -- ")), "nothing after the unseal: {c:#?}");
 
     // A file that is no container (the README's first line, never encrypted): ai-env run's plaintext refusal, exit 6.
     let d = DeployTree::new(CHECK_PLAN_FAKE);
@@ -5177,7 +4741,7 @@ fn pass_exec_runs_its_command_only_under_a_passphrase_pulumi_takes() {
 /// build and anything else, naming the file make looks for, the README's two setup lines and the export.
 /// PULUMI_SEALED, on the command line or exported, names another file, a leading `~/` HOME's (zsh passes it on as it
 /// is): refused the same way while it is absent, or a directory (which TIER would not unseal either), unsealed once it
-/// is there. preview and destroy go on to Pulumi, which asks on the terminal (the fake, which has none, says the
+/// is there. deploy, preview and destroy go on to Pulumi, which asks on the terminal (the fake, which has none, says the
 /// passphrase must be set).
 #[test]
 fn the_passphrase_targets_refuse_without_a_sealed_file_before_anything_runs() {
@@ -5195,7 +4759,7 @@ fn the_passphrase_targets_refuse_without_a_sealed_file_before_anything_runs() {
     std::fs::create_dir_all(&dir).unwrap();
     // (the make arguments, the environment, the file the refusal names)
     type Refused<'a> = (Vec<&'a str>, Vec<(&'a str, &'a str)>, PathBuf);
-    for x in ["deploy", "deploy-policies"] {
+    for x in ["plan-gate", "deploy-policies"] {
         let cases: [Refused; 7] = [
             (vec![x], vec![], sealed_path(t)),
             (vec![x], vec![("PULUMI_CONFIG_PASSPHRASE", "")], sealed_path(t)),
@@ -5229,31 +4793,31 @@ fn the_passphrase_targets_refuse_without_a_sealed_file_before_anything_runs() {
         assert!(stdout(&dry).contains(&format!(" run -f \"{}\" -- ", other.display())), "{args:?} {envs:?}: make -n shows that unseal: {}", all(&dry));
     }
 
-    // preview and destroy keep Pulumi's own prompt: nothing unsealed, Pulumi asked (here with no terminal to ask on).
+    // deploy, preview and destroy keep Pulumi's own prompt: nothing unsealed, Pulumi asked (the fake says so and stops).
     let must = "error: getting stack configuration: get stack secrets manager: passphrase must be set with PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE environment variables";
     let d = DeployTree::new(CHECK_PLAN_FAKE);
     std::fs::remove_file(sealed_path(d.t.path())).unwrap();
-    let out = d.run("preview", &deploy_plan(&[]), &[]);
-    let text = all(&out);
-    let c = calls(d.t.path());
-    assert!(!out.status.success() && text.contains(must), "{text}");
-    assert!(c.contains(&"pulumi preview --diff --stack dev".to_string()) && !c.iter().any(|l| l.starts_with("run -f ")), "{c:#?}");
-    assert!(at(&c, "pulumi stack export --stack dev --cwd ") < at(&c, "pulumi preview --diff --stack dev"), "the old relay's file first: {c:#?}");
+    for (target, asked) in [("deploy", "pulumi up --diff --stack dev"), ("preview", "pulumi preview --diff --stack dev")] {
+        let out = d.run(target, &deploy_plan(&[]), &[]);
+        let text = all(&out);
+        let c = calls(d.t.path());
+        assert!(!out.status.success() && text.contains(must), "{text}");
+        assert!(c.last().unwrap() == asked && !c.iter().any(|l| l.starts_with("run -f ")), "{c:#?}");
+    }
     seed_connector(t, CONNECTOR, "ACTIVE");
     std::fs::remove_file(t.join("calls.log")).ok();
-    let out = tier_make(t, &bin, &["destroy", "CONFIRM=destroy-dev", "BREAKGLASS=1"], false, &[("FAKE_AWS_CALLER", "root"), ("FAKE_PULUMI_ALLOW", "destroy")]);
+    let out = tier_make(t, &bin, &["destroy", "CONFIRM=destroy-dev", "BREAKGLASS=1"], false, &[("FAKE_AWS_CALLER", "root"), ("FAKE_PULUMI_ALLOW", "state destroy")]);
     let text = all(&out);
     let c = calls(t);
     assert!(!out.status.success() && text.contains(must), "{text}");
-    assert!(c.contains(&"pulumi destroy --stack dev".to_string()) && !c.iter().any(|l| l.starts_with("run -f ")), "{c:#?}");
+    assert!(c.last().unwrap() == "pulumi state unprotect --all --stack dev" && !c.iter().any(|l| l.starts_with("run -f ")), "{c:#?}");
 }
 
 /// A passphrase already in the environment is never unsealed again: its file or the variable itself exported (a make
 /// typed under `ai-env run -f`), or a make nested in a run that holds it; nothing is asked for it and nothing said, the
 /// runner and X-run run under it, the zip and the build never. Under the deployer's runner as well, X-run runs at
-/// once. The same without any sealed file: deploy's first line (PASS_CHECK) lets a passphrase that is set through. An
-/// X-run typed by hand never unseals, the sealed file there or not: without the passphrase its plan check fails, naming
-/// where it comes from. An empty PULUMI_CONFIG_PASSPHRASE beside its file is none, as Pulumi takes them (the empty one
+/// once. The same without any sealed file. An X-run typed by hand never unseals, the sealed file there or not: without the
+/// passphrase it is Pulumi that asks. An empty PULUMI_CONFIG_PASSPHRASE beside its file is none, as Pulumi takes them (the empty one
 /// first): unsealed.
 #[test]
 fn a_passphrase_already_in_the_environment_is_never_unsealed_again() {
@@ -5297,25 +4861,24 @@ fn a_passphrase_already_in_the_environment_is_never_unsealed_again() {
     let unseal = format!("run -f {} -- /bin/bash infra/scripts/pass-exec.sh deploy ", sealed_path(t).display());
     assert!(c.iter().filter(|l| l.starts_with("run -f ")).count() == 1 && c.iter().any(|l| l.starts_with(&unseal)), "an empty passphrase beside its file: unsealed: {c:#?}");
     assert!(c.contains(&"make --no-print-directory deploy-run [AS=deployer:9001] [KEY] [PASS]".to_string()), "{c:#?}");
-    // deploy-run typed by hand under the deployer's runner never unseals: its plan check fails without the passphrase.
+    // deploy-run typed by hand under the deployer's runner never unseals: Pulumi asks.
     let d = DeployTree::new(CHECK_PLAN_FAKE);
     let out = d.run("deploy-run", &deploy_plan(&[]), &pairs(&deployer));
     let text = all(&out);
     let c = calls(d.t.path());
     assert!(!out.status.success() && text.contains("passphrase must be set with PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE"), "{text}");
-    assert!(text.contains("which make deploy unseals unless PULUMI_CONFIG_PASSPHRASE or PULUMI_CONFIG_PASSPHRASE_FILE is set"), "{text}");
-    assert!(!c.iter().any(|l| l.starts_with("run -f ") || l.starts_with("as ") || l.starts_with("pulumi up")), "never unsealed, nothing deployed: {c:#?}");
+    assert!(!c.iter().any(|l| l.starts_with("run -f ") || l.starts_with("as ")) && !text.contains("fake pulumi: up"), "never unsealed, nothing deployed: {c:#?}");
 }
 
 /// BREAKGLASS=1 typed under a runner (A39, TIER's root tier): under `ai-env as root`, which covers the root tier, the
-/// four passphrase targets unseal the stack's passphrase right after `ai-env as --check root`, then run X-run at once as
+/// five passphrase targets unseal the stack's passphrase right after `ai-env as --check root`, then run X-run at once as
 /// the root, under it, with no second runner; under another runner's marker `ai-env as root` refuses before it asks
 /// anything (it starts only from a terminal of its own), so nothing is unsealed for that refusal: no Touch ID spent.
 #[test]
 fn breakglass_under_a_runner_unseals_only_where_the_root_runs() {
     let root = super::aws_keys::marker_env("root");
     let deployer = super::aws_keys::identity_env("deployer", super::aws_keys::DEPLOYER_TAIL);
-    for target in ["deploy", "preview", "deploy-policies", "destroy"] {
+    for target in PASSED {
         let argv: Vec<&str> = if target == "destroy" { vec![target, "CONFIRM=destroy-dev", "BREAKGLASS=1"] } else { vec![target, "BREAKGLASS=1"] };
         let zip: Vec<String> = if target == "destroy" { vec![] } else { vec!["make --no-print-directory image-zip relay-artifact".to_string()] };
         let tmp = tempfile::tempdir().unwrap();
@@ -5364,12 +4927,12 @@ fn the_stack_passphrase_never_reaches_a_recipe_line() {
         let text = all(&out).replace(&passphrase, "<the passphrase>");
         assert!(out.status.success(), "{what}: {text}");
         let shells = read(&argv);
-        assert!(shells.contains("pulumi preview --json") && shells.contains("pulumi up --stack dev"), "{what}: deploy's recipe lines through the logger: {} lines", shells.lines().count());
+        assert!(shells.contains("python3 -I deploy.py up --stack dev"), "{what}: deploy's recipe lines through the logger: {} lines", shells.lines().count());
         assert!(!shells.contains(&passphrase), "{what}: the passphrase in a recipe shell's argv");
         assert!(!text.contains("<the passphrase>"), "{what}: the passphrase in make's output");
         let c = calls(d.t.path());
         assert!(c.iter().all(|l| !l.contains(&passphrase)), "{what}: the passphrase in a fake's log");
-        assert!(c.contains(&"pulumi up --stack dev [PASS]".to_string()), "{what}: X-run's Pulumi holds it: {c:#?}");
+        assert!(c.contains(&"pulumi up --diff --stack dev [PASS]".to_string()), "{what}: X-run's Pulumi holds it: {c:#?}");
     }
 }
 

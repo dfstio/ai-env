@@ -1,11 +1,10 @@
 // The messenger of the relay as data: whether the stack has it, and what its parts look like (messenger.ts makes them,
-// egress.ts guardEgress and scripts/check-plan.ts hold them to this). One line of the stack's settings file turns it on:
-//
-//   MESSENGER=on                              config/<stack>.env; without it (or with off) the stack has no part of it
+// egress.ts guardEgress and scripts/check-plan.ts hold them to this). One setting of the stack turns it on, messenger: true
+// (settings.ts); without it, or with false, the stack has no part of it.
 //
 // With it: a table for the messages, a bucket for the record and the files, a log group, a role that the relay's own role
 // takes, a gateway endpoint for DynamoDB, one more port of the private relay for the bastion and for the VMs, and the relay's
-// settings for all this. The old relay never has it, so it needs RELAY_ENTRANCES=both or a later step (entrances.ts). The names
+// settings for all this. The old relay never has it, so it needs relay.entrances both or a later step (entrances.ts). The names
 // that IAM documents need are in policies.ts, the port in egress-spec.ts.
 //
 // Pulumi-free, as workers-spec.ts is and for the same reason.
@@ -17,14 +16,6 @@ import { MESSENGER_RECORD_PREFIX, MESSENGER_RESOURCE, MESSENGER_UPLOAD_PREFIX, R
  * table, the bucket and its six settings, the log group, the role and its policy, the endpoint. Without a bastion one less.
  */
 export const MESSENGER_RESOURCES = 15;
-
-/** Whether the stack's settings (`env`, read from `file` by loadEnvConfig) turn the messenger on. A misspelled value is refused. */
-export function messengerOn(env: Record<string, string>, file: string): boolean {
-    const v = env.MESSENGER ?? "";
-    if (v === "on") return true;
-    if (v === "" || v === "off") return false;
-    throw new Error(`${file}: MESSENGER=${v} is neither on nor off`);
-}
 
 /** The log and the records are kept as long as the table keeps a message (the relay sets each item's `ttl`). */
 export const MESSENGER_DAYS = 30;

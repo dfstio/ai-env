@@ -8,9 +8,9 @@
 // the S3 gateway endpoint alone, the Mac's writes never through it, no principal but the runtime user).
 //
 // Why a fixed name: the allowlist line (egress-spec.ts allowValue) and the policies are exact strings at preview time.
-// forceDestroy: `make destroy` deletes the bucket (the guard rules; the deployer's TranscriptsObjectsDestroy). No
-// Pulumi protect, retainOnDelete or deletedWith (the guard refuses each). The scratch:bucket-policy marker is edited
-// by `make preview-scratch NEGATIVE=bucket-policy-no-vpce` in a scratch copy.
+// forceDestroy: `make destroy` deletes the bucket with its objects (the deployer's TranscriptsObjectsDestroy), once it has lifted
+// Pulumi's protect, which keeps any deploy from that. The scratch:bucket-policy marker is edited by `make preview-scratch
+// NEGATIVE=bucket-policy-no-vpce` in a scratch copy.
 import * as pulumi from "@pulumi/pulumi";
 import * as aws from "@pulumi/aws";
 import type { EgressGuard } from "./egress";
@@ -43,7 +43,7 @@ export interface Transcripts {
  */
 export function createTranscripts(guard: EgressGuard, accountId: pulumi.Output<string>, endpointId: pulumi.Output<string>, tags: Record<string, string>, provider: aws.Provider): Transcripts {
     const opts = { provider };
-    const bucket = new aws.s3.Bucket(TRANSCRIPTS_RESOURCE, { bucket: accountId.apply(transcriptsBucketName), forceDestroy: true, tags }, opts);
+    const bucket = new aws.s3.Bucket(TRANSCRIPTS_RESOURCE, { bucket: accountId.apply(transcriptsBucketName), forceDestroy: true, tags }, { ...opts, protect: true });
     guard.track("transcripts", bucket.id);
     const versioning = new aws.s3.BucketVersioning(TRANSCRIPTS_RESOURCE, { bucket: bucket.id, versioningConfiguration: { status: "Enabled" } }, opts);
     const encryption = new aws.s3.BucketServerSideEncryptionConfiguration(TRANSCRIPTS_RESOURCE, {

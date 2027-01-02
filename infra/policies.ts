@@ -49,7 +49,7 @@
 // ai-env-deploy-dns, deployDnsPolicy, the service-linked role the account's first anchor makes among them), and
 // ai-env-ops' write of a worker's config, never its read (WriteParameters).
 //
-// The messenger (messenger-spec.ts; MESSENGER=on in config/<stack>.env sets Names.messenger) adds a second role that the
+// The messenger (messenger-spec.ts; messenger true in the settings sets Names.messenger) adds a second role that the
 // relay's role alone may take (messengerTrustPolicy, messengerRolePolicy: the messenger's table and bucket, no delete and
 // no list), two resource policies (messengerEndpointPolicy of the DynamoDB gateway endpoint, messengerBucketPolicy), a
 // statement in the S3 endpoint's policy, three in the relay's role, and ai-env-ops' reads and its writes under one key of
@@ -297,7 +297,7 @@ export interface EgressNames {
      * and stopped by the deployer (deployEgressPolicy's Ec2EgressNetwork), since a third ARN does not fit into the document.
      */
     relayInstanceId?: string;
-    /** Where the change to the private relay stands (RELAY_ENTRANCES, entrances.ts): which relay parameters may be read. Without it, finished. */
+    /** Where the change to the private relay stands (relay.entrances, entrances.ts): which relay parameters may be read. Without it, finished. */
     entrances?: Entrances;
 }
 
@@ -1321,7 +1321,7 @@ export interface WorkerDocuments {
 /**
  * Every document of the stack, in a stable order (the check-policies loop and the Pulumi program share it); microvm61b:
  * with `worker`, that worker's role's trust and policy last (print-policies passes a placeholder worker, whatever the
- * stack's WORKERS says).
+ * stack's settings say).
  */
 export function allPolicies(n: Names, worker?: WorkerDocuments): NamedPolicy[] {
     return [

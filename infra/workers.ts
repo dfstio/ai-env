@@ -1,7 +1,7 @@
 // microvm61b (plans/go-live-plan.md W2 "Infra"): the workers on servers of your own, through IAM Roles Anywhere. With
-// WORKERS in config/<stack>.env (workers-spec.ts): the trust anchor ai-env-workers, holding the relay CA's certificate
-// (RELAY_CA_PEM); one role ai-env-worker-<id> per worker with its inline policy; and the profile ai-env-workers, 900 s
-// sessions of exactly those roles. Without WORKERS, nothing: the stack is the one it was.
+// workers in the settings (workers-spec.ts): the trust anchor ai-env-workers, holding the relay CA's certificate
+// (relayCaPem); one role ai-env-worker-<id> per worker with its inline policy; and the profile ai-env-workers, 900 s
+// sessions of exactly those roles. Without workers, nothing: the stack is the one it was.
 //
 // Why this shape: a server proves who it is with its worker's relay client certificate (CN = the worker id, issued under
 // the relay CA by `ai-env relay allow … --tls-key`), so no new CA or key exists anywhere. Each role trusts that CN, the
@@ -24,7 +24,7 @@ import { WorkersSpec } from "./workers-spec";
 export interface Workers {
     anchor: aws.rolesanywhere.TrustAnchor;
     profile: aws.rolesanywhere.Profile;
-    /** Each worker's role by its id, in WORKERS' order. */
+    /** Each worker's role by its id, in the settings' order. */
     roles: Map<string, aws.iam.Role>;
     policies: aws.iam.RolePolicy[];
 }

@@ -5,7 +5,7 @@
 //       (--show-sames: a plan of an existing stack lists its unchanged resources only with it, and the inventory is
 //       counted over all of them; a plan without them fails closed, "missing from the plan")
 //       (check-plan.sh compiles this file alone, like print-policies.ts, and passes --egress-config and
-//       --image-config of its infra/ unless given again; --stack-env config/<stack>.env names the stack's workers)
+//       --image-config of its infra/ unless given again)
 //
 // Why: the resource transform (egress.ts guardEgress) runs inside the program, the engine does not order stack
 // transforms, and a preview of new resources cannot compare ids. This check sees what the engine will create: every
@@ -15,7 +15,7 @@
 // every IAM document (trust, inline, user and managed policy) must be the policies.ts function's output for that
 // resource, for the account given (the caller reads it from `aws sts get-caller-identity`; it is only ever an
 // argument); the parameters `ai-env egress` owns may only be created, never updated or replaced (that would reset
-// them). It runs in `make preview-scratch` and in `make deploy` over the real stack's preview before `pulumi up`. The
+// them). It runs in `make infra-plans`, in `make preview-scratch`, and in `make plan-gate` over the real stack's preview. The
 // plan carries the account id: it is read from stdin only and never written anywhere; the report names resources and
 // inputs, never documents. A --json plan has no stack outputs: `make preview-scratch` checks those over the text
 // preview.
@@ -26,7 +26,8 @@
 // value, against the holdings written out here, which policies.ts must match), MacRuntimePolicy on ai-env-runtime (by
 // URN and by value: the runtime grants never follow another user) and the proxy's three SSM documents
 // (exactly the files of proxy/documents next to --egress-config, and checkProxyDocument); no resource retained on
-// delete, protected or deleted with another; never a provider replaced; ai-env-deployer created only after its five
+// delete or deleted with another, and Pulumi's protect on exactly the network, the connector and the stores
+// (egress-spec.ts protectedResources); never a provider replaced; ai-env-deployer created only after its five
 // policies; and once the plan's old state holds the user ai-env-deployer, no replace or delete of that user, its five
 // attachments or the five stack policies (before it, the bootstrap, as the account root, may replace the three deploy
 // policies once, for their frozen descriptions).
@@ -41,36 +42,37 @@
 // S13 (plans/s13-contracts.md §I-infra.4.4): the relay's role, inline policy (relayRolePolicy), SSM attachment, profile and
 // log group, which both relays share.
 //
-// The private relay (private-relay.ts), from RELAY_ENTRANCES=both on: its instance exactly as the proxy's, but in the relay's
+// The stack's settings (settings.ts) are the plan's own: a --json plan carries the config that it was made with, and a plan
+// without ai-env:settings is refused. So the plan is held to the very settings that its program read.
+//
+// The private relay (private-relay.ts), from relay.entrances both on: its instance exactly as the proxy's, but in the relay's
 // own subnet, without a public address, with the two fixed addresses, its own group and the relay's profile; its binary (the
 // artifacts bucket, a hash-keyed key) and the parameter that pins it (that object's key, the bucket, and the uploaded file's
 // hash when the plan carries it); LD-R56 its boot script (a key of its content's hash, its content and no other property), and
 // the user data that pins it (that key and hash, the instance depending on it). Always: its subnet, its route table (::/0 to
 // the egress-only gateway and the bastion's address to the peering connection, each target by URN and by value), its group;
-// with the BASTION_ lines our side of that connection, by its id.
+// with a bastion our side of that connection, by its id.
 //
-// The old relay (relay.ts) is frozen: each of its parts takes no step but `same`, or `delete` once RELAY_ENTRANCES is gone from
+// The old relay (relay.ts) is frozen: each of its parts takes no step but `same`, or `delete` once relay.entrances is gone from
 // the settings. So what its state holds is what runs, and only its network and identity are compared here. One exception: its
-// rule for port 443 from anywhere goes with =private, and is made again on the way back to =moved.
+// rule for port 443 from anywhere goes with private, and is made again on the way back to moved.
 //
-// RELAY_ENTRANCES moves by one step at a time, forward or back (the setting of the last deploy is the stack's output
-// relayEntrances; a stack without that output is a `public` one), and a step needs what the one before it made. The deletes of
-// a plan are the ones of its step and no others, except the resources of a worker that left WORKERS.
+// relay.entrances moves as entrances.ts isStep says, forward or back (the setting of the last deploy is the stack's output
+// relayEntrances; a stack without that output is a `public` one). The deletes of a plan are the ones of its step and no others,
+// except the resources of a worker that left the settings.
 //
-// microvm61b (plans/go-live-plan.md W2): the workers of --stack-env's WORKERS and RELAY_CA_PEM (the stack's settings file,
-// config/<stack>.env, read as the program reads it: workers-spec.ts; ops.sh plan-gate passes it; without it, or without
-// WORKERS in it, the stack has no worker, and any worker resource is outside the inventory): their trust anchor (the
-// RELAY_CA_PEM certificate byte for byte, enabled, nothing else), each worker's role (its trust policies.ts
+// microvm61b (plans/go-live-plan.md W2): the workers of the settings (without any, a worker resource is outside the
+// inventory): their trust anchor (the relayCaPem certificate byte for byte, enabled, nothing else), each worker's role (its trust policies.ts
 // workerTrustPolicy for the anchor's ARN, built from the anchor by URN: unknown only while the anchor is created or
 // replaced, and then never known) and inline policy (workerRolePolicy), the profile (900 s, exactly the workers' roles by
 // URN and by value where known, nothing else), each created after ai-env-deploy-dns and ai-env-ops.
 //
-// The messenger (messenger-spec.ts), with MESSENGER=on in the same file: its table (two string keys, `ttl`, paid per
+// The messenger (messenger-spec.ts), if the settings have it: its table (two string keys, `ttl`, paid per
 // request, nothing else), its bucket held as the transcripts bucket is (its own lifecycle and policy, which names our S3
 // endpoint), its log group, its role (messengerTrustPolicy, messengerRolePolicy), its DynamoDB gateway endpoint held as the
 // S3 one is, on the private relay's route table alone, the rules for its port and the budget's three more services; its parts
-// after ai-env-deploy-dns, and the private relay's instance after all of them. Without that line any of these is outside the
-// inventory.
+// after ai-env-deploy-dns, and the private relay's instance after all of them. Without that setting any of these is outside
+// the inventory.
 //
 // IPv6: the VPC has a block of Amazon's and is made or changed after ai-env-deploy-dns, which gives the right to it. Of that
 // block (egress-spec.ts ipv6Plan) the relay's subnet has a /64 and its instance one address, the VMs' subnet another /64, and
@@ -84,10 +86,9 @@ import {
     ANYWHERE6, DNS_MODES, DOCUMENT_ROLES, FIREWALL_ASSOCIATION_PRIORITY, FIREWALL_BLOCK_RESPONSE, FIREWALL_REDIRECTION, FIREWALL_RULE_PRIORITY, Inventory, Ipv6Plan, NET, NaclRuleSpec,
     PARAMETER_MAX_BYTES, PROVIDERS, PROVIDER_INPUTS, PROXY_PARAMETERS, ProxyDocuments, RELAY6, RouteSpec, RouteTarget, RtKey, RuleSpec, SG_DESCRIPTIONS, SG_KEYS, SgKey, allowValue,
     assertEgressSpec, checkNacl, checkProxyDocument, checkRoutes, checkRule, checkVpcDns, cidrOf, dnsQueryLogGroup, documentFile, documentNames, egressSpec, ipv6Plan, loadEgressConfig,
-    readAllowText, readProxyDocuments, ruleOwner, sgKeys, sgName, stackEgressNames, stackInventory, stackTotal, toPort,
+    protectedResources, readAllowText, readProxyDocuments, ruleOwner, sgKeys, sgName, stackEgressNames, stackInventory, stackTotal, toPort,
 } from "../egress-spec";
-import { ENTRANCES, Entrances, RelayWay, relayWay } from "../entrances";
-import { messengerOn } from "../messenger-spec";
+import { Entrances, RelayWay, WAY, isStep } from "../entrances";
 import {
     BUCKET_PREFIX, BUILD_ROLE_NAME, CONNECTOR_OPERATOR_POLICY_ARN, DEPLOYER_POLICY_NAME, DEPLOYER_USER_NAME, DEPLOY_DNS_POLICY_NAME, DEPLOY_EGRESS_POLICY_NAME,
     DEPLOY_POLICY_NAME, DYNAMODB_ENDPOINT_SERVICE, EGRESS_CHECK_PREFIX, EXECUTION_ROLE_NAME, MESSENGER_LOG_GROUP, MESSENGER_RECORD_PREFIX, MESSENGER_RESOURCE,
@@ -99,7 +100,8 @@ import {
     messengerTrustPolicy, rolesAnywhereArn, workerRoleName, workerRolePolicy, workerTrustPolicy,
 } from "../policies";
 import { RELAY_BOOT_KEY_RE, RELAY_KEY_RE, parseRelayArtifactValue, relayBootPin, renderRelayUserData } from "../relay-spec";
-import { NO_WORKERS, WorkersSpec, loadEnvConfig, loadWorkersSpec, workerResourceCount } from "../workers-spec";
+import { planSettings } from "../settings";
+import { NO_WORKERS, WorkersSpec, workerResourceCount } from "../workers-spec";
 
 /**
  * S9: the transcripts bucket's lifecycle (contracts §7.2), written out again (not imported from transcripts.ts, a Pulumi
@@ -139,7 +141,7 @@ const GONE = new Set(["delete", "delete-replaced", "discard", "discard-replaced"
 const STACK_TYPE = "pulumi:pulumi:Stack";
 
 function usage(msg: string): never {
-    process.stderr.write(`check-plan: ${msg}\nusage: pulumi preview --json --show-sames --show-reads | check-plan --mode none|firewall --account-id <12 digits> --egress-config <file> --image-config <file> [--stack-env <config/<stack>.env>]\n`);
+    process.stderr.write(`check-plan: ${msg}\nusage: pulumi preview --json --show-sames --show-reads | check-plan --mode none|firewall --account-id <12 digits> --egress-config <file> --image-config <file>\n`);
     process.exit(2);
 }
 
@@ -160,7 +162,7 @@ const imageFile = args.get("image-config") ?? usage("--image-config is required"
 const imageRaw = JSON.parse(fs.readFileSync(imageFile, "utf-8"));
 const image = { imageName: String(imageRaw.imageName), logGroup: String(imageRaw.logGroup) };
 
-let plan: { steps?: Step[]; diagnostics?: { severity?: string; message?: string }[] };
+let plan: { config?: unknown; steps?: Step[]; diagnostics?: { severity?: string; message?: string }[] };
 try {
     plan = JSON.parse(fs.readFileSync(0, "utf-8"));
 } catch (e) {
@@ -223,23 +225,16 @@ try {
 } catch (e) {
     bad(`allow.txt next to ${egressConfigFile}: ${(e as Error).message}`);
 }
-// microvm61b: the stack's workers, whether it has the messenger, and where it stands between the two relays, from its settings
-// file as the program reads it (workers-spec.ts, messenger-spec.ts, entrances.ts). Without --stack-env the stack has no worker,
-// no messenger and no bastion, and only the private relay; a file that cannot be read or judged is refused, and then the plan
-// is held to the same.
-const stackEnvFile = args.get("stack-env");
+// The stack's settings, from the plan itself: its workers (microvm61b), whether it has the messenger, and where it stands
+// between the two relays. Settings that are missing or wrong are refused, and the plan is then held to those of a stack with no
+// worker, no messenger and no bastion, and only the private relay.
 let workers: WorkersSpec = NO_WORKERS;
 let messenger = false;
 let way: RelayWay = { entrances: "done" };
-if (stackEnvFile !== undefined) {
-    try {
-        workers = loadWorkersSpec(stackEnvFile);
-        const stackEnv = loadEnvConfig(stackEnvFile);
-        messenger = messengerOn(stackEnv, stackEnvFile);
-        way = relayWay(stackEnv, stackEnvFile);
-    } catch (e) {
-        bad(`--stack-env: ${(e as Error).message}`);
-    }
+try {
+    ({ workers, messenger, way } = planSettings(plan.config, path.dirname(path.resolve(egressConfigFile))));
+} catch (e) {
+    bad((e as Error).message);
 }
 const spec = egressSpec(cfg, messenger, way);
 const parts = spec.parts;
@@ -314,34 +309,30 @@ const oldDoor = [...beside(inventoryOf(false, { entrances: "public" }), inventor
 const instanceKey = (name: string) => `aws:ec2/instance:Instance::${name}`;
 const oldState = new Set((plan.steps ?? []).filter((s) => s.oldState !== undefined).map(key));
 const oldOutputs = (plan.steps ?? []).find((s) => stepType(s) === STACK_TYPE)?.oldState?.outputs;
-const WAY: readonly Entrances[] = [...ENTRANCES, "done"];
 const target = way.entrances;
 /**
  * The setting of the last deploy; undefined for a stack that has never had a relay. A stack from before the setting has the
- * old one and no such output. `make deploy-policies` writes the output too and deletes nothing: while every part of the old
- * relay that goes with the last step is still there, that step was not made, and the way back is open.
+ * old one and no such output. `make deploy-policies` writes the output too, and neither makes nor deletes anything: while the
+ * private relay is not there, the stack stands at `public`, and while every part of the old relay that goes with the last step
+ * is there, that step was not made, and the way back is open.
  */
 const said = oldOutputs?.relayEntrances ?? (oldState.has(instanceKey(NET.relayInstance)) ? "public" : undefined);
-const before = said === "done" && [...oldParts].every((k) => oldDoor.includes(k) || oldState.has(k)) ? "private" : said;
+const before = said === "done" && [...oldParts].every((k) => oldDoor.includes(k) || oldState.has(k)) ? (oldDoor.every((k) => oldState.has(k)) ? "moved" : "private")
+    : (said === "both" || said === "moved") && !oldState.has(instanceKey(NET.privateRelay)) ? "public" : said;
 if (before === undefined) {
-    if (target !== "done") bad(`RELAY_ENTRANCES=${target}: this stack never had the old relay, which is not made any more: leave the line out`);
+    if (target !== "done") bad(`relay.entrances ${target}: this stack never had the old relay, which is not made any more: leave the setting out`);
 } else if (!(WAY as readonly unknown[]).includes(before)) {
     bad(`the stack's output relayEntrances is ${json(before)}, none of ${WAY.join(", ")}`);
-} else if (Math.abs(WAY.indexOf(before as Entrances) - WAY.indexOf(target)) > 1) {
-    bad(`RELAY_ENTRANCES goes from ${String(before)} to ${target}: one step at a time, in the order ${WAY.join(", ")} (done: without the line), forward or back`);
 } else if (before === "done" && target !== "done") {
-    bad(`RELAY_ENTRANCES=${target}: the old relay is gone, there is no way back to it`);
+    bad(`relay.entrances ${target}: the old relay is gone, there is no way back to it`);
+} else if (!isStep(before as Entrances, target)) {
+    bad(`relay.entrances goes from ${String(before)} to ${target}, which is no step: one place at a time in the order ${WAY.join(", ")} (done: without the setting), or between public and moved, or from moved to done`);
 }
 // What the step needs must be there already: the output alone says what was set, not what was made.
 if ((target === "both" || target === "moved" || target === "private") && before !== undefined && !oldState.has(instanceKey(NET.relayInstance))) {
-    bad(`RELAY_ENTRANCES=${target}: the stack does not have the old relay's instance ${NET.relayInstance}`);
+    bad(`relay.entrances ${target}: the stack does not have the old relay's instance ${NET.relayInstance}`);
 }
-if ((target === "moved" || target === "private") && !oldState.has(instanceKey(NET.privateRelay))) {
-    bad(`RELAY_ENTRANCES=${target}: the stack does not have the private relay's instance ${NET.privateRelay} yet (RELAY_ENTRANCES=both makes it)`);
-}
-if (target === "done") {
-    for (const k of oldDoor.filter((x) => oldState.has(x))) bad(`RELAY_ENTRANCES is absent while the stack still has ${k}: shut the old relay's public way in first (RELAY_ENTRANCES=private)`);
-}
+if (target === "private" && !oldState.has(instanceKey(NET.privateRelay))) bad(`relay.entrances private: the stack does not have the private relay's instance ${NET.privateRelay} yet`);
 /** Never replaced: an address, a policy or a store that somebody relies on would be another one, or the way out of the VMs would be open or shut meanwhile. */
 const NEVER_REPLACED = new Set([
     "aws:ec2/vpc:Vpc", "aws:ec2/subnet:Subnet", "aws:ec2/routeTable:RouteTable", "aws:ec2/routeTableAssociation:RouteTableAssociation", "aws:ec2/networkAcl:NetworkAcl",
@@ -358,14 +349,14 @@ const HELD_BY_THE_OLD = new Set([
 /** What a plan may delete, by its step. */
 const mayGo = target === "public" ? beside(inventoryOf(true, { ...way, entrances: "both" }), inventoryOf(false, way))
     : target === "private" ? new Set(oldDoor)
-        : target === "done" ? new Set([...oldParts].filter((k) => !oldDoor.includes(k)))
+        : target === "done" ? oldParts
             : new Set<string>();
-/** A worker that left WORKERS takes its role along, and the last one what all of them share. */
+/** A worker that left the settings takes its role along, and the last one what all of them share. */
 const workerParts = (s: Step) => /^aws:(iam\/role:Role|iam\/rolePolicy:RolePolicy|rolesanywhere\/trustAnchor:TrustAnchor|rolesanywhere\/profile:Profile)$/.test(stepType(s))
     && (stepName(s) === WORKERS_RESOURCE || stepName(s).startsWith(workerRoleName("")));
 for (const s of plan.steps ?? []) {
     const k = key(s), what = `${stepType(s)} ${stepName(s)}`;
-    if (s.op === "delete" && !mayGo.has(k) && !workerParts(s)) bad(`${what}: a delete step, which is none of ${way.entrances === "done" ? "a stack without RELAY_ENTRANCES" : `RELAY_ENTRANCES=${target}`}`);
+    if (s.op === "delete" && !mayGo.has(k) && !workerParts(s)) bad(`${what}: a delete step, which is none of ${way.entrances === "done" ? "a stack without relay.entrances" : `relay.entrances ${target}`}`);
     if (oldParts.has(k) && s.op !== "same" && s.op !== "delete" && !(s.op === "create" && target === "moved" && oldDoor.includes(k))) {
         bad(`${what}: a ${s.op} step on a part of the old relay, which takes none but same until it goes (infra/relay.ts freezes it)`);
     }
@@ -399,7 +390,7 @@ if (all.length !== expectedTotal) bad(`${all.length} resources, expected ${expec
 // The inventory's own size is pinned, counted by hand in egress-spec.ts stackTotal; the workers add 2 and 2 per worker: a
 // resource added to the stack changes this pin too, where review sees it.
 const pinnedTotal = stackTotal(cfg, messenger, way) + workerResourceCount(workers);
-if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode} with RELAY_ENTRANCES ${target}, the pin says ${pinnedTotal}`);
+if (expectedTotal !== pinnedTotal) bad(`the stack inventory holds ${expectedTotal} resources (the stack included) in dnsMode ${cfg.dnsMode} with relay.entrances ${target}, the pin says ${pinnedTotal}`);
 
 // ---- every resource: a child of the stack, the pinned provider of its package, unprotected, in the region ----
 const providerUrn = (name: string) => all.find((r) => r.type.startsWith("pulumi:providers:") && r.name === name)?.urn;
@@ -409,7 +400,8 @@ for (const r of all) {
     if (r.type === STACK_TYPE) continue;
     if (!r.custom) bad(`${r.type} ${r.name}: a component resource (the stack has none)`);
     if (r.parent !== stackUrn) bad(`${r.type} ${r.name}: its parent is ${r.parent || "none"}, not the stack`);
-    if (r.protect) bad(`${r.type} ${r.name}: protected (no Pulumi protect anywhere: make destroy must work)`);
+    const kept = protectedResources(cfg).has(`${r.type}::${r.name}`);
+    if (r.protect !== kept) bad(`${r.type} ${r.name}: ${kept ? "not protected (Pulumi must refuse to replace or delete it)" : "protected (it must go when its setting goes)"}: egress-spec.ts protectedResources`);
     if (r.retain) bad(`${r.type} ${r.name}: retainOnDelete (nothing outlives make destroy: the account root removes the operator identities too)`);
     if (r.deletedWith !== "") bad(`${r.type} ${r.name}: deletedWith ${r.deletedWith.split("::").slice(-2).join("::")} (its provider's Delete would never run when that resource goes too: nothing outlives make destroy)`);
     if (r.i.region !== undefined && r.i.region !== REGION) bad(`${r.type} ${r.name}: region ${json(r.i.region)}, not ${REGION}`);
@@ -428,6 +420,19 @@ const EMPTY: Res = { op: "", urn: "(missing)", type: "", name: "", custom: true,
 const one = (type: string, name: string): Res => (found.get(type) ?? []).find((r) => r.name === name) ?? EMPTY;
 const eq = (what: string, got: unknown, want: unknown) => { if (json(got) !== json(want)) bad(`${what}: ${json(got)}, expected ${json(want)}`); };
 const present = (r: Res, k: string) => { if (r.i[k] === undefined || r.i[k] === null || r.i[k] === "") bad(`${r.type} ${r.name}: input ${k} missing`); };
+/**
+ * `r` has no input but `allowed`, an empty list counting as none, and what the provider's Check adds to every resource by itself:
+ * `region`, which is held to ours above, and `tagsAll`, which is the tags (the provider has no default tags).
+ */
+const nothingBut = (r: Res, allowed: readonly string[], why: string) => {
+    const tags = (v: unknown) => json(canon(Object.fromEntries(Object.entries((v ?? {}) as object).filter(([k]) => k !== "__defaults"))));
+    for (const k of userKeys(r.i)) {
+        const v = r.i[k];
+        if (allowed.includes(k) || k === "region" || (Array.isArray(v) && v.length === 0)) continue;
+        if (k !== "tagsAll") bad(`${r.type} ${r.name}: input ${k} must be unset (${why})`);
+        else if (tags(v) !== tags(r.i.tags)) bad(`${r.type} ${r.name}: tagsAll ${json(v)} is not its tags ${json(r.i.tags)}`);
+    }
+};
 const absent = (r: Res, keys: string[]) => { for (const k of keys) if (set(r.i[k])) bad(`${r.type} ${r.name}: input ${k} must be unset, got ${json(r.i[k])}`); };
 /** `prop` depends on exactly these resources (by URN), and, where both are known, its value is their id (not for an ARN). */
 const ref = (r: Res, prop: string, targets: Res[], byValue = true) => {
@@ -609,19 +614,19 @@ if (workers.workers.length > 0) {
     const record = (v: unknown) => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
     // An input left out, or set to an empty list (what grants nothing), is unset.
     const others = (o: Record<string, unknown>, allowed: readonly string[]) => userKeys(o).filter((k) => !allowed.includes(k) && !(Array.isArray(o[k]) && (o[k] as unknown[]).length === 0));
-    // The anchor: the relay CA's certificate bundle, exactly the RELAY_CA_PEM file, enabled, nothing else (no notification
+    // The anchor: the relay CA's certificate bundle, exactly the relayCaPem file, enabled, nothing else (no notification
     // settings but AWS's own). Its ARN, which each worker role's trust names, is its oldState id's on a stack that has it.
     const anchor = one(T.trustAnchor, WORKERS_RESOURCE);
     let anchorArn: string | undefined;
     if (anchor !== EMPTY) {
-        for (const k of others(anchor.i, ["name", "enabled", "source", "tags"])) bad(`${anchor.type} ${anchor.name}: input ${k} must be unset (the relay CA's certificate, enabled, and nothing else)`);
+        nothingBut(anchor, ["name", "enabled", "source", "tags"], "the relay CA's certificate, enabled, and nothing else");
         eq("workers trust anchor name", anchor.i.name, WORKERS_RESOURCE);
         eq("workers trust anchor enabled", anchor.i.enabled, true);
         const source = record(anchor.i.source), data = record(source.sourceData);
         eq("workers trust anchor sourceType", source.sourceType, "CERTIFICATE_BUNDLE");
         for (const k of others(source, ["sourceType", "sourceData"])) bad(`${anchor.type} ${anchor.name}: source.${k} must be unset`);
         for (const k of others(data, ["x509CertificateData"])) bad(`${anchor.type} ${anchor.name}: source.sourceData.${k} must be unset (the relay CA's certificate alone)`);
-        if (data.x509CertificateData !== workers.relayCaPem) bad(`${anchor.type} ${anchor.name}: source.sourceData.x509CertificateData is not ${workers.relayCaPemFile} (RELAY_CA_PEM), the relay CA's certificate`);
+        if (data.x509CertificateData !== workers.relayCaPem) bad(`${anchor.type} ${anchor.name}: source.sourceData.x509CertificateData is not ${workers.relayCaPemFile} (relayCaPem), the relay CA's certificate`);
         if (known(anchor.id)) {
             // AWS's trust anchor ids (bridge/infra.rs is_rolesanywhere_arn): reported rather than pasted into the documents.
             if (/^[a-f0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}$/.test(anchor.id)) anchorArn = rolesAnywhereArn(names, "trust-anchor", anchor.id);
@@ -650,11 +655,11 @@ if (workers.workers.length > 0) {
         ref(policy, "role", [role]);
         iamDoc(policy, "policy", "workerRolePolicy", () => workerRolePolicy(names, w.id, w.cidrs));
     });
-    // The profile: 900 s sessions of exactly the workers' roles, in WORKERS' order, by URN and, where known, by value (an
+    // The profile: 900 s sessions of exactly the workers' roles, in the settings' order, by URN and, where known, by value (an
     // ARN unknown only while its role is created or replaced); no session policy, managed policy or instance property.
     const profile = one(T.workersProfile, WORKERS_RESOURCE);
     if (profile !== EMPTY) {
-        for (const k of others(profile.i, ["name", "enabled", "durationSeconds", "roleArns", "tags"])) bad(`${profile.type} ${profile.name}: input ${k} must be unset (the workers' roles' own policies are what a session may do)`);
+        nothingBut(profile, ["name", "enabled", "durationSeconds", "roleArns", "tags"], "the workers' roles' own policies are what a session may do");
         eq("workers profile name", profile.i.name, WORKERS_RESOURCE);
         eq("workers profile enabled", profile.i.enabled, true);
         eq("workers profile durationSeconds", profile.i.durationSeconds, WORKER_SESSION_SECONDS);
@@ -749,7 +754,7 @@ const accepter = one(T.peering, NET.bastion);
 if (way.bastion !== undefined) {
     eq("the bastion's connection vpcPeeringConnectionId", accepter.i.vpcPeeringConnectionId, way.bastion.peering);
     eq("the bastion's connection autoAccept", accepter.i.autoAccept, true);
-    for (const k of userKeys(accepter.i)) if (!["vpcPeeringConnectionId", "autoAccept", "tags", "region"].includes(k)) bad(`${accepter.type} ${accepter.name}: input ${k} must be unset`);
+    nothingBut(accepter, ["vpcPeeringConnectionId", "autoAccept", "tags"], "the bastion's connection, accepted, and nothing else");
     afterRights(accepter);
 }
 
@@ -1124,9 +1129,7 @@ if (messenger) {
     if (table !== EMPTY) {
         // No stream, index, replica, policy of its own or deletion protection (it would stop `make destroy`). tableClass is
         // the provider's: a real preview holds its default, STANDARD, which the program does not set.
-        for (const k of userKeys(table.i)) {
-            if (!["name", "billingMode", "hashKey", "rangeKey", "attributes", "ttl", "tags", "region", "tableClass"].includes(k)) bad(`${table.type} ${table.name}: input ${k} must be unset (two keys, a ttl, paid per request, nothing else)`);
-        }
+        nothingBut(table, ["name", "billingMode", "hashKey", "rangeKey", "attributes", "ttl", "tags", "tableClass"], "two keys, a ttl, paid per request, nothing else");
         eq("messenger table", [table.i.name, table.i.billingMode, table.i.hashKey, table.i.rangeKey], [MESSENGER_RESOURCE, "PAY_PER_REQUEST", "pk", "sk"]);
         eq("messenger table attributes", (Array.isArray(table.i.attributes) ? table.i.attributes : []).map((a) => [obj(a).name, obj(a).type]), [["pk", "S"], ["sk", "S"]]);
         eq("messenger table ttl", [obj(table.i.ttl).enabled, obj(table.i.ttl).attributeName], [true, "ttl"]);
@@ -1202,7 +1205,7 @@ for (const [u, p] of HOLDINGS) {
     const a = one(T.userAttachment, attachmentName(u, p));
     if (a === EMPTY) continue;
     const user = one(T.user, u), policy = one(T.policy, p);
-    for (const k of userKeys(a.i)) if (k !== "user" && k !== "policyArn") bad(`${a.type} ${a.name}: input ${k} must be unset (an attachment binds one user and one policy)`);
+    nothingBut(a, ["user", "policyArn"], "an attachment binds one user and one policy");
     ref(a, "user", [user]);
     if (known(a.i.user) && a.i.user !== u) bad(`${a.type} ${a.name}: user ${a.i.user} is not ${u}`);
     ref(a, "policyArn", [policy], false);
@@ -1244,4 +1247,4 @@ if (problems.length > 0) {
     for (const p of problems) process.stderr.write(`  - ${p}\n`);
     process.exit(1);
 }
-console.log(`check-plan: ok (${all.length} resources, dnsMode ${cfg.dnsMode}, RELAY_ENTRANCES ${target}: inventory, providers, egress inputs and references by URN, the operator identities and the proxy documents)`);
+console.log(`check-plan: ok (${all.length} resources, dnsMode ${cfg.dnsMode}, relay.entrances ${target}: inventory, providers, egress inputs and references by URN, the operator identities and the proxy documents)`);

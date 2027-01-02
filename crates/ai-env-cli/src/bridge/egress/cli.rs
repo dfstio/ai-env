@@ -218,7 +218,7 @@ impl Ctx {
 /// The proxy documents (S8 operators): when `state` (`state/infra.toml` at
 /// `paths`) names any of the three, each one named must be the document this
 /// ai-env sends, else exit 1 naming both sets (an absent one shows as `-`);
-/// absent names pass (a post-deploy reload runs before the state is
+/// absent names pass (a reload after a deploy may run before the state is
 /// refreshed). Document names never come from `bridge.toml`.
 pub(crate) fn check_documents_of(paths: &Paths, state: &InfraState) -> Result<()> {
     let named = [state.proxy_reload_document.as_deref(), state.proxy_status_document.as_deref(), state.proxy_patch_document.as_deref()];
@@ -1612,7 +1612,7 @@ impl<'a> RelayState<'a> {
 /// recorded by themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MessengerState<'a> {
-    /// None of its three keys: a stack without `MESSENGER=on`, where its port and its endpoint are drift.
+    /// None of its three keys: a stack without it, where its port and its endpoint are drift.
     Absent,
     /// Its gateway endpoint for DynamoDB and the canonical hash of that endpoint's policy.
     Recorded { endpoint: &'a str, policy: &'a str },

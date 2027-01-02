@@ -411,7 +411,7 @@ impl Eg {
     }
 
     /// The stack of [`Eg::s9`] with both relays, the messenger on the private one and the VMs moved there
-    /// (`RELAY_ENTRANCES=moved`): the answers of tests/fixtures/egress/private and what the stack records of them.
+    /// (`relay.entrances` at `moved`): the answers of tests/fixtures/egress/private and what the stack records of them.
     fn moved(&self) {
         use ai_env_cli::bridge::infra::canonical_policy_sha256;
         self.s9();
@@ -1856,7 +1856,7 @@ fn status_with_the_transcript_store_expects_its_endpoint_and_bucket() {
     drift("transcripts-bucket", "versioning \"Suspended\"");
 }
 
-/// The messenger (MESSENGER=on) on the private relay: before `make infra-status WRITE=1` records its table and its
+/// The messenger on the private relay: before `make infra-status WRITE=1` records its table and its
 /// endpoint the same answers are drift in every row that has its port or its endpoint, and so is a stack that lost one.
 #[test]
 fn status_with_the_messenger_expects_its_port_and_its_endpoint() {

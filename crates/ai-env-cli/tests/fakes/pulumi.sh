@@ -1,9 +1,9 @@
 #!/bin/sh
-# Fake `pulumi` for the recipe tests (tests/infra/image.rs: deploy's plan gate,
-# ops.sh post-deploy and connector-status, s3-preflight P6/P7): never touches a
+# Fake `pulumi` for the recipe tests (tests/infra/image.rs: deploy, the plan gate,
+# ops.sh connector-status, s3-preflight P6/P7): never touches a
 # backend or AWS. Copied into a temp bin dir as `pulumi`. --show-secrets and
 # --yes are refused everywhere (exit 3, logged as FORBIDDEN): the Makefile and
-# ops.sh never pass them (D17). preview, up, destroy and refresh first build
+# ops.sh never pass them (D17). preview, up, destroy, refresh and state first build
 # the stack's secrets manager, as Pulumi 3.268 does for a passphrase stack
 # (A39): PULUMI_CONFIG_PASSPHRASE wins when it is set, even empty, and must be
 # the fake stack's (FAKE_PULUMI_PASSPHRASE), else "error: getting stack
@@ -30,8 +30,6 @@
 #   pulumi plugin ls --json     the two pinned resource plugins (aws 7.10.0,
 #                               aws-native 1.79.0)
 #   pulumi up ...               refused unless FAKE_PULUMI_ALLOW lists "up"; then
-#                               runs the script FAKE_PULUMI_ON_UP when set (the
-#                               test's stand-in for what the update changes) and
 #                               exits FAKE_PULUMI_UP_RC (default 0)
 #   anything else               (destroy, refresh, state, config, login, ...)
 #                               refused (exit 1) unless FAKE_PULUMI_ALLOW lists
@@ -83,7 +81,7 @@ needs_passphrase() {
   fi
 }
 case "${1:-}" in
-  preview|up|destroy|refresh) needs_passphrase ;;
+  preview|up|destroy|refresh|state) needs_passphrase ;;
 esac
 case "${1:-} ${2:-}" in
   "preview "*)
@@ -132,9 +130,6 @@ case "${1:-} ${2:-}" in
   "up "*)
     allowed up || { echo "fake pulumi: up refused (FAKE_PULUMI_ALLOW does not list it)" >&2; exit 1; }
     echo "fake pulumi: up"
-    if [ -n "${FAKE_PULUMI_ON_UP:-}" ]; then
-      sh "$FAKE_PULUMI_ON_UP" || exit 1
-    fi
     exit "${FAKE_PULUMI_UP_RC:-0}" ;;
   *)
     allowed "${1:-}" || { echo "fake pulumi: ${1:-} refused (FAKE_PULUMI_ALLOW does not list it)" >&2; exit 1; }

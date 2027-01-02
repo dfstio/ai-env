@@ -10,16 +10,16 @@
 # public SSM parameter). Nothing is written to a log file: the preview's outputs carry the account id, so they go
 # to the terminal only (the --json plan is held in a shell variable and fed to the plan check on stdin).
 #
-# microvm61b: the scratch's settings (config/scratch.env) name two placeholder workers of the documentation ranges, one
+# microvm61b: the scratch's settings (ai-env:settings) name two placeholder workers of the documentation ranges, one
 # with an IPv6 network, and a relay CA of the scratch's own (openssl, its key deleted at once: only the certificate is
-# the anchor's), so every run holds the workers' trust anchor, roles and profile too, and the plan check reads that file
-# (--stack-env) as `make deploy` reads the stack's. They also turn the messenger on (MESSENGER=on), so its parts are in
+# the anchor's), so every run holds the workers' trust anchor, roles and profile too, and the plan check reads them from
+# the plan, as in `make plan-gate`. They also turn the messenger on, so its parts are in
 # every plan as well; a stack without it is the smaller one that the offline tests hold (crates/ai-env-cli/tests/infra).
-# They name a bastion of the documentation ranges and no RELAY_ENTRANCES: the scratch is a new stack, which never has the
+# They name a bastion of the documentation ranges and no relay.entrances: the scratch is a new stack, which never has the
 # relay with a public address. The way from that one to the private relay needs a state to start from: `make infra-plans`
 # walks it offline (scripts/plans-test.sh), from the live stack's.
 #
-# The normal run must succeed, then the plan check (scripts/check-plan.sh, the same one `make deploy` runs; always
+# The normal run must succeed, then the plan check (scripts/check-plan.sh, the same one `make plan-gate` runs; always
 # the repo's copy, never the edited scratch copy) must accept the --json plan: exactly the stack inventory per type
 # and name (100 in dnsMode none: S3's 16, S5's 38 with the operator role's Deny, S8 operators' 13, the users
 # ai-env-deployer and ai-env-ops, the policies ai-env-deployer and ai-env-ops, the six user policy attachments and
@@ -138,7 +138,7 @@
 #   worker-profile-extra-role
 #                    microvm61b: the profile also lists the VM's execution role: guard, plan
 #   worker-anchor-other-pem
-#                    microvm61b: the trust anchor holds another CA's certificate than RELAY_CA_PEM's: guard, plan
+#                    microvm61b: the trust anchor holds another CA's certificate than relayCaPem's: guard, plan
 #
 # Env (set by infra/infra.mk): AI_ENV_REPO_ROOT, REGION, IMAGE_JSON (absolute), RELAY_JSON (absolute), SCRATCH, NEGATIVE,
 # EGRESS_MODE.
@@ -187,8 +187,8 @@ scratch_ca() {
 }
 scratch_ca "$scratch/infra/config/scratch.relay-ca.pem"
 scratch_ca "$scratch/infra/config/scratch.other-ca.pem"
-printf 'BUDGET_EMAIL=example@example.com\nBUDGET_LIMIT_USD=40\nWORKERS=worker-a:203.0.113.10/32 worker-b:198.51.100.0/24,2001:db8::/64\nRELAY_CA_PEM=config/scratch.relay-ca.pem\nMESSENGER=on\nBASTION_PEERING=pcx-0123456789abcdef0\nBASTION_IPV6=2001:db8:1:2::10\nBASTION_IPV4=203.0.113.10\nBASTION_USER=tunnel\nBASTION_PORT=8022\n' \
-    >"$scratch/infra/config/scratch.env"
+# What a bastion's own deploy would have written down, of the documentation ranges.
+printf '{"peeringConnectionIds":{"ai-env":"pcx-0123456789abcdef0"},"bastionIpv6":"2001:db8:1:2::10","bastionIpv4":"203.0.113.10"}\n' >"$scratch/bastion.json"
 
 (umask 077 && openssl rand -hex 32 >"$scratch/passphrase")
 unset PULUMI_CONFIG_PASSPHRASE PULUMI_ACCESS_TOKEN
@@ -228,6 +228,12 @@ test -n "$relay_sha" || fail "$relay_json holds no sha256"
 cd "$scratch/infra"
 out=$(pulumi stack init scratch --non-interactive 2>&1) || { echo "$out"; fail "pulumi stack init scratch failed"; }
 pulumi config set --path 'pulumi:disable-default-providers[0]' '*' --stack scratch
+pulumi config set-all --stack scratch --path --plaintext 'ai-env:settings.budget.email=example@example.com' --plaintext 'ai-env:settings.budget.limitUsd=40' \
+    --plaintext 'ai-env:settings.workers[0].id=worker-a' --plaintext 'ai-env:settings.workers[0].networks[0]=203.0.113.10/32' \
+    --plaintext 'ai-env:settings.workers[1].id=worker-b' --plaintext 'ai-env:settings.workers[1].networks[0]=198.51.100.0/24' --plaintext 'ai-env:settings.workers[1].networks[1]=2001:db8::/64' \
+    --plaintext 'ai-env:settings.relayCaPem=config/scratch.relay-ca.pem' --plaintext 'ai-env:settings.messenger=true' \
+    --plaintext "ai-env:settings.relay.bastion.outputs=$scratch/bastion.json" --plaintext 'ai-env:settings.relay.bastion.peer=ai-env' \
+    --plaintext 'ai-env:settings.relay.bastion.user=tunnel' --plaintext 'ai-env:settings.relay.bastion.port=8022'
 
 # edit_file <file> <sed expression>...: edit a file of the scratch copy (through its scratch:* markers).
 edit_file() {
@@ -245,13 +251,13 @@ preview() { pulumi preview --non-interactive --diff --color never --stack scratc
 typecheck() { node_modules/.bin/tsc --noEmit --pretty false 2>&1; }
 dns_mode() { sed -n 's/.*"dnsMode": *"\([^"]*\)".*/\1/p' egress-config.json; }
 # The plan check of the repo (never the edited copy's), over the scratch copy's config, the plan on stdin. The
-# account id only lives in this shell variable (the IAM documents are compared for it). microvm61b: the scratch's
-# settings name its workers, as config/<stack>.env does for `make deploy` (ops.sh plan-gate).
+# account id only lives in this shell variable (the IAM documents are compared for it). The scratch's
+# settings are in the plan, and relayCaPem is a path from the egress config's directory.
 acct=$(aws sts get-caller-identity --region "$REGION" --query Account --output text)
 [[ "$acct" =~ ^[0-9]{12}$ ]] || fail "aws sts get-caller-identity did not answer an account id"
 plan_check() {
     PLAN_CHECK_OUT="$scratch/plan-check" "$root/infra/scripts/check-plan.sh" --mode "$(dns_mode)" --account-id "$acct" \
-        --egress-config "$scratch/infra/egress-config.json" --image-config "$scratch/infra/image-config.json" --stack-env "$scratch/infra/config/scratch.env"
+        --egress-config "$scratch/infra/egress-config.json" --image-config "$scratch/infra/image-config.json"
 }
 # json_plan: the --json plan on stdout (a shell variable for the caller, never a file); the text preview's tail when it fails.
 json_plan() {
@@ -330,25 +336,21 @@ expect_plan_refusal() {
 # whose text is unknown too (it holds the relay's address, of the block that AWS gives the VPC): any text serves, since the
 # plan check holds its key and the user data to it. The addresses of that block are ipv6Plan's.
 # microvm61b: the workers' trust anchor and profile get ids of AWS's shape, each worker role's trust is rendered for the
-# anchor's, its policy for the scratch's WORKERS, and the profile's roleArns are the roles' ARNs (several dependencies:
+# anchor's, its policy for the scratch's workers, and the profile's roleArns are the roles' ARNs (several dependencies:
 # resolve() cannot pick one).
 existing_plan() {
     ACCOUNT_ID="$acct" node -e '
 const fs = require("fs");
 const path = require("path");
-const [out, egressConfig, imageConfig, variant, stackEnv] = process.argv.slice(1);
+const [out, egressConfig, imageConfig, variant] = process.argv.slice(1);
 const pol = require(`${out}/policies.js`);
 const spec = require(`${out}/egress-spec.js`);
 const relaySpec = require(`${out}/relay-spec.js`);
-const workersSpec = require(`${out}/workers-spec.js`);
-const workers = workersSpec.loadWorkersSpec(stackEnv).workers;
-const settings = workersSpec.loadEnvConfig(stackEnv);
-const messenger = require(`${out}/messenger-spec.js`).messengerOn(settings, stackEnv);
-const way = require(`${out}/entrances.js`).relayWay(settings, stackEnv);
 const relayJson = JSON.parse(fs.readFileSync(process.env.RELAY_JSON, "utf-8"));
 const cfg = spec.loadEgressConfig(egressConfig);
 const img = JSON.parse(fs.readFileSync(imageConfig, "utf-8"));
 const plan = JSON.parse(fs.readFileSync(0, "utf-8"));
+const { workers: { workers }, messenger, way } = require(`${out}/settings.js`).planSettings(plan.config, path.dirname(egressConfig));
 const acct = process.env.ACCOUNT_ID;
 const UNKNOWN = "04da6b54-80e4-46f7-96ec-b56ff0331ba9";
 const name = (s) => s.urn.split("::").pop();
@@ -397,7 +399,7 @@ const doc = { "aws:iam/role:Role": { "ai-env-image-build": "build-trust", "ai-en
     // S9: the two resource policies (their `policy` input, as for a role policy); and the two of the messenger.
     "aws:ec2/vpcEndpoint:VpcEndpoint": { [spec.NET.s3Endpoint]: "s3-endpoint", [pol.MESSENGER_RESOURCE]: "messenger-endpoint" },
     "aws:s3/bucketPolicy:BucketPolicy": { [pol.TRANSCRIPTS_RESOURCE]: "transcripts-bucket", [pol.MESSENGER_RESOURCE]: "messenger-bucket" } };
-// microvm61b: the trust of each worker role, for the id of the anchor above, and its policy, for WORKERS of the scratch.
+// microvm61b: the trust of each worker role, for the id of the anchor above, and its policy, for the workers of the scratch.
 const anchorStep = byName("aws:rolesanywhere/trustAnchor:TrustAnchor", pol.WORKERS_RESOURCE);
 for (const w of workers) {
     const role = pol.workerRoleName(w.id);
@@ -572,7 +574,7 @@ if (variant === "bootstrap" || variant === "bootstrap-unordered") {
     if (variant === "bootstrap-unordered") byName("aws:iam/user:User", pol.DEPLOYER_USER_NAME).newState.dependencies = [];
 }
 process.stdout.write(JSON.stringify(plan));
-' "$scratch/plan-check" "$scratch/infra/egress-config.json" "$scratch/infra/image-config.json" "$1" "$scratch/infra/config/scratch.env"
+' "$scratch/plan-check" "$scratch/infra/egress-config.json" "$scratch/infra/image-config.json" "$1"
 }
 
 case "$negative" in
@@ -1290,13 +1292,13 @@ worker-profile-extra-role)
     echo "$label: ok (guard and plan each refused the workers' profile with another role)"
     ;;
 worker-anchor-other-pem)
-    # microvm61b: the trust anchor holds another CA's certificate than RELAY_CA_PEM's (the scratch's second one): every
-    # certificate that CA issued would reach the workers' roles. The guard, then the plan, against the RELAY_CA_PEM file.
+    # microvm61b: the trust anchor holds another CA's certificate than relayCaPem's (the scratch's second one): every
+    # certificate that CA issued would reach the workers' roles. The guard, then the plan, against the relayCaPem file.
     edit_file workers.ts '/scratch:worker-anchor/s|x509CertificateData: spec.relayCaPem|x509CertificateData: require("fs").readFileSync(require("path").join(__dirname, "config", "scratch.other-ca.pem"), "utf-8")|'
     grep -qF '"scratch.other-ca.pem"), "utf-8") } }, // scratch:worker-anchor' workers.ts || fail "the scratch:worker-anchor marker no longer puts another certificate in the anchor"
-    expect_refusal guard "egress guard (infra/egress.ts) refused aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (RELAY_CA_PEM)"
+    expect_refusal guard "egress guard (infra/egress.ts) refused aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (relayCaPem)"
     no_guard
-    expect_plan_refusal "aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (RELAY_CA_PEM)"
+    expect_plan_refusal "aws:rolesanywhere/trustAnchor:TrustAnchor ai-env-workers: source.sourceData.x509CertificateData is not config/scratch.relay-ca.pem (relayCaPem)"
     echo "$label: ok (guard and plan each refused a trust anchor of another CA)"
     ;;
 esac

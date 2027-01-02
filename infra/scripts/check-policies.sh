@@ -46,11 +46,11 @@
 # anchor's, a profile's and a subject's ARNs; PassRole of the workers' roles to Roles Anywhere alone; the creation of
 # the Roles Anywhere service-linked role, not of another service's; no worker's config read), and a section 11 a
 # worker's role (its own config from its server alone, decrypted through SSM alone). The messenger: every document is
-# checked as a stack with MESSENGER=on has it, whatever config/<stack>.env says (such a document holds all that one
+# checked as a stack with the messenger has it, whatever the stack's settings say (such a document holds all that one
 # without the messenger does); section 6 adds ai-env-ops' reads of its table and log group and the writes under the key
 # CONTROL alone, section 7 the deployer's rights to its parts, and a section 12 its role, its bucket's policy and the two
 # endpoints' (its table and its objects through our S3 endpoint alone, no delete, no list, uploads never over uploads).
-# RELAY_ENTRANCES (entrances.ts) decides whose parameters the relay's role and ai-env-ops may read: the rows are for a
+# relay.entrances (entrances.ts) decides whose parameters the relay's role and ai-env-ops may read: the rows are for a
 # finished stack, and section 1 measures these documents for every other setting too. The caller's account id only lives
 # in shell variables: nothing here writes it to a file. Read-only against AWS; region always $REGION.
 #
@@ -65,7 +65,7 @@ infra="$root/infra"
 test -x "$infra/node_modules/.bin/tsc" || { echo "check-policies: $infra/node_modules missing: make infra-install" >&2; exit 1; }
 rm -rf "$out"
 # Compile only the printer and the pure policies module (no Pulumi at run time), never with an operator key or the
-# stack's passphrase in the environment (D18: `make deploy` runs this under ai-env as deployer, and A39's unseal); the
+# stack's passphrase in the environment (D18: `make deploy-policies` runs this under ai-env as deployer, and A39's unseal); the
 # aws and node calls below keep the key.
 (cd "$infra" && env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AI_ENV_BRIDGE_AS -u PULUMI_CONFIG_PASSPHRASE -u PULUMI_CONFIG_PASSPHRASE_FILE \
     node_modules/.bin/tsc --strict --target es2022 --module commonjs --moduleResolution node --types node \
@@ -112,7 +112,7 @@ done <<<"$list"
 for way in public both moved private; do
     for name in relay ops; do
         doc=$(pp --entrances "$way" --name "$name")
-        printf 'size            %-16s RELAY_ENTRANCES=%-8s %d characters\n' "$name" "$way" "${#doc}"
+        printf 'size            %-16s relay.entrances %-8s %d characters\n' "$name" "$way" "${#doc}"
         if [ "${#doc}" -gt 6144 ]; then echo "    over the 6144-character quota" >&2; bad=1; fi
     done
 done
