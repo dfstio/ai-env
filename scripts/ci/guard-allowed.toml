@@ -160,6 +160,30 @@ file_sha256 = "a708628bee116f1d1d32f1f8742e3d4c8aa00744c0ce216a569235d20598de74"
 reason = "infra/relay/reload.py, compressed by make relay-reload-gz; a test in crates/ai-env-relay/tests/deploy/render.rs compares the two."
 
 [[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "c09ef04745fdf2979c0a7de3405fef3e85f78c2ec1a4299ca215fcb628d44704"
+reason = "The SHA-256 of a public download: Node.js for the rehearsal."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "4ce3638f2b427d7cd61ebf1e7cf65c1abbe1b44946c849100b902d7566575f45"
+reason = "The SHA-256 of a public download: the Pulumi command line for the rehearsal."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "cc47acdf10b2f592113b6cc2222423ec6a4eb90605e1d021670c530357596b8b"
+reason = "The SHA-256 of a public download: the provider aws for the rehearsal."
+
+[[allow]]
+path = "infra/rehearsal/Dockerfile"
+rule = "hex"
+line_sha256 = "5221280472c519ae1b870e861c72f887e1b0c2a8e436f69cc41e7fdb4826f05e"
+reason = "The SHA-256 of a public download: the provider aws-native for the rehearsal."
+
+[[allow]]
 path = "infra/workers-spec.ts"
 rule = "pem-block"
 line_sha256 = "24dd1a5f05354eec18a012632597566c8601c00f90f890bd5f76dcbf99ab5c02"

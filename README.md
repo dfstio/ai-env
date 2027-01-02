@@ -548,8 +548,8 @@ make check-policies preview-scratch   # IAM Access Analyzer + a throwaway-backen
                                #   ai-env as deployer -- make preview-scratch, whose program reads the AMI parameter)
 make deploy                    # (deployer: one paste, after the zip is built and the stack's passphrase, one Touch ID unless
                                #   set; the bootstrap as the account root) pulumi up of infra/ in eu-central-1, the image build
-                               #   included: it shows what it will do and asks. If it stops, the same command goes on. A copy of
-                               #   what it says, without account numbers and addresses, is in target/infra/up.txt
+                               #   included: it shows what it will do and asks. After an error or Ctrl-C the same command goes on.
+                               #   A copy of what it says, without account numbers and addresses, is in target/infra/up.txt
 make infra-status WRITE=1      # (ops: one Touch ID) stack outputs (+ the image's live state) → bridge.toml [aws] (comments kept)
                                #   + state/infra.toml
 make runtime-key               # (deployer: one paste) seal a key of the ai-env-runtime user under the bridge keystore key,
@@ -3103,11 +3103,19 @@ shows what it will do and asks. What stands between a mistake and the stack is i
   table, and the three buckets (artifacts, transcripts, messenger). Pulumi then refuses, and says so. To delete one on purpose,
   lift its protection first (`pulumi state unprotect`); `make destroy` does it for all of them.
 
-Ctrl-C once, and Pulumi ends the step that it is in, writes its state and stops: the same command goes on later. After a real
-kill the stack stays locked. `pulumi cancel dev` in `infra/` unlocks it, with the storage that the deploy used (`pulumi whoami
--v` shows it). The next run then names what was being made when it was killed: look at AWS whether it is there.
+Ctrl-C once, and Pulumi ends the step that it is in, writes its state and stops: the same command goes on later, as it does after
+an error. After a kill or a crash of the computer it needs help, since Pulumi did not hear what AWS made in the meantime:
 
-The checks run before a deploy, not in it: `make infra-plans` (also in CI), `make preview`, and `make check-policies`
+1. See that no Pulumi runs any more. `pulumi cancel dev` in `infra/` then unlocks the stack, with the storage that the deploy used
+   (`pulumi whoami -v` shows it).
+2. The next deploy names what was being made when it was killed. If AWS has it, delete it there: it is new, and nothing uses it
+   yet. For the private relay's server the deploy fails with `InvalidIPAddress.InUse` until that is done.
+3. The same deploy then makes what is missing. It goes on warning about the old entry until `pulumi refresh --target '<its urn>'`
+   is answered with "clear". Never answer "import": Pulumi 3.284.0 then forgets the resource
+   ([issue 26414](https://github.com/pulumi/pulumi/issues/26414)).
+
+The checks run before a deploy, not in it: `make infra-plans` (also in CI), `make infra-rehearsal` (the same deploy with the real
+Pulumi and its real providers against a simulated AWS, `infra/rehearsal/README.md`), `make preview`, and `make check-policies`
 when the text of a policy changed.
 
 **After it, `make infra-after`** (`infra/after_deploy.py`). It changes no infrastructure and can run at any time, each time the

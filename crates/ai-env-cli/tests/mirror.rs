@@ -172,15 +172,23 @@ fn remote_frames_are_dropped_and_counted(link: Link) {
     let vm = h.vm_projects().join(&slug).join(format!("{sid}.jsonl"));
     let vm_text = String::from_utf8(std::fs::read(&vm).unwrap_or_else(|e| panic!("{}: {e}", vm.display()))).unwrap();
     assert!(vm_text.lines().last().is_some_and(|l| l.contains(r#""type":"summary""#)), "the VM's transcript holds both turns and the last entry: {vm_text}");
-    for f in files_under(&projects) {
-        let text = std::fs::read_to_string(&f).unwrap();
-        assert!(text.lines().all(|l| l.starts_with(ai_env_cli::wire::view::VIEW_MARK_PREFIX)), "{} is no view: {text}", f.display());
+    for (f, text) in only_views_under(&projects) {
         assert!(vm_text.lines().all(|l| !text.contains(l)), "a line of the VM's transcript on the Mac, in {}", f.display());
     }
     assert!(!escaped(&projects), "nothing landed beside the projects root");
     let note = h.end_note();
     assert!(note_has(&note, "mirror:0/0") && note_has(&note, "mirror_dropped:4"), "every frame dropped and counted: {note}");
     h.assert_remote_end(link);
+}
+
+/// The files under the Mac's projects root, with their texts, after a remote session: at most the chat's view, each line with
+/// the view's mark. A chat that ends at once may have none yet: the bridge writes its placeholder while the chat runs.
+fn only_views_under(projects: &Path) -> Vec<(PathBuf, String)> {
+    let files: Vec<_> = files_under(projects).into_iter().map(|f| (f.clone(), std::fs::read_to_string(&f).unwrap())).collect();
+    for (f, text) in &files {
+        assert!(text.lines().all(|l| l.starts_with(ai_env_cli::wire::view::VIEW_MARK_PREFIX)), "{} is no view: {text}", f.display());
+    }
+    files
 }
 
 /// Did a frame `..` out of `projects` land beside it (`<projects>/../escape`)?
@@ -227,13 +235,14 @@ on_links!(
         assert_eq!(out.iter().filter(|l| *l == noise).count(), 1, "the noise line is forwarded verbatim\n{transcript}");
         let at = out.iter().position(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| is_init(&v))).expect("init");
         assert_eq!(out.get(at + 1).map(String::as_str), Some(noise), "nothing but the noise follows the init\n{transcript}");
-        assert!(!h.prepared.mac_projects().exists(), "the wrapper wrote nothing under the Mac's projects root");
         let note = h.end_note();
         if link.is_remote() {
+            only_views_under(&h.prepared.mac_projects());
             assert!(!mirror.exists(), "a remote session writes nothing, its mirror root included: {:?}", files_under(&mirror));
             assert!(note_has(&note, "mirror:0/0") && note_has(&note, "mirror_dropped:2"), "{note}");
             assert!(h.wrapper_log().contains("mirror writer disabled: a remote chat's transcript is kept in S3"), "{}", h.wrapper_log());
         } else {
+            assert!(!h.prepared.mac_projects().exists(), "the wrapper wrote nothing under the Mac's projects root");
             let mirrored = mirror.join(&slug).join(format!("{sid}.jsonl"));
             assert_eq!(std::fs::read_to_string(&mirrored).unwrap_or_else(|e| panic!("{}: {e}\n{transcript}", mirrored.display())), joined(&entries));
             assert!(note_has(&note, "mirror:2/0"), "{note}");

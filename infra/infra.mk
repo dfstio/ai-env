@@ -23,7 +23,7 @@
 # switch), and nothing writes, prints or passes the dev stack's passphrase as an argument: the targets that need it
 # unseal its sealed file through `ai-env run -f` (A39, which amends D17; PASS_TARGETS below). The image lifecycle and
 # egress logic lives in infra/scripts/ops.sh (bash 3.2).
-.PHONY: infra-install infra-typecheck npm-check npm-signatures npm-allow npm-update check-policies preview-scratch infra-plans preview deploy plan-gate deploy-policies infra-after image-snapshot image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
+.PHONY: infra-install infra-typecheck npm-check npm-signatures npm-allow npm-update check-policies preview-scratch infra-plans infra-rehearsal infra-rehearsal-files preview deploy plan-gate deploy-policies infra-after image-snapshot image-wait image-status image-versions image-builds image-deactivate image-activate image-prune image-delete logs infra-status runtime-key ops-key deployer-key operator-keys destroy \
         connector-status connector-wait connector-probe connector-delete egress-logs allowlist-reload proxy-stop proxy-start proxy-patch claude-update \
         preview-run deploy-run plan-gate-run deploy-policies-run infra-after-run image-snapshot-run image-wait-run image-status-run image-versions-run image-builds-run image-deactivate-run image-activate-run image-prune-run image-delete-run logs-run \
         runtime-key-run ops-key-run deployer-key-run operator-keys-run destroy-run connector-status-run connector-wait-run connector-probe-run connector-delete-run egress-logs-run \
@@ -250,6 +250,13 @@ preview-scratch: ## S3 T3.2/T3.5, S5, S8 operators: pulumi preview of a scratch 
 infra-plans: ## The way from the old relay to the private one, tried without AWS: the plan of each relay.entrances, forward and back, with its counts, new code and another bastion, all held to the guard and the plan check; then each wrong thing that these must refuse, and the policies' sizes
 	@$(SHELL) $(INFRA)/scripts/plans-test.sh
 
+# The same way with the real Pulumi and the real providers, and with their deploys: infra/rehearsal/README.md.
+infra-rehearsal: infra-rehearsal-files ## The deploys of the change to the private relay, with the real Pulumi and its real providers against a simulated AWS in Docker (arm64; no key, and no network once the image is built): forward, back, to the end, cut off in the middle, and a stack from nothing; PART=way|stopped|new for one of the three
+	cd target/infra-rehearsal && sh job.sh $(PART)
+
+infra-rehearsal-files: ## Only put the rehearsal's files together, in target/infra-rehearsal, for a machine elsewhere: sh job.sh there does the rest
+	python3 -I -B $(INFRA)/rehearsal/prepare.py target/infra-rehearsal
+
 # The deployer's targets that build the image zip (and, S13, the relay's binary) build it first, in the wrapper, without
 # any key or the stack's passphrase in its environment (D18: cargo-lambda's build scripts, the stage's scan); the
 # passphrase is unsealed and then the key pasted after the build (A39, TIER), and X-run does not build it again. Without the sealed passphrase,
@@ -271,7 +278,7 @@ preview-run:
 	@$(OLD_RELAY_FILE)
 	cd $(INFRA) && $(PULUMI_ENV) python3 -I deploy.py preview --stack $(STACK)$(if $(filter 1,$(call cmdline,REFRESH)), --refresh)
 
-deploy: ## (deployer: asks once for its key, from Strongbox, after the zip is built and the stack's passphrase: one Touch ID unless set; the bootstrap, and BREAKGLASS=1 on the command line: as the account root, README "Break-glass") S3/S5 part B: image-zip and relay-artifact, then pulumi up --diff of $(STACK), which shows what it will do and asks, with a masked copy in target/infra/up.txt; if it stops, the same command goes on
+deploy: ## (deployer: asks once for its key, from Strongbox, after the zip is built and the stack's passphrase: one Touch ID unless set; the bootstrap, and BREAKGLASS=1 on the command line: as the account root, README "Break-glass") S3/S5 part B: image-zip and relay-artifact, then pulumi up --diff of $(STACK), which shows what it will do and asks, with a masked copy in target/infra/up.txt; after an error or Ctrl-C the same command goes on (after a kill or a crash: README "The deploy")
 	$(NO_KEY) $(MAKE) --no-print-directory image-zip relay-artifact
 	@$(call NOT_UNDER_I_OR_P,deploy)
 	@$(call TIER,deployer,deploy) $(MAKE) --no-print-directory deploy-run
