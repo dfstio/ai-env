@@ -2377,12 +2377,17 @@ carry no usable `Origin`, and gets 403).
 The panel's start and stop are audited (`panel_serve`).
 
 **The panel's Docker page** shows your ai-docker servers and changes nothing on them: for each one its state, processor,
-memory, disk and free places, the jobs that run, wait or have ended with their time and the most memory they used, and on
-a page of its own its versions, its containers and what fills its disk. The page asks the servers through the relay, over
-this Mac's tunnel, and refreshes every 30 seconds; a server is asked at most every 10 seconds, however many windows are
-open. A server that does not answer holds up no other one: the page says why, and shows its last values with their time.
-It needs the messenger to be on, whose port it uses (`relay.json`, which `ai-env messenger tokens` writes), servers with
-`enable_admin_source = true`, and for each server an agent token of the name `panel`:
+memory, disk and free places, the jobs that run, wait or have ended with their time and the most memory they used, and
+on a page of its own its versions, its containers and what fills its disk. A job is listed under what it is for
+(`--purpose` of ai-docker's client, else its command), with the name of the chat that started it. Its name leads to a
+page with its details, its source (the command, and the script or Dockerfile that it names) and the output that the chat
+has fetched. The servers know none of this: the client keeps it on this Mac, in `~/.local/state/ai-docker/jobs`, for a
+week. A job from elsewhere, such as a MicroVM, shows its id and the server's code for its chat instead. The page asks
+the servers through the relay, over this Mac's tunnel, and refreshes every 30 seconds; a server is asked at most every
+10 seconds, however many windows are open. A server that does not answer holds up no other one: the page says why, and
+shows its last values with their time. It needs the messenger to be on, whose port it uses (`relay.json`, which
+`ai-env messenger tokens` writes), servers with `enable_admin_source = true`, and for each server an agent token of the
+name `panel`:
 
 ```toml
 [agent_scope.docker-1-admin]

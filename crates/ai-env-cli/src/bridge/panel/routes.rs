@@ -337,6 +337,14 @@ async fn get(shared: &Arc<Shared>, rest: &str, q: &Query, head: bool) -> Respons
                     Err(e) => page_error(BELOW, &e, json),
                 };
             }
+            if let Some(id) = below("/job/") {
+                return match shared.docker.story(id, now).await {
+                    Ok(Some(s)) if json => json_doc(&s),
+                    Ok(Some(s)) => html_page(html::docker_job(&s)),
+                    Ok(None) => plain(StatusCode::NOT_FOUND, "not found: no server of the Docker page knows such a job"),
+                    Err(e) => page_error(BELOW, &e, json),
+                };
+            }
             if let Some(id) = below("/actions/") {
                 let found = shared.board().get(&id).cloned();
                 return match found {

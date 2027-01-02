@@ -808,6 +808,7 @@ fn headers_and_no_cookie_everywhere() {
         ("docker", p.get("docker"), 200),
         ("docker json", p.get("docker?json=1"), 200),
         ("no such docker server", p.get("docker/docker-1"), 404),
+        ("no such docker job", p.get("job/job-1"), 404),
         ("bad docker query", p.get("docker?x=1"), 400),
         ("audit", p.get("audit"), 200),
         ("audit json", p.get("audit?json=1"), 200),

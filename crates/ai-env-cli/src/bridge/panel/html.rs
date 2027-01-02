@@ -4,7 +4,7 @@
 //! top pages, `../` one level below the bearer) and put on
 //! `<body data-root>`, where `assets/app.js` reads it.
 use super::actions::{Action, ActionView, NO_TARGET};
-use super::docker::{Docker, Job, Lane, Server};
+use super::docker::{plain, Docker, Job, Lane, Note, Server, Story};
 use super::model::{AccessPanel, AuditPage, Confirm, CostPage, SessionPage, Sessions, SettingsPage};
 use super::REFRESH_S;
 use crate::bridge::audit::read::Read;
@@ -17,7 +17,7 @@ use crate::wire::redact::scrub;
 
 /// The root prefix of a top page.
 pub const TOP: &str = "./";
-/// The root prefix of a page one level below the bearer (`session/<sid>`, `settings/<sid>`, `actions/<nonce>`, `docker/<server>`).
+/// The root prefix of a page one level below the bearer (`session/<sid>`, `settings/<sid>`, `actions/<nonce>`, `docker/<server>`, `job/<id>`).
 pub const BELOW: &str = "../";
 
 /// `&`, `<`, `>`, `"` and `'` as entities: every value a page shows.
@@ -368,29 +368,113 @@ fn seen_ago(s: &Server, now: u64) -> String {
     s.seen_at.map_or_else(|| "-".to_string(), |at| if now.saturating_sub(at) < 60 { "now".to_string() } else { format!("{} ago", age(Some(at), now)) })
 }
 
+/// A text that an agent wrote, for a page: without what looks like a secret or acts.
+fn said(text: &str) -> String {
+    inert(&scrub(text)).into_owned()
+}
+
+/// What a job is called: its purpose, else its command, else its id.
+fn job_name(j: &Job) -> String {
+    let words = j.note.as_ref().map_or("", |note| if note.purpose.is_empty() { note.command.as_str() } else { note.purpose.as_str() });
+    said(if words.is_empty() { &j.job_id } else { words })
+}
+
+/// Whose a job is. Without a [`Note`] there is only the server's code of the chat.
+fn job_chat(j: &Job) -> Option<String> {
+    let note = j.note.as_ref()?;
+    Some(if note.chat_name.is_empty() { format!("chat {}", said(&note.chat_id).chars().take(8).collect::<String>()) } else { said(&note.chat_name) })
+}
+
+/// A job's name, which leads to its page. An id that is no plain name has none.
+fn job_link(root: &str, j: &Job) -> String {
+    let name = job_name(j);
+    if plain(&j.job_id) { link(&format!("{root}job/{}", j.job_id), &name) } else { esc(&name) }
+}
+
+/// How a job is, as a mark's class and in words.
+fn job_state(j: &Job) -> (&'static str, String) {
+    let class = match j.state.as_str() {
+        "running" => "state live",
+        "succeeded" => "state good",
+        "failed" | "oom_killed" | "timed_out" => "state bad",
+        _ => "state",
+    };
+    (class, inert(&j.state.replace('_', " ")).into_owned())
+}
+
+/// How long a job ran, or waits already.
+fn job_time(j: &Job, now: u64) -> String {
+    if j.waits() { format!("waits {}", age(Some(j.started_unix_s), now)) } else { fmt_secs(i64::try_from(j.duration_ms / 1_000).unwrap_or(i64::MAX)) }
+}
+
 /// A job with its server's name.
 type JobOf<'a> = (&'a str, &'a Job);
 
-/// The jobs of some servers.
-fn docker_jobs(jobs: &[JobOf<'_>], now: u64, empty: &str) -> String {
+/// The jobs of some servers, on a page whose root prefix is `root`.
+fn docker_jobs(root: &str, jobs: &[JobOf<'_>], now: u64, empty: &str) -> String {
     let rows: Vec<Vec<String>> = jobs
         .iter()
         .map(|(server, j)| {
-            let time = fmt_secs(i64::try_from(j.duration_ms / 1_000).unwrap_or(i64::MAX));
-            let ended = if j.runs() || j.waits() { "-".to_string() } else { format!("{} ago", age(Some(j.ended()), now)) };
+            let (class, state) = job_state(j);
+            let below = match &j.note {
+                Some(note) if note.purpose.is_empty() => said(&note.project),
+                Some(note) => said(&format!("{} · {}", note.project, note.command)),
+                None => said(&j.profile),
+            };
             vec![
+                format!("<td class=\"{class}\">{}</td>", esc(&state)),
+                format!("<td class=\"job\">{}<span class=\"sub\">{}</span></td>", job_link(root, j), esc(&below)),
+                job_chat(j).map_or_else(|| foreign(&j.session_hash), |chat| td(&chat)),
                 td(server),
-                foreign(&j.job_id),
-                td(&j.state.replace('_', " ")),
-                td(&j.profile),
-                td(&if j.waits() { format!("waits {}", age(Some(j.started_unix_s), now)) } else { time }),
+                td(&job_time(j, now)),
                 td(&if j.peak_memory_bytes == 0 { "-".to_string() } else { size(j.peak_memory_bytes) }),
-                td(&ended),
-                foreign(&j.session_hash),
+                if j.waits() { td("-") } else { format!("<td title=\"{}\">{} ago</td>", crate::wire::time::rfc3339_utc(j.started_unix_s), age(Some(j.started_unix_s), now)) },
             ]
         })
         .collect();
-    table(&["Server", "Job", "State", "Profile", "Time", "Most memory", "Ended", "Chat"], &rows, empty)
+    table(&["State", "Name", "Chat", "Server", "Time", "Most memory", "Started"], &rows, empty)
+}
+
+/// `/job/<id>`: one job, with what its chat ran and what it has fetched of the output.
+#[must_use]
+pub fn docker_job(s: &Story) -> String {
+    let j = &s.job;
+    let note = j.note.as_ref();
+    let (_, state) = job_state(j);
+    let exit = note.and_then(|n| n.exit_code).filter(|_| !j.runs() && !j.waits()).map_or_else(String::new, |code| format!(", exit code {code}"));
+    let limit = note.and_then(|n| n.memory_mb).map_or_else(String::new, |mb| format!(", limit {}", size(mb << 20)));
+    let most = if j.peak_memory_bytes == 0 { "-".to_string() } else { size(j.peak_memory_bytes) };
+    let memory = s.container.as_ref().map_or_else(|| format!("{most} at most{limit}"), |c| format!("{} now{limit}", size(c.memory_usage_bytes)));
+    let text = |k: &'static str, v: String| (k, esc(&v));
+    let of_note = |k: &'static str, v: fn(&Note) -> &str| note.map(v).filter(|v| !v.is_empty()).map(|v| text(k, said(v)));
+    let when = |k: &'static str, at: u64| text(k, format!("{}, {} ago", crate::wire::time::rfc3339_utc(at), age(Some(at), s.now)));
+    let info = [
+        Some(text("state", state + &exit)),
+        Some(text("chat", job_chat(j).unwrap_or_else(|| format!("not known here (code {})", inert(&j.session_hash))))),
+        Some(("server", link(&format!("{BELOW}docker/{}", s.server), &s.server))),
+        Some(when(if j.waits() { "waits since" } else { "started" }, j.started_unix_s)),
+        (!j.runs() && !j.waits()).then(|| when("ended", j.ended())),
+        (!j.waits()).then(|| text("time", job_time(j, s.now))),
+        Some(text("memory", memory)),
+        s.container.as_ref().map(|c| text("CPU now", format!("{:.0} %", c.cpu_pct))),
+        s.container.as_ref().map(|c| text("image", inert(&c.image).into_owned())),
+        of_note("folder", |n| &n.project),
+        of_note("remote", |n| &n.remote),
+        of_note("commit", |n| &n.revision),
+        of_note("command", |n| &n.command),
+        Some(text("profile", inert(&j.profile).into_owned())),
+        Some(text("job", inert(&j.job_id).into_owned())),
+    ];
+    let mut main = format!("<dl>\n{}</dl>\n", info.iter().flatten().map(|(k, v)| format!("<dt>{}</dt><dd>{v}</dd>\n", esc(k))).collect::<String>());
+    if note.is_some() {
+        for (id, title, kept, none) in [("source", "Source", &s.source, "There is none."), ("output", "Output", &s.output, "Its chat has not fetched its output yet.")] {
+            let text = kept.as_deref().filter(|text| !text.is_empty()).map_or_else(|| format!("<p class=\"empty\">{none}</p>\n"), |text| format!("<pre>{}</pre>\n", esc(text)));
+            main.push_str(&format!("<h2 id=\"{id}\">{title}</h2>\n{text}"));
+        }
+    } else {
+        main.push_str("<p class=\"note\">This Mac has no note of this job: it came from elsewhere, or from an older client.</p>\n");
+    }
+    page(BELOW, &job_name(j), j.runs() || j.waits(), &[("page", "docker")], &main)
 }
 
 /// The jobs that are there now, the running ones first, and those that ended, the last one first.
@@ -447,11 +531,11 @@ pub fn docker(d: &Docker) -> String {
     let ended = &ended[..ended.len().min(ENDED_SHOWN)];
     let until = d.until.map_or_else(String::new, |at| format!(" The token of this page ends {}.", crate::wire::time::rfc3339_utc(at)));
     let main = format!(
-        "{}{}<h2>Jobs now</h2>\n{}<h2>Ended last</h2>\n{}<p class=\"note\">This page only shows; it changes nothing on a server.{}</p>\n",
+        "{}{}<h2>Jobs now</h2>\n{}<h2>Ended last</h2>\n{}<p class=\"note\">A code in place of a chat's name: this Mac has no note of the job. A job's name leads to its source and its output. This page only shows; it changes nothing on a server.{}</p>\n",
         docker_notes(d, &d.servers),
         table(&["Server", "State", "CPU", "Memory", "Reserved for jobs", "Free places, large", "Free places, small", "Waiting", "Disk", "Seen"], &rows, "no server"),
-        docker_jobs(&here, d.now, "no job runs or waits"),
-        docker_jobs(ended, d.now, "no job ended yet"),
+        docker_jobs(TOP, &here, d.now, "no job runs or waits"),
+        docker_jobs(TOP, ended, d.now, "no job ended yet"),
         esc(&until),
     );
     page(TOP, "Docker", true, &[("page", "docker")], &main)
@@ -475,7 +559,7 @@ pub fn docker_server(d: &Docker, s: &Server) -> String {
         ];
         main.push_str(&format!("<dl>\n{}</dl>\n", head.iter().map(|(k, v)| format!("<dt>{}</dt><dd>{}</dd>\n", esc(k), esc(v))).collect::<String>()));
         let (here, ended) = now_and_ended(std::iter::once(s));
-        main.push_str(&format!("<h2>Jobs now</h2>\n{}", docker_jobs(&here, d.now, "no job runs or waits")));
+        main.push_str(&format!("<h2>Jobs now</h2>\n{}", docker_jobs(BELOW, &here, d.now, "no job runs or waits")));
         let containers: Vec<Vec<String>> = seen
             .containers
             .iter()
@@ -487,7 +571,7 @@ pub fn docker_server(d: &Docker, s: &Server) -> String {
                     td(&format!("{:.0} %", c.cpu_pct)),
                     share(c.memory_usage_bytes as f64, c.memory_limit_bytes as f64, &format!("{} of {}", size(c.memory_usage_bytes), size(c.memory_limit_bytes))),
                     td(&fmt_secs(i64::try_from(c.elapsed_s).unwrap_or(i64::MAX))),
-                    foreign(c.job_id.as_deref().unwrap_or("-")),
+                    seen.jobs.iter().find(|j| c.job_id.as_ref() == Some(&j.job_id)).map_or_else(|| foreign(c.job_id.as_deref().unwrap_or("-")), |j| format!("<td class=\"job\">{}</td>", job_link(BELOW, j))),
                 ]
             })
             .collect();
@@ -506,7 +590,7 @@ pub fn docker_server(d: &Docker, s: &Server) -> String {
         let rest = [("everything else", used.saturating_sub(known)), ("free", disk.nvme_free_bytes)];
         let rows: Vec<Vec<String>> = kinds.iter().chain(&rest).map(|(what, bytes)| vec![td(what), share(*bytes as f64, disk.nvme_total_bytes as f64, &size(*bytes))]).collect();
         main.push_str(&format!("<h2>Disk, {}</h2>\n{}", esc(&size(disk.nvme_total_bytes)), table(&["What", "Size"], &rows, "")));
-        main.push_str(&format!("<h2>Ended jobs</h2>\n{}", docker_jobs(&ended, d.now, "no job ended yet")));
+        main.push_str(&format!("<h2>Ended jobs</h2>\n{}", docker_jobs(BELOW, &ended, d.now, "no job ended yet")));
     }
     page(BELOW, &s.name, true, &[("page", "docker")], &main)
 }
